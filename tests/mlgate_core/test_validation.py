@@ -225,7 +225,6 @@ class TestStorageValidation:
             "archive",
             "scratch",
             "data",
-            "datasets",
             "local",
             "work",
             "hdd",
@@ -252,6 +251,8 @@ class TestStorageValidation:
             "a" * 33,
             "all",
             "lost+found",
+            "nas",
+            "datasets",
         ],
     )
     def test_invalid_storage_volume_names(self, name):

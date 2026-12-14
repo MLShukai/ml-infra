@@ -80,10 +80,11 @@ machines:
   - `device`: `/dev/` で始まるブロックデバイス（`/dev/sdb`、`/dev/nvme0n1p1`、`/dev/disk/by-id/...` など。`..` セグメントは不可）
   - `fstype`: `ext4`（既定）、`xfs`、`btrfs` のいずれか
 - `storage.volumes`（任意）: 利用者ごとの作業・アーカイブ領域としてマウントする追加ディスクの一覧
-  - `name`: `^[a-z0-9][a-z0-9_-]{0,31}$`（`all`・`lost+found`・ドット始まりの名前は禁止）。各利用者の `/home/<user>/<name>` が `<mountpoint>/users/<user>` へのシンボリックリンクになる
+  - `name`: `^[a-z0-9][a-z0-9_-]{0,31}$`（`all`・`lost+found`・`nas`・`datasets`・ドット始まりの名前は禁止。`nas` と `datasets` は、NAS が有効な全マシンで自動作成される `~/nas`・`~/datasets` と衝突しないよう予約語とする）。各利用者の `/home/<user>/<name>` が `<mountpoint>/users/<user>` へのシンボリックリンクになる
   - `device`: ブロックデバイスパス（`home` や他の `volumes` と重複不可）
   - `mountpoint`: マウント先ディレクトリ（省略時は `/mnt/<name>`。`/`、`/home`、`/boot`、`/etc`、`/nas`、`/nas-admin` などのシステム領域およびその配下は禁止）
   - `fstype`: `ext4`（既定）、`xfs`、`btrfs` のいずれか
+- `/etc/mlgate/storage.json` は、`managed_local: false` の共有 NAS リンク（`nas` → `/nas/users/{user}`、`datasets` → `/nas/datasets`）と、`managed_local: true` のマシン固有 `storage.volumes`（`<mountpoint>/users/{user}`）を統一形式で保持する（バックエンドのマウント管理と `/wipe` 時の削除有無は別々に扱う）。
 - 受け入れ時（`10_machine_onboarding.md`）に OS バックエンドデバイスの誤フォーマット防止・`blkid` による冪等フォーマット・UUID 指定の `/etc/fstab` 永続化・`/home` の既存データ移行を行い、Prometheus の `DiskUsageHigh` アラート（`alerts/mlgate.rules.yml`）は `/|/home|/mnt/.*` を監視対象にする。
 
 ## グループタグ

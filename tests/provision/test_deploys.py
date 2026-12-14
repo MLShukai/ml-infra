@@ -155,9 +155,27 @@ class TestDeployPureHelpers:
         empty_payload = json.loads(storage_deploy.render_storage_json(()))
         assert empty_payload == {"volumes": []}
 
+        nas_only = json.loads(
+            storage_deploy.render_storage_json((), include_nas_links=True)
+        )
+        assert nas_only == {
+            "volumes": [
+                {
+                    "name": "nas",
+                    "target": "/nas/users/{user}",
+                    "managed_local": False,
+                },
+                {
+                    "name": "datasets",
+                    "target": "/nas/datasets",
+                    "managed_local": False,
+                },
+            ]
+        }
+
         vols = (
             StorageVolumeDef(
-                name="archive", device="/dev/sdb", mountpoint="/mnt/archive"
+                name="archive", device="/dev/sdb", mountpoint="/mnt/archive/"
             ),
             StorageVolumeDef(
                 name="scratch",
@@ -169,10 +187,65 @@ class TestDeployPureHelpers:
         populated = json.loads(storage_deploy.render_storage_json(vols))
         assert populated == {
             "volumes": [
-                {"name": "archive", "base_dir": "/mnt/archive/users"},
-                {"name": "scratch", "base_dir": "/data/scratch/users"},
+                {
+                    "name": "archive",
+                    "target": "/mnt/archive/users/{user}",
+                    "managed_local": True,
+                },
+                {
+                    "name": "scratch",
+                    "target": "/data/scratch/users/{user}",
+                    "managed_local": True,
+                },
             ]
         }
+
+        unified = json.loads(
+            storage_deploy.render_storage_json(
+                vols, include_nas_links=True, nas_mount_point="/nas/"
+            )
+        )
+        assert unified == {
+            "volumes": [
+                {
+                    "name": "nas",
+                    "target": "/nas/users/{user}",
+                    "managed_local": False,
+                },
+                {
+                    "name": "datasets",
+                    "target": "/nas/datasets",
+                    "managed_local": False,
+                },
+                {
+                    "name": "archive",
+                    "target": "/mnt/archive/users/{user}",
+                    "managed_local": True,
+                },
+                {
+                    "name": "scratch",
+                    "target": "/data/scratch/users/{user}",
+                    "managed_local": True,
+                },
+            ]
+        }
+
+        for invalid_nas in (
+            "",
+            "/",
+            "//",
+            "//nas",
+            "nas",
+            "/nas/../etc",
+            "/nas/.",
+            "/nas\x00",
+            "/nas/{user}",
+            "/nas/}",
+        ):
+            with pytest.raises(ValueError, match="nas_mount_point"):
+                storage_deploy.render_storage_json(
+                    (), include_nas_links=True, nas_mount_point=invalid_nas
+                )
 
         assert (
             storage_deploy.render_fstab_entry("1234-abcd", "/mnt/archive", "ext4")
@@ -319,7 +392,16 @@ class TestDeployOrchestration:
                 ),
             )
         )
-        spec = MachineProvisionSpec(
+        captured: list[tuple[object, dict[str, object]]] = []
+
+        def _fake_add_deploy(
+            state: object, deploy_fn: object, *args: object, **kwargs: object
+        ) -> None:
+            captured.append((deploy_fn, dict(kwargs)))
+
+        monkeypatch.setattr(deploys_init, "add_deploy", _fake_add_deploy)
+
+        spec_no_nas = MachineProvisionSpec(
             name="t-ml-2",
             ip="192.168.250.22",
             admin_user="ops",
@@ -329,22 +411,18 @@ class TestDeployOrchestration:
             storage=storage_cfg,
             storage_volumes=storage_cfg.volumes,
         )
-        captured: list[tuple[object, dict[str, object]]] = []
-
-        def _fake_add_deploy(
-            state: object, deploy_fn: object, *args: object, **kwargs: object
-        ) -> None:
-            captured.append((deploy_fn, dict(kwargs)))
-
-        monkeypatch.setattr(deploys_init, "add_deploy", _fake_add_deploy)
-        state = build_pyinfra_state(spec)
-        register_module_deploy(state, "storage", spec)
-        register_module_deploy(state, "mlgate", spec)
+        state = build_pyinfra_state(spec_no_nas)
+        register_module_deploy(state, "storage", spec_no_nas)
+        register_module_deploy(state, "mlgate", spec_no_nas)
 
         assert captured == [
             (
                 deploys_init.deploy_storage,
-                {"storage": storage_cfg, "admin_user": "ops"},
+                {
+                    "storage": storage_cfg,
+                    "admin_user": "ops",
+                    "include_nas_links": False,
+                },
             ),
             (
                 deploys_init.deploy_mlgate,
@@ -353,6 +431,44 @@ class TestDeployOrchestration:
                     "admins": ("ops",),
                     "config_payload": {"gpu": "nvidia"},
                     "storage_volumes": storage_cfg.volumes,
+                    "include_nas_links": False,
+                },
+            ),
+        ]
+
+        captured.clear()
+        spec_with_nas = MachineProvisionSpec(
+            name="t-ml-2",
+            ip="192.168.250.22",
+            admin_user="ops",
+            nas_export="192.168.250.11:/srv/nas",
+            ssh_public_key="ssh-ed25519 AAAA mlgate",
+            admins=("ops",),
+            config_payload={"gpu": "nvidia"},
+            storage=storage_cfg,
+            storage_volumes=storage_cfg.volumes,
+        )
+        state_nas = build_pyinfra_state(spec_with_nas)
+        register_module_deploy(state_nas, "storage", spec_with_nas)
+        register_module_deploy(state_nas, "mlgate", spec_with_nas)
+
+        assert captured == [
+            (
+                deploys_init.deploy_storage,
+                {
+                    "storage": storage_cfg,
+                    "admin_user": "ops",
+                    "include_nas_links": True,
+                },
+            ),
+            (
+                deploys_init.deploy_mlgate,
+                {
+                    "ssh_public_key": "ssh-ed25519 AAAA mlgate",
+                    "admins": ("ops",),
+                    "config_payload": {"gpu": "nvidia"},
+                    "storage_volumes": storage_cfg.volumes,
+                    "include_nas_links": True,
                 },
             ),
         ]
@@ -390,6 +506,15 @@ class TestDeployOrchestration:
         deploys_init.add_deploy(
             state,
             mlgate_deploy.deploy_mlgate,
+            storage_volumes=None,
+            include_nas_links=True,
+        )
+        assert not any(dest == "/etc/mlgate/storage.json" for dest, _ in written_dests)
+
+        written_dests.clear()
+        deploys_init.add_deploy(
+            state,
+            mlgate_deploy.deploy_mlgate,
             storage_volumes=(),
         )
         matching = [
@@ -397,6 +522,74 @@ class TestDeployOrchestration:
         ]
         assert len(matching) == 1
         assert json.loads(matching[0]) == {"volumes": []}
+
+        written_dests.clear()
+        deploys_init.add_deploy(
+            state,
+            mlgate_deploy.deploy_mlgate,
+            storage_volumes=(),
+            include_nas_links=True,
+        )
+        matching_nas = [
+            body for dest, body in written_dests if dest == "/etc/mlgate/storage.json"
+        ]
+        assert len(matching_nas) == 1
+        assert json.loads(matching_nas[0]) == {
+            "volumes": [
+                {
+                    "name": "nas",
+                    "target": "/nas/users/{user}",
+                    "managed_local": False,
+                },
+                {
+                    "name": "datasets",
+                    "target": "/nas/datasets",
+                    "managed_local": False,
+                },
+            ]
+        }
+
+    def test_deploy_storage_writes_storage_json_even_when_storage_is_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        written_dests: list[tuple[str, str]] = []
+
+        def _fake_put(*, src: object, dest: str, **kwargs: object) -> None:
+            body = src.getvalue() if isinstance(src, io.StringIO) else ""
+            written_dests.append((dest, body))
+
+        monkeypatch.setattr(storage_deploy.files, "put", _fake_put)
+        monkeypatch.setattr(storage_deploy.files, "directory", lambda **kw: None)
+
+        state = build_pyinfra_state(_sample_spec())
+        for host in state.inventory:
+            state.activate_host(host)
+
+        deploys_init.add_deploy(
+            state,
+            storage_deploy.deploy_storage,
+            storage=None,
+            include_nas_links=True,
+            nas_mount_point="/nas/",
+        )
+        matching = [
+            body for dest, body in written_dests if dest == "/etc/mlgate/storage.json"
+        ]
+        assert len(matching) == 1
+        assert json.loads(matching[0]) == {
+            "volumes": [
+                {
+                    "name": "nas",
+                    "target": "/nas/users/{user}",
+                    "managed_local": False,
+                },
+                {
+                    "name": "datasets",
+                    "target": "/nas/datasets",
+                    "managed_local": False,
+                },
+            ]
+        }
 
     def test_deploy_storage_registers_ops_with_home_and_xfs_volume(self):
         def fake_get_fact(fact_cls: object, *args: object, **kwargs: object) -> object:

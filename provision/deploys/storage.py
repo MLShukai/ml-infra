@@ -24,14 +24,57 @@ _FSTYPE_PACKAGES: dict[str, str] = {
 }
 
 
-def render_storage_json(volumes: Sequence[StorageVolumeDef]) -> str:
+def _normalize_nas_mount_point(nas_mount_point: str) -> str:
+    if (
+        not nas_mount_point.startswith("/")
+        or nas_mount_point.startswith("//")
+        or nas_mount_point == "/"
+        or "\x00" in nas_mount_point
+        or "{" in nas_mount_point
+        or "}" in nas_mount_point
+        or any(seg in {".", ".."} for seg in nas_mount_point.split("/"))
+    ):
+        raise ValueError(f"Invalid nas_mount_point: {nas_mount_point!r}")
+    cleaned = nas_mount_point.rstrip("/")
+    if not cleaned:
+        raise ValueError(f"Invalid nas_mount_point: {nas_mount_point!r}")
+    return cleaned
+
+
+def render_storage_json(
+    volumes: Sequence[StorageVolumeDef] = (),
+    *,
+    include_nas_links: bool = False,
+    nas_mount_point: str = "/nas",
+) -> str:
     """Render ``/etc/mlgate/storage.json`` consumed by the machine-side ``mlgate`` agent."""
-    payload = {
-        "volumes": [
-            {"name": vol.name, "base_dir": f"{vol.mountpoint}/users"} for vol in volumes
-        ]
-    }
-    return json.dumps(payload, indent=2) + "\n"
+    clean_nas = _normalize_nas_mount_point(nas_mount_point)
+    entries: list[dict[str, object]] = []
+    if include_nas_links:
+        entries.append(
+            {
+                "name": "nas",
+                "target": f"{clean_nas}/users/{{user}}",
+                "managed_local": False,
+            }
+        )
+        entries.append(
+            {
+                "name": "datasets",
+                "target": f"{clean_nas}/datasets",
+                "managed_local": False,
+            }
+        )
+    for vol in volumes:
+        clean_mp = vol.mountpoint.rstrip("/")
+        entries.append(
+            {
+                "name": vol.name,
+                "target": f"{clean_mp}/users/{{user}}",
+                "managed_local": True,
+            }
+        )
+    return json.dumps({"volumes": entries}, indent=2) + "\n"
 
 
 def render_fstab_entry(uuid: str, mountpoint: str, fstype: str) -> str:
@@ -229,6 +272,8 @@ def deploy_storage(
     *,
     storage: StorageConfigDef | None = None,
     admin_user: str = "gop",
+    include_nas_links: bool = False,
+    nas_mount_point: str = "/nas",
 ) -> None:
     """Safely format, mount, and register local storage devices on a machine."""
     if storage is not None:
@@ -265,7 +310,11 @@ def deploy_storage(
     files.directory(path="/etc/mlgate", user="root", group="root", mode="0755")
     files.put(
         src=io.StringIO(
-            render_storage_json(storage.volumes if storage is not None else ())
+            render_storage_json(
+                storage.volumes if storage is not None else (),
+                include_nas_links=include_nas_links,
+                nas_mount_point=nas_mount_point,
+            )
         ),
         dest="/etc/mlgate/storage.json",
         user="root",

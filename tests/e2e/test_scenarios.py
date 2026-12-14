@@ -931,8 +931,9 @@ class TestE2eProxmoxScenarios:
     def test_scenario_16_per_machine_storage_volume(self, tmp_path: Path):
         cluster = _E2eClusterClient()
 
-        # 1. Verify t-ml-2 has /mnt/archive mounted by UUID and storage.json configured,
-        # while t-ml-1 (without storage:) has an empty volumes list and no /mnt/archive mount.
+        # 1. Verify t-ml-2 has /mnt/archive mounted by UUID and unified storage.json
+        # (nas + datasets with managed_local=false, archive with managed_local=true),
+        # while t-ml-1 (without storage:) has nas + datasets in storage.json and no /mnt/archive mount.
         cluster.ssh("t-ml-2", "mountpoint -q /mnt/archive")
         fstab = cluster.ssh("t-ml-2", "cat /etc/fstab").stdout
         assert any(
@@ -942,23 +943,43 @@ class TestE2eProxmoxScenarios:
             for line in fstab.splitlines()
         ), f"Expected UUID= /mnt/archive entry in t-ml-2 /etc/fstab: {fstab!r}"
 
+        expected_nas_entries = [
+            {
+                "name": "nas",
+                "target": "/nas/users/{user}",
+                "managed_local": False,
+            },
+            {
+                "name": "datasets",
+                "target": "/nas/datasets",
+                "managed_local": False,
+            },
+        ]
+
         ml2_storage = json.loads(
             cluster.ssh("t-ml-2", "cat /etc/mlgate/storage.json").stdout
         )
         assert ml2_storage == {
-            "volumes": [{"name": "archive", "base_dir": "/mnt/archive/users"}]
+            "volumes": [
+                *expected_nas_entries,
+                {
+                    "name": "archive",
+                    "target": "/mnt/archive/users/{user}",
+                    "managed_local": True,
+                },
+            ]
         }
 
         ml1_storage = json.loads(
             cluster.ssh("t-ml-1", "cat /etc/mlgate/storage.json").stdout
         )
-        assert ml1_storage == {"volumes": []}
+        assert ml1_storage == {"volumes": expected_nas_entries}
         assert (
             cluster.ssh("t-ml-1", "mountpoint -q /mnt/archive", check=False).returncode
             != 0
         )
 
-        # 2. Register e2e_s16, request t-ml-2, and verify 0700 volume dir + ~/archive symlink.
+        # 2. Register e2e_s16, request t-ml-2, and verify ~/nas, ~/datasets, and ~/archive links.
         priv, pub = cluster.generate_user_keypair(tmp_path, "e2e_s16")
         reg = cluster.ctl(
             ["register", "--ts-email", "s16@example.com", "--key", pub],
@@ -982,13 +1003,34 @@ class TestE2eProxmoxScenarios:
             ).stdout.strip()
             assert stat_out == "700:e2e_s16:e2e_s16"
 
-            link_target = cluster.ssh(
+            nas_target = cluster.ssh(
+                "t-ml-2",
+                "sudo -n test -L /home/e2e_s16/nas && sudo -n readlink /home/e2e_s16/nas",
+            ).stdout.strip()
+            assert nas_target == "/nas/users/e2e_s16"
+
+            datasets_target = cluster.ssh(
+                "t-ml-2",
+                "sudo -n test -L /home/e2e_s16/datasets && sudo -n readlink /home/e2e_s16/datasets",
+            ).stdout.strip()
+            assert datasets_target == "/nas/datasets"
+            cluster.ssh("t-ml-2", "sudo -n -u e2e_s16 test -d /home/e2e_s16/datasets")
+
+            archive_target = cluster.ssh(
                 "t-ml-2",
                 "sudo -n test -L /home/e2e_s16/archive && sudo -n readlink /home/e2e_s16/archive",
             ).stdout.strip()
-            assert link_target == "/mnt/archive/users/e2e_s16"
+            assert archive_target == "/mnt/archive/users/e2e_s16"
 
-            # 3. Write through ~/archive as e2e_s16 and verify backing storage path.
+            # 3. Write probe files through ~/nas/keep.txt (via sudo -n -u e2e_s16) and ~/archive/probe.txt.
+            cluster.ssh(
+                "t-gates",
+                "sudo -n rm -f /nas-admin/users/e2e_s16/keep.txt",
+            )
+            cluster.ssh(
+                "t-ml-2",
+                "sudo -n -u e2e_s16 sh -c 'printf \"nas-keep-ok\\n\" > /home/e2e_s16/nas/keep.txt'",
+            )
             cluster.ssh(
                 "t-ml-2",
                 "printf 'storage-probe-ok\\n' > ~/archive/probe.txt",
@@ -999,8 +1041,13 @@ class TestE2eProxmoxScenarios:
                 "t-ml-2", "sudo -n cat /mnt/archive/users/e2e_s16/probe.txt"
             ).stdout.strip()
             assert probe_out == "storage-probe-ok"
+            nas_keep_before = cluster.ssh(
+                "t-gates", "sudo -n cat /nas-admin/users/e2e_s16/keep.txt"
+            ).stdout.strip()
+            assert nas_keep_before == "nas-keep-ok"
 
-            # 4. Wipe e2e_s16 on t-ml-2 and verify both /mnt/archive/users/e2e_s16 and /home/e2e_s16 are removed.
+            # 4. Wipe e2e_s16 on t-ml-2 and verify /mnt/archive/users/e2e_s16 and /home/e2e_s16 are deleted
+            # while /nas-admin/users/e2e_s16/keep.txt and /nas-admin/datasets survive /wipe intact.
             cluster.ctl(["wipe", "t-ml-2"], as_user="e2e_s16")
             wiped = True
             cleanup_check = cluster.ssh(
@@ -1009,6 +1056,12 @@ class TestE2eProxmoxScenarios:
                 check=False,
             )
             assert cleanup_check.returncode == 0
+
+            nas_keep_after = cluster.ssh(
+                "t-gates", "sudo -n cat /nas-admin/users/e2e_s16/keep.txt"
+            ).stdout.strip()
+            assert nas_keep_after == "nas-keep-ok"
+            cluster.ssh("t-gates", "sudo -n test -d /nas-admin/datasets")
         finally:
             if not wiped:
                 cluster.ctl(["wipe", "t-ml-2"], as_user="e2e_s16", expect_ok=False)

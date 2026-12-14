@@ -285,20 +285,21 @@ def _ensure_user_storage_volumes(
     uid: int,
     volumes: Sequence[StorageVolumeSpec],
     *,
-    home_root: Path,
+    home_root: Path = _DEFAULT_HOME_ROOT,
 ) -> None:
     if not volumes:
         return
     user_home = home_root / user
     user_home.mkdir(parents=True, exist_ok=True)
     for vol in volumes:
-        vol.base_dir.mkdir(parents=True, exist_ok=True)
-        target = vol.base_dir / user
-        if target.is_symlink() or (target.exists() and not target.is_dir()):
-            raise ValueError(f"Refusing non-directory volume path {target}")
-        target.mkdir(exist_ok=True)
-        os.chown(target, uid, uid)
-        os.chmod(target, 0o700)
+        target = vol.resolve_target(user)
+        if vol.managed_local:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_symlink() or (target.exists() and not target.is_dir()):
+                raise ValueError(f"Refusing non-directory volume path {target}")
+            target.mkdir(exist_ok=True)
+            os.chown(target, uid, uid)
+            os.chmod(target, 0o700)
 
         link_path = user_home / vol.name
         if link_path.is_symlink():
@@ -318,11 +319,13 @@ def _remove_user_storage_volumes(
     volumes: Sequence[StorageVolumeSpec],
 ) -> None:
     for vol in volumes:
-        target = vol.base_dir / user
+        if not vol.managed_local:
+            continue
+        target = vol.resolve_target(user)
         if target.is_symlink():
             target.unlink()
         elif target.exists():
-            if target.resolve().parent != vol.base_dir.resolve():
+            if target.resolve().parent != target.parent.resolve():
                 raise ValueError(
                     f"Refusing to remove path outside volume base directory: {target}"
                 )

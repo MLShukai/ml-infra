@@ -183,7 +183,7 @@ class TestCliAccountsAndConfig:
         )
         assert code == 0 and p2["purged"] is False
 
-    def test_account_create_provisions_storage_volumes_idempotently(
+    def test_account_create_provisions_storage_volumes_and_unmanaged_links_idempotently(
         self,
         tmp_path: Path,
         fake_runner: FakeCommandRunner,
@@ -192,20 +192,48 @@ class TestCliAccountsAndConfig:
     ):
         chown_calls: list[tuple[Path, int, int]] = []
         lchown_calls: list[tuple[Path, int, int]] = []
+        chmod_calls: list[tuple[Path, int]] = []
+        real_chmod = os.chmod
         monkeypatch.setattr(
             os, "chown", lambda p, u, g: chown_calls.append((Path(p), u, g))
         )
         monkeypatch.setattr(
             os, "lchown", lambda p, u, g: lchown_calls.append((Path(p), u, g))
         )
+        monkeypatch.setattr(
+            os,
+            "chmod",
+            lambda p, m: (chmod_calls.append((Path(p), m)), real_chmod(p, m))[1],
+        )
 
         base_archive = tmp_path / "mnt" / "archive" / "users"
+        nas_root = tmp_path / "nonexistent-nas"
+        nas_user_target = nas_root / "users" / "alice"
+        nas_datasets_target = nas_root / "datasets"
         home_root = tmp_path / "home"
         store = StateStore(root=tmp_path / "etc", var_dir=tmp_path / "var")
         store.storage_path.parent.mkdir(parents=True, exist_ok=True)
         store.storage_path.write_text(
             json.dumps(
-                {"volumes": [{"name": "archive", "base_dir": str(base_archive)}]}
+                {
+                    "volumes": [
+                        {
+                            "name": "nas",
+                            "target": f"{nas_root}/users/{{user}}",
+                            "managed_local": False,
+                        },
+                        {
+                            "name": "datasets",
+                            "target": str(nas_datasets_target),
+                            "managed_local": False,
+                        },
+                        {
+                            "name": "archive",
+                            "target": f"{base_archive}/{{user}}",
+                            "managed_local": True,
+                        },
+                    ]
+                }
             ),
             encoding="utf-8",
         )
@@ -226,20 +254,42 @@ class TestCliAccountsAndConfig:
         assert code1 == 0
         assert res1["created"] is True
 
+        # managed_local=True creates 0700 dir + chown + symlink.
         vol_dir = base_archive / "alice"
-        link_path = home_root / "alice" / "archive"
+        link_archive = home_root / "alice" / "archive"
         assert vol_dir.is_dir()
         assert (vol_dir.stat().st_mode & 0o777) == 0o700
-        assert link_path.is_symlink()
-        assert os.readlink(link_path) == str(vol_dir)
+        assert link_archive.is_symlink()
+        assert os.readlink(link_archive) == str(vol_dir)
         assert (vol_dir, 20001, 20001) in chown_calls
-        assert (link_path, 20001, 20001) in lchown_calls
+        assert (link_archive, 20001, 20001) in lchown_calls
 
-        # Write data and point symlink elsewhere; repeat account-create preserves data & repairs link.
+        # managed_local=False creates symlink-only; target & target.parent are never created or touched.
+        link_nas = home_root / "alice" / "nas"
+        link_datasets = home_root / "alice" / "datasets"
+        assert link_nas.is_symlink()
+        assert os.readlink(link_nas) == str(nas_user_target)
+        assert link_datasets.is_symlink()
+        assert os.readlink(link_datasets) == str(nas_datasets_target)
+        assert (link_nas, 20001, 20001) in lchown_calls
+        assert (link_datasets, 20001, 20001) in lchown_calls
+        assert not nas_root.exists()
+        assert not nas_user_target.exists()
+        assert not nas_datasets_target.exists()
+        assert all(
+            p not in {nas_user_target, nas_datasets_target} for p, _, _ in chown_calls
+        )
+        assert all(
+            p not in {nas_user_target, nas_datasets_target} for p, _ in chmod_calls
+        )
+
+        # Write data and point symlinks elsewhere; repeat account-create preserves data & repairs links.
         probe = vol_dir / "keep.txt"
         probe.write_text("data\n", encoding="utf-8")
-        link_path.unlink()
-        link_path.symlink_to(tmp_path / "wrong-target")
+        link_archive.unlink()
+        link_archive.symlink_to(tmp_path / "wrong-target")
+        link_nas.unlink()
+        link_nas.symlink_to(tmp_path / "wrong-nas")
 
         code2, res2 = _run_cli(
             tmp_path,
@@ -252,7 +302,9 @@ class TestCliAccountsAndConfig:
         assert code2 == 0
         assert res2["created"] is False
         assert probe.read_text(encoding="utf-8") == "data\n"
-        assert os.readlink(link_path) == str(vol_dir)
+        assert os.readlink(link_archive) == str(vol_dir)
+        assert os.readlink(link_nas) == str(nas_user_target)
+        assert not nas_root.exists()
 
     def test_account_create_refuses_non_symlink_or_volume_symlink(
         self,
@@ -265,12 +317,22 @@ class TestCliAccountsAndConfig:
         monkeypatch.setattr(os, "lchown", lambda _p, _u, _g: None)
 
         base_archive = tmp_path / "mnt" / "archive" / "users"
+        nas_root = tmp_path / "nas"
         home_root = tmp_path / "home"
         store = StateStore(root=tmp_path / "etc", var_dir=tmp_path / "var")
         store.storage_path.parent.mkdir(parents=True, exist_ok=True)
         store.storage_path.write_text(
             json.dumps(
-                {"volumes": [{"name": "archive", "base_dir": str(base_archive)}]}
+                {
+                    "volumes": [
+                        {
+                            "name": "nas",
+                            "target": f"{nas_root}/users/{{user}}",
+                            "managed_local": False,
+                        },
+                        {"name": "archive", "base_dir": str(base_archive)},
+                    ]
+                }
             ),
             encoding="utf-8",
         )
@@ -293,7 +355,23 @@ class TestCliAccountsAndConfig:
         assert res_err1["ok"] is False
         assert sentinel.read_text(encoding="utf-8") == "keep"
 
-        # Case 2: symlink at <base_dir>/<user> must be rejected.
+        # Case 2: existing non-symlink at ~/nas must not be clobbered either.
+        fake_runner.add_user("carol", 20003)
+        real_nas_dir = home_root / "carol" / "nas"
+        real_nas_dir.mkdir(parents=True)
+        (real_nas_dir / "keep.txt").write_text("keep-nas", encoding="utf-8")
+        code_err3, res_err3 = _run_cli(
+            tmp_path,
+            fake_runner,
+            ["account-create", "carol", "20003"],
+            now=fixed_now,
+            home_root=home_root,
+        )
+        assert code_err3 == 1
+        assert res_err3["ok"] is False
+        assert (real_nas_dir / "keep.txt").read_text(encoding="utf-8") == "keep-nas"
+
+        # Case 3: symlink at managed_local target (<base_dir>/<user>) must be rejected.
         fake_runner.add_user("bob", 20002)
         base_archive.mkdir(parents=True, exist_ok=True)
         (base_archive / "bob").symlink_to(tmp_path / "elsewhere")
@@ -309,7 +387,7 @@ class TestCliAccountsAndConfig:
         assert res_err2["ok"] is False
 
     @pytest.mark.parametrize("subcommand", ["wipe", "account-purge"])
-    def test_wipe_and_purge_remove_storage_volumes_even_when_uid_missing(
+    def test_wipe_and_purge_remove_managed_local_only_and_leave_unmanaged_untouched(
         self,
         tmp_path: Path,
         fake_runner: FakeCommandRunner,
@@ -318,19 +396,42 @@ class TestCliAccountsAndConfig:
     ):
         base_archive = tmp_path / "mnt" / "archive" / "users"
         base_scratch = tmp_path / "mnt" / "scratch" / "users"
+        nas_users = tmp_path / "nas" / "users"
+        nas_datasets = tmp_path / "nas" / "datasets"
         store = StateStore(root=tmp_path / "etc", var_dir=tmp_path / "var")
         store.storage_path.parent.mkdir(parents=True, exist_ok=True)
         store.storage_path.write_text(
             json.dumps(
                 {
                     "volumes": [
-                        {"name": "archive", "base_dir": str(base_archive)},
+                        {
+                            "name": "nas",
+                            "target": f"{nas_users}/{{user}}",
+                            "managed_local": False,
+                        },
+                        {
+                            "name": "datasets",
+                            "target": str(nas_datasets),
+                            "managed_local": False,
+                        },
+                        {
+                            "name": "archive",
+                            "target": f"{base_archive}/{{user}}",
+                            "managed_local": True,
+                        },
                         {"name": "scratch", "base_dir": str(base_scratch)},
                     ]
                 }
             ),
             encoding="utf-8",
         )
+
+        # Populate unmanaged NAS targets that MUST survive wipe / account-purge.
+        nas_user_dir = nas_users / "alice"
+        nas_user_dir.mkdir(parents=True)
+        (nas_user_dir / "keep_nas.txt").write_text("persist", encoding="utf-8")
+        nas_datasets.mkdir(parents=True)
+        (nas_datasets / "imagenet.tar").write_text("shared", encoding="utf-8")
 
         # First test with an existing OS user.
         fake_runner.add_user("alice", 20001)
@@ -341,7 +442,7 @@ class TestCliAccountsAndConfig:
         vol_dir = base_archive / "alice"
         vol_dir.mkdir(parents=True)
         (vol_dir / "model.pt").write_text("weights", encoding="utf-8")
-        # Also verify symlink target at volume dir is unlinked cleanly.
+        # Also verify symlink target at managed volume dir is unlinked cleanly.
         base_scratch.mkdir(parents=True)
         outside = tmp_path / "outside"
         outside.mkdir()
@@ -355,6 +456,8 @@ class TestCliAccountsAndConfig:
         assert not vol_dir.exists()
         assert not (base_scratch / "alice").is_symlink()
         assert (outside / "keep.txt").read_text(encoding="utf-8") == "safe"
+        assert (nas_user_dir / "keep_nas.txt").read_text(encoding="utf-8") == "persist"
+        assert (nas_datasets / "imagenet.tar").read_text(encoding="utf-8") == "shared"
 
         # Second test with orphaned directory when uid is None.
         vol_dir.mkdir(parents=True)
@@ -364,6 +467,8 @@ class TestCliAccountsAndConfig:
         )
         assert code2 == 0 and res2["ok"] is True
         assert not vol_dir.exists()
+        assert (nas_user_dir / "keep_nas.txt").read_text(encoding="utf-8") == "persist"
+        assert (nas_datasets / "imagenet.tar").read_text(encoding="utf-8") == "shared"
 
 
 class TestCliOccupancyDesktopAndEvents:

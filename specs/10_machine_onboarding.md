@@ -65,12 +65,12 @@ ml-gates は git の変更（5分ごとに確認）で新しいマシンを見�
 
 #### ストレージ構成の安全ガード（`storage` デプロイ）
 
-`machines.yaml` に `storage:` が書かれているマシンでは、手順 4（`base`）の直後・`docker` / `mlgate` の前に `storage` デプロイが実行される（`storage:` を書かないマシンでは既存の `/home` をそのまま維持し、`mlgate` デプロイで `/etc/mlgate/storage.json` を `{"volumes": []}` に同期する。一方、`mlgate` エージェントの自己更新では既存の `storage.json` を上書きしない）。
+`machines.yaml` に `storage:` が書かれているマシンでは、手順 4（`base`）の直後・`docker` / `mlgate` の前に `storage` デプロイが実行される。また、手順 7 の `mlgate` デプロイでも受け入れ時は `/etc/mlgate/storage.json` を同期するため、`storage:` を書かないマシンであっても `nas_export` が設定されていれば `nas`・`datasets` エントリが自動で書き出される（`storage:` も `nas_export` もない場合は `{"volumes": []}`）。一方、`mlgate` エージェントの自己更新（`deploy_agent`）では既存の `/etc/mlgate/storage.json` を上書きしない。
 
 1. **OS バックエンドデバイスの保護**: `readlink -f` で対象デバイスを解決し、`findmnt -n -o SOURCE /`・`/boot`・`/boot/efi` および `swapon --show=NAME --noheadings` と `lsblk`（親ディスク／ホルダー／PKNAME）を走査して、OS ルート・ブート・EFI・スワップと共有するデバイスへのフォーマット／マウントを拒否して異常終了する。
 2. **`blkid` による冪等フォーマットと UUID `/etc/fstab`**: `blkid -o value -s TYPE` で既存ファイルシステムを確認し、空の場合のみ `mkfs.<fstype>`（`ext4` / `xfs` / `btrfs`。必要に応じ `xfsprogs` / `btrfs-progs` を導入）を実行する。異なるファイルシステムが既にある場合は破壊せず異常終了する。その後 `blkid -o value -s UUID` で UUID を取得し、`/etc/fstab` に `UUID=<uuid> <mountpoint> <fstype> defaults,nofail 0 2` を重複なく登録する。
 3. **`/home` サブ SSD 移行ガード（`storage.home` 指定時）**: `findmnt -n -o UUID /home` が対象と異なる別 UUID であれば二重マウントを避けて異常終了する。未マウントの場合はエラー時に必ずアンマウントする `trap` 付きで一時ディレクトリ `/run/mlgate-home-stage` にマウントし、既存の `/home/.`（`admin_user` の `.ssh/authorized_keys` を含む）を所有者・権限ごとコピーしてから `/etc/fstab` 更新と `mount /home` を行い、`mountpoint -q /home` および `/home/<admin_user>/.ssh/authorized_keys` の存在を検証する。
-4. **追加ボリューム（`storage.volumes` 指定時）**: `<mountpoint>` をマウントし、`<mountpoint>/users`（`root:root` `0755`）を作成したうえで、`/etc/mlgate/storage.json` に `{"volumes": [{"name": ..., "base_dir": "<mountpoint>/users"}, ...]}` を原子的に書き出す。
+4. **追加ボリューム（`storage.volumes`）および統一 `/etc/mlgate/storage.json` の書き出し**: `storage.volumes` の各エントリについて `<mountpoint>` をマウントし、`<mountpoint>/users`（`root:root` `0755`）を作成したうえで、`/etc/mlgate/storage.json` を原子的に書き出す。`nas_export` が有効なマシンでは `{"name": "nas", "target": "/nas/users/{user}", "managed_local": false}` と `{"name": "datasets", "target": "/nas/datasets", "managed_local": false}` を含め、`storage.volumes` は `{"name": "<name>", "target": "<mountpoint>/users/{user}", "managed_local": true}` として並べる。
 
 ### 3.3 Tailscale の登録を手作業のログインにする理由
 
@@ -89,7 +89,7 @@ ml-gates は git の変更（5分ごとに確認）で新しいマシンを見�
 | 監視 | ml-gates から node_exporter に届き、`mlgate.prom` が出ている |
 | アクセス制御 | 登録されていないユーザーの鍵を `mlgate-keys` が返さない。`gop` は今まで通りログインできる |
 | 占有 | 試験用のユーザーで `mlgate request` と `release` が通り、イベントが出る（試験用のユーザーは確認後に消す） |
-| ストレージ（`storage:` 定義時） | `/home` や `/mnt/<name>` が `UUID=` で `/etc/fstab` に載りマウントされていること、`/etc/mlgate/storage.json` が一致すること |
+| ストレージ（`storage.json` / `storage:`） | `storage:` 定義時は `/home` や `/mnt/<name>` が `UUID=` で `/etc/fstab` に載りマウントされていること。`/etc/mlgate/storage.json` が統一スキーマ（`target`・`managed_local`、NAS 有効時は `nas` / `datasets` を含む）と一致すること |
 | Tailscale | tailnet に参加していて、キーの期限切れが無効になっている |
 
 ## 4. 取り外し
