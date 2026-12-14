@@ -1,5 +1,6 @@
 """Tests for ``mlgate_adapters.git`` (YAML, GitSource, Backup, NAS, SelfUpdater)."""
 
+import shlex
 import subprocess
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -237,13 +238,15 @@ class TestResticBackupAndNas:
             textfile = tmp_path / "prom" / "mlgate_backup.prom"
             clock = FakeClock(datetime(2026, 12, 14, 15, 0, 0, tzinfo=UTC))
             cmd = _FakeCommandRunner()
+            local_repo = tmp_path / "local-repo"
+            sftp_key = tmp_path / "sftp_key"
             runner = ResticBackupRunner(
                 registry=reg,
                 snapshot_dir=snapshot_dir,
-                local_repo=tmp_path / "local-repo",
+                local_repo=local_repo,
                 remote_repo="sftp:backup@remote:/srv/restic",
                 restic_password="secret-restic-password",
-                backup_sftp_key_path=tmp_path / "sftp_key",
+                backup_sftp_key_path=sftp_key,
                 backup_textfile_path=textfile,
                 clock=clock,
                 cmd_runner=cmd,
@@ -272,20 +275,45 @@ class TestResticBackupAndNas:
                     env is not None
                     and env.get("RESTIC_PASSWORD") == "secret-restic-password"
                 )
-            assert any(
-                "-o" in argv and "sftp.args=-i" in " ".join(argv)
+            local_calls = [
+                argv
                 for argv, _, _ in cmd.calls
-            )
+                if argv[:3] == ["restic", "-r", str(local_repo)]
+            ]
+            assert len(local_calls) == 2
+            assert any("backup" in argv for argv in local_calls)
+            assert any("forget" in argv for argv in local_calls)
+            for argv in local_calls:
+                assert not any("sftp.args" in arg for arg in argv)
+
+            remote_calls = [
+                argv
+                for argv, _, _ in cmd.calls
+                if argv[:3] == ["restic", "-r", "sftp:backup@remote:/srv/restic"]
+            ]
+            assert len(remote_calls) == 2
+            assert any("backup" in argv for argv in remote_calls)
+            assert any("forget" in argv for argv in remote_calls)
+            for argv in remote_calls:
+                assert "-o" in argv
+                sftp_opt = argv[argv.index("-o") + 1]
+                assert sftp_opt.startswith("sftp.args=")
+                sftp_tokens = shlex.split(sftp_opt.removeprefix("sftp.args="))
+                assert "-i" in sftp_tokens
+                assert str(sftp_key) in sftp_tokens
+                assert "IdentitiesOnly=yes" in sftp_tokens
+                assert "BatchMode=yes" in sftp_tokens
+                assert "StrictHostKeyChecking=accept-new" in sftp_tokens
 
             # Fail local repo on next run: remote still runs and updates while local timestamp preserved
             cmd.calls.clear()
-            cmd.fail_prefixes.append(("restic", "-r", str(tmp_path / "local-repo")))
+            cmd.fail_prefixes.append(("restic", "-r", str(local_repo)))
             clock.advance(clock.now() - clock.now())  # noop check
             clock = FakeClock(datetime(2026, 12, 14, 16, 0, 0, tzinfo=UTC))
             runner2 = ResticBackupRunner(
                 registry=reg,
                 snapshot_dir=snapshot_dir,
-                local_repo=tmp_path / "local-repo",
+                local_repo=local_repo,
                 remote_repo="sftp:backup@remote:/srv/restic",
                 backup_textfile_path=textfile,
                 clock=clock,
@@ -298,6 +326,33 @@ class TestResticBackupAndNas:
             ts2 = int(clock.now().timestamp())
             assert f'target="local"}} {ts1}' in prom2
             assert f'target="remote"}} {ts2}' in prom2
+
+            local_calls2 = [
+                argv
+                for argv, _, _ in cmd.calls
+                if argv[:3] == ["restic", "-r", str(local_repo)]
+            ]
+            assert len(local_calls2) == 1
+            for argv in local_calls2:
+                assert not any("sftp.args" in arg for arg in argv)
+
+            remote_calls2 = [
+                argv
+                for argv, _, _ in cmd.calls
+                if argv[:3] == ["restic", "-r", "sftp:backup@remote:/srv/restic"]
+            ]
+            assert len(remote_calls2) == 2
+            assert any("backup" in argv for argv in remote_calls2)
+            assert any("forget" in argv for argv in remote_calls2)
+            for argv in remote_calls2:
+                assert "-o" in argv
+                sftp_opt = argv[argv.index("-o") + 1]
+                assert sftp_opt.startswith("sftp.args=")
+                sftp_tokens = shlex.split(sftp_opt.removeprefix("sftp.args="))
+                assert "-i" not in sftp_tokens
+                assert "IdentitiesOnly=yes" not in sftp_tokens
+                assert "BatchMode=yes" in sftp_tokens
+                assert "StrictHostKeyChecking=accept-new" in sftp_tokens
         finally:
             reg.close()
 

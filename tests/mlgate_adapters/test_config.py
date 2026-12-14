@@ -133,6 +133,7 @@ class TestAppSettings:
         assert settings.notifier == "discord"
         assert settings.env_tag == ""
         assert settings.paths.git_repo_dir == Path("/etc/ml-gates/ml-infra")
+        assert settings.paths.nas_export == "192.168.200.11:/volume1/public"
         assert settings.paths.prometheus_targets_path == Path(
             "/etc/prometheus/targets/mlgate.json"
         )
@@ -142,6 +143,14 @@ class TestAppSettings:
             "/var/lib/prometheus/node-exporter/mlgate_backup.prom"
         )
         assert settings.prometheus.reload_url == "http://127.0.0.1:9090/-/reload"
+        assert settings.ssh.backup_sftp_key_path == Path(
+            "/etc/ml-gates/ssh/backup_sftp_ed25519"
+        )
+        assert settings.backup.local_repo == Path("/nas-admin/backup/ml-gates")
+        assert (
+            settings.backup.remote_repo
+            == "sftp:geson@100.108.249.10:/Volumes/Data/mlgate-backup"
+        )
         assert settings.git.github_repo == "MLShukai/ml-infra"
         assert settings.git.self_update_enabled is True
         assert settings.git.agent_deploy_enabled is True

@@ -16,5 +16,8 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Changed
 
+- Set production defaults in `config/prod.toml` (`paths.nas_export = "192.168.200.11:/volume1/public"`, `ssh.backup_sftp_key_path = "/etc/ml-gates/ssh/backup_sftp_ed25519"`, and `backup.remote_repo = "sftp:geson@100.108.249.10:/Volumes/Data/mlgate-backup"`).
+- Hardened `ResticBackupRunner` (`src/mlgate_adapters/git/backup.py`) to pass non-interactive SSH `sftp.args` (`BatchMode=yes`, `StrictHostKeyChecking=accept-new`, and quoted `-i <key> -o IdentitiesOnly=yes` when `backup_sftp_key_path` is set) to both `restic backup` and `restic forget` for `sftp:` targets while omitting `sftp.args` for local targets.
+- Expanded `docs/operator-setup.md` with UI-level Discord server/bot/permission/Webhook setup, Tailscale `tailnet` lookup, UGREEN NAS NFS 2-rule configuration, dedicated SFTP `restic` repository initialization, and Prometheus `--web.enable-lifecycle` instructions.
 - Added `"provision"` to `[tool.hatch.build.targets.wheel].packages` and registered `ml-gates` alongside `mlgatectl` in `[project.scripts]` in `pyproject.toml` so CLI and daemon entrypoints resolve `provision.deploys` without `PYTHONPATH`.
 - Strengthened `tests/test_layers.py` to enforce top-level imports across `src/` and `agent/` and forbid `yaml`, `pydantic`, and `pydantic_settings` in `src/mlgate_core/`.
