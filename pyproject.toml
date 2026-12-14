@@ -6,12 +6,23 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "asyncssh>=2.18",
+    "discord-py>=2.4",
+    "httpx>=0.28",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.7",
+    "pyinfra>=3.1",
+    "pyyaml>=6.0.2",
+]
 
 [project.urls]
 Repository = "https://github.com/MLShukai/ml-infra"
 Issues = "https://github.com/MLShukai/ml-infra/issues"
 Changelog = "https://github.com/MLShukai/ml-infra/blob/main/CHANGELOG.md"
+
+[project.scripts]
+mlgatectl = "mlgate_adapters.cli:main"
 
 [build-system]
 requires = ["hatchling>=1.25.0"]
@@ -31,6 +42,7 @@ dev = [
     "pytest-asyncio>=0.25.0",
     "pytest-cov>=6.1.1",
     "ruff>=0.8.4",
+    "types-pyyaml>=6.0.12.20261206",
 ]
 
 [tool.pytest.ini_options]
