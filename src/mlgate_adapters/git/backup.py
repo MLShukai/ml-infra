@@ -3,6 +3,7 @@
 import asyncio
 import os
 import re
+import shlex
 import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -105,8 +106,27 @@ class ResticBackupRunner:
     ) -> tuple[bool, str | None]:
         env = self._build_env()
         base_args: list[str] = ["restic", "-r", repo]
-        if is_sftp and self._backup_sftp_key_path is not None:
-            base_args.extend(["-o", f"sftp.args=-i {self._backup_sftp_key_path}"])
+        if is_sftp:
+            # Force non-interactive SSH options for unattended systemd and E2E runs.
+            sftp_parts: list[str] = []
+            if self._backup_sftp_key_path is not None:
+                sftp_parts.extend(
+                    [
+                        "-i",
+                        shlex.quote(str(self._backup_sftp_key_path)),
+                        "-o",
+                        "IdentitiesOnly=yes",
+                    ]
+                )
+            sftp_parts.extend(
+                [
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                ]
+            )
+            base_args.extend(["-o", f"sftp.args={' '.join(sftp_parts)}"])
 
         backup_args = [*base_args, "backup", *(str(p) for p in paths)]
         backup_res = self._cmd.run(backup_args, env=env)

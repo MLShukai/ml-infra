@@ -19,49 +19,64 @@ ______________________________________________________________________
 
 ## ステップ 1: Discord Bot とサーバーの設定
 
-1. **Discord アプリケーション & Bot 作成**
+1. **開発者モードの有効化（ID 取得の準備）**
 
-   - Discord Developer Portal で新規アプリケーションを作成し、Bot を追加します。
-   - **Privileged Gateway Intents** で **Server Members Intent**（`intents.members = True`）を有効にします（`ml-admin` / `ml-user` ロール同期に必須）。
-   - Bot トークンを発行し、後述の `/etc/ml-gates/env` の `DISCORD_TOKEN` に設定します。
+   - Discord クライアント左下の歯車（**ユーザー設定**）→ **詳細設定** → **開発者モード** を **ON** にします。
+   - 有効化すると、サーバーアイコン・ロール名・チャンネル名・メッセージを右クリックして **「ID をコピー」**（または「メッセージリンクをコピー」）できるようになります。取得した各 ID は後の `/etc/ml-gates/env` または `config/prod.toml` で使います。
 
 2. **ロール作成**
 
-   - `ml-user`: 一般利用者ロール
-   - `ml-admin`: 管理者ロール
+   - 対象サーバー名をクリック → **サーバー設定** → **ロール** → **ロールを作成** から以下の 2 ロールを作成します。
+     - `ml-user`: 一般利用者ロール
+     - `ml-admin`: 管理者ロール
+   - それぞれのロール名を右クリック → **ID をコピー** でロール ID（`MLGATES_DISCORD__ROLE_USER` / `MLGATES_DISCORD__ROLE_ADMIN`、および Alertmanager 用の `DISCORD_ROLE_ADMIN_ID`）を控えます。
 
-3. **チャンネル作成と閲覧・投稿権限**
+3. **チャンネル作成と閲覧・投稿権限マトリクス**
 
-   | チャンネル     | 閲覧可能なロール      | 書き込み可能な対象  | 用途                                                       |
-   | -------------- | --------------------- | ------------------- | ---------------------------------------------------------- |
-   | `#ml-status`   | `ml-user`, `ml-admin` | Bot のみ            | 全マシンの状態を示す常設メッセージ（20 台ごとに 1 投稿）   |
-   | `#ml-activity` | `ml-user`, `ml-admin` | Bot のみ            | 占有・予約・明け渡し・メンテナンス・パッケージ追加の履歴   |
-   | `#ml-commands` | `ml-user`, `ml-admin` | 全員                | コマンド実行場所・利用案内ピン留め・質問窓口               |
-   | `#ml-admin`    | `ml-admin`            | Bot と管理者        | パッケージ承認待ち・管理者操作監査・削除予定・git 同期結果 |
-   | `#ml-alerts`   | `ml-admin`            | Bot と Alertmanager | マシン応答なし・NAS・バックアップ・パッケージ同期の異常    |
+   - 以下の 5 つのテキストチャンネルを作成し、各チャンネルの **チャンネルの編集（歯車）** → **権限** で `@everyone`・`ml-user`・`ml-admin`・Bot（招待後に Bot ロールまたは Bot メンバーを追加）の権限を次の表どおり設定します。
 
-4. **Bot に付与するサーバー権限**
+   | チャンネル     | `@everyone` | `ml-user`         | `ml-admin`        | Bot                                                           | 用途                                                       |
+   | -------------- | ----------- | ----------------- | ----------------- | ------------------------------------------------------------- | ---------------------------------------------------------- |
+   | `#ml-status`   | 閲覧不可    | 閲覧可 / 送信拒否 | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可   | 全マシンの状態を示す常設メッセージ（20 台ごとに 1 投稿）   |
+   | `#ml-activity` | 閲覧不可    | 閲覧可 / 送信拒否 | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可                            | 占有・予約・明け渡し・メンテナンス・パッケージ追加の履歴   |
+   | `#ml-commands` | 閲覧不可    | 閲覧可 / 送信可   | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可   | コマンド実行場所・利用案内ピン留め・質問窓口               |
+   | `#ml-admin`    | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可   | パッケージ承認待ち・管理者操作監査・削除予定・git 同期結果 |
+   | `#ml-alerts`   | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可（Alertmanager は Webhook） | マシン応答なし・NAS・バックアップ・パッケージ同期の異常    |
 
-   - `View Channels`（チャンネルを見る）
-   - `Send Messages`（メッセージを送信）
-   - `Embed Links`（埋め込みリンク）
-   - `Read Message History`（メッセージ履歴を読む、`#ml-status` の常設メッセージ更新用）
-   - `Use Application Commands`（アプリコマンドを使う）
-   - （および DM 送信・メンバー一覧参照のため Server Members Intent）
+   - **権限設定の要点**:
+     - 全チャンネルで `@everyone` の **チャンネルを見る**（`View Channels`）を **✕（拒否）** にし、許可するロールのみ **✓（許可）** にします。
+     - `#ml-status`・`#ml-activity` では `ml-user` / `ml-admin` の **メッセージを送信**（`Send Messages`）を **✕（拒否）** にし、Bot のみ **✓** にします。
+     - `#ml-alerts` では `ml-admin` の **メッセージを送信** を **✕** にし、Bot のみ **✓** にします（Alertmanager からの通知は後述の Webhook 経由で投稿されます）。
+   - 各チャンネルを右クリック → **ID をコピー** でチャンネル ID（`MLGATES_DISCORD__CHANNEL_*`）を控えます。サーバーアイコン右クリック → **ID をコピー** でギルド ID（`MLGATES_DISCORD__GUILD_ID`）も控えます。
 
-5. **スラッシュコマンドの実行制限**
+4. **`#ml-alerts` の Webhook 作成**
 
-   - サーバー設定の「連携サービス（Integrations）」から、管理者向けコマンド（`/delete`、`/restore`、`/config`、`/package add`、`/package remove`、`/maintenance`）は `ml-admin` ロールのみ実行可能に制限します（Bot 側でも二重にロール検査を行います）。
+   - `#ml-alerts` の **チャンネルの編集** → **連携サービス** → **ウェブフック** → **新しいウェブフック** をクリックします。
+   - 名前（例: `ml-alerts-alertmanager`）を設定し、**ウェブフック URL をコピー** して `DISCORD_ALERT_WEBHOOK_URL` として控えます。
 
-6. **利用者向け案内のピン留め**
+5. **Discord Developer Portal でのアプリケーション & Bot 作成と招待**
 
-   - [`specs/12_user_guide.md`](../specs/12_user_guide.md) の内容を `#ml-commands` に投稿してピン留めします。
-   - そのメッセージへの URL を `docs.user_guide_url`（または `MLGATES_DOCS__USER_GUIDE_URL`）に設定すると、初回 `/request` 時の DM に案内リンクが自動で添えられます。
+   - [Discord Developer Portal](https://discord.com/developers/applications) を開き、**New Application** からアプリケーション（例: `ml-gates`）を作成します。
+   - 左メニュー **Bot** を開き、**Reset Token** を押して表示された Bot トークンをコピーします（`DISCORD_TOKEN` として使用。再表示できないため安全な場所へ保管してください）。
+   - 同じ **Bot** ページの **Privileged Gateway Intents** セクションで **Server Members Intent**（`intents.members = True`）を **ON** にして **Save Changes** を押します（`ml-admin` / `ml-user` ロール同期に必須）。
+   - 左メニュー **OAuth2** → **URL Generator** を開きます:
+     - **SCOPES**: `bot` と `applications.commands` にチェックを入れます。
+     - **BOT PERMISSIONS**: `View Channels`（チャンネルを見る）、`Send Messages`（メッセージを送信）、`Embed Links`（埋め込みリンク）、`Read Message History`（メッセージ履歴を読む、`#ml-status` の常設メッセージ更新用）にチェックを入れます。
+   - 画面下部に生成された **GENERATED URL** をブラウザで開き、対象サーバーを選択して Bot を招待します。招待後、手順 3 の各チャンネル権限で Bot ロール／メンバーの許可を確認してください。
 
-7. **環境変数と `config/prod.toml` の設定**
+6. **スラッシュコマンドの実行制限**
 
-   - Alertmanager 通知用に `#ml-alerts` の Discord Webhook を作成します（`DISCORD_ALERT_WEBHOOK_URL`）。
-   - `/etc/ml-gates/env`（`chmod 600`）に秘密情報および環境上書きを記述します。
+   - 対象サーバーの **サーバー設定** → **連携サービス** → 招待した Bot 名 を開きます。
+   - **コマンド** 一覧から管理者専用コマンド（`/delete`、`/restore`、`/config`、`/package add`、`/package remove`、`/maintenance`）について、`@everyone` と `ml-user` を拒否し、`ml-admin` ロールのみ実行許可に設定します（Bot 側でも二重にロール検査を行います）。
+
+7. **利用者向け案内のピン留め**
+
+   - [`specs/12_user_guide.md`](../specs/12_user_guide.md) の案内本文を `#ml-commands` に投稿し、投稿メニューから **メッセージをピン留め** します。
+   - その投稿を右クリック → **メッセージリンクをコピー** で URL（`https://discord.com/channels/<guild_id>/<channel_id>/<message_id>`）を取得し、`MLGATES_DOCS__USER_GUIDE_URL`（または `config/prod.toml` の `[docs] user_guide_url`）に設定します。設定すると、初回 `/request` 時の DM に案内リンクが自動で添えられます。
+
+8. **秘密情報と環境変数 (`/etc/ml-gates/env`) の設定**
+
+   - `/etc/ml-gates/env`（`chmod 600`）に秘密情報および環境上書きを記述します。`config/prod.toml` に秘密情報を書いてはいけません。
 
    ```bash
    ML_GATES_ENV=prod
@@ -71,6 +86,10 @@ ______________________________________________________________________
    TS_OAUTH_CLIENT_ID=<tailscale-oauth-client-id>
    TS_OAUTH_CLIENT_SECRET=<tailscale-oauth-client-secret>
    RESTIC_PASSWORD=<restic-repo-password>
+
+   # Alertmanager webhook & admin mention role
+   DISCORD_ALERT_WEBHOOK_URL=<alerts-webhook-url>
+   DISCORD_ROLE_ADMIN_ID=<ml-admin-role-id>
 
    # Discord IDs (or set in deployed config/prod.toml [discord])
    MLGATES_DISCORD__GUILD_ID=<guild-id>
@@ -90,34 +109,73 @@ ______________________________________________________________________
 
 ## ステップ 2: Tailscale OAuth・NAS・`restic` バックアップ
 
-1. **Tailscale OAuth クライアント作成**
+1. **Tailscale `tailnet` 名の確認と OAuth クライアント作成**
 
-   - Tailscale Admin Console の **OAuth clients** からクライアントを発行し、デバイス招待・キー期限無効化・デバイス削除に必要なスコープ（`devices:core` / `device_invites` 相当）を付与します。
-   - `TS_OAUTH_CLIENT_ID` と `TS_OAUTH_CLIENT_SECRET` を `/etc/ml-gates/env` に設定します。
-   - `config/prod.toml` の `[tailscale] tailnet`（または `MLGATES_TAILSCALE__TAILNET`）に実際の tailnet 名を設定します。
+   - **Tailnet 名の確認**: [Tailscale Admin Console の DNS ページ](https://login.tailscale.com/admin/dns) 上部に表示される **Tailnet name**（例: `xxxx.ts.net`）を確認します。Tailscale に参加済みの管理端末から次のコマンドでも確認できます。
 
-2. **NAS NFS エクスポートと `/nas-admin`**
+     ```bash
+     tailscale status --json | jq -r .MagicDNSSuffix
+     ```
 
-   - NAS 側で ML マシン用の `/nas`（`users/` と `datasets/`、個人ディレクトリは `root_squash` 有効）と、`ml-gates` 専用の管理用マウント `/nas-admin` を用意します。
-   - `ml-gates` ホストで `/nas-admin` をマウントし、`config/prod.toml` の `paths.nas_admin_root = "/nas-admin"` と一致させます。
-   - `mlgatectl machine onboard` 実行時に各 ML マシンへ `/nas` 自動マウント（`provision/deploys/nas.py`）を設定するには、`paths.nas_export`（または環境変数 `MLGATES_PATHS__NAS_EXPORT`、例: `"192.168.200.11:/volume1/ml-nas"`）を指定します。
+     取得した値を `config/prod.toml` の `[tailscale] tailnet`（または環境変数 `MLGATES_TAILSCALE__TAILNET`）に設定します。
 
-3. **`restic` ローカル & SFTP リモートリポジトリ**
+   - **OAuth クライアント作成**: Tailscale Admin Console → **Settings** → **OAuth clients** からクライアントを発行し、`devices:core`（write）および `device_invites` 相当のスコープを付与します。
 
-   - ローカル（NAS 上）とリモート（SFTP）の 2 系統の `restic` リポジトリを初期化します。
+   - 発行された `TS_OAUTH_CLIENT_ID` と `TS_OAUTH_CLIENT_SECRET` を `/etc/ml-gates/env` に設定します。
 
-   ```bash
-   export RESTIC_PASSWORD='<restic-repo-password>'
-   restic -r /nas-admin/backup/ml-gates init
-   restic -r sftp:backup-host:/srv/restic/ml-gates init
-   ```
+2. **UGREEN NAS NFS エクスポート確認と 2 ルール設定・`/nas-admin` マウント**
 
-   - `config/prod.toml` の `[backup]` に `local_repo` と `remote_repo` を設定し、SFTP 鍵を使う場合は `[ssh] backup_sftp_key_path` を指定します。
+   - `ml-gates` ホスト等から UGREEN NAS（`192.168.200.11`）の NFS エクスポートを確認し、`/volume1/public` が公開されていることを確かめます。
+
+     ```bash
+     showmount -e 192.168.200.11
+     ```
+
+   - UGREEN NAS 管理画面（**共有フォルダ** → `/volume1/public` → **NFS 権限**）で、同一共有フォルダ `/volume1/public` に対して次の **2 ルール** を設定します（ML マシンの個人ディレクトリ権限を保護しつつ、`ml-gates` だけが `/nas-admin/users/<user>` の `chown` を行えるようにするため）。
+
+     1. **ML マシン・一般セグメント向けルール**: クライアント `192.168.200.0/24` / 権限 **読み書き** / Squash: **`root_squash`**（すべてのユーザーを匿名にしない・root を guest/nobody にマップ）
+     2. **`ml-gates` 専用ルール**: クライアント `192.168.200.2`（`ml-gates`） / 権限 **読み書き** / Squash: **`no_root_squash`**（Squash なし）
+
+   - `ml-gates` ホストで `192.168.200.11:/volume1/public` を `/nas-admin` にマウントし（`/etc/fstab` にも永続化）、`config/prod.toml` の既定値（`paths.nas_export = "192.168.200.11:/volume1/public"`、`paths.nas_admin_root = "/nas-admin"`）と一致させます。
+
+     ```bash
+     sudo mkdir -p /nas-admin
+     sudo mount -t nfs -o vers=3 192.168.200.11:/volume1/public /nas-admin
+     ```
+
+   - `mlgatectl machine onboard` を実行すると、`provision/deploys/nas.py` が各 ML マシンへ `paths.nas_export`（`192.168.200.11:/volume1/public`）の `/nas` 自動マウントを構成します。
+
+3. **`restic` ローカル & 遠隔 SFTP バックアップの初期化**
+
+   - バックアップ専用の Ed25519 SSH 鍵を生成します（パスフレーズなし、`chmod 600`）。
+
+     ```bash
+     sudo mkdir -p /etc/ml-gates/ssh
+     sudo ssh-keygen -t ed25519 -N "" -f /etc/ml-gates/ssh/backup_sftp_ed25519 -C "mlgate-backup"
+     sudo chmod 600 /etc/ml-gates/ssh/backup_sftp_ed25519
+     ```
+
+   - 生成した公開鍵（`/etc/ml-gates/ssh/backup_sftp_ed25519.pub`）を遠隔バックアップ先 `geson@100.108.249.10` の `~/.ssh/authorized_keys` に登録します（可能であれば `command="internal-sftp",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty` や `ForceCommand internal-sftp` で SFTP 専用に制限してください）。
+
+   - ローカル NAS（`/nas-admin/backup/ml-gates`）と遠隔 SFTP（`sftp:geson@100.108.249.10:/Volumes/Data/mlgate-backup`）の 2 系統の `restic` リポジトリを初期化します。
+
+     ```bash
+     export RESTIC_PASSWORD='<restic-repo-password>'
+     restic -r /nas-admin/backup/ml-gates init
+     restic -r sftp:geson@100.108.249.10:/Volumes/Data/mlgate-backup \
+       -o "sftp.args=-i /etc/ml-gates/ssh/backup_sftp_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" init
+     ```
+
+   - `config/prod.toml` では `[backup] local_repo = "/nas-admin/backup/ml-gates"`、`[backup] remote_repo = "sftp:geson@100.108.249.10:/Volumes/Data/mlgate-backup"`、`[ssh] backup_sftp_key_path = "/etc/ml-gates/ssh/backup_sftp_ed25519"` が既定で設定されています。
+
+   - **重要（鍵とパスワードの外部退避）**: `RESTIC_PASSWORD` と SSH 秘密鍵 `/etc/ml-gates/ssh/backup_sftp_ed25519` を紛失すると、全バックアップから復号・取得できなくなります。必ずパスワードマネージャーや安全なオフライン媒体にも控えを保管してください。
+
    - バックアップ成功時刻は `paths.backup_textfile_path`（既定: `/var/lib/prometheus/node-exporter/mlgate_backup.prom`）に書き出され、`BackupStale` アラートで監視されます。
 
 4. **Prometheus / Alertmanager**
 
    - `provision/templates/prometheus.yml.j2` と `provision/templates/alertmanager.yml.j2` を基に設定を配置します。
+   - `ml-gates` からルール更新後に `POST http://127.0.0.1:9090/-/reload`（`prometheus.reload_url`）を呼び出せるよう、Prometheus 起動引数（例: `/etc/default/prometheus` の `ARGS`）に `--web.enable-lifecycle` を必ず付与してください。
    - Alertmanager 側には `DISCORD_ALERT_WEBHOOK_URL` と `DISCORD_ROLE_ADMIN_ID`（`MachineDown` 発生時の `<@&...>` メンション用）を渡します。
 
 ______________________________________________________________________
@@ -130,8 +188,8 @@ ______________________________________________________________________
    sudo mkdir -p /opt/ml-gates /etc/ml-gates/ssh /var/lib/ml-gates/snapshot
    sudo git clone https://github.com/MLShukai/ml-infra.git /etc/ml-gates/ml-infra
    cd /opt/ml-gates
-   uv venv .venv --python 3.12
-   uv sync --project /etc/ml-gates/ml-infra
+   sudo uv venv .venv --python 3.12
+   sudo UV_PROJECT_ENVIRONMENT=/opt/ml-gates/.venv uv sync --project /etc/ml-gates/ml-infra
    ```
 
 2. **SSH 鍵の用意**
