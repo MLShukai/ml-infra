@@ -1,0 +1,11 @@
+# Declarative ML machine definitions and group tags (see specs/01_resources.md).
+# Example entry:
+#   gpu-4090-a:
+#     ip: <machine-lan-ip>
+#     os: debian
+#     gpu: nvidia
+#     gpus: 4
+#     shared: true
+#     tags: [remote-desktop]
+#     display: nvidia
+machines: {}

@@ -1,0 +1,44 @@
+# Production settings (ML_GATES_ENV=prod). Secrets come from /etc/ml-gates/env only.
+notifier = "discord"
+
+[discord]
+# Override IDs via config deployment or MLGATES_DISCORD__* environment variables.
+
+[paths]
+registry_db = "/var/lib/ml-gates/registry.db"
+machines_yaml = "/etc/ml-gates/ml-infra/machines.yaml"
+base_packages_yaml = "/etc/ml-gates/ml-infra/packages/base.yaml"
+alerts_dir = "/etc/ml-gates/ml-infra/alerts"
+nas_admin_root = "/nas-admin"
+git_repo_dir = "/etc/ml-gates/ml-infra"
+prometheus_targets_path = "/etc/prometheus/targets/mlgate.json"
+prometheus_alerts_dir = "/etc/prometheus/rules"
+snapshot_dir = "/var/lib/ml-gates/snapshot"
+backup_textfile_path = "/var/lib/prometheus/node-exporter/mlgate_backup.prom"
+
+[prometheus]
+url = "http://127.0.0.1:9090"
+reload_url = "http://127.0.0.1:9090/-/reload"
+
+[tailscale]
+tailnet = "example.ts.net"
+
+[ssh]
+agent_user = "mlgate"
+admin_user = "gop"
+port = 22
+private_key_path = "/etc/ml-gates/ssh/id_ed25519"
+known_hosts_path = "/etc/ml-gates/ssh/known_hosts"
+
+[backup]
+local_repo = "/nas-admin/backup/ml-gates"
+
+[git]
+remote = "origin"
+branch = "main"
+github_repo = "MLShukai/ml-infra"
+self_update_enabled = true
+agent_deploy_enabled = true
+nvidia_driver_branch = "580"
+
+[docs]

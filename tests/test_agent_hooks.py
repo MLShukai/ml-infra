@@ -35,7 +35,7 @@ class TestHooksConfig:
 
         assert set(config) == {"guard-command", "boundary-guard"}
         pre = config["guard-command"]["PreToolUse"][0]
-        assert pre["matcher"] == "run_command"
+        assert pre["matcher"] == "run_command|read_file|edit_file|write_file"
         assert (AGENTS_DIR / "hooks" / "pretooluse-guard-command.py").is_file()
 
         post = config["boundary-guard"]["PostToolUse"][0]
@@ -98,6 +98,109 @@ class TestPreToolUseGuardCommand:
         assert response["decision"] == "deny"
         assert "pre-commit" in str(response["reason"])
 
+    @staticmethod
+    def run_file_tool(tool_name: str, path: str) -> dict[str, object]:
+        result = run_hook(
+            "pretooluse-guard-command.py",
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "id": "call-file-1",
+                    "name": tool_name,
+                    "args": {"Path": path},
+                },
+            },
+        )
+        assert result.returncode == 0
+        return json.loads(result.stdout)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git push --force origin feat/x",
+            "git push -f origin feat/x",
+            "git push --force-with-lease origin feat/x",
+            "git push origin +feat/x",
+            "git -C repo push -f origin feat/x",
+            "git reset --hard",
+            "git reset --hard HEAD~1",
+            "git -C repo reset --hard origin/main",
+            "git clean -f",
+            "git clean -fdx",
+            "git clean --force",
+            "git checkout .",
+            "git checkout -- .",
+        ],
+    )
+    def test_blocks_destructive_git_commands(self, command: str):
+        response = self.run_command(command)
+
+        assert response["decision"] == "deny"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "rm -rf /tmp/foo",
+            "rm -fr build",
+            "rm -r -f build",
+            "rm --recursive --force build",
+            "sudo apt-get update",
+            "FOO=1 sudo ls",
+        ],
+    )
+    def test_blocks_rm_rf_and_sudo(self, command: str):
+        response = self.run_command(command)
+
+        assert response["decision"] == "deny"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cat ~/.ssh/id_ed25519",
+            "ls -la /home/gop/.ssh",
+            "cp $HOME/.ssh/config /tmp/x",
+            "cat ${HOME}/.ssh/authorized_keys",
+            "ls /root/.ssh",
+        ],
+    )
+    def test_blocks_ssh_directory_access_in_commands(self, command: str):
+        response = self.run_command(command)
+
+        assert response["decision"] == "deny"
+        assert ".ssh" in str(response["reason"])
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        ["read_file", "edit_file", "write_file"],
+    )
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/home/gop/.ssh/id_ed25519",
+            "/home/gop/.ssh",
+            "~/.ssh/config",
+            "/root/.ssh/authorized_keys",
+        ],
+    )
+    def test_blocks_ssh_directory_access_in_file_tools(self, tool_name: str, path: str):
+        response = self.run_file_tool(tool_name, path)
+
+        assert response["decision"] == "deny"
+        assert ".ssh" in str(response["reason"])
+
+    @pytest.mark.parametrize(
+        ("tool_name", "path"),
+        [
+            ("read_file", "/home/gop/ml-infra/specs/02_user_management_spec.md"),
+            ("write_file", "/home/gop/ml-infra/src/mlgate_core/ssh_keys.py"),
+            ("edit_file", "/home/gop/ml-infra/.sshd_config.example"),
+        ],
+    )
+    def test_allows_safe_file_tool_paths(self, tool_name: str, path: str):
+        response = self.run_file_tool(tool_name, path)
+
+        assert response == {"decision": "allow"}
+
     @pytest.mark.parametrize(
         "command",
         [
@@ -110,6 +213,13 @@ class TestPreToolUseGuardCommand:
             "uv run pytest -q",
             "git -c core.editor=true commit -m 'x'",
             "git -C repo log -n 3",
+            "git push origin feat/x",
+            "git push -u origin chore/2026-12-14/setup",
+            "git reset HEAD~1",
+            "git checkout -b feat/x",
+            "git checkout main -- README.md",
+            "rm -f /tmp/single-file.txt",
+            "cat src/mlgate_core/ssh_keys.py",
         ],
     )
     def test_allows_other_commands(self, command: str):

@@ -14,8 +14,11 @@ CORE_FORBIDDEN_IMPORTS = {
     "discord",
     "httpx",
     "mlgate_adapters",
+    "pydantic",
+    "pydantic_settings",
     "pyinfra",
     "sqlite3",
+    "yaml",
 }
 AGENT_ALLOWED_LOCAL = {"agent"}
 

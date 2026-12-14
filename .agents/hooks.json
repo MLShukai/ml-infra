@@ -2,7 +2,7 @@
   "guard-command": {
     "PreToolUse": [
       {
-        "matcher": "run_command",
+        "matcher": "run_command|read_file|edit_file|write_file",
         "hooks": [
           {
             "type": "command",

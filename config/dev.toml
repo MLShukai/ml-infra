@@ -1,0 +1,35 @@
+# Local development settings (ML_GATES_ENV=dev). Never put secrets in this file.
+notifier = "console"
+
+[discord]
+# Optional in dev when notifier = "console".
+
+[paths]
+registry_db = "/tmp/ml-gates-dev/registry.db"
+machines_yaml = "machines.yaml"
+base_packages_yaml = "packages/base.yaml"
+alerts_dir = "alerts"
+git_repo_dir = "."
+snapshot_dir = "/tmp/ml-gates-dev/snapshot"
+
+[prometheus]
+url = "http://127.0.0.1:9090"
+
+[tailscale]
+tailnet = "dev.example.ts.net"
+
+[ssh]
+agent_user = "mlgate"
+admin_user = "gop"
+port = 22
+
+[backup]
+
+[git]
+remote = "origin"
+branch = "main"
+self_update_enabled = false
+agent_deploy_enabled = false
+nvidia_driver_branch = "580"
+
+[docs]

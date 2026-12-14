@@ -1,0 +1,21 @@
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: .devcontainer/Dockerfile
+    user: "1000:1000"
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - ml-infra-venv:/opt/venv
+      - ml-infra-cache:/home/gop/.cache
+    environment:
+      UV_PROJECT_ENVIRONMENT: /opt/venv
+      UV_CACHE_DIR: /home/gop/.cache/uv
+      PRE_COMMIT_HOME: /home/gop/.cache/pre-commit
+      UV_LINK_MODE: copy
+    command: sleep infinity
+
+volumes:
+  ml-infra-venv:
+  ml-infra-cache:
