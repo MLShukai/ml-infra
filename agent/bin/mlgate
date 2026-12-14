@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Wrapper executable for the machine-side ``mlgate`` CLI."""
+
+import sys
+
+_LIB_DIR = "/usr/local/lib/mlgate"
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from agent.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())

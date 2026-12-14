@@ -29,6 +29,7 @@ class TestAppSettings:
         assert settings.paths.prometheus_alerts_dir is None
         assert settings.paths.snapshot_dir == Path("/tmp/ml-gates-dev/snapshot")
         assert settings.paths.backup_textfile_path is None
+        assert settings.paths.nas_export is None
         assert settings.prometheus.reload_url is None
         assert settings.git.remote == "origin"
         assert settings.git.branch == "main"
@@ -60,6 +61,7 @@ class TestAppSettings:
                 "MLGATES_SSH__PORT": "2222",
                 "MLGATES_SSH__BACKUP_SFTP_KEY_PATH": "/tmp/sftp_key",
                 "MLGATES_PATHS__SNAPSHOT_DIR": "/tmp/custom-snapshot",
+                "MLGATES_PATHS__NAS_EXPORT": "192.168.250.10:/volume1/ml",
                 "MLGATES_GIT__SELF_UPDATE_ENABLED": "true",
                 "MLGATES_GIT__NVIDIA_DRIVER_BRANCH": "580",
                 "MLGATES_DOCS__USER_GUIDE_URL": "https://discord.com/channels/1/2/3",
@@ -72,6 +74,7 @@ class TestAppSettings:
         assert settings.ssh.port == 2222
         assert settings.ssh.backup_sftp_key_path == Path("/tmp/sftp_key")
         assert settings.paths.snapshot_dir == Path("/tmp/custom-snapshot")
+        assert settings.paths.nas_export == "192.168.250.10:/volume1/ml"
         assert settings.git.self_update_enabled is True
         assert settings.git.nvidia_driver_branch == "580"
         assert settings.docs.user_guide_url == "https://discord.com/channels/1/2/3"

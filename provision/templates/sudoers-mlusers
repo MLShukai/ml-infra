@@ -1,0 +1,4 @@
+# Allowed administrative commands for ML machine users (specs/02_user_management_spec.md §8.4).
+%mlusers ALL=(root) NOPASSWD: /usr/sbin/reboot ""
+%mlusers ALL=(root) NOPASSWD: /usr/bin/systemctl restart docker
+%mlusers ALL=(root) NOPASSWD: /usr/bin/chown ^-R [a-z][a-z0-9_-]* /home/[a-z][a-z0-9_-]*(/([^/.]|\.[^/.]|\.\.[^/])[^/]*)*$

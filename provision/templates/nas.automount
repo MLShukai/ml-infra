@@ -1,0 +1,9 @@
+[Unit]
+Description=Automount ML Shared NAS ({{ nas_mount_point | default('/nas') }})
+
+[Automount]
+Where={{ nas_mount_point | default('/nas') }}
+TimeoutIdleSec=0
+
+[Install]
+WantedBy=remote-fs.target

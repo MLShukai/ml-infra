@@ -61,6 +61,7 @@ class PathsConfig(BaseModel):
     prometheus_alerts_dir: Path | None = None
     snapshot_dir: Path = Path("/tmp/ml-gates-dev/snapshot")
     backup_textfile_path: Path | None = None
+    nas_export: str | None = None
 
 
 class PrometheusConfig(BaseModel):
