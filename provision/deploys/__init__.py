@@ -136,6 +136,7 @@ def register_module_deploy(
                 deploy_storage,
                 storage=spec.storage,
                 admin_user=spec.admin_user,
+                include_nas_links=bool(spec.nas_export),
             )
         case "gpu_nvidia":
             add_deploy(
@@ -166,6 +167,7 @@ def register_module_deploy(
                 admins=spec.admins,
                 config_payload=spec.config_payload,
                 storage_volumes=spec.storage_volumes,
+                include_nas_links=bool(spec.nas_export),
             )
         case "nas":
             if not spec.nas_export:

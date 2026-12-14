@@ -14,7 +14,8 @@ from agent.system import atomic_write_text, flock_exclusive
 
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 STORAGE_VOLUME_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-RESERVED_STORAGE_VOLUME_NAMES = frozenset({"all", "lost+found"})
+RESERVED_STORAGE_VOLUME_NAMES = frozenset({"all", "lost+found", "nas", "datasets"})
+_UNMANAGED_RESERVED_STORAGE_VOLUME_NAMES = frozenset({"all", "lost+found"})
 UID_MIN = 20000
 UID_MAX = 59999
 STATE_VERSION = 1
@@ -330,10 +331,16 @@ class AgentConfig:
 
 @dataclass(frozen=True, slots=True)
 class StorageVolumeSpec:
-    """Per-machine storage volume entry loaded from ``/etc/mlgate/storage.json``."""
+    """Per-machine storage volume or home-link entry loaded from ``storage.json``."""
 
     name: str
-    base_dir: Path
+    target_template: str
+    managed_local: bool = True
+
+    def resolve_target(self, user: str) -> Path:
+        """Resolve the per-user target path for ``user``."""
+        cleaned = validate_username(user)
+        return Path(self.target_template.replace("{user}", cleaned))
 
 
 @dataclass(frozen=True, slots=True)
@@ -948,7 +955,7 @@ class StateStore:
         atomic_write_text(self.config_path, config.to_json(), mode=0o644)
 
     def load_storage_volumes(self) -> tuple[StorageVolumeSpec, ...]:
-        """Load per-machine storage volume definitions from ``storage.json``."""
+        """Load per-machine storage volume and home-link definitions from ``storage.json``."""
         if not self.storage_path.is_file():
             return ()
         try:
@@ -973,26 +980,80 @@ class StateStore:
                 continue
             entry = cast(dict[str, object], item)
             name = entry.get("name")
-            base_dir_raw = entry.get("base_dir")
             if (
                 not isinstance(name, str)
                 or not STORAGE_VOLUME_NAME_RE.fullmatch(name)
-                or name in RESERVED_STORAGE_VOLUME_NAMES
                 or name in seen_names
             ):
                 continue
-            if (
-                not isinstance(base_dir_raw, str)
-                or not base_dir_raw
-                or "\x00" in base_dir_raw
-                or ".." in base_dir_raw.split("/")
-            ):
+
+            if "target" in entry:
+                target_raw = entry.get("target")
+                if "managed_local" in entry:
+                    managed_raw = entry["managed_local"]
+                    if not isinstance(managed_raw, bool):
+                        continue
+                    managed_local = managed_raw
+                else:
+                    managed_local = True
+                if (
+                    not isinstance(target_raw, str)
+                    or not target_raw
+                    or "\x00" in target_raw
+                    or not target_raw.startswith("/")
+                    or target_raw.startswith("//")
+                    or target_raw.endswith("/")
+                    or any(seg in {".", ".."} for seg in target_raw.split("/"))
+                ):
+                    continue
+                without_placeholder = target_raw.replace("{user}", "")
+                if "{" in without_placeholder or "}" in without_placeholder:
+                    continue
+                target_template = target_raw
+            elif "base_dir" in entry:
+                base_dir_raw = entry.get("base_dir")
+                if (
+                    not isinstance(base_dir_raw, str)
+                    or not base_dir_raw
+                    or "\x00" in base_dir_raw
+                    or not base_dir_raw.startswith("/")
+                    or base_dir_raw.startswith("//")
+                    or any(seg in {".", ".."} for seg in base_dir_raw.split("/"))
+                    or "{" in base_dir_raw
+                    or "}" in base_dir_raw
+                    or not Path(base_dir_raw).is_absolute()
+                ):
+                    continue
+                clean_base = base_dir_raw.rstrip("/")
+                target_template = f"{clean_base}/{{user}}"
+                managed_local = True
+            else:
                 continue
-            base_dir = Path(base_dir_raw)
-            if not base_dir.is_absolute():
+
+            reserved = (
+                RESERVED_STORAGE_VOLUME_NAMES
+                if managed_local
+                else _UNMANAGED_RESERVED_STORAGE_VOLUME_NAMES
+            )
+            if name in reserved:
                 continue
+
+            spec = StorageVolumeSpec(
+                name=name,
+                target_template=target_template,
+                managed_local=managed_local,
+            )
+            if managed_local:
+                if target_template.count("{user}") != 1:
+                    continue
+                if "{user}" in str(Path(target_template).parent):
+                    continue
+                sample = spec.resolve_target("sampleuser")
+                if sample.parent == Path("/") or sample.name != "sampleuser":
+                    continue
+
             seen_names.add(name)
-            specs.append(StorageVolumeSpec(name=name, base_dir=base_dir))
+            specs.append(spec)
         return tuple(specs)
 
     def load_admins(self) -> set[str]:

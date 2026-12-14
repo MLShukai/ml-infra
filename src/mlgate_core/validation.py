@@ -28,7 +28,9 @@ REQUEST_DURATION_RE = re.compile(r"^(\d+)([hdw])$")
 CONFIG_DURATION_RE = re.compile(r"^(\d+)([mhdw])$")
 GRACE_DURATION_RE = re.compile(r"^(\d+)([smhdw])$")
 
-RESERVED_STORAGE_VOLUME_NAMES: frozenset[str] = frozenset({"all", "lost+found"})
+RESERVED_STORAGE_VOLUME_NAMES: frozenset[str] = frozenset(
+    {"all", "lost+found", "nas", "datasets"}
+)
 ALLOWED_STORAGE_FSTYPES: frozenset[str] = frozenset({"ext4", "xfs", "btrfs"})
 _RESERVED_STORAGE_MOUNTPOINTS: frozenset[str] = frozenset(
     {

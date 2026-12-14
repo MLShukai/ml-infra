@@ -143,7 +143,7 @@ ______________________________________________________________________
      sudo mount -t nfs -o vers=3 192.168.200.11:/volume1/public /nas-admin
      ```
 
-   - `mlgatectl machine onboard` を実行すると、`provision/deploys/nas.py` が各 ML マシンへ `paths.nas_export`（`192.168.200.11:/volume1/public`）の `/nas` 自動マウントを構成します。
+   - `mlgatectl machine onboard` を実行すると、`provision/deploys/nas.py` が各 ML マシンへ `paths.nas_export`（`192.168.200.11:/volume1/public`）の `/nas` 自動マウントを構成し、あわせて `/etc/mlgate/storage.json` に共有 NAS リンク（`nas` → `/nas/users/{user}`、`datasets` → `/nas/datasets`、`managed_local: false`）を書き出します。これにより、`mlgate account-create` 時に各利用者の `~/nas`・`~/datasets` シンボリックリンクが自動作成されます。
 
 3. **`restic` ローカル & 遠隔 SFTP バックアップの初期化**
 
@@ -231,9 +231,9 @@ ______________________________________________________________________
 2. **`machines.yaml` への登録と git 反映**
 
    - 実機情報を `machines.yaml` に追記して commit & push します（`display`: `nvidia` または `igpu`、リモートデスクトップ対象機には `tags: [remote-desktop]` を付与）。
-   - サブ SSD に `/home` を置く場合や、追加 HDD/SSD を各利用者の `~/<name>` として公開する場合は、マシン定義に任意の `storage:` セクションを追加します（物理マシンではドライブ名ズレを防ぐため `/dev/disk/by-id/...` の指定を推奨します）。
+   - サブ SSD に `/home` を置く場合や、追加 HDD/SSD を各利用者の `~/<name>` として公開する場合は、マシン定義に任意の `storage:` セクションを追加します（物理マシンではドライブ名ズレを防ぐため `/dev/disk/by-id/...` の指定を推奨します）。なお `nas` と `datasets` は `~/nas`・`~/datasets` 用の予約語のため `storage.volumes` の `name` には指定できません。
      - `storage.home`: `{ device: /dev/disk/by-id/..., fstype: ext4 }`（`/home` 用サブ SSD。既存の `/home/<admin_user>/.ssh/authorized_keys` 等を `/run/mlgate-home-stage` 経由でコピーしてから切り替えるため SSH 鍵が失われず、すでに別ディスクが `/home` にマウント済みの場合は二重マウントを防ぐため中断します）
-     - `storage.volumes`: `[{ name: archive, device: /dev/disk/by-id/..., mountpoint: /mnt/archive, fstype: ext4 }]`（`mountpoint` 既定値は `/mnt/<name>`。受け入れ時に `<mountpoint>/users` と `/etc/mlgate/storage.json` を構成し、`mlgate account-create` が `0700` の個人ディレクトリと `~/<name>` シンボリックリンクを自動作成、`wipe` / `account-purge` が後片付けします）
+     - `storage.volumes`: `[{ name: archive, device: /dev/disk/by-id/..., mountpoint: /mnt/archive, fstype: ext4 }]`（`mountpoint` 既定値は `/mnt/<name>`。受け入れ時に `<mountpoint>/users` と統一形式の `/etc/mlgate/storage.json` を構成します。`mlgate account-create` は `managed_local: true` のボリュームに対して `0700` の個人ディレクトリと `~/<name>` シンボリックリンクを自動作成し、`managed_local: false` の `nas`・`datasets` に対してはリンクのみ作成します。`wipe` / `account-purge` は `managed_local: true` のディレクトリのみ削除し、`/nas/users/<user>` と `/nas/datasets` は保持します）
      - 受け入れ処理は OS ルート／`/boot`／`/boot/efi`／スワップと共有するブロックデバイスへの操作を拒否し、`blkid` で未フォーマット時のみ `mkfs` を実行する（異なるファイルシステムが残っている場合は上書きせず停止）うえで `UUID=` と `nofail` 付きで `/etc/fstab` に永続化します。`alerts/mlgate.rules.yml` の `DiskUsageHigh` も `/|/home|/mnt/.*` を監視します。
    - `ml-gates` 側へマシン定義を取り込みます。
 

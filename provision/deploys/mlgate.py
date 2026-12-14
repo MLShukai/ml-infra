@@ -114,6 +114,8 @@ def deploy_mlgate(
     admins: Sequence[str] = (),
     config_payload: Mapping[str, object] | None = None,
     storage_volumes: Sequence[StorageVolumeDef] | None = None,
+    include_nas_links: bool = False,
+    nas_mount_point: str = "/nas",
     agent_src_dir: Path | None = None,
 ) -> None:
     """Deploy the machine-side ``mlgate`` agent, service account, and SSH access rules."""
@@ -253,7 +255,13 @@ def deploy_mlgate(
 
     if storage_volumes is not None:
         files.put(
-            src=io.StringIO(render_storage_json(storage_volumes)),
+            src=io.StringIO(
+                render_storage_json(
+                    storage_volumes,
+                    include_nas_links=include_nas_links,
+                    nas_mount_point=nas_mount_point,
+                )
+            ),
             dest="/etc/mlgate/storage.json",
             user="root",
             group="root",

@@ -424,34 +424,169 @@ class TestStateStore:
         )
         assert store.load_storage_volumes() == ()
 
-    def test_load_storage_volumes_valid_and_ignores_invalid_or_traversal(
+    def test_load_storage_volumes_valid_unified_and_legacy_and_rejects_invalid(
         self, tmp_path: Path
     ):
         store = StateStore(root=tmp_path / "etc", var_dir=tmp_path / "var")
         store.storage_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "volumes": [
-                {"name": "archive", "base_dir": "/mnt/archive/users"},
-                {"name": "scratch_01", "base_dir": "/mnt/scratch/users"},
+                # Unified schema entries (managed_local default True, explicit True/False).
+                {"name": "nas", "target": "/nas/users/{user}", "managed_local": False},
+                {
+                    "name": "datasets",
+                    "target": "/nas/datasets",
+                    "managed_local": False,
+                },
+                {
+                    "name": "archive",
+                    "target": "/mnt/archive/users/{user}",
+                    "managed_local": True,
+                },
+                {
+                    "name": "scratch_01",
+                    "target": "/mnt/scratch/users/{user}",
+                },
+                # Legacy base_dir backward compatibility (trailing slash stripped).
+                {"name": "legacy_vol", "base_dir": "/mnt/legacy/users/"},
                 # Duplicate name ignored.
-                {"name": "archive", "base_dir": "/mnt/other/users"},
-                # Reserved / invalid / traversal names ignored.
-                {"name": "all", "base_dir": "/mnt/all/users"},
-                {"name": "lost+found", "base_dir": "/mnt/lost/users"},
-                {"name": ".ssh", "base_dir": "/mnt/ssh/users"},
-                {"name": "../evil", "base_dir": "/mnt/evil/users"},
-                {"name": "UPPER", "base_dir": "/mnt/upper/users"},
-                # Relative or traversal base_dir ignored.
-                {"name": "rel", "base_dir": "relative/users"},
-                {"name": "trav", "base_dir": "/mnt/../etc"},
+                {
+                    "name": "archive",
+                    "target": "/mnt/other/users/{user}",
+                    "managed_local": True,
+                },
+                # Reserved names: "all" and "lost+found" always rejected;
+                # "nas" and "datasets" rejected when managed_local=True or legacy.
+                {"name": "all", "target": "/nas/all", "managed_local": False},
+                {"name": "lost+found", "target": "/nas/lf", "managed_local": False},
+                {
+                    "name": "nas",
+                    "target": "/mnt/nas/users/{user}",
+                    "managed_local": True,
+                },
+                {
+                    "name": "datasets",
+                    "target": "/mnt/datasets/users/{user}",
+                    "managed_local": True,
+                },
+                {"name": "nas", "base_dir": "/mnt/nas/users"},
+                {"name": "datasets", "base_dir": "/mnt/datasets/users"},
+                # Invalid / traversal volume names ignored.
+                {"name": ".ssh", "target": "/mnt/ssh/users/{user}"},
+                {"name": "../evil", "target": "/mnt/evil/users/{user}"},
+                {"name": "UPPER", "target": "/mnt/upper/users/{user}"},
+                # Non-bool managed_local strictly rejected (including int 1/0).
+                {
+                    "name": "int_true",
+                    "target": "/mnt/x/users/{user}",
+                    "managed_local": 1,
+                },
+                {"name": "int_false", "target": "/nas/x", "managed_local": 0},
+                {
+                    "name": "str_bool",
+                    "target": "/mnt/x/users/{user}",
+                    "managed_local": "false",
+                },
+                # Invalid target paths: empty, NUL, relative, leading //, trailing /, . / .., bad braces.
+                {"name": "empty_t", "target": "", "managed_local": False},
+                {"name": "nul_t", "target": "/nas/a\x00b", "managed_local": False},
+                {"name": "rel_t", "target": "nas/datasets", "managed_local": False},
+                {
+                    "name": "dbl_slash",
+                    "target": "//nas/datasets",
+                    "managed_local": False,
+                },
+                {
+                    "name": "trail_slash",
+                    "target": "/nas/datasets/",
+                    "managed_local": False,
+                },
+                {
+                    "name": "dot_seg",
+                    "target": "/nas/./datasets",
+                    "managed_local": False,
+                },
+                {
+                    "name": "dotdot_seg",
+                    "target": "/nas/../etc/passwd",
+                    "managed_local": False,
+                },
+                {
+                    "name": "bad_brace1",
+                    "target": "/nas/{other}",
+                    "managed_local": False,
+                },
+                {"name": "bad_brace2", "target": "/nas/{user", "managed_local": False},
+                {"name": "bad_brace3", "target": "/nas/user}", "managed_local": False},
+                # managed_local=True per-user safety checks.
+                {
+                    "name": "no_placeholder",
+                    "target": "/mnt/shared",
+                    "managed_local": True,
+                },
+                {
+                    "name": "two_placeholders",
+                    "target": "/mnt/{user}/{user}",
+                    "managed_local": True,
+                },
+                {
+                    "name": "user_in_parent",
+                    "target": "/mnt/{user}/sub",
+                    "managed_local": True,
+                },
+                {
+                    "name": "root_parent",
+                    "target": "/{user}",
+                    "managed_local": True,
+                },
+                {
+                    "name": "partial_seg",
+                    "target": "/mnt/archive/prefix_{user}",
+                    "managed_local": True,
+                },
+                # Legacy base_dir rejections.
+                {"name": "leg_rel", "base_dir": "relative/users"},
+                {"name": "leg_trav", "base_dir": "/mnt/../etc"},
+                {"name": "leg_dbl", "base_dir": "//mnt/archive/users"},
+                {"name": "leg_brace", "base_dir": "/mnt/{user}/users"},
+                {"name": "leg_root", "base_dir": "/"},
                 # Wrong shapes ignored.
                 "not-a-dict",
-                {"name": "missing_dir"},
+                {"name": "missing_target"},
             ]
         }
         store.storage_path.write_text(json.dumps(payload), encoding="utf-8")
 
-        assert store.load_storage_volumes() == (
-            StorageVolumeSpec(name="archive", base_dir=Path("/mnt/archive/users")),
-            StorageVolumeSpec(name="scratch_01", base_dir=Path("/mnt/scratch/users")),
+        loaded = store.load_storage_volumes()
+        assert loaded == (
+            StorageVolumeSpec(
+                name="nas",
+                target_template="/nas/users/{user}",
+                managed_local=False,
+            ),
+            StorageVolumeSpec(
+                name="datasets",
+                target_template="/nas/datasets",
+                managed_local=False,
+            ),
+            StorageVolumeSpec(
+                name="archive",
+                target_template="/mnt/archive/users/{user}",
+                managed_local=True,
+            ),
+            StorageVolumeSpec(
+                name="scratch_01",
+                target_template="/mnt/scratch/users/{user}",
+                managed_local=True,
+            ),
+            StorageVolumeSpec(
+                name="legacy_vol",
+                target_template="/mnt/legacy/users/{user}",
+                managed_local=True,
+            ),
         )
+        assert loaded[0].resolve_target("alice") == Path("/nas/users/alice")
+        assert loaded[1].resolve_target("alice") == Path("/nas/datasets")
+        assert loaded[2].resolve_target("alice") == Path("/mnt/archive/users/alice")
+        with pytest.raises(ValueError, match="Invalid username"):
+            loaded[0].resolve_target("../evil")

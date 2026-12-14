@@ -161,7 +161,7 @@ CREATE TABLE events (                       -- マシンから集めたイベン
 | `/etc/mlgate/keys/<user>.pub` | root 644 | 利用者の公開鍵（全部）。削除予定の間は置かない |
 | `/etc/mlgate/admins` | root 644 | 管理者のユーザー名（1行に1人） |
 | `/etc/mlgate/banner` | root 644 | sshd の Banner。状態が変わるたびに作り直す |
-| `/etc/mlgate/storage.json` | root 644 | マシン固有追加ボリューム一覧（`{"volumes": [{"name": "...", "base_dir": "/mnt/.../users"}]}`。未設定時は `{"volumes": []}`） |
+| `/etc/mlgate/storage.json` | root 644 | ホーム直下リンク一覧（`{"volumes": [{"name": "...", "target": "...", "managed_local": true\|false}]}`。NAS 有効時は `nas`・`datasets`（`managed_local: false`）を含み、`storage.volumes` は `managed_local: true` として登録。両方未設定時は `{"volumes": []}`） |
 | `/var/lib/mlgate/events.jsonl` | root 644 | イベントログ（連番 `seq` 付き） |
 
 ```json
@@ -264,7 +264,7 @@ CREATE TABLE events (                       -- マシンから集めたイベン
   4. そのマシンの Tailscale の共有を外す（§11）
 - 占有していないマシンでも実行できる（期限切れのあとに残ったジョブやファイルを片付ける用途）
 - あとでまた `/request` すれば、アカウントと共有は作り直される（招待の承認もやり直しになる）
-- NAS の個人フォルダは消さない（全マシン共通のため）
+- `managed_local: true` のマシン固有ボリューム（`/mnt/<name>/users/<user>`）はホームと一緒に消すが、`managed_local: false` の共有 NAS（`/nas/users/<user>`・`/nas/datasets`）は消さない（全マシン共通のため。ホーム内の `~/nas`・`~/datasets` シンボリックリンクだけが消える）
 
 ### `/status [machine]`
 
@@ -393,16 +393,16 @@ else:                                                                  → 何�
 
 | サブコマンド | 処理 |
 |---|---|
-| `account-create <user> <uid>`（鍵は stdin） | 下のコマンド列を実行し、鍵ファイルを置く。`/etc/mlgate/storage.json` にボリュームがあれば `<base_dir>/<user>`（`0700`）と `~<user>/<name>` シンボリックリンクも冪等に作る |
+| `account-create <user> <uid>`（鍵は stdin） | 下のコマンド列を実行し、鍵ファイルを置く。`/etc/mlgate/storage.json` に従い `~<user>/<name>` シンボリックリンク（`managed_local: true` の場合は `<target>` の `0700` 作成を含む）を冪等に作る |
 | `keys-set <user>`（鍵は stdin） | `/etc/mlgate/keys/<user>.pub` を丸ごと置き換える |
 | `account-disable <user>` | 鍵ファイルを外し、占有と予約を解除して、プロセスを止める |
 | `account-enable <user>`（鍵は stdin） | 鍵ファイルを戻す（`/restore` 用） |
-| `account-purge <user>` | プロセスを止め、`userdel -r <user>` を実行し、鍵ファイルと `/etc/mlgate/storage.json` 配下の `<base_dir>/<user>` を消す |
+| `account-purge <user>` | プロセスを止め、`userdel -r <user>` を実行し、鍵ファイルと `/etc/mlgate/storage.json` の `managed_local: true` の実体ディレクトリを消す（`managed_local: false` は残す） |
 | `accounts` | マシン上の `mlusers` のアカウント（ユーザー名と UID）の一覧。復旧後の突き合わせに使う（§14） |
 | `config-set`（JSON は stdin） | `/etc/mlgate/config.json` を置き換える |
 | `request <user> <seconds>` | §6 の表のとおり |
 | `release <user> [--admin]` | §6 の表のとおり |
-| `wipe <user>` | 占有と予約を外し（予約者がいれば明け渡す）、プロセスを止め、`userdel -r <user>` を実行して鍵ファイルと `/etc/mlgate/storage.json` 配下の `<base_dir>/<user>` を消す。本人が占有者か `last_holder` なら、Docker コンテナも止める |
+| `wipe <user>` | 占有と予約を外し（予約者がいれば明け渡す）、プロセスを止め、`userdel -r <user>` を実行して鍵ファイルと `/etc/mlgate/storage.json` の `managed_local: true` の実体ディレクトリを消す（`managed_local: false` は残す）。本人が占有者か `last_holder` なら、Docker コンテナも止める |
 | `tick` | §7.2。あわせて、占有状態・GPU・プロセスの持ち主を `mlgate.prom` に書き出す（`04_status_spec.md` §3） |
 | `events --since <seq>` | イベントの差分を返す。ml-gates が1分ごとに呼ぶ（マシンの状態は Prometheus で集める。`04_status_spec.md`） |
 | `maintenance on\|off` | メンテナンスの切り替え |
@@ -419,8 +419,11 @@ passwd -l $USER
 
 - `render` と `video` には、AMD GPU のマシンでだけ入れる
 - Debian 標準の `useradd` を使う（systemd の userdb は使わない。`08_core_tools.md`）
-- `/etc/mlgate/storage.json` にボリューム定義がある場合は、各ボリュームの `<base_dir>/<user>`（所有者 `<uid>:<uid>`、モード `0700`）を作成し、`/home/<user>/<name>` を `<base_dir>/<user>` へのシンボリックリンク（`os.lchown` で `<uid>:<uid>` 所有）として作成する。すでに同名の非シンボリックファイル／ディレクトリがある場合は上書きせず失敗させ、別先を指すシンボリックリンクは貼り直す
-- `wipe` および `account-purge` では、`userdel -r <user>` に加えて `/etc/mlgate/storage.json` の全ボリュームについて `<base_dir>/<user>` が `base_dir` 直下であることを確認したうえで削除する（アカウントが既に消えていても孤立したボリューム側ディレクトリを冪等に片付ける）
+- `/etc/mlgate/storage.json` にエントリがある場合は、`{user}` をユーザー名に展開した `<target>` に対してホーム直下のシンボリックリンク `/home/<user>/<name> -> <target>`（`os.lchown` で `<uid>:<uid>` 所有）を冪等に作成する（同名の非シンボリックファイル／ディレクトリがある場合は上書きせず失敗させ、別先を指すシンボリックリンクは貼り直す）
+  - `managed_local: true`（マシン固有 `storage.volumes`）: `<target>` ディレクトリ（所有者 `<uid>:<uid>`、モード `0700`）も作成・権限設定してからリンクを張る
+  - `managed_local: false`（共有 NAS の `~/nas` → `/nas/users/<user>`、`~/datasets` → `/nas/datasets`）: リンク先 `<target>` の作成・`stat`・`chown` は一切行わず、シンボリックリンクだけを作成する（NFS `root_squash` での権限エラーや未マウント automount への不要なアクセスを防ぐため）
+- `wipe` および `account-purge` では、`userdel -r <user>`（これにより `/home/<user>` とその中の `~/nas`・`~/datasets`・`~/<name>` シンボリックリンクは削除される）に加えて、`/etc/mlgate/storage.json` のうち `managed_local: true` のエントリだけ `<target>` が親ディレクトリ直下であることを確認したうえで削除する（アカウントが既に消えていても孤立したローカルボリューム側ディレクトリを冪等に片付ける）。`managed_local: false` の共有 NAS 領域（`/nas/users/<user>`・`/nas/datasets`）は一切削除しない
+- エージェントの自動更新中の互換性のため、`agent/` 側は旧形式の `{"name": "...", "base_dir": "/mnt/.../users"}` も `target = "<base_dir>/{user}", managed_local = true` として読み取れるようにする
 
 ### 8.3 マシン共通のセットアップ（構成管理で入れる）
 
@@ -432,7 +435,7 @@ passwd -l $USER
 - NAS を `/nas` にマウントする（NFSv3、root_squash。§12）
 - `prometheus-node-exporter`（textfile collector を有効にする）
 - NTP（systemd-timesyncd）を有効にする。期限はマシンの時計で判定するので必須
-- ホームは原則として OS ディスクに置く。マシン定義に `storage.home`（サブ SSD）や `storage.volumes`（追加 HDD/SSD）がある場合は、受け入れ時にフォーマット・UUID マウント・`/home` 移行を構成し、各ボリュームの個人領域を `~/<name>` で参照できるようにする（`01_resources.md`、`10_machine_onboarding.md`）
+- ホームは原則として OS ディスクに置く。NAS 有効マシンでは `~/nas` と `~/datasets` のリンクを自動作成し、マシン定義に `storage.home`（サブ SSD）や `storage.volumes`（追加 HDD/SSD）がある場合は、受け入れ時にフォーマット・UUID マウント・`/home` 移行を構成し、各ボリュームの個人領域を `~/<name>` で参照できるようにする（`01_resources.md`、`10_machine_onboarding.md`）
 - 利用者の sudoers（§8.4）。ジャーナルの永続化（`Storage=persistent`）
 - NVIDIA のマシン: `options nvidia NVreg_RestrictProfilingToAdminUsers=0` を入れ、利用者が root なしで Nsight Compute などの GPU プロファイラを使えるようにする
 
