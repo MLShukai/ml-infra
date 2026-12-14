@@ -1,0 +1,51 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/settings.json",
+  "agentMode": "auto",
+  "enableTerminalSandbox": true,
+  "permissions": {
+    "allow": [
+      "command(docker)",
+      "command(sg docker)",
+      "command(git)",
+      "command(uv)",
+      "command(just)",
+      "command(make)",
+      "command(pre-commit)",
+      "command(python3)",
+      "command(gh pr view)",
+      "command(gh pr list)",
+      "command(gh pr diff)",
+      "command(gh pr checks)",
+      "command(gh pr status)",
+      "command(gh issue view)",
+      "command(gh issue list)",
+      "command(gh issue status)",
+      "command(gh repo view)",
+      "command(gh run view)",
+      "command(gh run list)",
+      "read_url(github.com)",
+      "read_url(raw.githubusercontent.com)",
+      "read_url(pypi.org)",
+      "read_url(files.pythonhosted.org)"
+    ],
+    "ask": [
+      "command(git push)"
+    ],
+    "deny": [
+      "command(git push --force)",
+      "command(git push -f)",
+      "command(git reset --hard)",
+      "command(git clean -f)",
+      "command(git checkout .)",
+      "command(git commit --no-verify)",
+      "command(git commit -n)",
+      "command(pip install)",
+      "command(uv pip install)",
+      "command(rm -rf)",
+      "command(rm -fr)",
+      "command(sudo)",
+      "read_file(/home/gop/.ssh)",
+      "write_file(/home/gop/.ssh)"
+    ]
+  }
+}
