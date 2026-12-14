@@ -92,8 +92,9 @@ ml-gates/
 ├── agent/                  # マシン側の mlgate、mlgate-keys（標準ライブラリだけで書く）
 ├── config/                 # dev.toml、test.toml、prod.toml（秘密情報は入れない）
 ├── tests/                  # 単体テスト、表示のテスト、Discord アダプタの契約テスト
-├── e2e/                    # 結合試験: answer.toml、first-boot.sh、tofu/、machines.test.yaml、シナリオ（07 §4.0）
-├── Makefile                # pve-base / e2e-up / e2e-test / e2e-down
+├── e2e/                    # 結合試験: Dockerfile、answer.toml、first-boot.sh、tofu/、machines.test.yaml、シナリオ（07 §4.0）
+├── compose.e2e.yaml        # 結合試験用コンテナ定義（KVM / QEMU / OpenTofu / apt-cacher-ng / just）
+├── justfile                # setup / format / test / type / run / pve-base / e2e-up / e2e-test / e2e-down
 └── pyproject.toml          # uv、pytest、pyright（strict）
 ```
 

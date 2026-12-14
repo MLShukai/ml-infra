@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import time
 from io import StringIO
@@ -56,10 +57,17 @@ class _E2eClusterClient:
         user: str | None = None,
         key_path: str | None = None,
         check: bool = True,
+        timeout: int = 300,
     ) -> subprocess.CompletedProcess[str]:
         target_ip = _TEST_IPS.get(host_or_ip, host_or_ip)
         ssh_user = user or self._admin_user
         identity = key_path or self._ssh_key
+        proxy_cmd = (
+            f"ssh -i {shlex.quote(self._ssh_key)} "
+            "-o BatchMode=yes -o StrictHostKeyChecking=no "
+            "-o UserKnownHostsFile=/dev/null "
+            f"-p {shlex.quote(self._jump_port)} -W %h:%p {shlex.quote(self._jump_host)}"
+        )
         argv = [
             "ssh",
             "-o",
@@ -70,8 +78,8 @@ class _E2eClusterClient:
             "UserKnownHostsFile=/dev/null",
             "-i",
             identity,
-            "-J",
-            f"{self._jump_host}:{self._jump_port}",
+            "-o",
+            f"ProxyCommand={proxy_cmd}",
             f"{ssh_user}@{target_ip}",
             command,
         ]
@@ -79,7 +87,7 @@ class _E2eClusterClient:
             argv,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=timeout,
             check=False,
         )
         if check and completed.returncode != 0:
@@ -89,6 +97,30 @@ class _E2eClusterClient:
                 f"stderr={completed.stderr!r}"
             )
         return completed
+
+    @staticmethod
+    def _parse_ctl_json(stdout: str, stderr: str) -> dict[str, object]:
+        for stream in (stdout, stderr):
+            text = stream.strip()
+            if not text:
+                continue
+            try:
+                loaded = json.loads(text)
+                if isinstance(loaded, dict):
+                    return cast(dict[str, object], loaded)
+            except ValueError:
+                pass
+            for line in reversed(text.splitlines()):
+                stripped = line.strip()
+                if not stripped.startswith("{"):
+                    continue
+                try:
+                    loaded = json.loads(stripped)
+                    if isinstance(loaded, dict):
+                        return cast(dict[str, object], loaded)
+                except ValueError:
+                    continue
+        return {}
 
     def ctl(
         self,
@@ -111,18 +143,23 @@ class _E2eClusterClient:
                 cwd=str(REPO_ROOT),
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=600,
                 check=False,
             )
         else:
-            quoted = " ".join(subprocess.list2cmdline([part]) for part in cmd)
+            remote_exec = shlex.join(["/opt/ml-gates/.venv/bin/mlgatectl", *cmd[1:]])
+            inner_script = (
+                "set -a; [ -f /etc/ml-gates/test.env ] && source /etc/ml-gates/test.env; "
+                f"set +a; cd /opt/ml-gates && exec {remote_exec}"
+            )
             proc = self.ssh(
                 "t-gates",
-                f"cd /opt/ml-gates && ML_GATES_ENV=test /opt/ml-gates/.venv/bin/{quoted}",
+                f"sudo -n bash -ceu {shlex.quote(inner_script)}",
                 check=False,
+                timeout=600,
             )
 
-        payload = cast(dict[str, object], json.loads(proc.stdout.strip() or "{}"))
+        payload = self._parse_ctl_json(proc.stdout, proc.stderr)
         if expect_ok:
             assert proc.returncode == 0, (
                 f"mlgatectl failed: {proc.stdout} {proc.stderr}"
@@ -145,12 +182,21 @@ class _E2eClusterClient:
 class TestE2eEnvironmentContracts:
     """Deterministic checks verifying E2E configs, fake GPUs, and CLI wiring."""
 
-    def test_makefile_and_e2e_assets_present(self):
-        makefile_text = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    def test_justfile_and_e2e_assets_present(self):
+        assert not (REPO_ROOT / "Makefile").exists()
+        justfile_path = REPO_ROOT / "justfile"
+        assert justfile_path.is_file()
+        justfile_text = justfile_path.read_text(encoding="utf-8")
         for target in ("pve-base:", "e2e-up:", "e2e-test:", "e2e-down:"):
-            assert target in makefile_text
+            assert target in justfile_text
+        assert (REPO_ROOT / "compose.e2e.yaml").is_file()
+        assert (E2E_DIR / "Dockerfile").is_file()
         assert (E2E_DIR / "answer.toml").is_file()
         assert (E2E_DIR / "first-boot.sh").is_file()
+        assert (E2E_DIR / "pve-base.sh").is_file()
+        assert (E2E_DIR / "e2e-up.sh").is_file()
+        assert (E2E_DIR / "e2e-down.sh").is_file()
+        assert (E2E_DIR / "provision-cluster.sh").is_file()
         assert (E2E_DIR / "tofu" / "main.tf").is_file()
         assert (E2E_DIR / "tofu" / "variables.tf").is_file()
 
@@ -497,11 +543,11 @@ class TestE2eProxmoxScenarios:
         # Handover stops non-keep container while preserving mlgate.keep=true
         cluster.ctl(["request", "t-ml-1", "1h"], as_user="e2e_s5_b")
         cluster.ctl(["release", "t-ml-1"], as_user="e2e_s5_a")
-        ps_out = cluster.ssh("t-ml-1", "docker ps --format '{{.Names}}'").stdout
+        ps_out = cluster.ssh("t-ml-1", "sudo -n docker ps --format '{{.Names}}'").stdout
         assert "e2e-temp" not in ps_out
         assert "e2e-keep" in ps_out
 
-        cluster.ssh("t-ml-1", "docker rm -f e2e-keep", check=False)
+        cluster.ssh("t-ml-1", "sudo -n docker rm -f e2e-keep", check=False)
         cluster.ctl(["release", "t-ml-1"], as_user="e2e_s5_b")
 
     def test_scenario_06_wipe_purges_machine_account(self, tmp_path: Path):
@@ -536,7 +582,7 @@ class TestE2eProxmoxScenarios:
         cluster.ctl(["delete", "e2e_s7", "--grace-days", "1"], admin=True)
         cluster.ssh(
             "t-gates",
-            "python3 -c 'import sqlite3; "
+            "sudo -n python3 -c 'import sqlite3; "
             'c = sqlite3.connect("/tmp/ml-gates-test/registry.db"); '
             'c.execute("UPDATE users SET delete_at = ? WHERE username = ?", '
             '("2000-01-01T00:00:00Z", "e2e_s7")); '
@@ -576,19 +622,207 @@ class TestE2eProxmoxScenarios:
 
     def test_scenario_09_base_yaml_git_sync(self):
         cluster = _E2eClusterClient()
-        sync_res = cluster.ctl(["tick", "--which", "5m"], admin=True)
-        assert sync_res.get("ok") is True
+        committed = False
+        try:
+            add_cowsay_py = (
+                "from pathlib import Path; "
+                'p = Path("/opt/ml-gates/packages/base.yaml"); '
+                'text = p.read_text(encoding="utf-8"); '
+                'assert "  - cowsay\\n" not in text; '
+                'updated = text.replace("all:\\n", "all:\\n  - cowsay\\n", 1); '
+                "assert updated != text; "
+                'p.write_text(updated, encoding="utf-8")'
+            )
+            cluster.ssh(
+                "t-gates",
+                f"sudo -n python3 -c {shlex.quote(add_cowsay_py)} && "
+                "sudo -n git -C /opt/ml-gates add packages/base.yaml && "
+                "sudo -n git -C /opt/ml-gates commit -m 'e2e: add cowsay to base.yaml'",
+            )
+            committed = True
+
+            sync_res = cluster.ctl(["tick", "--which", "5m"], admin=True)
+            assert sync_res.get("ok") is True
+
+            for host in ("t-ml-1", "t-ml-2", "t-ml-3"):
+                pkg_check = cluster.ssh(host, "dpkg -s cowsay", check=False)
+                assert pkg_check.returncode == 0, (
+                    f"cowsay missing on {host}: {pkg_check.stdout} {pkg_check.stderr}"
+                )
+        finally:
+            if committed:
+                cluster.ssh(
+                    "t-gates",
+                    "sudo -n git -C /opt/ml-gates reset --hard HEAD~1",
+                )
+                cluster.ctl(["tick", "--which", "5m"], admin=True)
 
     def test_scenario_10_machine_down_alert_and_recovery(self):
         cluster = _E2eClusterClient()
-        cluster.ssh("t-ml-2", "sudo systemctl stop prometheus-node-exporter")
-        st = cluster.ctl(["status", "t-ml-2"], admin=True)
-        assert st.get("ok") is True
-        cluster.ssh("t-ml-2", "sudo systemctl start prometheus-node-exporter")
+        committed = False
+        try:
+            # Scenario 10b: modify MachineDown threshold in alerts/ and sync via 5m tick
+            update_rule_py = (
+                "from pathlib import Path; "
+                'p = Path("/opt/ml-gates/alerts/mlgate.rules.yml"); '
+                'text = p.read_text(encoding="utf-8"); '
+                "old = 'expr: up{job=\"node\"} == 0\\n        for: 5m'; "
+                "new = 'expr: up{job=\"node\"} == 0\\n        for: 5s'; "
+                "assert old in text; "
+                'p.write_text(text.replace(old, new, 1), encoding="utf-8")'
+            )
+            cluster.ssh(
+                "t-gates",
+                f"sudo -n python3 -c {shlex.quote(update_rule_py)} && "
+                "sudo -n git -C /opt/ml-gates add alerts/mlgate.rules.yml && "
+                "sudo -n git -C /opt/ml-gates commit -m 'e2e: lower MachineDown for to 5s'",
+            )
+            committed = True
+
+            sync_res = cluster.ctl(["tick", "--which", "5m"], admin=True)
+            assert sync_res.get("ok") is True
+
+            synced_rules = cluster.ssh(
+                "t-gates", "cat /etc/prometheus/rules/mlgate.rules.yml"
+            ).stdout
+            assert "for: 5s" in synced_rules
+
+            rule_loaded = False
+            for _ in range(15):
+                rules_json = json.loads(
+                    cluster.ssh(
+                        "t-gates", "curl -fsS http://127.0.0.1:9090/api/v1/rules"
+                    ).stdout
+                )
+                groups = cast(
+                    list[dict[str, object]],
+                    cast(dict[str, object], rules_json.get("data", {})).get(
+                        "groups", []
+                    ),
+                )
+                for group in groups:
+                    for rule in cast(list[dict[str, object]], group.get("rules", [])):
+                        if (
+                            rule.get("name") == "MachineDown"
+                            and rule.get("duration") == 5
+                        ):
+                            rule_loaded = True
+                            break
+                    if rule_loaded:
+                        break
+                if rule_loaded:
+                    break
+                time.sleep(1)
+            assert rule_loaded, "Prometheus did not load MachineDown for: 5s rule"
+
+            # Scenario 10: stop t-ml-2 exporter -> status down & firing alert -> recover
+            baseline_lines = int(
+                cluster.ssh(
+                    "t-gates",
+                    "wc -l < /var/log/mlgate-alert-webhook.jsonl 2>/dev/null || echo 0",
+                ).stdout.strip()
+                or "0"
+            )
+            cluster.ssh("t-ml-2", "sudo systemctl stop prometheus-node-exporter")
+
+            status_down = False
+            for _ in range(30):
+                st = cluster.ctl(["status", "t-ml-2"], admin=True)
+                result_map = cast(dict[str, object], st["result"])
+                if result_map.get("visual_status") == "down":
+                    status_down = True
+                    break
+                time.sleep(2)
+            assert status_down, "t-ml-2 visual_status did not become 'down'"
+
+            firing_seen = False
+            for _ in range(45):
+                raw_log = cluster.ssh(
+                    "t-gates",
+                    f"tail -n +{baseline_lines + 1} /var/log/mlgate-alert-webhook.jsonl 2>/dev/null || true",
+                ).stdout
+                for line in raw_log.splitlines():
+                    if not line.strip():
+                        continue
+                    event = json.loads(line)
+                    for alert in cast(list[dict[str, object]], event.get("alerts", [])):
+                        labels = cast(dict[str, object], alert.get("labels", {}))
+                        if (
+                            alert.get("status") == "firing"
+                            and labels.get("alertname") == "MachineDown"
+                            and (
+                                labels.get("instance") == "t-ml-2"
+                                or labels.get("machine") == "t-ml-2"
+                            )
+                        ):
+                            firing_seen = True
+                            break
+                    if firing_seen:
+                        break
+                if firing_seen:
+                    break
+                time.sleep(2)
+            assert firing_seen, "MachineDown firing webhook was not received"
+
+            cluster.ssh("t-ml-2", "sudo systemctl start prometheus-node-exporter")
+
+            status_recovered = False
+            for _ in range(30):
+                st = cluster.ctl(["status", "t-ml-2"], admin=True)
+                result_map = cast(dict[str, object], st["result"])
+                if result_map.get("visual_status") != "down":
+                    status_recovered = True
+                    break
+                time.sleep(2)
+            assert status_recovered, "t-ml-2 visual_status did not recover from 'down'"
+
+            resolved_seen = False
+            for _ in range(45):
+                raw_log = cluster.ssh(
+                    "t-gates",
+                    f"tail -n +{baseline_lines + 1} /var/log/mlgate-alert-webhook.jsonl 2>/dev/null || true",
+                ).stdout
+                for line in raw_log.splitlines():
+                    if not line.strip():
+                        continue
+                    event = json.loads(line)
+                    for alert in cast(list[dict[str, object]], event.get("alerts", [])):
+                        labels = cast(dict[str, object], alert.get("labels", {}))
+                        if (
+                            alert.get("status") == "resolved"
+                            and labels.get("alertname") == "MachineDown"
+                            and (
+                                labels.get("instance") == "t-ml-2"
+                                or labels.get("machine") == "t-ml-2"
+                            )
+                        ):
+                            resolved_seen = True
+                            break
+                    if resolved_seen:
+                        break
+                if resolved_seen:
+                    break
+                time.sleep(2)
+            assert resolved_seen, "MachineDown resolved webhook was not received"
+        finally:
+            cluster.ssh(
+                "t-ml-2",
+                "sudo systemctl start prometheus-node-exporter",
+                check=False,
+            )
+            if committed:
+                cluster.ssh(
+                    "t-gates",
+                    "sudo -n git -C /opt/ml-gates reset --hard HEAD~1",
+                )
+                cluster.ctl(["tick", "--which", "5m"], admin=True)
 
     def test_scenario_11_backup_and_reconcile_accounts(self):
         cluster = _E2eClusterClient()
-        cluster.ctl(["backup"], admin=True)
+        backup_res = cluster.ctl(["backup"], admin=True)
+        backup_result = cast(dict[str, object], backup_res["result"])
+        assert backup_result["local_ok"] is True
+        assert backup_result["remote_ok"] is True
         rec = cluster.ctl(["machine", "reconcile-accounts"], admin=True)
         assert rec.get("ok") is True
 
@@ -608,12 +842,16 @@ class TestE2eProxmoxScenarios:
         cluster.ctl(["request", "t-ml-1", "1m"], as_user="e2e_s12_a")
         cluster.ctl(["request", "t-ml-1", "1h"], as_user="e2e_s12_b")
 
-        time.sleep(70)
-        cluster.ssh("t-ml-1", "sudo /usr/local/sbin/mlgate tick")
-        state_json = json.loads(
-            cluster.ssh("t-ml-1", "cat /etc/mlgate/state.json").stdout
-        )
-        assert state_json["holder"]["user"] == "e2e_s12_b"
+        cluster.ssh("t-gates", "sudo -n systemctl stop ml-gates.service")
+        try:
+            time.sleep(70)
+            cluster.ssh("t-ml-1", "sudo /usr/local/sbin/mlgate tick")
+            state_json = json.loads(
+                cluster.ssh("t-ml-1", "cat /etc/mlgate/state.json").stdout
+            )
+            assert state_json["holder"]["user"] == "e2e_s12_b"
+        finally:
+            cluster.ssh("t-gates", "sudo -n systemctl start ml-gates.service")
 
         tick_res = cluster.ctl(["tick", "--which", "1m"], admin=True)
         assert tick_res.get("ok") is True
@@ -626,16 +864,35 @@ class TestE2eProxmoxScenarios:
             ["config", "set", "request.max_duration", "3d", "tag:multigpu"],
             admin=True,
         )
-        bad = cluster.ctl(
-            ["request", "t-ml-1", "7d"],
-            as_user="e2e_alice",
-            expect_ok=False,
-        )
-        assert bad.get("ok") is False
-        cluster.ctl(
-            ["config", "reset", "request.max_duration", "tag:multigpu"],
-            admin=True,
-        )
+        try:
+            bad = cluster.ctl(
+                ["request", "t-ml-1", "7d"],
+                as_user="e2e_alice",
+                expect_ok=False,
+            )
+            if bad.get("ok") is True:
+                outcomes = cast(
+                    list[dict[str, object]],
+                    cast(dict[str, object], bad["result"])["outcomes"],
+                )
+                assert outcomes[0]["ok"] is False
+                assert outcomes[0]["status"] == "error"
+            else:
+                assert bad.get("ok") is False
+
+            ok_other = cluster.ctl(["request", "t-ml-2", "7d"], as_user="e2e_alice")
+            other_outcomes = cast(
+                list[dict[str, object]],
+                cast(dict[str, object], ok_other["result"])["outcomes"],
+            )
+            assert other_outcomes[0]["ok"] is True
+            assert other_outcomes[0]["status"] == "acquired"
+            cluster.ctl(["release", "t-ml-2"], as_user="e2e_alice")
+        finally:
+            cluster.ctl(
+                ["config", "reset", "request.max_duration", "tag:multigpu"],
+                admin=True,
+            )
 
     def test_scenario_14_onboarding_is_idempotent(self):
         cluster = _E2eClusterClient()
@@ -646,6 +903,11 @@ class TestE2eProxmoxScenarios:
         cluster = _E2eClusterClient()
         res = cluster.ctl(["machine", "retire", "t-ml-3"], admin=True)
         assert res.get("ok") is True
+        machine_info = cast(
+            dict[str, object],
+            cast(dict[str, object], res["result"])["machine"],
+        )
+        assert machine_info["state"] == "retired"
         rejected = cluster.ctl(
             ["request", "t-ml-3", "1h"],
             as_user="e2e_alice",

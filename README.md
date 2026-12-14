@@ -13,7 +13,7 @@ Machine learning cluster management infrastructure for shared GPU machines (`ml-
 
 - **Control plane (`ml-gates`)**: Core domain logic (`src/mlgate_core/`) decoupled from Discord, CLI (`mlgatectl`), daemon scheduler (`ml-gates`), SQLite registry, SSH, Tailscale, Prometheus, and notifications (`src/mlgate_adapters/`).
 - **Machine-side agent (`agent/`)**: `mlgate` CLI and `mlgate-keys` (`sshd` `AuthorizedKeysCommand`), written with Python's standard library only. Machine occupancy state (`/etc/mlgate/state.json`) is authoritative on each machine so access control, expiry, and handover continue working even if `ml-gates` is down.
-- **Provisioning & E2E**: `pyinfra` deploy modules and templates (`provision/`), hardware inventory probe (`provision/inventory_probe.py`), Prometheus alert rules (`alerts/`), base package list (`packages/base.yaml`), and disposable Proxmox VE E2E test environment (`e2e/`, `Makefile`).
+- **Provisioning & E2E**: `pyinfra` deploy modules and templates (`provision/`), hardware inventory probe (`provision/inventory_probe.py`), Prometheus alert rules (`alerts/`), base package list (`packages/base.yaml`), and disposable containerized Proxmox VE E2E test environment (`e2e/`, `compose.e2e.yaml`, `justfile`).
 - **Documentation & specs**: Operator setup guide in [`docs/operator-setup.md`](docs/operator-setup.md) and Japanese design specifications in [`specs/`](specs/).
 
 ## Architecture
@@ -57,10 +57,14 @@ just setup   # uv venv --clear, uv sync, pre-commit install
 | `just type`               | Run pyright (strict on `src/` and `agent/`, standard else)                             |
 | `just run`                | Run `format`, `test`, and `type` (gate before commit)                                  |
 | `just clean`              | Remove build, coverage, and cache artifacts                                            |
+| `just pve-base`           | Build the disposable Proxmox VE base image inside `compose.e2e.yaml`                   |
+| `just e2e-up`             | Start `compose.e2e.yaml`, boot disposable PVE, create 5 VMs, and provision             |
+| `just e2e-test`           | Run `@pytest.mark.e2e` scenarios inside the `e2e` container                            |
+| `just e2e-down`           | Collect E2E logs, stop the disposable PVE VM, and tear down `compose.e2e.yaml`         |
 | `uv run mlgatectl --help` | Control-plane CLI (`check-config`, user/occupancy/package/config/machine ops)          |
 | `uv run ml-gates --help`  | Control-plane daemon (`--once` for headless single cycle, or full Discord + scheduler) |
 
-For Proxmox E2E automation, see `Makefile` targets (`make pve-base`, `make e2e-up`, `make e2e-test`, `make e2e-down`) and [`specs/07_test_environment.md`](specs/07_test_environment.md).
+For Proxmox E2E automation, use the `justfile` recipes (`just pve-base`, `just e2e-up`, `just e2e-test`, `just e2e-down`), which automatically delegate into [`compose.e2e.yaml`](compose.e2e.yaml) when run on a host with `just` (see [`specs/07_test_environment.md`](specs/07_test_environment.md)). When `just` is not installed on the host, invoke them inside the container (for example, `docker compose -f compose.e2e.yaml run --rm -T e2e just pve-base`, or `docker compose -f compose.e2e.yaml up -d --build e2e` followed by `docker compose -f compose.e2e.yaml exec -T e2e just e2e-up`, `just e2e-test`, and `just e2e-down`, then `docker compose -f compose.e2e.yaml down`).
 
 ## Operator Setup
 

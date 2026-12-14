@@ -262,16 +262,28 @@ ______________________________________________________________________
 
 ```bash
 # 初回のみ: Proxmox 自動インストールとベースイメージ作成
-make pve-base
+just pve-base
 
 # 使い捨て Proxmox 起動 -> OpenTofu で VM 5 台作成 -> mlgatectl sync
-make e2e-up
+just e2e-up
 
 # ML_GATES_E2E=1 ML_GATES_ENV=test で結合試験シナリオを実行
-make e2e-test
+just e2e-test
 
 # ログを artifacts/logs/ に退避し差分ディスクを破棄
-make e2e-down
+just e2e-down
+```
+
+ホストに `just` がある場合は、`justfile` が `compose.e2e.yaml` の `e2e` コンテナへ自動的に委譲します。ホストに `just` がない場合は、コンテナ内の `just` を使って次のように実行できます（`e2e-up`〜`e2e-down` は QEMU を維持するためコンテナを起動した状態で `exec` します）。
+
+```bash
+docker compose -f compose.e2e.yaml run --rm -T e2e just pve-base
+
+docker compose -f compose.e2e.yaml up -d --build e2e
+docker compose -f compose.e2e.yaml exec -T e2e just e2e-up
+docker compose -f compose.e2e.yaml exec -T e2e just e2e-test
+docker compose -f compose.e2e.yaml exec -T e2e just e2e-down
+docker compose -f compose.e2e.yaml down
 ```
 
 ______________________________________________________________________

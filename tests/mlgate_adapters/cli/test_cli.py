@@ -124,10 +124,19 @@ class TestRuntimeContainer:
         orig_runner = PyinfraProvisionRunner
 
         def _spy_runner(
-            ssh_cfg: SshConfig, *, nas_export: str | None = None
+            ssh_cfg: SshConfig,
+            *,
+            nas_export: str | None = None,
+            tailscale_enabled: bool = True,
+            skip_hardware_gpu_when_absent: bool = False,
         ) -> PyinfraProvisionRunner:
             captured_nas_exports.append(nas_export)
-            return orig_runner(ssh_cfg, nas_export=nas_export)
+            return orig_runner(
+                ssh_cfg,
+                nas_export=nas_export,
+                tailscale_enabled=tailscale_enabled,
+                skip_hardware_gpu_when_absent=skip_hardware_gpu_when_absent,
+            )
 
         monkeypatch.setattr(runtime_mod, "PyinfraProvisionRunner", _spy_runner)
 

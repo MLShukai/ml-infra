@@ -1,5 +1,42 @@
 set dotenv-load := true
 
+artifacts_dir := env_var_or_default("ARTIFACTS_DIR", "artifacts")
+pve_iso_url := env_var_or_default("PVE_ISO_URL", "https://enterprise.proxmox.com/iso/proxmox-ve_9.3-1.iso")
+pve_source_iso := env_var_or_default("PVE_SOURCE_ISO", artifacts_dir + "/proxmox-ve-source.iso")
+pve_iso := env_var_or_default("PVE_ISO", artifacts_dir + "/proxmox-ve-auto.iso")
+pve_base_image := env_var_or_default("PVE_BASE_IMAGE", artifacts_dir + "/pve-base.qcow2")
+pve_overlay_image := env_var_or_default("PVE_OVERLAY_IMAGE", artifacts_dir + "/pve-e2e.qcow2")
+pve_pid_file := env_var_or_default("PVE_PID_FILE", artifacts_dir + "/pve-e2e.pid")
+pve_firstboot_pid := env_var_or_default("PVE_FIRSTBOOT_PID", artifacts_dir + "/pve-firstboot.pid")
+pve_api_url := env_var_or_default("PVE_API_URL", "https://127.0.0.1:8006/api2/json/version")
+pve_ssh_port := env_var_or_default("PVE_SSH_PORT", "2222")
+e2e_ssh_key := env_var_or_default("E2E_SSH_KEY", artifacts_dir + "/e2e_id_ed25519")
+tofu_dir := env_var_or_default("TOFU_DIR", "e2e/tofu")
+compose_e2e := env_var_or_default("COMPOSE_E2E", "compose.e2e.yaml")
+e2e_in_container := env_var_or_default("E2E_IN_CONTAINER", "0")
+
+_docker_fn := '''
+_require_docker() {
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "Run E2E recipes from the host or inside compose.e2e.yaml, not inside compose.dev.yaml" >&2
+        exit 1
+    fi
+}
+
+_docker() {
+    _require_docker
+    if docker info >/dev/null 2>&1; then
+        "$@"
+    else
+        local escaped="" arg
+        for arg in "$@"; do
+            escaped+=" '$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")'"
+        done
+        sg docker -c "$escaped"
+    fi
+}
+'''
+
 # Default recipe (shows help)
 default:
     @just --list
@@ -34,3 +71,101 @@ clean:
     rm -rf dist build htmlcov .coverage artifacts
     find . -type d -name "__pycache__" -prune -exec rm -r {} +
     find . -type d -name ".pytest_cache" -prune -exec rm -r {} +
+
+# Build disposable Proxmox VE base image (artifacts/pve-base.qcow2)
+pve-base:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{ e2e_in_container }}" = "1" ]; then
+        export ARTIFACTS_DIR="{{ artifacts_dir }}"
+        export PVE_ISO_URL="{{ pve_iso_url }}"
+        export PVE_SOURCE_ISO="{{ pve_source_iso }}"
+        export PVE_ISO="{{ pve_iso }}"
+        export PVE_BASE_IMAGE="{{ pve_base_image }}"
+        export PVE_FIRSTBOOT_PID="{{ pve_firstboot_pid }}"
+        export PVE_SSH_PORT="{{ pve_ssh_port }}"
+        export E2E_SSH_KEY="{{ e2e_ssh_key }}"
+        exec bash e2e/pve-base.sh
+    fi
+    {{ _docker_fn }}
+    _docker docker compose -f "{{ compose_e2e }}" build e2e
+    _docker docker compose -f "{{ compose_e2e }}" run --rm -T e2e env \
+        ARTIFACTS_DIR="{{ artifacts_dir }}" \
+        PVE_ISO_URL="{{ pve_iso_url }}" \
+        PVE_SOURCE_ISO="{{ pve_source_iso }}" \
+        PVE_ISO="{{ pve_iso }}" \
+        PVE_BASE_IMAGE="{{ pve_base_image }}" \
+        PVE_FIRSTBOOT_PID="{{ pve_firstboot_pid }}" \
+        PVE_SSH_PORT="{{ pve_ssh_port }}" \
+        E2E_SSH_KEY="{{ e2e_ssh_key }}" \
+        bash e2e/pve-base.sh
+
+# Boot PVE overlay, create 5-VM cluster via OpenTofu, and provision/onboard it
+e2e-up:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    test -f "{{ pve_base_image }}" || { echo "Run 'just pve-base' first to create {{ pve_base_image }}" >&2; exit 1; }
+    test -f "{{ e2e_ssh_key }}" || { echo "Run 'just pve-base' first to create {{ e2e_ssh_key }}" >&2; exit 1; }
+    if [ "{{ e2e_in_container }}" = "1" ]; then
+        export ARTIFACTS_DIR="{{ artifacts_dir }}"
+        export PVE_BASE_IMAGE="{{ pve_base_image }}"
+        export PVE_OVERLAY_IMAGE="{{ pve_overlay_image }}"
+        export PVE_PID_FILE="{{ pve_pid_file }}"
+        export PVE_API_URL="{{ pve_api_url }}"
+        export PVE_SSH_PORT="{{ pve_ssh_port }}"
+        export E2E_SSH_KEY="{{ e2e_ssh_key }}"
+        export TOFU_DIR="{{ tofu_dir }}"
+        exec bash e2e/e2e-up.sh
+    fi
+    {{ _docker_fn }}
+    _docker docker compose -f "{{ compose_e2e }}" up -d --build e2e
+    _docker docker compose -f "{{ compose_e2e }}" exec -T e2e env \
+        ARTIFACTS_DIR="{{ artifacts_dir }}" \
+        PVE_BASE_IMAGE="{{ pve_base_image }}" \
+        PVE_OVERLAY_IMAGE="{{ pve_overlay_image }}" \
+        PVE_PID_FILE="{{ pve_pid_file }}" \
+        PVE_API_URL="{{ pve_api_url }}" \
+        PVE_SSH_PORT="{{ pve_ssh_port }}" \
+        E2E_SSH_KEY="{{ e2e_ssh_key }}" \
+        TOFU_DIR="{{ tofu_dir }}" \
+        bash e2e/e2e-up.sh
+
+# Execute all 15 Proxmox E2E tests
+e2e-test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{ e2e_in_container }}" = "1" ]; then
+        exec env ML_GATES_E2E=1 ML_GATES_ENV=test uv run pytest tests/e2e -v -m e2e
+    fi
+    {{ _docker_fn }}
+    _docker docker compose -f "{{ compose_e2e }}" exec -T e2e env \
+        ML_GATES_E2E=1 \
+        ML_GATES_ENV=test \
+        uv run pytest tests/e2e -v -m e2e
+
+# Collect E2E logs, stop QEMU, remove overlay qcow2, and tear down e2e container
+e2e-down:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "{{ e2e_in_container }}" = "1" ]; then
+        export ARTIFACTS_DIR="{{ artifacts_dir }}"
+        export PVE_OVERLAY_IMAGE="{{ pve_overlay_image }}"
+        export PVE_PID_FILE="{{ pve_pid_file }}"
+        export PVE_SSH_PORT="{{ pve_ssh_port }}"
+        export E2E_SSH_KEY="{{ e2e_ssh_key }}"
+        bash e2e/e2e-down.sh || true
+        exit 0
+    fi
+    {{ _docker_fn }}
+    _require_docker
+    if [ -n "$(_docker docker compose -f "{{ compose_e2e }}" ps -q e2e 2>/dev/null || true)" ]; then
+        _docker docker compose -f "{{ compose_e2e }}" exec -T e2e env \
+            ARTIFACTS_DIR="{{ artifacts_dir }}" \
+            PVE_OVERLAY_IMAGE="{{ pve_overlay_image }}" \
+            PVE_PID_FILE="{{ pve_pid_file }}" \
+            PVE_SSH_PORT="{{ pve_ssh_port }}" \
+            E2E_SSH_KEY="{{ e2e_ssh_key }}" \
+            bash e2e/e2e-down.sh || true
+    fi
+    rm -f "{{ pve_overlay_image }}" "{{ pve_pid_file }}"
+    _docker docker compose -f "{{ compose_e2e }}" down

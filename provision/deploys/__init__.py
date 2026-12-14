@@ -51,6 +51,7 @@ class MachineProvisionSpec:
     admin_user: str = "gop"
     ssh_port: int = 22
     ssh_private_key: Path | None = None
+    known_hosts_path: Path | None = None
     base_packages: tuple[str, ...] = ()
     nvidia_driver_branch: str = DEFAULT_NVIDIA_DRIVER_BRANCH
     rocm_version: str = DEFAULT_ROCM_VERSION
@@ -62,21 +63,23 @@ class MachineProvisionSpec:
     timezone: str = DEFAULT_TIMEZONE
     textfile_dir: str = DEFAULT_TEXTFILE_DIR
     sunshine_deb_url: str | None = None
+    skip_hardware_gpu: bool = False
     extra_vars: Mapping[str, object] = field(default_factory=dict)
 
 
 def resolve_modules_for_spec(spec: MachineProvisionSpec) -> list[str]:
     """Determine the ordered list of deploy modules applicable to ``spec``."""
     modules = ["base"]
-    if spec.gpu == "nvidia":
-        modules.append("gpu_nvidia")
-    elif spec.gpu == "amd":
-        modules.append("gpu_amd")
+    if not spec.skip_hardware_gpu:
+        if spec.gpu == "nvidia":
+            modules.append("gpu_nvidia")
+        elif spec.gpu == "amd":
+            modules.append("gpu_amd")
     modules.extend(["docker", "mlgate"])
     if spec.nas_export:
         modules.append("nas")
     modules.extend(["monitoring", "tailscale"])
-    if "remote-desktop" in spec.tags:
+    if not spec.skip_hardware_gpu and "remote-desktop" in spec.tags:
         modules.append("remote_desktop")
     return modules
 
@@ -91,6 +94,10 @@ def build_pyinfra_state(spec: MachineProvisionSpec) -> State:
     }
     if spec.ssh_private_key is not None:
         host_data["ssh_key"] = str(spec.ssh_private_key)
+    if spec.known_hosts_path is not None:
+        host_data["ssh_known_hosts_file"] = str(spec.known_hosts_path)
+    else:
+        host_data["ssh_strict_host_key_checking"] = "accept-new"
 
     inventory = Inventory(
         ([cast(tuple[str, dict[str, object]], (spec.ip, host_data))], {})
@@ -133,7 +140,7 @@ def register_module_deploy(
             add_deploy(
                 state,
                 deploy_docker,
-                gpu=spec.gpu,
+                gpu="none" if spec.skip_hardware_gpu else spec.gpu,
                 data_root=spec.docker_data_root,
             )
         case "mlgate":

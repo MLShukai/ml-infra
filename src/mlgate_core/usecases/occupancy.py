@@ -94,10 +94,6 @@ async def request_machines(
     if not keys:
         raise StateError("SSH 公開鍵が登録されていません。/key add で追加してください")
 
-    explicit_duration_s = (
-        parse_request_duration(duration_str) if duration_str is not None else None
-    )
-
     machines = registry.list_machines()
     targets = expand_target_selector(
         target_selector,
@@ -106,6 +102,14 @@ async def request_machines(
         shared_only_for_all=True,
         allowed_states=frozenset({"active"}),
     )
+
+    bounds_by_machine = {m.name: _resolve_duration_bounds(m, registry) for m in targets}
+    explicit_duration_s: int | None = None
+    if duration_str is not None:
+        allow_minutes = any(bounds[0] < 3600 for bounds in bounds_by_machine.values())
+        explicit_duration_s = parse_request_duration(
+            duration_str, allow_minutes=allow_minutes
+        )
 
     now = clock.now()
     outcomes: list[RequestMachineOutcome] = []
@@ -122,17 +126,19 @@ async def request_machines(
             )
             continue
 
-        min_s, default_s, max_s = _resolve_duration_bounds(machine, registry)
+        min_s, default_s, max_s = bounds_by_machine[machine.name]
         duration_s = (
             explicit_duration_s if explicit_duration_s is not None else default_s
         )
         if not (min_s <= duration_s <= max_s):
+            min_label = f"{min_s // 60}m" if min_s < 3600 else f"{min_s // 3600}h"
+            max_label = f"{max_s // 60}m" if max_s < 3600 else f"{max_s // 3600}h"
             outcomes.append(
                 RequestMachineOutcome(
                     machine=machine.name,
                     ok=False,
                     status="error",
-                    error=f"指定された期間は許可範囲外です（{min_s // 3600}h〜{max_s // 3600}h）",
+                    error=f"指定された期間は許可範囲外です（{min_label}〜{max_label}）",
                 )
             )
             continue

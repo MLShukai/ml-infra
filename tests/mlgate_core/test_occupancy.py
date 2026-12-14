@@ -4,7 +4,7 @@ from datetime import timedelta
 
 import pytest
 
-from mlgate_core.errors import PermissionDeniedError
+from mlgate_core.errors import PermissionDeniedError, ValidationError
 from mlgate_core.types import Actor, CoreConfig
 from mlgate_core.usecases.occupancy import (
     desktop_control,
@@ -404,3 +404,83 @@ class TestOccupancyUseCases:
             n.kind == "desktop_credentials" and n.destination == "dm:d-bob"
             for n in notifier.sent
         )
+
+    async def test_request_minute_duration_when_min_duration_lowered(
+        self,
+        registry: InMemoryRegistry,
+        key_inspector: FakeKeyInspector,
+        nas: FakeNasManager,
+        tailscale: FakeTailscaleClient,
+        machine_agent: FakeMachineAgent,
+        notifier: MemoryNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        registry.upsert_machine(make_machine("gpu-fast"))
+        registry.upsert_machine(make_machine("gpu-std", sort_order=2))
+        await self._register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            nas=nas,
+            tailscale=tailscale,
+            machine_agent=machine_agent,
+            notifier=notifier,
+            clock=clock,
+        )
+        alice = Actor("d-alice", has_user_role=True, has_admin_role=False)
+
+        # Default 1h minimum rejects minute durations
+        with pytest.raises(ValidationError):
+            await request_machines(
+                alice,
+                "gpu-fast",
+                "5m",
+                registry=registry,
+                machine_agent=machine_agent,
+                tailscale=tailscale,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Lowering request.min_duration on gpu-fast enables minute durations
+        registry.set_setting(
+            key="request.min_duration",
+            scope="gpu-fast",
+            value="5m",
+            updated_by=None,
+            updated_at=clock.now(),
+        )
+        ok_res = await request_machines(
+            alice,
+            "gpu-fast, gpu-std",
+            "10m",
+            registry=registry,
+            machine_agent=machine_agent,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert ok_res.duration_s == 600
+        assert ok_res.outcomes[0].ok is True
+        assert ok_res.outcomes[0].status == "acquired"
+        assert ok_res.outcomes[1].ok is False
+        assert "1h〜336h" in (ok_res.outcomes[1].error or "")
+
+        # Below lowered minute min_duration formats min bound in minutes
+        too_short = await request_machines(
+            alice,
+            "gpu-fast",
+            "1m",
+            registry=registry,
+            machine_agent=machine_agent,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert too_short.outcomes[0].ok is False
+        assert "5m〜336h" in (too_short.outcomes[0].error or "")

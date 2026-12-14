@@ -58,6 +58,8 @@ class PyinfraProvisionRunner:
         deploy_fn: DeployModulesFn | None = None,
         admin_cmd_fn: AdminCommandFn | None = None,
         timeout_s: float = 30.0,
+        tailscale_enabled: bool = True,
+        skip_hardware_gpu_when_absent: bool = False,
     ) -> None:
         self._ssh_config = ssh_config
         self._nas_export = nas_export
@@ -65,6 +67,8 @@ class PyinfraProvisionRunner:
         self._deploy_fn = deploy_fn or deploy_machine_modules
         self._admin_cmd_fn = admin_cmd_fn
         self._timeout_s = timeout_s
+        self._tailscale_enabled = tailscale_enabled
+        self._skip_hardware_gpu_when_absent = skip_hardware_gpu_when_absent
 
     async def _run_admin_cmd(
         self, ip: str, admin_user: str, argv: Sequence[str]
@@ -120,6 +124,7 @@ class PyinfraProvisionRunner:
         ssh_public_key: str = "",
         admins: tuple[str, ...] = (),
         config_payload: dict[str, object] | None = None,
+        skip_hardware_gpu: bool = False,
     ) -> MachineProvisionSpec:
         return MachineProvisionSpec(
             name=name,
@@ -132,12 +137,14 @@ class PyinfraProvisionRunner:
             admin_user=admin_user,
             ssh_port=self._ssh_config.port,
             ssh_private_key=self._ssh_config.private_key_path,
+            known_hosts_path=self._ssh_config.known_hosts_path,
             base_packages=base_packages,
             nvidia_driver_branch=nvidia_driver_branch,
             nas_export=self._nas_export,
             ssh_public_key=ssh_public_key,
             admins=admins,
             config_payload=config_payload,
+            skip_hardware_gpu=skip_hardware_gpu,
         )
 
     async def run_onboard_steps(
@@ -195,6 +202,9 @@ class PyinfraProvisionRunner:
 
         # Step 4-8 (+11 remote-desktop if tagged): pyinfra deploys
         base_pkgs = _resolve_base_packages(machine.all_tags, base_packages)
+        skip_hardware_gpu = (
+            self._skip_hardware_gpu_when_absent and not _has_hardware_pci_gpu(inventory)
+        )
         spec = self._build_spec(
             name=machine.name,
             ip=machine.ip,
@@ -209,8 +219,11 @@ class PyinfraProvisionRunner:
             ssh_public_key=ssh_public_key,
             admins=admins,
             config_payload=config_payload,
+            skip_hardware_gpu=skip_hardware_gpu,
         )
         modules = resolve_modules_for_spec(spec)
+        if not self._tailscale_enabled:
+            modules = [m for m in modules if m != "tailscale"]
 
         reported_steps: set[str] = set()
 
@@ -229,16 +242,19 @@ class PyinfraProvisionRunner:
 
         # Extract Tailscale login URL from deploy output or tailscale status/up check
         ts_login_url: str | None = None
-        raw_url = deploy_res.get("ts_login_url")
-        if isinstance(raw_url, str) and raw_url.strip():
-            ts_login_url = raw_url.strip()
-        elif isinstance(deploy_res.get("stdout"), str):
-            ts_login_url = parse_tailscale_login_url(cast(str, deploy_res["stdout"]))
+        if self._tailscale_enabled:
+            raw_url = deploy_res.get("ts_login_url")
+            if isinstance(raw_url, str) and raw_url.strip():
+                ts_login_url = raw_url.strip()
+            elif isinstance(deploy_res.get("stdout"), str):
+                ts_login_url = parse_tailscale_login_url(
+                    cast(str, deploy_res["stdout"])
+                )
 
-        if ts_login_url is None:
-            ts_login_url = await self._probe_tailscale_login_url(
-                machine.ip, admin_user, machine.name
-            )
+            if ts_login_url is None:
+                ts_login_url = await self._probe_tailscale_login_url(
+                    machine.ip, admin_user, machine.name
+                )
 
         return OnboardProvisionResult(
             inventory=inventory,
@@ -388,6 +404,18 @@ def _check_os_match(
             f"OS mismatch: machines.yaml declares {expected_os!r}, detected {detected_id!r}",
         )
     return True, None
+
+
+def _has_hardware_pci_gpu(inventory: dict[str, object]) -> bool:
+    raw_pci_gpus = inventory.get("pci_gpus")
+    if not isinstance(raw_pci_gpus, Sequence) or isinstance(raw_pci_gpus, str | bytes):
+        return False
+    for entry in cast(Sequence[object], raw_pci_gpus):
+        if isinstance(entry, dict):
+            vendor = cast(dict[str, object], entry).get("vendor")
+            if isinstance(vendor, str) and vendor.lower() in {"nvidia", "amd"}:
+                return True
+    return False
 
 
 def _extract_tailscale_backend_state(raw_json: str) -> str | None:

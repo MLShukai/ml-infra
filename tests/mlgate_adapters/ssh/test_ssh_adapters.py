@@ -1,5 +1,6 @@
 """Tests for ``OpenSshKeyInspector``, ``AsyncSshMachineAgent``, and ``PyinfraProvisionRunner``."""
 
+import asyncio
 import json
 import subprocess
 from collections.abc import Sequence
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import mlgate_adapters.ssh.agent_client as agent_client_mod
 from mlgate_adapters.config import SshConfig
 from mlgate_adapters.ssh import (
     AsyncSshMachineAgent,
@@ -437,6 +439,64 @@ class TestAsyncSshMachineAgent:
         with pytest.raises(RuntimeError, match="connection refused"):
             await agent.status(_make_machine())
 
+    async def test_pkg_apply_uses_at_least_600s_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        recorded_timeouts: list[float | None] = []
+
+        class _FakeProc:
+            def __init__(self, payload: dict[str, object]) -> None:
+                self.stdout = json.dumps(payload)
+                self.stderr = ""
+                self.exit_status = 0
+
+        class _FakeConn:
+            async def run(
+                self, cmd: str, input: str | None = None, check: bool = False
+            ) -> _FakeProc:
+                if "pkg-apply" in cmd:
+                    return _FakeProc({"ok": True, "results": []})
+                return _FakeProc(
+                    {
+                        "ok": True,
+                        "state": {
+                            "version": 1,
+                            "holder": None,
+                            "queue": [],
+                            "maintenance": False,
+                        },
+                    }
+                )
+
+        class _FakeConnectCtx:
+            async def __aenter__(self) -> _FakeConn:
+                return _FakeConn()
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+        def _fake_connect(**kwargs: object) -> _FakeConnectCtx:
+            return _FakeConnectCtx()
+
+        orig_wait_for = asyncio.wait_for
+
+        async def _spy_wait_for(coro: object, timeout: float | None = None) -> object:
+            recorded_timeouts.append(timeout)
+            return await orig_wait_for(coro, timeout=timeout)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(agent_client_mod.asyncssh, "connect", _fake_connect)
+        monkeypatch.setattr(agent_client_mod.asyncio, "wait_for", _spy_wait_for)
+
+        machine = _make_machine()
+        agent_default = AsyncSshMachineAgent(SshConfig(), timeout_s=60.0)
+        await agent_default.status(machine)
+        await agent_default.pkg_apply(machine, ["git"], [])
+        assert recorded_timeouts == [60.0, 600.0]
+
+        agent_long = AsyncSshMachineAgent(SshConfig(), timeout_s=900.0)
+        await agent_long.pkg_apply(machine, ["git"], [])
+        assert recorded_timeouts[-1] == 900.0
+
 
 class TestPyinfraProvisionRunner:
     async def test_onboard_steps_probe_deploy_and_tailscale_url(self):
@@ -633,3 +693,89 @@ class TestPyinfraProvisionRunner:
         assert upgraded is True
         assert calls[-1] == ("gpu-ok", ["gpu_nvidia"], "580")
         assert ["sudo", "-n", "systemctl", "reboot"] in admin_cmds
+
+    @pytest.mark.parametrize(
+        ("pci_gpus", "expected_skip", "expected_gpu_mod"),
+        [
+            ([], True, None),
+            ([{"vendor": "aspeed", "description": "ASPEED"}], True, None),
+            ([{"vendor": "nvidia", "description": "RTX 4090"}], False, "gpu_nvidia"),
+            ([{"vendor": "amd", "description": "MI250"}], False, "gpu_amd"),
+        ],
+    )
+    async def test_tailscale_disabled_and_skip_hardware_gpu_when_absent(
+        self,
+        pci_gpus: list[dict[str, str]],
+        expected_skip: bool,
+        expected_gpu_mod: str | None,
+    ):
+        recorded_specs: list[MachineProvisionSpec] = []
+        recorded_modules: list[list[str]] = []
+        admin_cmds: list[list[str]] = []
+
+        def fake_probe(ip: str, **kwargs: object) -> dict[str, object]:
+            return {
+                "ip": ip,
+                "os": {"id": "debian", "version_id": "13", "pretty_name": "Debian 13"},
+                "pci_gpus": pci_gpus,
+            }
+
+        def fake_deploy(
+            spec: MachineProvisionSpec,
+            *,
+            modules: Sequence[str] | None = None,
+            on_step: object = None,
+        ) -> dict[str, object]:
+            recorded_specs.append(spec)
+            mod_list = list(modules or ())
+            recorded_modules.append(mod_list)
+            return {"succeeded": True, "modules": mod_list}
+
+        async def fake_admin_cmd(
+            ip: str, admin_user: str, port: int, key: Path | None, argv: Sequence[str]
+        ) -> tuple[int, str, str]:
+            cmd = list(argv)
+            admin_cmds.append(cmd)
+            return 0, "", ""
+
+        declared_gpu = "amd" if expected_gpu_mod == "gpu_amd" else "nvidia"
+        runner = PyinfraProvisionRunner(
+            SshConfig(admin_user="gop", port=22),
+            nas_export="192.168.250.11:/srv/nas",
+            probe_fn=fake_probe,
+            deploy_fn=fake_deploy,
+            admin_cmd_fn=fake_admin_cmd,
+            tailscale_enabled=False,
+            skip_hardware_gpu_when_absent=True,
+        )
+        mdef = MachineDef(
+            name="t-ml-2",
+            ip="192.168.250.22",
+            os="debian",
+            gpu=declared_gpu,
+            gpus=1,
+            shared=True,
+            manual_tags=("remote-desktop",),
+        )
+        res = await runner.run_onboard_steps(
+            mdef,
+            admin_user="gop",
+            base_packages=BasePackages(all=("curl",), tags={}),
+            nvidia_driver_branch="580",
+            ssh_public_key="ssh-ed25519 AAAA mlgate",
+            admins=("gop",),
+            config_payload={},
+        )
+
+        assert res.os_match is True
+        assert res.ts_login_url is None
+        assert recorded_specs[0].skip_hardware_gpu is expected_skip
+        assert "tailscale" not in recorded_modules[0]
+        assert not any("tailscale" in cmd for cmd in admin_cmds)
+        if expected_skip:
+            assert "gpu_nvidia" not in recorded_modules[0]
+            assert "gpu_amd" not in recorded_modules[0]
+            assert "remote_desktop" not in recorded_modules[0]
+        else:
+            assert expected_gpu_mod in recorded_modules[0]
+            assert "remote_desktop" in recorded_modules[0]

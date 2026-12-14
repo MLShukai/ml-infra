@@ -92,10 +92,19 @@ class TestDurationsAndSelectors:
     def test_request_duration(self, raw, expected):
         assert parse_request_duration(raw) == expected
 
-    @pytest.mark.parametrize("raw", ["0h", "30m", "10s", "abc"])
+    @pytest.mark.parametrize("raw", ["0h", "1m", "30m", "10s", "abc"])
     def test_invalid_request_duration(self, raw):
         with pytest.raises(ValidationError):
             parse_request_duration(raw)
+
+    def test_request_duration_allow_minutes(self):
+        assert parse_request_duration("1m", allow_minutes=True) == 60
+        with pytest.raises(ValidationError):
+            parse_request_duration("1m")
+        with pytest.raises(ValidationError):
+            parse_request_duration("0m", allow_minutes=True)
+        with pytest.raises(ValidationError):
+            parse_request_duration("10s", allow_minutes=True)
 
     def test_config_duration(self):
         assert parse_config_duration("0", allow_zero=True) == 0

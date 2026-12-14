@@ -1,0 +1,25 @@
+name: ml-infra-e2e
+
+services:
+  e2e:
+    build:
+      context: .
+      dockerfile: e2e/Dockerfile
+    devices:
+      - /dev/kvm:/dev/kvm
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - ml-infra-e2e-venv:/opt/venv
+      - ml-infra-e2e-cache:/root/.cache
+      - ml-infra-e2e-apt-cache:/var/cache/apt-cacher-ng
+    environment:
+      UV_PROJECT_ENVIRONMENT: /opt/venv
+      UV_LINK_MODE: copy
+      E2E_IN_CONTAINER: "1"
+    command: sleep infinity
+
+volumes:
+  ml-infra-e2e-venv:
+  ml-infra-e2e-cache:
+  ml-infra-e2e-apt-cache:
