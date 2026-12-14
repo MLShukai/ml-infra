@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
+import provision.deploys as deploys_init
 from provision.deploys import (
     ALL_DEPLOY_MODULES,
     MachineProvisionSpec,
@@ -177,6 +179,82 @@ class TestDeployOrchestration:
             "monitoring",
             "tailscale",
         ]
+
+    def test_skip_hardware_gpu_omits_gpu_and_remote_desktop_and_uses_docker_gpu_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        nv_spec = MachineProvisionSpec(
+            name="t-ml-1",
+            ip="192.168.250.21",
+            gpu="nvidia",
+            gpus=1,
+            tags=("remote-desktop",),
+            nas_export="192.168.250.11:/srv/nfs/ml",
+            skip_hardware_gpu=True,
+        )
+        assert resolve_modules_for_spec(nv_spec) == [
+            "base",
+            "docker",
+            "mlgate",
+            "nas",
+            "monitoring",
+            "tailscale",
+        ]
+
+        amd_spec = MachineProvisionSpec(
+            name="t-ml-3",
+            ip="192.168.250.23",
+            gpu="amd",
+            gpus=1,
+            tags=("remote-desktop",),
+            skip_hardware_gpu=True,
+        )
+        assert resolve_modules_for_spec(amd_spec) == [
+            "base",
+            "docker",
+            "mlgate",
+            "monitoring",
+            "tailscale",
+        ]
+
+        captured_calls: list[tuple[object, dict[str, object]]] = []
+
+        def _fake_add_deploy(
+            state: object, deploy_fn: object, *args: object, **kwargs: object
+        ) -> None:
+            captured_calls.append((deploy_fn, dict(kwargs)))
+
+        monkeypatch.setattr(deploys_init, "add_deploy", _fake_add_deploy)
+        state = build_pyinfra_state(nv_spec)
+        register_module_deploy(state, "docker", nv_spec)
+        assert captured_calls == [
+            (
+                deploys_init.deploy_docker,
+                {"gpu": "none", "data_root": nv_spec.docker_data_root},
+            )
+        ]
+
+    def test_build_pyinfra_state_known_hosts_handling(self, tmp_path: Path):
+        kh_path = tmp_path / "known_hosts"
+        spec_with_kh = MachineProvisionSpec(
+            name="t-ml-1",
+            ip="192.168.250.21",
+            known_hosts_path=kh_path,
+        )
+        state_with_kh = build_pyinfra_state(spec_with_kh)
+        host_data_with_kh = next(iter(state_with_kh.inventory)).data
+        assert getattr(host_data_with_kh, "ssh_known_hosts_file") == str(kh_path)
+
+        spec_without_kh = MachineProvisionSpec(
+            name="t-ml-1",
+            ip="192.168.250.21",
+        )
+        state_without_kh = build_pyinfra_state(spec_without_kh)
+        host_data_without_kh = next(iter(state_without_kh.inventory)).data
+        assert (
+            getattr(host_data_without_kh, "ssh_strict_host_key_checking")
+            == "accept-new"
+        )
 
     def test_dry_run_and_validation(self):
         spec = _sample_spec(tags=("remote-desktop",))

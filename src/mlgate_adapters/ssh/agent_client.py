@@ -68,17 +68,22 @@ class AsyncSshMachineAgent:
         machine: Machine,
         args: Sequence[str],
         stdin_data: str | None = None,
+        *,
+        timeout_s: float | None = None,
     ) -> SshCommandResult:
         if self._executor is not None:
             return await self._executor(machine, args, stdin_data)
-        return await self._run_asyncssh(machine, args, stdin_data)
+        return await self._run_asyncssh(machine, args, stdin_data, timeout_s=timeout_s)
 
     async def _run_asyncssh(
         self,
         machine: Machine,
         args: Sequence[str],
         stdin_data: str | None,
+        *,
+        timeout_s: float | None = None,
     ) -> SshCommandResult:
+        effective_timeout = self._timeout_s if timeout_s is None else timeout_s
         client_keys = (
             [str(self._ssh_config.private_key_path)]
             if self._ssh_config.private_key_path is not None
@@ -101,7 +106,7 @@ class AsyncSshMachineAgent:
         ) as conn:
             proc = await asyncio.wait_for(
                 conn.run(remote_cmd, input=stdin_data, check=False),
-                timeout=self._timeout_s,
+                timeout=effective_timeout,
             )
             stdout = proc.stdout if isinstance(proc.stdout, str) else ""
             stderr = proc.stderr if isinstance(proc.stderr, str) else ""
@@ -119,8 +124,9 @@ class AsyncSshMachineAgent:
         *,
         stdin_data: str | None = None,
         allow_domain_rejection: bool = False,
+        timeout_s: float | None = None,
     ) -> dict[str, object]:
-        result = await self._execute(machine, args, stdin_data)
+        result = await self._execute(machine, args, stdin_data, timeout_s=timeout_s)
         raw_stdout = result.stdout.strip()
         payload: dict[str, object] | None = None
         if raw_stdout:
@@ -436,7 +442,12 @@ class AsyncSshMachineAgent:
     ) -> AgentPkgApplyResult:
         """Invoke ``mlgate pkg-apply`` with ``{"base": ..., "extra": ...}`` stdin."""
         stdin_json = json.dumps({"base": list(base), "extra": list(extra)})
-        data = await self._run_json(machine, ["pkg-apply"], stdin_data=stdin_json)
+        data = await self._run_json(
+            machine,
+            ["pkg-apply"],
+            stdin_data=stdin_json,
+            timeout_s=max(self._timeout_s, 600.0),
+        )
         raw_results = data.get("results", [])
         if not isinstance(raw_results, list):
             raise RuntimeError("Invalid 'results' list in mlgate pkg-apply response")

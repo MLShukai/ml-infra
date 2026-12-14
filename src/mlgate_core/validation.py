@@ -286,11 +286,16 @@ def parse_ssh_keys(raw_keys: str, key_inspector: KeyInspector) -> list[ParsedKey
     return results
 
 
-def parse_request_duration(raw: str) -> int:
-    """Parse ``/request`` duration (`^\\d+[hdw]$`) into seconds."""
+def parse_request_duration(raw: str, *, allow_minutes: bool = False) -> int:
+    """Parse ``/request`` duration into seconds (``h/d/w``, or ``m/h/d/w`` if allowed)."""
     cleaned = raw.strip()
-    match = REQUEST_DURATION_RE.match(cleaned)
+    pattern = CONFIG_DURATION_RE if allow_minutes else REQUEST_DURATION_RE
+    match = pattern.match(cleaned)
     if match is None:
+        if allow_minutes:
+            raise ValidationError(
+                "期間は '5m', '12h', '2d', '1w' の形式で指定してください（単位: m / h / d / w）"
+            )
         raise ValidationError(
             "期間は '12h', '2d', '1w' の形式で指定してください（単位: h / d / w）"
         )

@@ -39,17 +39,21 @@ resource "proxmox_virtual_environment_vm" "e2e" {
   name      = each.key
   node_name = var.node_name
   vm_id     = each.value.vm_id
+  started   = true
 
   clone {
-    vm_id = var.template_vm_id
+    vm_id        = var.template_vm_id
+    datastore_id = "local-lvm"
+    full         = true
   }
 
   agent {
-    enabled = true
+    enabled = false
   }
 
   cpu {
     cores = each.value.cores
+    type  = "x86-64-v2-AES"
   }
 
   memory {
@@ -61,6 +65,12 @@ resource "proxmox_virtual_environment_vm" "e2e" {
   }
 
   initialization {
+    datastore_id = "local-lvm"
+
+    dns {
+      servers = ["10.0.2.3", "1.1.1.1"]
+    }
+
     ip_config {
       ipv4 {
         address = each.value.ip

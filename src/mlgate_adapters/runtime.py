@@ -131,13 +131,6 @@ class RuntimeContainer:
         sqlite_registry = SqliteRegistry(settings.paths.registry_db)
         sqlite_registry.run_migrations()
 
-        machine_agent = AsyncSshMachineAgent(settings.ssh)
-        key_inspector = OpenSshKeyInspector()
-        provision = PyinfraProvisionRunner(
-            settings.ssh,
-            nas_export=settings.paths.nas_export,
-        )
-
         ts_client_id = (
             settings.ts_oauth_client_id.get_secret_value()
             if settings.ts_oauth_client_id is not None
@@ -147,6 +140,19 @@ class RuntimeContainer:
             settings.ts_oauth_client_secret.get_secret_value()
             if settings.ts_oauth_client_secret is not None
             else ""
+        )
+        tailscale_enabled = (settings.env == "prod") or bool(
+            ts_client_id and ts_client_secret
+        )
+        skip_hardware_gpu_when_absent = settings.env == "test"
+
+        machine_agent = AsyncSshMachineAgent(settings.ssh)
+        key_inspector = OpenSshKeyInspector()
+        provision = PyinfraProvisionRunner(
+            settings.ssh,
+            nas_export=settings.paths.nas_export,
+            tailscale_enabled=tailscale_enabled,
+            skip_hardware_gpu_when_absent=skip_hardware_gpu_when_absent,
         )
         tailscale = HttpxTailscaleClient(
             tailnet=settings.tailscale.tailnet,

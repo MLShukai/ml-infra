@@ -53,23 +53,23 @@ Linux ホスト（x86-64、KVM と入れ子の仮想化が有効）
 
 #### 4.0.1 自動化の流れ
 
-`make` の各ターゲットを順に実行する。CI でも同じコマンドを使う。
+`justfile` の各レシピを順に実行する。ホストに `just` がある場合は `compose.e2e.yaml` の `e2e` コンテナへ自動的に委譲され、ホストに `just` がない場合も `docker compose -f compose.e2e.yaml run --rm -T e2e just pve-base` のようにコンテナ内の `just` から同じ手順を実行できる（`e2e-up`〜`e2e-down` は `up -d --build e2e` と `exec -T e2e just ...` で実行する）。CI でも同じコマンドを使う。
 
-| 手順 | ターゲット | 内容 |
+| 手順 | レシピ | 内容 |
 |---|---|---|
-| 1 | `make pve-base`（初回だけ） | Proxmox VE の ISO を取ってきて、自動インストール用に作り直す（`proxmox-auto-install-assistant prepare-iso --fetch-from iso --answer-file answer.toml --on-first-boot first-boot.sh`）。それを QEMU で起動して無人でインストールし、ベースイメージ（qcow2）として保存する。初回起動のスクリプトで、試験用のブリッジ（192.168.250.0/24、NAT）、API トークン、Debian の cloud-init テンプレートを用意しておく |
-| 2 | `make e2e-up` | ベースイメージの上に差分ディスクを重ねて Proxmox を起動する。API が応答するまで待ち、OpenTofu（bpg/proxmox プロバイダ）で試験用の VM を5台作る。`t-gates` に ml-gates のコードを配り、試験用の `machines.yaml` を読ませて、ML マシン役の VM を本番と同じ受け入れの流れ（`10_machine_onboarding.md`）で受け入れる。Tailscale の手順は、試験用 tailnet の認証情報があるときだけ行い、なければ飛ばす |
-| 3 | `make e2e-test` | pytest で結合試験（§5 のシナリオ）を流す。操作は `t-gates` 上の `mlgatectl`（CLI アダプタ）を SSH で呼んで行い、結果は各 VM に SSH して確かめる（ログインできるか、プロセスやコンテナが止まったか、など） |
-| 4 | `make e2e-down` | ログや結果を `artifacts/` に集めてから、差分ディスクを捨てる |
+| 1 | `just pve-base`（初回だけ） | Proxmox VE の ISO を取ってきて、自動インストール用に作り直す（`proxmox-auto-install-assistant prepare-iso --fetch-from iso --answer-file answer.toml --on-first-boot first-boot.sh`）。それを QEMU で起動して無人でインストールし、ベースイメージ（qcow2）として保存する。初回起動のスクリプトで、試験用のブリッジ（192.168.250.0/24、NAT）、API トークン、Debian の cloud-init テンプレートを用意しておく |
+| 2 | `just e2e-up` | ベースイメージの上に差分ディスクを重ねて Proxmox を起動する。API が応答するまで待ち、OpenTofu（bpg/proxmox プロバイダ）で試験用の VM を5台作る。`t-gates` に ml-gates のコードを配り、試験用の `machines.yaml` を読ませて、ML マシン役の VM を本番と同じ受け入れの流れ（`10_machine_onboarding.md`）で受け入れる。Tailscale の手順は、試験用 tailnet の認証情報があるときだけ行い、なければ飛ばす |
+| 3 | `just e2e-test` | pytest で結合試験（§5 のシナリオ）を流す。操作は `t-gates` 上の `mlgatectl`（CLI アダプタ）を SSH で呼んで行い、結果は各 VM に SSH して確かめる（ログインできるか、プロセスやコンテナが止まったか、など） |
+| 4 | `just e2e-down` | ログや結果を `artifacts/` に集めてから、差分ディスクを捨てる |
 
-- `proxmox-auto-install-assistant` はホストに直接入れず、Debian のコンテナの中で動かす（ホストの環境を汚さないため）
+- `proxmox-auto-install-assistant`・QEMU・OpenTofu・`apt-cacher-ng` はホストに直接入れず、`compose.e2e.yaml`（`e2e/Dockerfile`）の Debian コンテナの中で動かす（ホストの環境を汚さないため）
 - 試験用の VM へは、外側の Proxmox を踏み台にして SSH でつなぐ（`ProxyJump`）
 - Tailscale と Discord を使う試験は、必要な認証情報が環境変数で渡されたときだけ動かす。渡されなければ飛ばす
 
 #### 4.0.2 CI
 
 - GitHub Actions の self-hosted ランナーを、KVM と入れ子の仮想化が使える Linux マシンに置く（研究室の Proxmox 上の VM でもよい。その場合は入れ子がもう一段深くなる）
-- プルリクエストでは単体テストと表示のテストだけを流す。結合試験（`make e2e-up e2e-test e2e-down`）は、main への取り込み時と、毎晩1回流す
+- プルリクエストでは単体テストと表示のテストだけを流す。結合試験（`just e2e-up e2e-test e2e-down`）は、main への取り込み時と、毎晩1回流す
 - 単体テスト、表示のテスト、CLI アダプタでコアを動かす試験は、Proxmox がなくてもどの Linux 上でも動く
 
 ### 4.1 構成
