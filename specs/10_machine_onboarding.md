@@ -1,135 +1,124 @@
-# 試験環境 計画（叩き台 v0.3）
+# マシンの受け入れと取り外し（叩き台 v0.2）
 
-最終更新: 2026-12-12
-目的: 本番のマシンや利用者に触れずに、管理システム全体（Bot、`mlgate`、sshd の制御、NAS、Tailscale、バックアップ）を試す
+最終更新: 2026-12-13
+関連: `01_resources.md`（マシン定義・タグ）／ `02_user_management_spec.md`（`mlgate`、sshd）／ `03_package_spec.md`（パッケージ）／ `04_status_spec.md`（監視）
 
 ---
 
 ## 1. 方針
 
-- **3段階で試す**
-  1. 単体テスト: ロジックだけを、外部のものを偽物に置き換えて試す（手元や CI で数秒で終わる）
-  2. 結合試験: Proxmox 上の VM で、本番と同じ構成を小さく作って試す
-  3. 実機での確認: 本物の GPU マシン1台だけで、GPU まわりを確かめる
-- **本番と完全に分ける**: 別のネットワーク、別の Discord サーバー、別の tailnet、別の NAS を使う
-- **作り直せるようにする**: VM はテンプレートから作り、スクリプトで丸ごと作り直せるようにする
+- 人がやるのは「OS を入れて SSH でつなげる状態にする」ことと「git のマシン定義に1件足す」ことだけにする。そこから先（ソフトの導入、NAS、監視、Tailscale、動作確認、公開）は ml-gates が自動で行う
+- 受け入れの処理は何度やり直しても同じ結果になるようにする（途中で失敗しても、もう一度流せば続きから終わる）
+- 本番の受け入れと、試験環境（`07_test_environment.md`）の VM の構成は、同じ構成管理のコードで行う
 
-## 2. 作りの前提
+## 2. 前提（人が用意する状態）
 
-- コアと Discord を切り離し、外部とつながる部分はすべて差し替えられるようにする（`09_software_architecture.md`）
-- 結合試験は Discord を使わず、CLI アダプタ（`mlgatectl`）から操作する。通知は画面に出す（`notifier = "console"`）
-- Discord の動作確認は、試験用の Discord サーバーで最小限だけ行う
-- `mlgate` も同様に、時計と GPU 情報の取得を差し替えられるようにする
-- GPU がない VM では、`nvidia-smi` と `rocm-smi` の**偽物スクリプト**を PATH の先頭に置く。返す値（使用率、VRAM、温度、プロセス）はファイルで指定できるようにし、アラートや「GPU を使っている人」の表示を試せるようにする
-
-## 3. 単体テストで試すこと
-
-- 占有・予約・明け渡し・期限切れ・残りプロセスの停止の状態遷移（時計を進めて試す）
-- 期間の解析と範囲の検証、設定値のスコープの解決（マシン → タグ → 全体）
-- 対象の指定方法の展開（`tag:a+b`、カンマ区切りなど）
-- UID の採番、ユーザー名と SSH 鍵の検証
-- プロセスとコンテナの持ち主の判定（cgroup の文字列から利用者を決める処理）
-- 削除予定 → 復元 → 実行の流れ
-- パッケージの「入るべき一覧」の計算（基本 ＋ 追加、タグの増減）
-- 通知の振り分け（どの出来事を、どのチャンネルや DM に送るか）
-
-## 4. 結合試験の環境（Proxmox 上）
-
-### 4.0 どこで動かすか
-
-**KVM が使える Linux マシンなら、どこでも同じ手順で、使い捨ての Proxmox を立てて試験できる**ようにする。手元のマシンでも、CI のランナーでも同じ。
-
-```
-Linux ホスト（x86-64、KVM と入れ子の仮想化が有効）
-└─ VM: Proxmox VE（使い捨て。ベースイメージの上に差分ディスクを重ねて起動する）
-   ├─ t-gates  ├─ t-ml-1  ├─ t-ml-2  ├─ t-ml-3  └─ t-nas      ← 試験用の VM（入れ子）
-```
-
-- ホストに触れるのは、外側の Proxmox の VM 1台と、そのディスクイメージだけ。ホストのネットワークや設定は変えない（VM は libvirt の隔離された NAT ネットワークにつなぐ）
-- 試験が終わったら差分ディスクを捨てる。毎回、まっさらな Proxmox から始まる
-- 前提: x86-64、`/dev/kvm` が使えること、入れ子の仮想化が有効なこと（`kvm_intel nested=1` / `kvm_amd nested=1`）、メモリ 32 GB 以上（64 GB あると余裕がある）、8 コア以上、NVMe のディスク 500 GB 以上が目安。試験を小さく削って開発しにくくなるのを避けるため、この条件を満たす開発機を用意する（Linux を直接入れる）
-- Mac や Windows での開発は対象にしない
-- 研究室の Proxmox（本番に近い環境）に対しても、§4.0.1 の手順 3 以降をそのまま使える（接続先を変えるだけ）
-
-#### 4.0.1 自動化の流れ
-
-`make` の各ターゲットを順に実行する。CI でも同じコマンドを使う。
-
-| 手順 | ターゲット | 内容 |
-|---|---|---|
-| 1 | `make pve-base`（初回だけ） | Proxmox VE の ISO を取ってきて、自動インストール用に作り直す（`proxmox-auto-install-assistant prepare-iso --fetch-from iso --answer-file answer.toml --on-first-boot first-boot.sh`）。それを QEMU で起動して無人でインストールし、ベースイメージ（qcow2）として保存する。初回起動のスクリプトで、試験用のブリッジ（192.168.250.0/24、NAT）、API トークン、Debian の cloud-init テンプレートを用意しておく |
-| 2 | `make e2e-up` | ベースイメージの上に差分ディスクを重ねて Proxmox を起動する。API が応答するまで待ち、OpenTofu（bpg/proxmox プロバイダ）で試験用の VM を5台作る。`t-gates` に ml-gates のコードを配り、試験用の `machines.yaml` を読ませて、ML マシン役の VM を本番と同じ受け入れの流れ（`10_machine_onboarding.md`）で受け入れる。Tailscale の手順は、試験用 tailnet の認証情報があるときだけ行い、なければ飛ばす |
-| 3 | `make e2e-test` | pytest で結合試験（§5 のシナリオ）を流す。操作は `t-gates` 上の `mlgatectl`（CLI アダプタ）を SSH で呼んで行い、結果は各 VM に SSH して確かめる（ログインできるか、プロセスやコンテナが止まったか、など） |
-| 4 | `make e2e-down` | ログや結果を `artifacts/` に集めてから、差分ディスクを捨てる |
-
-- `proxmox-auto-install-assistant` はホストに直接入れず、Debian のコンテナの中で動かす（ホストの環境を汚さないため）
-- 試験用の VM へは、外側の Proxmox を踏み台にして SSH でつなぐ（`ProxyJump`）
-- Tailscale と Discord を使う試験は、必要な認証情報が環境変数で渡されたときだけ動かす。渡されなければ飛ばす
-
-#### 4.0.2 CI
-
-- GitHub Actions の self-hosted ランナーを、KVM と入れ子の仮想化が使える Linux マシンに置く（研究室の Proxmox 上の VM でもよい。その場合は入れ子がもう一段深くなる）
-- プルリクエストでは単体テストと表示のテストだけを流す。結合試験（`make e2e-up e2e-test e2e-down`）は、main への取り込み時と、毎晩1回流す
-- 単体テスト、表示のテスト、CLI アダプタでコアを動かす試験は、Proxmox がなくてもどの Linux 上でも動く
-
-### 4.1 構成
-
-| VM | 役割 | 大きさの目安 |
-|---|---|---|
-| `t-gates` | ml-gates の代わり（Bot、レジストリ、定期処理、Prometheus、Alertmanager） | 2 vCPU / 2 GB |
-| `t-ml-1` | ML マシン（タグ: `nvidia`、偽の GPU 2枚 → `multigpu`） | 2 vCPU / 2 GB |
-| `t-ml-2` | ML マシン（タグ: `nvidia`、偽の GPU 1枚） | 2 vCPU / 2 GB |
-| `t-ml-3` | ML マシン（タグ: `amd`） | 2 vCPU / 2 GB |
-| `t-nas` | NFS サーバー（Debian の nfs-kernel-server）。バックアップの遠隔保存先も兼ねる | 1 vCPU / 1 GB |
-| 外側の Proxmox の VM | 上の VM をすべて載せる | 8 vCPU / 12 GB |
-
-- 開発機でも CI でも、同じ大きさで動かす（手元だけ小さくすることはしない）
-- 受け入れの手順（`10_machine_onboarding.md`）は毎回 apt でパッケージを入れるので、ホストに apt-cacher-ng を置いて、2回目以降のダウンロードを省く。`e2e-up` の時間の大半はここなので、これで大きく縮む
-
-- **LXC ではなく VM を使う**。podman をやめたので subuid の問題はなくなったが、ML マシン役では Docker を動かす必要がある。Proxmox は LXC の中で Docker を動かす構成を推奨していない。また、systemd の cgroup（`user-<uid>.slice`、`docker-<id>.scope`）の見え方も本番と変わってしまう
-- ネットワークは、本番の 192.168.200.0/24 とは別のブリッジ（例: 192.168.250.0/24）にする。外へ出る通信だけを許す
-- VM は、Debian の cloud-init テンプレートから作る。作成には OpenTofu の Proxmox プロバイダ（bpg/proxmox）を使い、接続先を切り替えるだけで、使い捨ての Proxmox でも研究室の Proxmox でも同じ構成を作れるようにする
-- 構成管理（`ml-infra/provision/`）は本番と同じものを流す。違うのは試験用の `machines.yaml` だけにする
-
-### 4.2 外部サービス
-
-| 対象 | 試験での用意 |
+| 項目 | 内容 |
 |---|---|
-| Discord | 結合試験では使わない（`notifier = "console"`）。Discord 固有の確認だけ、試験用のサーバーと試験用の Bot（トークンは本番と別）で行う。チャンネルとトークンは `config/test.toml` と環境変数で切り替える |
-| Tailscale | 試験用の tailnet（管理者アカウントを別に用意）。共有を受ける側として、個人アカウントを2つほど用意する |
-| git リポジトリ | `ml-infra` の試験用ブランチ、または試験用のリポジトリ |
-| NAS | `t-nas` の NFS。root_squash の振る舞いはここで試す。UGREEN 固有の設定は調査事項 #3 で別に確かめる |
+| OS | Debian / Ubuntu / Arch / Fedora のいずれか（v1 で自動化に対応するのは Debian だけ。§6） |
+| ネットワーク | 192.168.200.0/24 につながり、IP が固定されている（RTX1300 で MAC アドレスに IP を割り当てる） |
+| SSH | sshd が動いている |
+| 管理用アカウント | ユーザー名 `gop`。ml-gates の SSH 公開鍵が `~gop/.ssh/authorized_keys` に入っている。パスワードなしで sudo できる |
 
-### 4.3 時間のかかる試験
+- 管理用アカウントの名前は、`ml-infra` の設定 `admin_user`（既定 `gop`）に1か所だけ書く。受け入れと構成管理のコードは、名前を直接書かずにここから読む
+- すでに `gop` で動いているマシン（CI マシンなど）を受け入れるときは、ml-gates の公開鍵と NOPASSWD の sudoers を足してから `machines.yaml` に載せる
 
-- 期限切れや明け渡しを数分で試せるように、試験環境では `/config` で期間の下限を分単位まで下げられるようにする（本番では下限 `1h` のまま）
+## 3. 受け入れの流れ
 
-## 5. 結合試験のシナリオ
+### 3.1 人がやること
 
-| # | シナリオ | 確かめること |
+1. 上の前提の状態にする（OS のインストールは Ventoy の USB で行う）
+2. `ml-infra/machines.yaml` に1件足して git に取り込む
+
+```yaml
+  gpu-4070ti-a:
+    ip: 192.168.200.30
+    os: debian
+    gpu: nvidia
+    gpus: 8
+    shared: true
+    tags: [mujou]
+```
+
+3. `#ml-admin` に Tailscale のログイン用 URL が届いたら、開いて管理者アカウントでログインする（§3.3 の手順 8）
+
+### 3.2 ml-gates が自動でやること
+
+ml-gates は git の変更（5分ごとに確認）で新しいマシンを見つけると、`machines` テーブルに `state = onboarding` で登録し、下の手順を順に行う。各手順が終わるたびに `onboard_step` を記録する。進み具合は `#ml-admin` の1つの投稿を書き換えて見せる。
+
+| # | 手順 | 内容 | 失敗したとき |
+|---|---|---|---|
+| 1 | 接続の確認 | `gop@<ip>`（`admin_user`）に SSH でつなぎ、`sudo -n true` が通ることを確かめる | 中止して `#ml-admin` に理由を出す |
+| 2 | OS の確認 | `/etc/os-release` を読み、マシン定義の `os` と一致するか、対応している OS とバージョンかを確かめる | 中止する |
+| 3 | ハードウェアの確認 | CPU、メモリ、ディスク、NIC、PCI 上の GPU を集めて `inventory` に保存する。マシン定義の `gpu` と `gpus` と食い違えば知らせる | 食い違いは警告だけ（管理者が定義を直すか、そのまま進める） |
+| 4 | 基本の設定 | ホスト名（マシン定義の名前）、タイムゾーン、NTP（systemd-timesyncd）、apt のリポジトリ（Debian の non-free-firmware を含む） | 中止する |
+| 5 | GPU ドライバ | `nvidia` タグ: NVIDIA 公式の apt リポジトリから、ドライバの系列を固定して入れる（§5.1）。`amd` タグ: ROCm。入れたあとに再起動し、戻ってくるのを待って `nvidia-smi` / `rocm-smi` が動くことを確かめる | 中止する |
+| 6 | ソフトの導入 | 基本パッケージ（`base.yaml` の `all` とタグの分）、Docker Engine（公式リポジトリ。データの置き場はローカルディスク）、nvidia-container-toolkit（`nvidia` タグのとき）、`prometheus-node-exporter`（textfile collector を有効にする）、`nfs-common`、auditd（docker の操作の記録。提案） | 中止する |
+| 7 | 管理システムの部品 | グループ `mlusers`、`mlgate` アカウント（forced command と sudoers）、`/usr/local/sbin/mlgate`、利用者の sudoers（`02` §8.4）、`mlgate-keys`、`mlgate-tick.timer`、`/etc/mlgate/`（admins、空の state.json）、sshd の設定（`sshd -t` で検証してから再読み込み）、NAS の `/nas` マウント（systemd の automount） | 中止する。sshd の設定が不正なら、元に戻してから中止する |
+| 8 | Tailscale | Tailscale を入れて `tailscale up --hostname=<名前>` を実行し、表示されたログイン用 URL を `#ml-admin` に投稿する。管理者がログインするまで待つ（タグは付けない）。ログインできたら、API でキーの期限切れを無効にし、デバイス ID を `machines.ts_device_id` に保存する | 24時間待ってもログインされなければ、`#ml-admin` に再通知する |
+| 9 | 動作確認 | 下の §3.4 の確認を流す | 中止する |
+| 10 | 公開 | `state = active` にする。Prometheus の収集先に加える（ml-gates がマシン一覧から収集先のファイルを作り直す）。`shared: true` なら `/request` の対象にする。`#ml-admin` に完了を、`#ml-activity` に「新しいマシンが使えるようになった」を投稿する | — |
+
+- 途中で止まったときは、管理者が原因を直してから `mlgatectl machine onboard <名前>` で再実行する。済んだ手順も含めて最初から流すが、どの手順も冪等なので、終わっているものは何もせずに通過する
+- 手順 4〜7 は構成管理（pyinfra）のコードで、本番でも試験環境でも同じものを使う
+
+### 3.3 Tailscale の登録を手作業のログインにする理由
+
+- マシンを利用者に共有するには、タグを付けずに管理者ユーザーの持ち物として登録する必要がある
+- API（OAuth クライアント）で作る登録用の鍵（auth key）には、必ずタグを付けなければならない。タグ付きのマシンは共有できないので、この方法は使えない
+- 管理者が管理画面で作るタグなしの登録用の鍵なら使えるが、最長 90 日で期限が切れ、長く保管しておくと漏れたときの危険が残る
+- マシンの受け入れはまれなので、ログイン用 URL を 1 回クリックしてもらう方式にする（保管する秘密情報が増えない）
+
+### 3.4 動作確認
+
+| 確認 | 内容 |
+|---|---|
+| GPU | `nvidia-smi` / `rocm-smi` で、マシン定義どおりの枚数が見える |
+| Docker | `docker run --rm hello-world` が動く。`nvidia` タグなら、GPU を渡したコンテナから GPU が見える |
+| NAS | `/nas` がマウントでき、`/nas/datasets` が読める |
+| 監視 | ml-gates から node_exporter に届き、`mlgate.prom` が出ている |
+| アクセス制御 | 登録されていないユーザーの鍵を `mlgate-keys` が返さない。`gop` は今まで通りログインできる |
+| 占有 | 試験用のユーザーで `mlgate request` と `release` が通り、イベントが出る（試験用のユーザーは確認後に消す） |
+| Tailscale | tailnet に参加していて、キーの期限切れが無効になっている |
+
+## 4. 取り外し
+
+1. 管理者が `machines.yaml` からそのマシンを消す（または `state: retire` を書く）
+2. ml-gates は `state = retiring` にして、新しい `/request` を受け付けなくする。占有者と予約者には DM で知らせる
+3. 占有が終わるのを待つか、管理者が `/release` で外す
+4. ml-gates が後片付けをする: 利用者アカウントの削除（`mlgate wipe` を全員分）、Tailscale の招待の削除（共有の取り消しは `02` §11 の手順）、Tailscale からデバイスを削除、Prometheus の収集先から外す
+5. `state = retired` にして、`#ml-admin` と `#ml-activity` に知らせる
+
+- ディスクの消去や OS の入れ直しは、管理者が手作業で行う
+
+## 5. 構成管理の作り
+
+- pyinfra で書き、手順ごとに「デプロイ」を分ける（`base`、`gpu_nvidia`、`gpu_amd`、`docker`、`mlgate`、`nas`、`monitoring`、`tailscale`、`remote_desktop`。最後のものは `remote-desktop` タグのマシンだけ。`11_remote_desktop.md`）
+- ml-gates は管理用アカウント（`gop`）で SSH して流す。日常の操作（占有、アカウント作成）は `mlgate` アカウントで行い、`gop` は使わない
+- 基本パッケージの同期（`03_package_spec.md`）も、このデプロイの一部として流せるようにする
+
+### 5.1 NVIDIA ドライバ
+
+- Debian の標準パッケージではなく、NVIDIA 公式の apt リポジトリ（CUDA リポジトリ）を使う。Debian 13 の標準パッケージのドライバは 550 系で、CUDA 13 のコンテナが動かない（CUDA 13 には 580 系以上が要る）。GeForce では、古いドライバで新しい CUDA を動かす仕組み（forward compatibility）も使えない
+- 計算用の構成だけを入れる: `nvidia-driver-cuda nvidia-kernel-open-dkms`（open カーネルモジュール。公式ではこれだけになった。Turing 以降の GPU に対応）。ホストに CUDA Toolkit は入れない（コンテナが持ってくる）。`remote-desktop` タグがあり、`display: nvidia`（既定）のマシンだけは、画面の描画に要る部品も含む `nvidia-driver` を入れる。`display: igpu` のマシンは計算用だけのままにする（`11_remote_desktop.md` §4.1）
+- 系列は `nvidia-driver-pinning-<系列>` で固定する。使う系列は git の `ml-infra` に1か所だけ書く（例: `nvidia_driver_branch: 580`）
+- ドライバのパッケージは自動更新（unattended-upgrades）から外す。ドライバの本体だけが更新されて再起動していないと、カーネル側と食い違って GPU が使えなくなるため
+- 系列を上げるときは、git の系列を書き換えたあと、マシンが空いているときに `/maintenance` を入れてから `mlgatectl machine driver-upgrade <selector>` で1台ずつ更新して再起動する。まず1台で新しい CUDA のコンテナが動くことを確かめてから残りに広げる
+- カーネルはセキュリティ更新として自動で入れる。DKMS が新しいカーネル用のモジュールを作り、再起動は誰も使っていないときに `mlgate tick` が行う（`02` §8.6）
+
+## 6. OS ごとの対応
+
+| OS | v1 での扱い | 主な違い |
 |---|---|---|
-| 1 | `/register` → `/request` → SSH | アカウントと共有の作成、招待の DM、占有者だけがログインできる |
-| 2 | 他人が SSH する | 鍵認証で拒否され、Banner に占有者が出る |
-| 3 | 占有中に別の人が `/request` | 予約になり、期限で明け渡され、前の人のプロセスが止まり、両者に DM が届く |
-| 4 | 予約なしで期限切れ | プロセスが動き続け、`/status` が「空き（残りあり）」になる。次の `/request` で止まる |
-| 5 | `docker run --gpus all` で GPU コンテナを起動する（実機） | GPU が見え、`/status` で占有者の GPU 利用として数えられる |
-| 5b | 占有中に Docker コンテナを動かしたまま、予約者に明け渡す | `mlgate.keep` のないコンテナが止まり、keep 付きのコンテナは残る |
-| 5c | root のコンテナと `--user` 付きのコンテナから NAS に書く | root では個人フォルダに書けず、`--user` なら書ける |
-| 6 | `/wipe` | アカウントとホームが消え、共有の取り消し依頼が `#ml-admin` に出る |
-| 7 | `/delete` → `/restore` → `/delete` → 実行 | すぐログイン不可になる、元に戻る、期限で全データが消える、同じ名前の再登録で新しい UID になる |
-| 8 | `/package request` → 承認 | 対象タグのマシンにだけ入る。止まっていたマシンには、復帰したあと入る |
-| 9 | `base.yaml` を git で変更 | 5分以内に全マシンへ同期され、`#ml-admin` に結果が出る |
-| 10 | `t-ml-2` を止める | `/status` が「応答なし」になり、5分で Alertmanager から `#ml-alerts` に出る。起動したら「解消」が出る |
-| 10b | `alerts/` のしきい値を git で変える | ml-gates が取り込み、Prometheus が新しいルールで判定する |
-| 11 | `t-gates` を壊して復旧する | バックアップから戻し、マシン側との突き合わせ（`mlgate accounts`）で抜けを見つけられる |
-| 12 | ml-gates が止まっている間に期限が来る | マシン単独で明け渡しが起き、ml-gates の復帰後に通知がまとめて届く |
-| 13 | `/config` のタグ上書き | `tag:multigpu` の上書きが `t-ml-1` にだけ効く |
-| 14 | 受け入れ（`e2e-up` の中で毎回行われる） | 全手順が通り、`state = active` になる。途中で止めてから再実行しても、最後まで終わる |
-| 15 | 取り外し | `machines.yaml` から消すと、新しい `/request` を受け付けなくなり、後片付けのあと `retired` になる |
+| Debian | 自動化に対応する | apt、non-free の NVIDIA ドライバ、Docker と ROCm の公式リポジトリ |
+| Ubuntu | 未対応（手順 2 で止める） | apt。ドライバは ubuntu-drivers |
+| Fedora | 未対応 | dnf。NVIDIA は RPM Fusion |
+| Arch | 未対応 | pacman |
 
-## 6. 本番への出し方
+- デプロイの中で OS ごとに分岐する部分は、パッケージ名、リポジトリの追加、ドライバの入れ方に限る。それ以外（`mlgate`、sshd の設定、監視）は共通にする
+- 対応する OS を増やすときは、試験環境で OS ごとのテンプレートを用意し、受け入れの試験シナリオを流してから有効にする
 
-1. 結合試験のシナリオを全部通す
-2. 本番の ML マシンのうち1台だけに `mlgate` を入れ、管理者だけで数日使う（実機の GPU、NAS、Tailscale の確認）
-3. 利用者を少しずつ増やし、残りのマシンも順に入れる
-- 試験環境は本番に出したあとも残し、仕様を変えたときの確認に使う
+## 7. 未決事項
+
+- Tailscale のキーの期限切れを無効にする API に、どの権限（OAuth のスコープ）が必要か（調査事項 #2 に含める）。API で無効にできない場合は、ログインのついでに管理画面で無効にしてもらう
+- 最初に固定するドライバの系列（580 か、それより新しい系列か）

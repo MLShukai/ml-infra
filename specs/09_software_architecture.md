@@ -1,121 +1,115 @@
-# マシンリソース
+# ソフトウェア構成（叩き台 v0.1）
 
-最終更新: 2026-12-12 / ステータス: 草案（ML マシンの実機情報はまだ集めていない）
+最終更新: 2026-12-12
+関連: `02_user_management_spec.md`、`07_test_environment.md`
 
-## ネットワークの前提
+---
 
-- 機械学習系のセグメントは `192.168.200.0/24`（RTX1300 の 10G ポートを使う）。社内系の `192.168.100.0/23` とは分ける
-- **外部からのアクセスには Tailscale の共有機能（link-based node sharing）を使い、マシンを1台ずつ共有する**。サブネットルーターを使う案は採用しない
-  - 共有するマシンは、**タグを付けずに管理者ユーザーの所有**として tailnet に参加させる（タグ付きのマシンは共有できないため）
-  - そのため、**キーの期限切れを無効にしておく**
-  - 共有先では quarantine（隔離）状態になるので、ML マシンの側から利用者の tailnet へは接続できない
-  - 利用者は `100.x.y.z` か `<host>.<tailnet>.ts.net` で接続する
-- マシン同士や NAS との通信は LAN（192.168.200.*）を通す
-- ※ Tailscale の「タグ」と、下で定義するマシンの「グループタグ」は別のもの。グループタグは本システムの中だけで使う
+## 1. 方針
 
-## インフラ用マシン（利用者には共有しない）
+- **機能の中身（コア）と、Discord を切り離す。** Discord は入口と出口の1つにすぎず、コアは Discord を知らない
+- コアは、CLI からも同じように呼べるようにする。Discord がなくても、全機能を開発・試験できる
+- 外部とつながる部分（SSH、Tailscale、Prometheus、通知、時計）は、すべて差し替えられる形にする。試験では偽物に替える
 
-| IP | 名前 | 役割 | Tailscale |
-|---|---|---|---|
-| 192.168.200.2 | ml-gates | Raspberry Pi。Discord Bot、レジストリ、定期処理、Prometheus を受け持つ。各 ML マシンには、日常の操作で `mlgate` アカウントに、構成管理と受け入れで `admin` アカウントに SSH で接続する | 管理者のアクセス用だけ |
-| 192.168.200.10 | (CI) | Proxmox。CI 専用で、利用者には共有しない | - |
-| 192.168.200.11 | NAS | UGREEN DXP4800 Plus。全 ML マシンから NFS でマウントする | - |
-
-## 管理者の遠隔操作（BMC・KVM over IP）
-
-- OS の入れ直し、BIOS の設定、固まったマシンの電源の入れ直しを、現地に行かずに行うためのもの。**管理者だけが使い、利用者には共有しない**
-- Threadripper（WRX90 と一部の TRX50）や EPYC のサーバー向けマザーボードは、BMC（ASPEED AST2600 など）を積んでいて、Web 画面からの遠隔 KVM・仮想メディア・電源操作ができる。これらには外付けの KVM は要らない
-- 今は、BMC を積んだマルチ GPU の重要なサーバーだけを、マシンごとに個別に設定する（BMC の LAN の配線と IP、管理者のアカウント）。BMC のないマシンには、何も付けない（外付けの KVM over IP は、必要になったときに考える）
-- BMC と KVM の管理用 LAN は、利用者の届かない場所に置く（Tailscale で共有しない。管理者は ml-gates を踏み台にするか、管理者の tailnet から入る）。ファームウェアの脆弱性が多い機器なので、外から直接届く場所には置かない
-- BMC の内蔵 VGA（ASPEED）も OS からは画面の出力先として見える。`remote-desktop` のマシンで GNOME が ASPEED を使ってしまわないかは、実機で確かめる（調査事項 #12）
-
-## ML マシン（利用者に共有する）
-
-| IP | hostname | OS | CPU / コア数 | RAM | GPU（種類 × 枚数） | ローカルディスク | NIC | タグ | 備考 |
-|---|---|---|---|---|---|---|---|---|---|
-| 192.168.200.? | | Debian | | | | | | | |
-
-※ 計画中のもの: RTX 4090 を積んだ既存マシン群（統合の計画あり）、RTX 3070 ×8 のサーバー（mujou 用）、RTX 4070 Ti ×8 のサーバー（予定）
-
-### 収集方法
-
-ml-gates 上で `inventory_probe.py` を実行し、出力された JSON をもとに上の表を埋める。
+## 2. 構成
 
 ```
-python3 inventory_probe.py 192.168.200.20 192.168.200.21 ... > inventory.json
+            入口（呼び出す側）                     コア                          出口（呼ばれる側）
+┌───────────────────────────┐     ┌──────────────────────────┐     ┌──────────────────────────────┐
+│ Discord アダプタ（discord.py） │──▶│ ユースケース               │──▶│ Registry（SQLite）             │
+│ CLI アダプタ（mlgatectl）      │──▶│  register / key / request │──▶│ MachineAgent（SSH → mlgate）   │
+│ 定期処理（スケジューラ）        │──▶│  release / wipe / delete  │──▶│ Tailscale（HTTP API）          │
+└───────────────────────────┘     │  package / config / status│──▶│ Metrics（Prometheus HTTP API） │
+                                    │ 状態遷移・検証・権限        │──▶│ Notifier（Discord / 画面 / メモリ）│
+                                    └──────────────────────────┘     │ Clock、GitSource              │
+                                                                       └──────────────────────────────┘
 ```
 
-集める項目: hostname / OS / カーネル / CPU / コア数 / RAM / PCI 上の GPU / nvidia-smi・rocm-smi の出力 / ディスク（SSD か HDD か）/ NIC のリンク速度
+### 2.1 コア（`mlgate_core`）
 
-## マシン定義（構成管理と Bot が読む宣言）
+- ユースケースは、`Actor`（誰が、どの権限で）と引数を受け取り、結果のデータを返す。Discord のオブジェクトは一切受け取らない
+- 権限の判定（利用者か管理者か）もコアで行う。入口側は「この人は管理者ロールを持っている」という事実を `Actor` に詰めて渡すだけにする
+- 通知は「誰に・どの種類の知らせを・どの内容で」というデータ（`Notification`）としてコアが作り、`Notifier` に渡す。宛先は `dm:<user>`、`channel:activity`、`channel:admin` のような論理名にする（実際のチャンネル ID はアダプタ側の設定で決まる）
 
-ハードウェアの詳細は自動で集める。人が書くのは次の項目だけにする。このファイルが、マシンとタグの情報の正本になる（git で管理する）。ここに1件足すと、ml-gates が受け入れの処理を自動で始める（`10_machine_onboarding.md`）。
+### 2.2 入口
 
-```yaml
-machines:
-  gpu-4090-a:
-    ip: 192.168.200.20
-    os: debian          # debian | ubuntu | arch | fedora
-    gpu: nvidia         # nvidia | amd | none
-    gpus: 4             # GPU の枚数
-    shared: true        # 利用者に共有するか
-    tags: [remote-desktop]
-    display: nvidia     # remote-desktop のときだけ。nvidia（既定）| igpu（画面は CPU 内蔵の GPU、NVIDIA は計算だけ）
-```
-
-## グループタグ
-
-マシンをまとめて扱うためのラベル。1台に複数のタグを付けられる。
-
-### 自動で付くタグ
-
-| 元にする項目 | 付くタグ |
+| 入口 | 役割 |
 |---|---|
-| `gpu` | `nvidia` / `amd` / `cpu-only` |
-| `gpus` | 2枚以上なら `multigpu` |
-| `os` | `debian` / `ubuntu` / `arch` / `fedora` |
+| Discord アダプタ | スラッシュコマンドとボタンを `Actor`＋引数に変換してコアを呼び、結果を表示用のデータに変換して返す。Discord のロールから `Actor` の権限を決める |
+| CLI アダプタ `mlgatectl` | 同じユースケースをコマンドラインから呼ぶ。開発環境では `--as alice` で誰としても実行できる（本番では管理者の操作用） |
+| 定期処理 | 期限切れの確認、イベントの取り込み、削除の実行、git の同期などを、時刻に合わせてコアに依頼する |
 
-### 手で付けるタグ
+### 2.3 表示
 
-- `tags:` に書く。例: `remote-desktop`、`large-vram`、`mujou`
-- 名前の規則: `^[a-z0-9][a-z0-9-]{0,31}$`。`all` は予約語。マシン名と同じ名前は使えない
-- 自動で付くタグと同じ名前を手で書いてもエラーにはならない（重複は無視する）
+- コアの結果を Discord のメッセージ（本文、埋め込み、ボタン）に変える処理は、**純粋な関数**（`render(result) -> DiscordMessage`）にする。`DiscordMessage` は自前のデータクラスで、送るのは Discord アダプタだけ
+- これにより、表示の内容は Discord なしでスナップショットテストできる
 
-### タグの使い道
+### 2.4 出口
 
-| 使う場所 | 内容 |
-|---|---|
-| 構成管理 | タグごとに入れるものを決める。`nvidia` → NVIDIA ドライバと nvidia-container-toolkit、`amd` → ROCm、`remote-desktop` → リモートデスクトップ一式（`11_remote_desktop.md`） |
-| コマンドの対象指定 | `machine(s)` を受け付けるコマンドすべてで、`tag:<タグ>` と書ける（下の「対象の指定方法」を参照） |
-| `/package` | パッケージを入れる対象にできる。あとからタグが付いたマシンにも自動で入る（`03_package_spec.md`） |
-| `/config` | マシン単位の設定値を、タグごとに上書きできる（`02_user_management_spec.md` §10） |
-| `/status` | タグで絞り込める。一覧にもタグを表示する |
+| 差し替え口 | 本番 | 開発・試験 |
+|---|---|---|
+| `Registry` | SQLite | SQLite（一時ファイル） |
+| `MachineAgent` | SSH で各マシンの `mlgate` を呼ぶ | 偽物（呼び出しを記録し、決めた結果を返す）、または試験環境の VM |
+| `Tailscale` | Tailscale API | 偽物の HTTP サーバー |
+| `Metrics` | Prometheus | 決めた値を返す偽物、または試験環境の Prometheus |
+| `Notifier` | Discord | 画面に出すだけ（`console`）、メモリにためる（`memory`、テスト用） |
+| `Clock` | 実際の時刻 | 進められる時計 |
+| `GitSource` | `ml-infra` リポジトリ | 手元のディレクトリ |
 
-### 対象の指定方法（全コマンド共通）
+## 3. 設定
 
-| 書き方 | 意味 |
-|---|---|
-| `gpu-4090-a` | そのマシン |
-| `tag:nvidia` | `nvidia` タグの付いたマシン全部 |
-| `tag:nvidia+multigpu` | 両方のタグが付いたマシン（AND） |
-| `all` | 共有している全マシン |
-| `a, tag:amd` | カンマで区切ると和集合になる |
+- **環境の名前**を `ML_GATES_ENV`（`dev` / `test` / `prod`）で決め、`config/<env>.toml` を読む
+- **秘密情報は環境変数だけ**で渡す（設定ファイルにも git にも入れない）。本番は `/etc/ml-gates/env`、開発は `.env`（git 管理外）から読む
 
-- タグを書くと、そのタグが付いたマシン全部に展開してから、マシンごとに処理する
-- `/request` の `tag:` も「該当するマシン全部」を占有・予約する意味になる（「空いている1台だけ取る」指定は今は作らない）
+| 種類 | 例 | 置き場所 |
+|---|---|---|
+| 秘密情報 | `DISCORD_TOKEN`、`TS_OAUTH_CLIENT_ID`、`TS_OAUTH_CLIENT_SECRET`、`RESTIC_PASSWORD` | 環境変数 |
+| 環境ごとの設定 | Discord のサーバー ID とチャンネル ID（`status`、`activity`、`commands`、`admin`、`alerts`）、ロール ID、`Notifier` の種類、Prometheus の URL、レジストリの場所、`machines.yaml` の場所、tailnet 名 | `config/<env>.toml` |
+| 個別の上書き | 上の設定のどれでも | 環境変数 `MLGATES_<セクション>__<キー>`（例: `MLGATES_DISCORD__CHANNEL_ADMIN`） |
 
-## 管理用の git リポジトリ
+- 設定の読み込みは pydantic-settings を使い、型と必須項目を起動時に検証する
+- 開発（`dev`）の既定値は `notifier = "console"` にする。Discord のトークンがなくても全機能が動く
+- `prod` 以外で動いているときは、Bot の投稿の末尾に環境名（例: `[test]`）を付ける。試験用の投稿を本番と取り違えないため
 
-マシン定義・タグ・基本パッケージは、1つの git リポジトリで管理する。ml-gates はこのリポジトリを読み取り専用で取り込み、5分ごとに変更を確認する。
+## 4. 試験の分け方
+
+| 試験 | 対象 | Discord |
+|---|---|---|
+| コアの単体テスト | ユースケース、状態遷移、検証、権限 | 不要 |
+| 表示のスナップショットテスト | `render` の出力 | 不要 |
+| Discord アダプタの契約テスト | 偽のインタラクションを入れて、正しいユースケースが正しい引数で呼ばれるか | 不要 |
+| 結合試験 | 試験環境の VM 上の `mlgate`、Prometheus など（CLI アダプタから操作） | 不要 |
+| Discord の動作確認 | 権限の設定、本人だけに見える返信、ボタン、DM が届くか | 試験用サーバーで最小限だけ |
+
+- Discord に依存するのは最後の1つだけになる。試験用サーバーで確かめるのは「Discord の仕組みとして正しく見えるか」に絞る
+
+## 5. リポジトリの構成（案）
 
 ```
-ml-infra/
-├── machines.yaml          # マシン定義とタグ（上の「マシン定義」）
-├── packages/base.yaml     # 基本パッケージ（03_package_spec.md §2）
-├── alerts/                # Prometheus のアラートルール（04_status_spec.md §7）
-└── provision/             # 構成管理（ドライバ、リポジトリ追加、各種設定）
+ml-gates/
+├── src/mlgate_core/        # ユースケース、状態遷移、差し替え口（Protocol）
+├── src/mlgate_adapters/    # discord/、cli/、sqlite/、ssh/、tailscale/、prometheus/、notify/
+├── agent/                  # マシン側の mlgate、mlgate-keys（標準ライブラリだけで書く）
+├── config/                 # dev.toml、test.toml、prod.toml（秘密情報は入れない）
+├── tests/                  # 単体テスト、表示のテスト、Discord アダプタの契約テスト
+├── e2e/                    # 結合試験: answer.toml、first-boot.sh、tofu/、machines.test.yaml、シナリオ（07 §4.0）
+├── Makefile                # pve-base / e2e-up / e2e-test / e2e-down
+└── pyproject.toml          # uv、pytest、pyright（strict）
 ```
 
-- 変更を見つけたら、ml-gates は `machines` テーブルを更新し、パッケージと設定値をマシンごとに計算し直して配る
-- 反映結果（何が変わり、どのマシンで成功・失敗したか）は管理者チャンネルに投稿する
-- 定義に誤りがあるとき（YAML の形式違反、存在しないパッケージ、タグ名の規則違反など）は反映せず、管理者チャンネルに理由を投稿する
+- マシン側の `agent/` も、判定のロジックは純粋な関数にして単体テストする。systemd や sshd が絡む部分は試験環境の VM で確かめる
+
+## 6. ml-gates の自動更新
+
+ml-gates は、自分のコードの main ブランチを見て、自分で更新する。人が ml-gates に入って作業しなくてよいようにする。
+
+1. 5分ごとに main を確認する（`ml-infra` の確認と同じ仕組み）
+2. 新しいコミットがあっても、**CI（GitHub Actions）が成功したコミットだけ**を取り込む
+3. 取り込む前に、レジストリのバックアップ（`02` §14）を1回取る
+4. `uv sync` → データベースの移行（マイグレーション）→ Bot と定期処理を再起動する
+5. マシン側の `agent/`（`mlgate`、`mlgate-keys`）が変わっていれば、全マシンに配る（構成管理の `mlgate` デプロイだけを流す）
+6. 起動後の確認（Bot が Discord につながる、全マシンの `mlgate` に届く）が通れば完了。`#ml-admin` に、前のコミットと新しいコミットを投稿する
+
+- 確認が通らなければ、前のコミットとバックアップに戻して再起動し、`#ml-alerts` に知らせる。戻したコミットは、次の新しいコミットが来るまで取り込まない
+- マシン側の `mlgate` は、古い形式の `state.json` も読めるようにしておく（更新の途中で、新旧が混ざっても壊れないように）
+- 占有中のマシンに配っても、利用者のプロセスには触れない（`mlgate` の入れ替えと設定の再読み込みだけ）
