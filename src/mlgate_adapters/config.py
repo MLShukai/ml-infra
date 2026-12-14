@@ -1,9 +1,9 @@
 """Application settings loader backed by TOML files and environment variables."""
 
-from collections.abc import Mapping
 import os
-from pathlib import Path
 import tomllib
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Literal, Self, cast, override
 
 from pydantic import BaseModel, ConfigDict, SecretStr, model_validator
@@ -61,6 +61,7 @@ class PathsConfig(BaseModel):
     prometheus_alerts_dir: Path | None = None
     snapshot_dir: Path = Path("/tmp/ml-gates-dev/snapshot")
     backup_textfile_path: Path | None = None
+    nas_export: str | None = None
 
 
 class PrometheusConfig(BaseModel):
