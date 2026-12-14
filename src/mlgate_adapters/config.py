@@ -1,9 +1,9 @@
 """Application settings loader backed by TOML files and environment variables."""
 
-from collections.abc import Mapping
 import os
-from pathlib import Path
 import tomllib
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Literal, Self, cast, override
 
 from pydantic import BaseModel, ConfigDict, SecretStr, model_validator

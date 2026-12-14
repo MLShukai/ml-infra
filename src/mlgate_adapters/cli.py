@@ -1,10 +1,10 @@
 """Command-line interface adapter (``mlgatectl``) for ml-gates."""
 
 import argparse
-from collections.abc import Sequence
 import json
-from pathlib import Path
 import sys
+from collections.abc import Sequence
+from pathlib import Path
 from typing import cast
 
 from mlgate_adapters.config import EnvironmentName, load_settings

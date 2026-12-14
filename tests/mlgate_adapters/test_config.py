@@ -92,9 +92,7 @@ class TestAppSettings:
         assert settings.ts_oauth_client_id is not None
         assert settings.ts_oauth_client_id.get_secret_value() == "ts-client-id"
         assert settings.ts_oauth_client_secret is not None
-        assert (
-            settings.ts_oauth_client_secret.get_secret_value() == "ts-client-secret"
-        )
+        assert settings.ts_oauth_client_secret.get_secret_value() == "ts-client-secret"
         assert settings.restic_password is not None
         assert settings.restic_password.get_secret_value() == "restic-secret-value"
         assert "discord-secret-value" not in repr(settings)
