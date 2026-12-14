@@ -28,8 +28,7 @@ def render_storage_json(volumes: Sequence[StorageVolumeDef]) -> str:
     """Render ``/etc/mlgate/storage.json`` consumed by the machine-side ``mlgate`` agent."""
     payload = {
         "volumes": [
-            {"name": vol.name, "base_dir": f"{vol.mountpoint}/users"}
-            for vol in volumes
+            {"name": vol.name, "base_dir": f"{vol.mountpoint}/users"} for vol in volumes
         ]
     }
     return json.dumps(payload, indent=2) + "\n"
