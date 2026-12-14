@@ -11,31 +11,60 @@ Machine learning cluster management infrastructure for shared GPU machines (`ml-
 
 `ml-infra` manages shared ML machines so team members and external researchers can reserve machines via Discord, connect over Tailscale SSH (or optional Remote Desktop), and share datasets safely on NAS.
 
-- **Control plane (`ml-gates`)**: Core domain logic (`src/mlgate_core/`) decoupled from Discord, CLI (`mlgatectl`), SQLite registry, SSH, Tailscale, Prometheus, and notifications (`src/mlgate_adapters/`).
-- **Machine-side agent (`agent/`)**: `mlgate` CLI and `mlgate-keys` (`sshd` `AuthorizedKeysCommand`), written with Python's standard library only. Machine occupancy state is authoritative on each machine so access control and expiry continue working even if `ml-gates` is down.
-- **Infrastructure & specs**: Design specifications live in [`specs/`](specs/). Machine definitions, base packages, Prometheus alert rules, pyinfra provisioning, and Proxmox E2E tests are managed alongside the code.
+- **Control plane (`ml-gates`)**: Core domain logic (`src/mlgate_core/`) decoupled from Discord, CLI (`mlgatectl`), daemon scheduler (`ml-gates`), SQLite registry, SSH, Tailscale, Prometheus, and notifications (`src/mlgate_adapters/`).
+- **Machine-side agent (`agent/`)**: `mlgate` CLI and `mlgate-keys` (`sshd` `AuthorizedKeysCommand`), written with Python's standard library only. Machine occupancy state (`/etc/mlgate/state.json`) is authoritative on each machine so access control, expiry, and handover continue working even if `ml-gates` is down.
+- **Provisioning & E2E**: `pyinfra` deploy modules and templates (`provision/`), hardware inventory probe (`provision/inventory_probe.py`), Prometheus alert rules (`alerts/`), base package list (`packages/base.yaml`), and disposable Proxmox VE E2E test environment (`e2e/`, `Makefile`).
+- **Documentation & specs**: Operator setup guide in [`docs/operator-setup.md`](docs/operator-setup.md) and Japanese design specifications in [`specs/`](specs/).
 
-## Setup
+## Architecture
 
-Prerequisites: [uv](https://docs.astral.sh/uv/), [just](https://just.systems/), and Python 3.12+.
+| Path                   | Role                                                                                                                                                                    |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/mlgate_core/`     | Pure domain types, validation, ports, use cases, and pure `render(...) -> DiscordMessage` (Python stdlib only)                                                          |
+| `src/mlgate_adapters/` | Discord Bot/Views/Modals, `mlgatectl` CLI, `ml-gates` daemon, SQLite WAL registry, `asyncssh`, Tailscale API, Prometheus, `restic` backup, git sync                     |
+| `agent/`               | Machine-side `mlgate` CLI, `mlgate-keys`, cgroup/Docker attribution, GPU metrics textfile emitter, desktop & apt package manager (Python stdlib only)                   |
+| `provision/`           | `pyinfra` deploy modules (`base`, `gpu_nvidia`, `gpu_amd`, `docker`, `mlgate`, `nas`, `monitoring`, `tailscale`, `remote_desktop`), templates, and `inventory_probe.py` |
+| `e2e/`                 | Proxmox auto-install config, OpenTofu VM definitions (`t-gates`, `t-ml-1`..`3`, `t-nas`), `machines.test.yaml`, fake `nvidia-smi` / `rocm-smi`                          |
+| `config/`              | Environment TOML files (`dev.toml`, `test.toml`, `prod.toml`); secrets live only in env vars (`.env` / `/etc/ml-gates/env`)                                             |
+| `tests/`               | Unit, render snapshot, adapter contract, layer/hook, provisioning, and `@pytest.mark.e2e` scenario tests                                                                |
+
+## Setup & Containerized Development
+
+All development, tests, type checking, and pre-commit formatting run inside the `dev` container defined in [`compose.dev.yaml`](compose.dev.yaml):
 
 ```sh
 git clone https://github.com/MLShukai/ml-infra.git
 cd ml-infra
+cp .env.example .env
+docker compose -f compose.dev.yaml up -d dev
+docker compose -f compose.dev.yaml exec dev just run
+```
+
+For local bare-metal tooling (Python 3.12+, [uv](https://docs.astral.sh/uv/), [just](https://just.systems/)):
+
+```sh
 just setup   # uv venv --clear, uv sync, pre-commit install
 ```
 
-## Commands
+## Commands & CLI
 
-| Recipe           | Description                                                |
-| ---------------- | ---------------------------------------------------------- |
-| `just setup`     | Recreate `.venv/`, install dependencies and pre-commit     |
-| `just format`    | Run all pre-commit hooks (ruff, mdformat, codespell, ...)  |
-| `just test`      | Run pytest with coverage                                   |
-| `just test-fast` | Run pytest excluding `slow` and `e2e` tests                |
-| `just type`      | Run pyright (strict on `src/` and `agent/`, standard else) |
-| `just run`       | Run `format`, `test`, and `type` (gate before commit)      |
-| `just clean`     | Remove build, coverage, and cache artifacts                |
+| Recipe / Command          | Description                                                                            |
+| ------------------------- | -------------------------------------------------------------------------------------- |
+| `just setup`              | Recreate `.venv/`, install dependencies and pre-commit                                 |
+| `just format`             | Run all pre-commit hooks (ruff, mdformat, codespell, ...)                              |
+| `just test`               | Run pytest with coverage                                                               |
+| `just test-fast`          | Run pytest excluding `slow` and `e2e` tests                                            |
+| `just type`               | Run pyright (strict on `src/` and `agent/`, standard else)                             |
+| `just run`                | Run `format`, `test`, and `type` (gate before commit)                                  |
+| `just clean`              | Remove build, coverage, and cache artifacts                                            |
+| `uv run mlgatectl --help` | Control-plane CLI (`check-config`, user/occupancy/package/config/machine ops)          |
+| `uv run ml-gates --help`  | Control-plane daemon (`--once` for headless single cycle, or full Discord + scheduler) |
+
+For Proxmox E2E automation, see `Makefile` targets (`make pve-base`, `make e2e-up`, `make e2e-test`, `make e2e-down`) and [`specs/07_test_environment.md`](specs/07_test_environment.md).
+
+## Operator Setup
+
+See [`docs/operator-setup.md`](docs/operator-setup.md) for production setup instructions (Discord Bot & channels, Tailscale OAuth, NAS & `restic` backups, `systemd` deployment, and machine onboarding).
 
 ## Contributing
 
