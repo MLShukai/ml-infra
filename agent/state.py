@@ -13,6 +13,8 @@ from typing import Literal, cast
 from agent.system import atomic_write_text, flock_exclusive
 
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
+STORAGE_VOLUME_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+RESERVED_STORAGE_VOLUME_NAMES = frozenset({"all", "lost+found"})
 UID_MIN = 20000
 UID_MAX = 59999
 STATE_VERSION = 1
@@ -324,6 +326,14 @@ class AgentConfig:
             gpu=gpu_val,
             remote_desktop=rd_val,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class StorageVolumeSpec:
+    """Per-machine storage volume entry loaded from ``/etc/mlgate/storage.json``."""
+
+    name: str
+    base_dir: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -880,6 +890,10 @@ class StateStore:
         return self._root / "packages.json"
 
     @property
+    def storage_path(self) -> Path:
+        return self._root / "storage.json"
+
+    @property
     def events_path(self) -> Path:
         return self._var_dir / "events.jsonl"
 
@@ -932,6 +946,54 @@ class StateStore:
     def save_config(self, config: AgentConfig) -> None:
         """Atomically persist ``config.json`` with mode 0644."""
         atomic_write_text(self.config_path, config.to_json(), mode=0o644)
+
+    def load_storage_volumes(self) -> tuple[StorageVolumeSpec, ...]:
+        """Load per-machine storage volume definitions from ``storage.json``."""
+        if not self.storage_path.is_file():
+            return ()
+        try:
+            raw = self.storage_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return ()
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError:
+            return ()
+        if not isinstance(loaded, dict):
+            return ()
+        data = cast(dict[str, object], loaded)
+        volumes_raw = data.get("volumes")
+        if not isinstance(volumes_raw, list):
+            return ()
+
+        specs: list[StorageVolumeSpec] = []
+        seen_names: set[str] = set()
+        for item in cast(list[object], volumes_raw):
+            if not isinstance(item, dict):
+                continue
+            entry = cast(dict[str, object], item)
+            name = entry.get("name")
+            base_dir_raw = entry.get("base_dir")
+            if (
+                not isinstance(name, str)
+                or not STORAGE_VOLUME_NAME_RE.fullmatch(name)
+                or name in RESERVED_STORAGE_VOLUME_NAMES
+                or name in seen_names
+            ):
+                continue
+            if (
+                not isinstance(base_dir_raw, str)
+                or not base_dir_raw
+                or "\x00" in base_dir_raw
+                or ".." in base_dir_raw.split("/")
+            ):
+                continue
+            base_dir = Path(base_dir_raw)
+            if not base_dir.is_absolute():
+                continue
+            seen_names.add(name)
+            specs.append(StorageVolumeSpec(name=name, base_dir=base_dir))
+        return tuple(specs)
 
     def load_admins(self) -> set[str]:
         """Load admin usernames from ``/etc/mlgate/admins``."""

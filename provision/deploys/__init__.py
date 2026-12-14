@@ -14,6 +14,8 @@ from pyinfra.api.inventory import Inventory
 from pyinfra.api.operations import run_ops
 from pyinfra.api.state import State
 
+from mlgate_core.types import StorageConfigDef, StorageVolumeDef
+
 from .base import DEFAULT_TIMEZONE, deploy_base
 from .docker import DEFAULT_DOCKER_DATA_ROOT, deploy_docker
 from .gpu_amd import DEFAULT_ROCM_VERSION, deploy_gpu_amd
@@ -22,10 +24,12 @@ from .mlgate import deploy_mlgate
 from .monitoring import DEFAULT_TEXTFILE_DIR, deploy_monitoring
 from .nas import deploy_nas
 from .remote_desktop import deploy_remote_desktop
+from .storage import deploy_storage
 from .tailscale import deploy_tailscale
 
 ALL_DEPLOY_MODULES: tuple[str, ...] = (
     "base",
+    "storage",
     "gpu_nvidia",
     "gpu_amd",
     "docker",
@@ -64,12 +68,16 @@ class MachineProvisionSpec:
     textfile_dir: str = DEFAULT_TEXTFILE_DIR
     sunshine_deb_url: str | None = None
     skip_hardware_gpu: bool = False
+    storage: StorageConfigDef | None = None
+    storage_volumes: Sequence[StorageVolumeDef] | None = None
     extra_vars: Mapping[str, object] = field(default_factory=dict)
 
 
 def resolve_modules_for_spec(spec: MachineProvisionSpec) -> list[str]:
     """Determine the ordered list of deploy modules applicable to ``spec``."""
     modules = ["base"]
+    if spec.storage is not None:
+        modules.append("storage")
     if not spec.skip_hardware_gpu:
         if spec.gpu == "nvidia":
             modules.append("gpu_nvidia")
@@ -122,6 +130,13 @@ def register_module_deploy(
                 base_packages=spec.base_packages,
                 timezone=spec.timezone,
             )
+        case "storage":
+            add_deploy(
+                state,
+                deploy_storage,
+                storage=spec.storage,
+                admin_user=spec.admin_user,
+            )
         case "gpu_nvidia":
             add_deploy(
                 state,
@@ -150,6 +165,7 @@ def register_module_deploy(
                 ssh_public_key=spec.ssh_public_key,
                 admins=spec.admins,
                 config_payload=spec.config_payload,
+                storage_volumes=spec.storage_volumes,
             )
         case "nas":
             if not spec.nas_export:
@@ -231,6 +247,7 @@ __all__ = [
     "deploy_monitoring",
     "deploy_nas",
     "deploy_remote_desktop",
+    "deploy_storage",
     "deploy_tailscale",
     "register_module_deploy",
     "resolve_modules_for_spec",

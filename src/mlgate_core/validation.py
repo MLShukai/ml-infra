@@ -1,5 +1,6 @@
 """Pure input validation, target selector expansion, and config scope resolution."""
 
+import posixpath
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -12,14 +13,63 @@ from mlgate_core.types import (
     Machine,
     MachineState,
     SettingRecord,
+    StorageConfigDef,
+    StorageHomeDef,
+    StorageVolumeDef,
 )
 
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 PACKAGE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
+STORAGE_VOLUME_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_STORAGE_DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9._:+/-]+$")
+_STORAGE_MOUNTPOINT_RE = re.compile(r"^/[A-Za-z0-9._:+/-]+$")
 REQUEST_DURATION_RE = re.compile(r"^(\d+)([hdw])$")
 CONFIG_DURATION_RE = re.compile(r"^(\d+)([mhdw])$")
 GRACE_DURATION_RE = re.compile(r"^(\d+)([smhdw])$")
+
+RESERVED_STORAGE_VOLUME_NAMES: frozenset[str] = frozenset({"all", "lost+found"})
+ALLOWED_STORAGE_FSTYPES: frozenset[str] = frozenset({"ext4", "xfs", "btrfs"})
+_RESERVED_STORAGE_MOUNTPOINTS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/home",
+        "/boot",
+        "/etc",
+        "/var",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run",
+        "/tmp",
+        "/root",
+        "/nas",
+        "/nas-admin",
+    }
+)
+_FORBIDDEN_STORAGE_MOUNTPOINT_ROOTS: tuple[str, ...] = (
+    "/boot",
+    "/etc",
+    "/home",
+    "/nas",
+    "/nas-admin",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/run",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/root",
+    "/tmp",
+)
 
 BASE_RESERVED_USERNAMES: frozenset[str] = frozenset(
     {
@@ -212,6 +262,118 @@ def validate_package_name(name: str) -> str:
     if not PACKAGE_NAME_RE.match(cleaned):
         raise ValidationError(f"パッケージ名 '{cleaned}' の形式が不正です")
     return cleaned
+
+
+def validate_storage_volume_name(name: str) -> str:
+    """Validate per-machine storage volume identifier used for ``~/<name>``."""
+    cleaned = name.strip()
+    if not STORAGE_VOLUME_NAME_RE.match(cleaned):
+        raise ValidationError(
+            f"ボリューム名 '{cleaned}' は英小文字・数字で始まり、英小文字・数字・'_'・'-' の 1〜32 文字にしてください"
+        )
+    if cleaned in RESERVED_STORAGE_VOLUME_NAMES:
+        raise ValidationError(f"ボリューム名 '{cleaned}' は予約語のため使用できません")
+    return cleaned
+
+
+def validate_storage_fstype(fstype: str) -> str:
+    """Validate supported Linux filesystem type for machine storage."""
+    cleaned = fstype.strip()
+    if cleaned not in ALLOWED_STORAGE_FSTYPES:
+        allowed = ", ".join(sorted(ALLOWED_STORAGE_FSTYPES))
+        raise ValidationError(
+            f"ファイルシステム '{cleaned}' は未対応です（許可: {allowed}）"
+        )
+    return cleaned
+
+
+def validate_storage_device(device: str) -> str:
+    """Validate block device path under ``/dev/`` without path traversal."""
+    cleaned = device.strip()
+    if ".." in cleaned.split("/"):
+        raise ValidationError(f"デバイスパス '{cleaned}' に '..' は使用できません")
+    if (
+        not cleaned.startswith("/dev/")
+        or len(cleaned) <= 5
+        or not _STORAGE_DEVICE_RE.match(cleaned)
+    ):
+        raise ValidationError(
+            f"デバイスパス '{cleaned}' は '/dev/...' 形式の安全なパスである必要があります"
+        )
+    normalized = posixpath.normpath(cleaned)
+    if (
+        not normalized.startswith("/dev/")
+        or len(normalized) <= 5
+        or not _STORAGE_DEVICE_RE.match(normalized)
+    ):
+        raise ValidationError(
+            f"デバイスパス '{cleaned}' は '/dev/...' 形式の安全なパスである必要があります"
+        )
+    return normalized
+
+
+def validate_storage_mountpoint(mountpoint: str) -> str:
+    """Validate absolute non-system mountpoint path without path traversal."""
+    cleaned = mountpoint.strip()
+    if ".." in cleaned.split("/"):
+        raise ValidationError(f"マウントポイント '{cleaned}' に '..' は使用できません")
+    if not cleaned.startswith("/") or not _STORAGE_MOUNTPOINT_RE.match(cleaned):
+        raise ValidationError(
+            f"マウントポイント '{cleaned}' は '/' から始まる安全な絶対パスである必要があります"
+        )
+    normalized = posixpath.normpath(cleaned)
+    if normalized.startswith("//"):
+        raise ValidationError(f"マウントポイント '{cleaned}' の形式が不正です")
+    if normalized in _RESERVED_STORAGE_MOUNTPOINTS or any(
+        normalized == root or normalized.startswith(f"{root}/")
+        for root in _FORBIDDEN_STORAGE_MOUNTPOINT_ROOTS
+    ):
+        raise ValidationError(
+            f"マウントポイント '{normalized}' はシステム領域のため指定できません"
+        )
+    return normalized
+
+
+def validate_storage_config(storage: StorageConfigDef) -> StorageConfigDef:
+    """Validate and normalize a machine ``StorageConfigDef``."""
+    seen_devices: set[str] = set()
+    seen_names: set[str] = set()
+    seen_mountpoints: set[str] = {"/home"}
+
+    validated_home: StorageHomeDef | None = None
+    if storage.home is not None:
+        home_device = validate_storage_device(storage.home.device)
+        home_fstype = validate_storage_fstype(storage.home.fstype)
+        seen_devices.add(home_device)
+        validated_home = StorageHomeDef(device=home_device, fstype=home_fstype)
+
+    validated_volumes: list[StorageVolumeDef] = []
+    for vol in storage.volumes:
+        name = validate_storage_volume_name(vol.name)
+        device = validate_storage_device(vol.device)
+        mountpoint = validate_storage_mountpoint(vol.mountpoint)
+        fstype = validate_storage_fstype(vol.fstype)
+
+        if name in seen_names:
+            raise ValidationError(f"ストレージボリューム名 '{name}' が重複しています")
+        if device in seen_devices:
+            raise ValidationError(f"ストレージデバイス '{device}' が重複しています")
+        if mountpoint in seen_mountpoints:
+            raise ValidationError(f"マウントポイント '{mountpoint}' が重複しています")
+
+        seen_names.add(name)
+        seen_devices.add(device)
+        seen_mountpoints.add(mountpoint)
+        validated_volumes.append(
+            StorageVolumeDef(
+                name=name,
+                device=device,
+                mountpoint=mountpoint,
+                fstype=fstype,
+            )
+        )
+
+    return StorageConfigDef(home=validated_home, volumes=tuple(validated_volumes))
 
 
 def parse_ssh_keys(raw_keys: str, key_inspector: KeyInspector) -> list[ParsedKeyLine]:

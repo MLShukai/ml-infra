@@ -7,6 +7,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
 
+import pytest
+
 from agent.cli import main as cli_main
 from agent.state import Holder, State, StateStore
 from agent.system import CommandResult
@@ -26,6 +28,7 @@ def _run_cli(
     nas_path: Path | None = None,
     gdm_conf_path: Path | None = None,
     apt_lists_dir: Path | None = None,
+    home_root: Path | None = None,
 ) -> tuple[int, dict[str, object]]:
     root = tmp_path / "etc"
     var_dir = tmp_path / "var"
@@ -51,6 +54,7 @@ def _run_cli(
         nas_path=nas_path or (tmp_path / "nas"),
         gdm_conf_path=gdm_conf_path or (tmp_path / "gdm3" / "custom.conf"),
         apt_lists_dir=apt_lists_dir or (tmp_path / "apt-lists"),
+        home_root=home_root or (tmp_path / "home"),
     )
     lines = [line for line in out.getvalue().splitlines() if line.strip()]
     assert len(lines) == 1, f"Expected single-line JSON output, got: {out.getvalue()!r}"
@@ -178,6 +182,188 @@ class TestCliAccountsAndConfig:
             tmp_path, fake_runner, ["account-purge", "alice"], now=fixed_now
         )
         assert code == 0 and p2["purged"] is False
+
+    def test_account_create_provisions_storage_volumes_idempotently(
+        self,
+        tmp_path: Path,
+        fake_runner: FakeCommandRunner,
+        fixed_now: datetime,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        chown_calls: list[tuple[Path, int, int]] = []
+        lchown_calls: list[tuple[Path, int, int]] = []
+        monkeypatch.setattr(
+            os, "chown", lambda p, u, g: chown_calls.append((Path(p), u, g))
+        )
+        monkeypatch.setattr(
+            os, "lchown", lambda p, u, g: lchown_calls.append((Path(p), u, g))
+        )
+
+        base_archive = tmp_path / "mnt" / "archive" / "users"
+        home_root = tmp_path / "home"
+        store = StateStore(root=tmp_path / "etc", var_dir=tmp_path / "var")
+        store.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        store.storage_path.write_text(
+            json.dumps(
+                {"volumes": [{"name": "archive", "base_dir": str(base_archive)}]}
+            ),
+            encoding="utf-8",
+        )
+
+        fake_runner.when(
+            ["useradd"],
+            lambda _a, _i: (fake_runner.add_user("alice", 20001), CommandResult(0))[1],
+        )
+
+        code1, res1 = _run_cli(
+            tmp_path,
+            fake_runner,
+            ["account-create", "alice", "20001"],
+            now=fixed_now,
+            stdin_text="ssh-ed25519 AAAA alice@laptop\n",
+            home_root=home_root,
+        )
+        assert code1 == 0
+        assert res1["created"] is True
+
+        vol_dir = base_archive / "alice"
+        link_path = home_root / "alice" / "archive"
+        assert vol_dir.is_dir()
+        assert (vol_dir.stat().st_mode & 0o777) == 0o700
+        assert link_path.is_symlink()
+        assert os.readlink(link_path) == str(vol_dir)
+        assert (vol_dir, 20001, 20001) in chown_calls
+        assert (link_path, 20001, 20001) in lchown_calls
+
+        # Write data and point symlink elsewhere; repeat account-create preserves data & repairs link.
+        probe = vol_dir / "keep.txt"
+        probe.write_text("data\n", encoding="utf-8")
+        link_path.unlink()
+        link_path.symlink_to(tmp_path / "wrong-target")
+
+        code2, res2 = _run_cli(
+            tmp_path,
+            fake_runner,
+            ["account-create", "alice", "20001"],
+            now=fixed_now,
+            stdin_text="ssh-ed25519 AAAA alice@laptop\n",
+            home_root=home_root,
+        )
+        assert code2 == 0
+        assert res2["created"] is False
+        assert probe.read_text(encoding="utf-8") == "data\n"
+        assert os.readlink(link_path) == str(vol_dir)
+
+    def test_account_create_refuses_non_symlink_or_volume_symlink(
+        self,
+        tmp_path: Path,
+        fake_runner: FakeCommandRunner,
+        fixed_now: datetime,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setattr(os, "chown", lambda _p, _u, _g: None)
+        monkeypatch.setattr(os, "lchown", lambda _p, _u, _g: None)
+
+        base_archive = tmp_path / "mnt" / "archive" / "users"
+        home_root = tmp_path / "home"
+        store = StateStore(root=tmp_path / "etc", var_dir=tmp_path / "var")
+        store.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        store.storage_path.write_text(
+            json.dumps(
+                {"volumes": [{"name": "archive", "base_dir": str(base_archive)}]}
+            ),
+            encoding="utf-8",
+        )
+        fake_runner.add_user("alice", 20001)
+
+        # Case 1: existing non-symlink directory at ~/archive must not be clobbered.
+        real_dir = home_root / "alice" / "archive"
+        real_dir.mkdir(parents=True)
+        sentinel = real_dir / "important.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+
+        code_err1, res_err1 = _run_cli(
+            tmp_path,
+            fake_runner,
+            ["account-create", "alice", "20001"],
+            now=fixed_now,
+            home_root=home_root,
+        )
+        assert code_err1 == 1
+        assert res_err1["ok"] is False
+        assert sentinel.read_text(encoding="utf-8") == "keep"
+
+        # Case 2: symlink at <base_dir>/<user> must be rejected.
+        fake_runner.add_user("bob", 20002)
+        base_archive.mkdir(parents=True, exist_ok=True)
+        (base_archive / "bob").symlink_to(tmp_path / "elsewhere")
+
+        code_err2, res_err2 = _run_cli(
+            tmp_path,
+            fake_runner,
+            ["account-create", "bob", "20002"],
+            now=fixed_now,
+            home_root=home_root,
+        )
+        assert code_err2 == 1
+        assert res_err2["ok"] is False
+
+    @pytest.mark.parametrize("subcommand", ["wipe", "account-purge"])
+    def test_wipe_and_purge_remove_storage_volumes_even_when_uid_missing(
+        self,
+        tmp_path: Path,
+        fake_runner: FakeCommandRunner,
+        fixed_now: datetime,
+        subcommand: str,
+    ):
+        base_archive = tmp_path / "mnt" / "archive" / "users"
+        base_scratch = tmp_path / "mnt" / "scratch" / "users"
+        store = StateStore(root=tmp_path / "etc", var_dir=tmp_path / "var")
+        store.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        store.storage_path.write_text(
+            json.dumps(
+                {
+                    "volumes": [
+                        {"name": "archive", "base_dir": str(base_archive)},
+                        {"name": "scratch", "base_dir": str(base_scratch)},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # First test with an existing OS user.
+        fake_runner.add_user("alice", 20001)
+        fake_runner.when(
+            ["userdel"],
+            lambda _a, _i: (fake_runner.remove_user("alice"), CommandResult(0))[1],
+        )
+        vol_dir = base_archive / "alice"
+        vol_dir.mkdir(parents=True)
+        (vol_dir / "model.pt").write_text("weights", encoding="utf-8")
+        # Also verify symlink target at volume dir is unlinked cleanly.
+        base_scratch.mkdir(parents=True)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("safe", encoding="utf-8")
+        (base_scratch / "alice").symlink_to(outside)
+
+        code1, res1 = _run_cli(
+            tmp_path, fake_runner, [subcommand, "alice"], now=fixed_now
+        )
+        assert code1 == 0 and res1["ok"] is True
+        assert not vol_dir.exists()
+        assert not (base_scratch / "alice").is_symlink()
+        assert (outside / "keep.txt").read_text(encoding="utf-8") == "safe"
+
+        # Second test with orphaned directory when uid is None.
+        vol_dir.mkdir(parents=True)
+        (vol_dir / "orphan.bin").write_text("leftover", encoding="utf-8")
+        code2, res2 = _run_cli(
+            tmp_path, fake_runner, [subcommand, "alice"], now=fixed_now
+        )
+        assert code2 == 0 and res2["ok"] is True
+        assert not vol_dir.exists()
 
 
 class TestCliOccupancyDesktopAndEvents:

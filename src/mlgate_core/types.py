@@ -100,6 +100,32 @@ class Account:
 
 
 @dataclass(frozen=True, slots=True)
+class StorageHomeDef:
+    """Declarative secondary disk definition for ``/home``."""
+
+    device: str
+    fstype: str = "ext4"
+
+
+@dataclass(frozen=True, slots=True)
+class StorageVolumeDef:
+    """Declarative per-machine extra storage volume exposed as ``~/<name>``."""
+
+    name: str
+    device: str
+    mountpoint: str
+    fstype: str = "ext4"
+
+
+@dataclass(frozen=True, slots=True)
+class StorageConfigDef:
+    """Optional per-machine disk storage layout."""
+
+    home: StorageHomeDef | None = None
+    volumes: tuple[StorageVolumeDef, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class MachineDef:
     """Declarative machine entry parsed from ``machines.yaml``."""
 
@@ -114,6 +140,7 @@ class MachineDef:
     sort_order: int = 0
     state: Literal["active", "retire"] = "active"
     nvidia_driver_branch: str | None = None
+    storage: StorageConfigDef | None = None
 
     @property
     def all_tags(self) -> tuple[str, ...]:

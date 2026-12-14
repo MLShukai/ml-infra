@@ -20,8 +20,8 @@ groups:
 
       - alert: DiskUsageHigh
         expr: >
-          (1 - (node_filesystem_avail_bytes{mountpoint=~"/|/home",fstype!~"tmpfs|overlay"}
-          / node_filesystem_size_bytes{mountpoint=~"/|/home",fstype!~"tmpfs|overlay"})) > 0.90
+          (1 - (node_filesystem_avail_bytes{mountpoint=~"/|/home|/mnt/.*",fstype!~"tmpfs|overlay"}
+          / node_filesystem_size_bytes{mountpoint=~"/|/home|/mnt/.*",fstype!~"tmpfs|overlay"})) > 0.90
         for: 5m
         labels:
           severity: warning

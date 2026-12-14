@@ -21,6 +21,7 @@ from mlgate_adapters.notify import MemoryNotifier
 from mlgate_adapters.sqlite import SqliteRegistry
 from mlgate_core.errors import ValidationError
 from mlgate_core.ports import BackupRunner, GitSource, NasManager, SelfUpdater
+from mlgate_core.types import StorageConfigDef, StorageHomeDef, StorageVolumeDef
 from tests.mlgate_core.conftest import (
     FakeClock,
     FakeMachineAgent,
@@ -136,6 +137,94 @@ tags:
             parser.parse_base_packages_text("all:\n  - BAD_PKG!\n")
         with pytest.raises(ValidationError):
             parser.validate_alert_text("not_groups: []\n", filename="bad.yml")
+
+    def test_parses_optional_storage_home_and_volumes_with_defaults(self):
+        parser = YamlConfigParser()
+        machines = parser.parse_machines_text(
+            """
+machines:
+  plain-box:
+    ip: 192.168.250.20
+    os: debian
+    gpu: none
+    gpus: 0
+    shared: true
+  empty-storage-box:
+    ip: 192.168.250.21
+    os: debian
+    gpu: none
+    gpus: 0
+    shared: true
+    storage: {}
+  storage-box:
+    ip: 192.168.250.22
+    os: debian
+    gpu: nvidia
+    gpus: 2
+    shared: true
+    storage:
+      home:
+        device: /dev/nvme1n1
+      volumes:
+        - name: archive
+          device: /dev/sdb
+        - name: scratch
+          device: /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi2+part1
+          mountpoint: /data/scratch
+          fstype: xfs
+"""
+        )
+        assert machines[0].storage is None
+        assert machines[1].storage is None
+        assert machines[2].storage == StorageConfigDef(
+            home=StorageHomeDef(device="/dev/nvme1n1", fstype="ext4"),
+            volumes=(
+                StorageVolumeDef(
+                    name="archive",
+                    device="/dev/sdb",
+                    mountpoint="/mnt/archive",
+                    fstype="ext4",
+                ),
+                StorageVolumeDef(
+                    name="scratch",
+                    device="/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi2+part1",
+                    mountpoint="/data/scratch",
+                    fstype="xfs",
+                ),
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        "storage_block",
+        [
+            "storage:\n  unknown_key: true\n",
+            "storage:\n  home:\n    device: /dev/sdb\n    mountpoint: /home\n",
+            "storage:\n  home:\n    fstype: ext4\n",
+            "storage:\n  volumes:\n    - name: archive\n      device: /dev/sdb\n      extra: 1\n",
+            "storage:\n  volumes: not-a-list\n",
+            "storage:\n  volumes:\n    - name: .ssh\n      device: /dev/sdb\n",
+            "storage:\n  volumes:\n    - name: all\n      device: /dev/sdb\n",
+            "storage:\n  volumes:\n    - name: archive\n      device: /dev/disk/../sda\n",
+            "storage:\n  volumes:\n    - name: archive\n      device: /dev/sdb\n      mountpoint: /home/user\n",
+            "storage:\n  volumes:\n    - name: archive\n      device: /dev/sdb\n      fstype: ntfs\n",
+            "storage:\n  home:\n    device: /dev/sdb\n  volumes:\n    - name: archive\n      device: /dev/sdb\n",
+            "storage:\n  volumes:\n    - name: archive\n      device: /dev/sdb\n    - name: archive\n      device: /dev/sdc\n",
+            "storage:\n  volumes:\n    - name: a\n      device: /dev/sdb\n      mountpoint: /mnt/shared\n    - name: b\n      device: /dev/sdc\n      mountpoint: /mnt/shared\n",
+        ],
+    )
+    def test_rejects_invalid_storage_machines_yaml(self, storage_block: str):
+        parser = YamlConfigParser()
+        raw = (
+            "machines:\n"
+            "  gpu-a:\n"
+            "    ip: 192.168.250.21\n"
+            "    os: debian\n"
+            "    gpu: nvidia\n"
+            "    gpus: 1\n"
+            "    shared: true\n"
+        ) + "".join(f"    {line}\n" for line in storage_block.splitlines())
+        with pytest.raises(ValidationError):
+            parser.parse_machines_text(raw)
 
 
 class TestLocalGitSource:

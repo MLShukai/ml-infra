@@ -61,7 +61,30 @@ machines:
     shared: true        # 利用者に共有するか
     tags: [remote-desktop]
     display: nvidia     # remote-desktop のときだけ。nvidia（既定）| igpu（画面は CPU 内蔵の GPU、NVIDIA は計算だけ）
+    # storage:          # 任意。省略時は OS ディスクの /home のみ使用
+    #   home:           # 任意。/home を載せるサブ SSD
+    #     device: /dev/disk/by-id/<sub-ssd-id>
+    #     fstype: ext4  # ext4（既定）| xfs | btrfs
+    #   volumes:        # 任意。利用者ごとに ~/<name> としてリンクする追加ディスク
+    #     - name: archive
+    #       device: /dev/disk/by-id/<hdd-id>
+    #       mountpoint: /mnt/archive  # 省略時は /mnt/<name>
+    #       fstype: ext4
 ```
+
+### マシン固有ストレージ（`storage:`、任意）
+
+マシンによって「サブ SSD に `/home` を置く」「大容量 HDD に利用者ごとの領域を作り `~/archive` のように見せる」構成を取りたい場合だけ `storage:` を書く。省略したマシンは OS ディスク上の `/home/<user>` をそのまま使う。
+
+- `storage.home`（任意）: `/home` 全体を載せるセカンダリディスク
+  - `device`: `/dev/` で始まるブロックデバイス（`/dev/sdb`、`/dev/nvme0n1p1`、`/dev/disk/by-id/...` など。`..` セグメントは不可）
+  - `fstype`: `ext4`（既定）、`xfs`、`btrfs` のいずれか
+- `storage.volumes`（任意）: 利用者ごとの作業・アーカイブ領域としてマウントする追加ディスクの一覧
+  - `name`: `^[a-z0-9][a-z0-9_-]{0,31}$`（`all`・`lost+found`・ドット始まりの名前は禁止）。各利用者の `/home/<user>/<name>` が `<mountpoint>/users/<user>` へのシンボリックリンクになる
+  - `device`: ブロックデバイスパス（`home` や他の `volumes` と重複不可）
+  - `mountpoint`: マウント先ディレクトリ（省略時は `/mnt/<name>`。`/`、`/home`、`/boot`、`/etc`、`/nas`、`/nas-admin` などのシステム領域およびその配下は禁止）
+  - `fstype`: `ext4`（既定）、`xfs`、`btrfs` のいずれか
+- 受け入れ時（`10_machine_onboarding.md`）に OS バックエンドデバイスの誤フォーマット防止・`blkid` による冪等フォーマット・UUID 指定の `/etc/fstab` 永続化・`/home` の既存データ移行を行い、Prometheus の `DiskUsageHigh` アラート（`alerts/mlgate.rules.yml`）は `/|/home|/mnt/.*` を監視対象にする。
 
 ## グループタグ
 

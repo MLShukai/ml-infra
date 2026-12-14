@@ -1,4 +1,4 @@
-"""End-to-end Proxmox scenarios (1-15) and deterministic E2E contract checks."""
+"""End-to-end Proxmox scenarios (1-16) and deterministic E2E contract checks."""
 
 from __future__ import annotations
 
@@ -209,14 +209,27 @@ class TestE2eEnvironmentContracts:
         assert by_name["t-ml-1"].gpu == "nvidia"
         assert by_name["t-ml-1"].gpus == 2
         assert "multigpu" in by_name["t-ml-1"].all_tags
+        assert by_name["t-ml-1"].storage is None
 
         assert by_name["t-ml-2"].gpu == "nvidia"
         assert by_name["t-ml-2"].gpus == 1
         assert "remote-desktop" in by_name["t-ml-2"].all_tags
+        ml2_storage = by_name["t-ml-2"].storage
+        assert ml2_storage is not None
+        assert ml2_storage.home is None
+        assert len(ml2_storage.volumes) == 1
+        assert ml2_storage.volumes[0].name == "archive"
+        assert (
+            ml2_storage.volumes[0].device
+            == "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
+        )
+        assert ml2_storage.volumes[0].mountpoint == "/mnt/archive"
+        assert ml2_storage.volumes[0].fstype == "ext4"
 
         assert by_name["t-ml-3"].gpu == "amd"
         assert by_name["t-ml-3"].gpus == 1
         assert "amd" in by_name["t-ml-3"].all_tags
+        assert by_name["t-ml-3"].storage is None
 
         for machine in machines:
             assert not machine.ip.startswith("192.168.200.")
@@ -361,7 +374,7 @@ class TestE2eEnvironmentContracts:
 @pytest.mark.e2e
 @pytest.mark.skipif(not _E2E_ENABLED, reason=_E2E_SKIP_REASON)
 class TestE2eProxmoxScenarios:
-    """Live Proxmox E2E suite covering specs/07_test_environment.md §5 (1-15)."""
+    """Live Proxmox E2E suite covering specs/07_test_environment.md §5 (1-16)."""
 
     def test_scenario_01_register_request_and_ssh(self, tmp_path: Path):
         cluster = _E2eClusterClient()
@@ -914,3 +927,88 @@ class TestE2eProxmoxScenarios:
             expect_ok=False,
         )
         assert rejected.get("ok") is False
+
+    def test_scenario_16_per_machine_storage_volume(self, tmp_path: Path):
+        cluster = _E2eClusterClient()
+
+        # 1. Verify t-ml-2 has /mnt/archive mounted by UUID and storage.json configured,
+        # while t-ml-1 (without storage:) has an empty volumes list and no /mnt/archive mount.
+        cluster.ssh("t-ml-2", "mountpoint -q /mnt/archive")
+        fstab = cluster.ssh("t-ml-2", "cat /etc/fstab").stdout
+        assert any(
+            "UUID=" in line
+            and "/mnt/archive" in line
+            and not line.lstrip().startswith("#")
+            for line in fstab.splitlines()
+        ), f"Expected UUID= /mnt/archive entry in t-ml-2 /etc/fstab: {fstab!r}"
+
+        ml2_storage = json.loads(
+            cluster.ssh("t-ml-2", "cat /etc/mlgate/storage.json").stdout
+        )
+        assert ml2_storage == {
+            "volumes": [{"name": "archive", "base_dir": "/mnt/archive/users"}]
+        }
+
+        ml1_storage = json.loads(
+            cluster.ssh("t-ml-1", "cat /etc/mlgate/storage.json").stdout
+        )
+        assert ml1_storage == {"volumes": []}
+        assert (
+            cluster.ssh("t-ml-1", "mountpoint -q /mnt/archive", check=False).returncode
+            != 0
+        )
+
+        # 2. Register e2e_s16, request t-ml-2, and verify 0700 volume dir + ~/archive symlink.
+        priv, pub = cluster.generate_user_keypair(tmp_path, "e2e_s16")
+        reg = cluster.ctl(
+            ["register", "--ts-email", "s16@example.com", "--key", pub],
+            as_user="e2e_s16",
+        )
+        if cast(dict[str, object], reg["result"]).get("is_update") is True:
+            cluster.ctl(["key", "add", "--key", pub], as_user="e2e_s16")
+            cluster.ctl(["wipe", "t-ml-2"], as_user="e2e_s16", expect_ok=False)
+
+        wiped = False
+        try:
+            req = cluster.ctl(["request", "t-ml-2", "1h"], as_user="e2e_s16")
+            outcomes = cast(
+                list[dict[str, object]],
+                cast(dict[str, object], req["result"])["outcomes"],
+            )
+            assert outcomes[0]["status"] == "acquired"
+
+            stat_out = cluster.ssh(
+                "t-ml-2", "stat -c '%a:%U:%G' /mnt/archive/users/e2e_s16"
+            ).stdout.strip()
+            assert stat_out == "700:e2e_s16:e2e_s16"
+
+            link_target = cluster.ssh(
+                "t-ml-2",
+                "sudo -n test -L /home/e2e_s16/archive && sudo -n readlink /home/e2e_s16/archive",
+            ).stdout.strip()
+            assert link_target == "/mnt/archive/users/e2e_s16"
+
+            # 3. Write through ~/archive as e2e_s16 and verify backing storage path.
+            cluster.ssh(
+                "t-ml-2",
+                "printf 'storage-probe-ok\\n' > ~/archive/probe.txt",
+                user="e2e_s16",
+                key_path=str(priv),
+            )
+            probe_out = cluster.ssh(
+                "t-ml-2", "sudo -n cat /mnt/archive/users/e2e_s16/probe.txt"
+            ).stdout.strip()
+            assert probe_out == "storage-probe-ok"
+
+            # 4. Wipe e2e_s16 on t-ml-2 and verify both /mnt/archive/users/e2e_s16 and /home/e2e_s16 are removed.
+            cluster.ctl(["wipe", "t-ml-2"], as_user="e2e_s16")
+            wiped = True
+            cleanup_check = cluster.ssh(
+                "t-ml-2",
+                "sudo -n test ! -e /mnt/archive/users/e2e_s16 && sudo -n test ! -e /home/e2e_s16 && ! id e2e_s16 >/dev/null 2>&1",
+                check=False,
+            )
+            assert cleanup_check.returncode == 0
+        finally:
+            if not wiped:
+                cluster.ctl(["wipe", "t-ml-2"], as_user="e2e_s16", expect_ok=False)

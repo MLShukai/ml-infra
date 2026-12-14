@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 import provision.deploys as deploys_init
+from mlgate_core.types import StorageConfigDef, StorageHomeDef, StorageVolumeDef
 from provision.deploys import (
     ALL_DEPLOY_MODULES,
     MachineProvisionSpec,
@@ -22,6 +25,7 @@ from provision.deploys import (
     register_module_deploy,
     remote_desktop as rdp_deploy,
     resolve_modules_for_spec,
+    storage as storage_deploy,
     tailscale as tailscale_deploy,
 )
 
@@ -147,6 +151,103 @@ class TestDeployPureHelpers:
         assert rdp_deploy.select_32bit_gl_package("igpu") == "libgl1-mesa-dri:i386"
         assert "steam/question select I AGREE" in rdp_deploy.steam_debconf_preseed()
 
+    def test_storage_helpers(self):
+        empty_payload = json.loads(storage_deploy.render_storage_json(()))
+        assert empty_payload == {"volumes": []}
+
+        vols = (
+            StorageVolumeDef(
+                name="archive", device="/dev/sdb", mountpoint="/mnt/archive"
+            ),
+            StorageVolumeDef(
+                name="scratch",
+                device="/dev/nvme1n1",
+                mountpoint="/data/scratch",
+                fstype="xfs",
+            ),
+        )
+        populated = json.loads(storage_deploy.render_storage_json(vols))
+        assert populated == {
+            "volumes": [
+                {"name": "archive", "base_dir": "/mnt/archive/users"},
+                {"name": "scratch", "base_dir": "/data/scratch/users"},
+            ]
+        }
+
+        assert (
+            storage_deploy.render_fstab_entry("1234-abcd", "/mnt/archive", "ext4")
+            == "UUID=1234-abcd /mnt/archive ext4 defaults,nofail 0 2"
+        )
+        with pytest.raises(ValueError, match="fstype"):
+            storage_deploy.render_fstab_entry("1234-abcd", "/mnt/archive", "ntfs")
+
+        assert storage_deploy.select_storage_packages(None) == []
+        assert storage_deploy.select_storage_packages(
+            StorageConfigDef(
+                home=StorageHomeDef(device="/dev/sdb", fstype="ext4"),
+                volumes=vols,
+            )
+        ) == ["xfsprogs"]
+        assert storage_deploy.select_storage_packages(
+            StorageConfigDef(
+                home=StorageHomeDef(device="/dev/sdb", fstype="btrfs"),
+                volumes=vols,
+            )
+        ) == ["btrfs-progs", "xfsprogs"]
+
+        home_script = storage_deploy.render_device_provision_script(
+            device="/dev/sdb",
+            mountpoint="/home",
+            fstype="ext4",
+            is_home=True,
+            admin_user="gop",
+        )
+        assert "readlink -f" in home_script
+        assert "findmnt -n -o SOURCE /" in home_script
+        assert "findmnt -n -o SOURCE /boot" in home_script
+        assert "findmnt -n -o SOURCE /boot/efi" in home_script
+        assert "swapon --show=NAME --noheadings" in home_script
+        assert "lsblk -nrpo NAME" in home_script
+        assert "lsblk -nsrpo NAME" in home_script
+        assert "Refusing to format or mount protected OS device" in home_script
+        assert "blkid -o value -s TYPE" in home_script
+        assert "mkfs.ext4 -F" in home_script
+        assert "Filesystem mismatch" in home_script
+        assert "findmnt -n -o UUID /home" in home_script
+        assert "refusing to stack mounts" in home_script
+        assert "/run/mlgate-home-stage" in home_script
+        assert "cp -a --update=none /home/." in home_script
+        assert 'test -s "/home/${ADMIN_USER}/.ssh/authorized_keys"' in home_script
+
+        vol_script = storage_deploy.render_device_provision_script(
+            device="/dev/sdc",
+            mountpoint="/mnt/archive",
+            fstype="xfs",
+            is_home=False,
+        )
+        assert "mkfs.xfs -f" in vol_script
+        assert 'mountpoint -q "$TARGET_MOUNTPOINT"' in vol_script
+        assert 'mkdir -p "${TARGET_MOUNTPOINT}/users"' in vol_script
+        assert "/run/mlgate-home-stage" not in vol_script
+
+        for script in (home_script, vol_script):
+            check = subprocess.run(
+                ["/bin/sh", "-n"],
+                input=script,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert check.returncode == 0, check.stderr
+
+        with pytest.raises(ValueError, match="/dev/"):
+            storage_deploy.render_device_provision_script(
+                device="/tmp/loop",
+                mountpoint="/mnt/archive",
+                fstype="ext4",
+                is_home=False,
+            )
+
 
 class TestDeployOrchestration:
     def test_resolve_modules_for_variants(self):
@@ -179,6 +280,158 @@ class TestDeployOrchestration:
             "monitoring",
             "tailscale",
         ]
+
+        storage_cfg = StorageConfigDef(
+            home=StorageHomeDef(device="/dev/sdb", fstype="ext4"),
+            volumes=(
+                StorageVolumeDef(
+                    name="archive", device="/dev/sdc", mountpoint="/mnt/archive"
+                ),
+            ),
+        )
+        spec_with_storage = MachineProvisionSpec(
+            name="t-ml-2",
+            ip="192.168.250.22",
+            gpu="nvidia",
+            gpus=1,
+            nas_export="192.168.250.11:/srv/nas",
+            storage=storage_cfg,
+            storage_volumes=storage_cfg.volumes,
+        )
+        assert resolve_modules_for_spec(spec_with_storage) == [
+            "base",
+            "storage",
+            "gpu_nvidia",
+            "docker",
+            "mlgate",
+            "nas",
+            "monitoring",
+            "tailscale",
+        ]
+
+    def test_register_module_deploy_forwards_storage_and_mlgate_volumes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        storage_cfg = StorageConfigDef(
+            volumes=(
+                StorageVolumeDef(
+                    name="archive", device="/dev/sdb", mountpoint="/mnt/archive"
+                ),
+            )
+        )
+        spec = MachineProvisionSpec(
+            name="t-ml-2",
+            ip="192.168.250.22",
+            admin_user="ops",
+            ssh_public_key="ssh-ed25519 AAAA mlgate",
+            admins=("ops",),
+            config_payload={"gpu": "nvidia"},
+            storage=storage_cfg,
+            storage_volumes=storage_cfg.volumes,
+        )
+        captured: list[tuple[object, dict[str, object]]] = []
+
+        def _fake_add_deploy(
+            state: object, deploy_fn: object, *args: object, **kwargs: object
+        ) -> None:
+            captured.append((deploy_fn, dict(kwargs)))
+
+        monkeypatch.setattr(deploys_init, "add_deploy", _fake_add_deploy)
+        state = build_pyinfra_state(spec)
+        register_module_deploy(state, "storage", spec)
+        register_module_deploy(state, "mlgate", spec)
+
+        assert captured == [
+            (
+                deploys_init.deploy_storage,
+                {"storage": storage_cfg, "admin_user": "ops"},
+            ),
+            (
+                deploys_init.deploy_mlgate,
+                {
+                    "ssh_public_key": "ssh-ed25519 AAAA mlgate",
+                    "admins": ("ops",),
+                    "config_payload": {"gpu": "nvidia"},
+                    "storage_volumes": storage_cfg.volumes,
+                },
+            ),
+        ]
+
+    def test_deploy_mlgate_writes_storage_json_only_when_storage_volumes_provided(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        written_dests: list[tuple[str, str]] = []
+
+        def _fake_put(*, src: object, dest: str, **kwargs: object) -> None:
+            body = src.getvalue() if isinstance(src, io.StringIO) else ""
+            written_dests.append((dest, body))
+
+        monkeypatch.setattr(mlgate_deploy.files, "put", _fake_put)
+        monkeypatch.setattr(mlgate_deploy.files, "directory", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.files, "sync", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.server, "group", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.server, "user", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.server, "shell", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.systemd, "daemon_reload", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.systemd, "service", lambda **kw: None)
+
+        state = build_pyinfra_state(_sample_spec())
+        for host in state.inventory:
+            state.activate_host(host)
+
+        deploys_init.add_deploy(
+            state,
+            mlgate_deploy.deploy_mlgate,
+            storage_volumes=None,
+        )
+        assert not any(dest == "/etc/mlgate/storage.json" for dest, _ in written_dests)
+
+        written_dests.clear()
+        deploys_init.add_deploy(
+            state,
+            mlgate_deploy.deploy_mlgate,
+            storage_volumes=(),
+        )
+        matching = [
+            body for dest, body in written_dests if dest == "/etc/mlgate/storage.json"
+        ]
+        assert len(matching) == 1
+        assert json.loads(matching[0]) == {"volumes": []}
+
+    def test_deploy_storage_registers_ops_with_home_and_xfs_volume(self):
+        def fake_get_fact(fact_cls: object, *args: object, **kwargs: object) -> object:
+            name = getattr(fact_cls, "__name__", str(fact_cls))
+            if name in {"DebPackages", "FileDict"}:
+                return {}
+            if name in {"FindFiles", "FindDirectories", "FindLinks"}:
+                return []
+            if name == "Os":
+                return "Linux"
+            return None
+
+        storage_cfg = StorageConfigDef(
+            home=StorageHomeDef(device="/dev/sdb", fstype="ext4"),
+            volumes=(
+                StorageVolumeDef(
+                    name="archive",
+                    device="/dev/sdc",
+                    mountpoint="/mnt/archive",
+                    fstype="xfs",
+                ),
+            ),
+        )
+        spec = MachineProvisionSpec(
+            name="t-ml-2",
+            ip="192.168.250.22",
+            storage=storage_cfg,
+            storage_volumes=storage_cfg.volumes,
+        )
+        state = build_pyinfra_state(spec)
+        for host in state.inventory:
+            state.activate_host(host)
+            host.get_fact = fake_get_fact  # type: ignore[method-assign]
+        register_module_deploy(state, "storage", spec)
+        assert len(state.get_op_order()) >= 4
 
     def test_skip_hardware_gpu_omits_gpu_and_remote_desktop_and_uses_docker_gpu_none(
         self, monkeypatch: pytest.MonkeyPatch

@@ -3,7 +3,13 @@
 import pytest
 
 from mlgate_core.errors import ConflictError, StateError, ValidationError
-from mlgate_core.types import MachineDef, SettingRecord
+from mlgate_core.types import (
+    MachineDef,
+    SettingRecord,
+    StorageConfigDef,
+    StorageHomeDef,
+    StorageVolumeDef,
+)
 from mlgate_core.validation import (
     expand_target_selector,
     find_config_tag_conflicts,
@@ -15,6 +21,11 @@ from mlgate_core.validation import (
     resolve_setting_for_machine,
     validate_machine_duration_ranges,
     validate_package_name,
+    validate_storage_config,
+    validate_storage_device,
+    validate_storage_fstype,
+    validate_storage_mountpoint,
+    validate_storage_volume_name,
     validate_tag_name,
     validate_ts_email,
     validate_username,
@@ -205,3 +216,215 @@ class TestConfigScopeResolution:
         ]
         with pytest.raises(ValidationError):
             validate_machine_duration_ranges([m], bad_settings)
+
+
+class TestStorageValidation:
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "archive",
+            "scratch",
+            "data",
+            "datasets",
+            "local",
+            "work",
+            "hdd",
+            "ssd",
+            "a",
+            "vol_1-a",
+        ],
+    )
+    def test_valid_storage_volume_names(self, name):
+        assert validate_storage_volume_name(name) == name
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "",
+            ".",
+            "..",
+            ".ssh",
+            ".bashrc",
+            "a/b",
+            "Archive",
+            "-bad",
+            "_bad",
+            "a" * 33,
+            "all",
+            "lost+found",
+        ],
+    )
+    def test_invalid_storage_volume_names(self, name):
+        with pytest.raises(ValidationError):
+            validate_storage_volume_name(name)
+
+    @pytest.mark.parametrize("fstype", ["ext4", "xfs", "btrfs"])
+    def test_valid_storage_fstypes(self, fstype):
+        assert validate_storage_fstype(fstype) == fstype
+
+    @pytest.mark.parametrize("fstype", ["", "ext3", "ntfs", "vfat", "zfs"])
+    def test_invalid_storage_fstypes(self, fstype):
+        with pytest.raises(ValidationError):
+            validate_storage_fstype(fstype)
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("/dev/sdb", "/dev/sdb"),
+            ("/dev/nvme0n1p1", "/dev/nvme0n1p1"),
+            (
+                "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1+part1",
+                "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1+part1",
+            ),
+            ("/dev/disk/by-uuid/1234-abcd", "/dev/disk/by-uuid/1234-abcd"),
+            ("/dev/sdb/", "/dev/sdb"),
+        ],
+    )
+    def test_valid_storage_devices(self, raw, expected):
+        assert validate_storage_device(raw) == expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "",
+            "/dev",
+            "/dev/",
+            "/dev/.",
+            "/dev/..",
+            "/dev/disk/../sda",
+            "/dev/foo/..",
+            "dev/sdb",
+            "/tmp/fake",
+            "/dev/sd b",
+            "/dev/sdb;rm",
+            "//dev/sdb",
+        ],
+    )
+    def test_invalid_storage_devices(self, raw):
+        with pytest.raises(ValidationError):
+            validate_storage_device(raw)
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("/mnt/archive", "/mnt/archive"),
+            ("/mnt/archive/", "/mnt/archive"),
+            ("/data/vol_1", "/data/vol_1"),
+            ("/srv/ml+scratch", "/srv/ml+scratch"),
+            ("/var/mnt/archive", "/var/mnt/archive"),
+        ],
+    )
+    def test_valid_storage_mountpoints(self, raw, expected):
+        assert validate_storage_mountpoint(raw) == expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "",
+            "mnt/archive",
+            "/",
+            "/.",
+            "/home",
+            "/home/alice",
+            "/boot",
+            "/boot/efi",
+            "/etc",
+            "/etc/mlgate",
+            "/var",
+            "/usr",
+            "/usr/local",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/dev",
+            "/dev/shm",
+            "/proc",
+            "/sys",
+            "/run",
+            "/tmp",
+            "/tmp/data",
+            "/root",
+            "/nas",
+            "/nas/users",
+            "/nas-admin",
+            "/nas-admin/backup",
+            "/mnt/archive/..",
+            "/mnt/../../etc",
+            "//mnt/archive",
+            "/mnt/with space",
+        ],
+    )
+    def test_invalid_storage_mountpoints(self, raw):
+        with pytest.raises(ValidationError):
+            validate_storage_mountpoint(raw)
+
+    def test_validate_storage_config_normalizes_and_rejects_duplicates(self):
+        normalized = validate_storage_config(
+            StorageConfigDef(
+                home=StorageHomeDef(device="/dev/sdb/", fstype="xfs"),
+                volumes=(
+                    StorageVolumeDef(
+                        name="archive",
+                        device="/dev/sdc/",
+                        mountpoint="/mnt/archive/",
+                        fstype="btrfs",
+                    ),
+                ),
+            )
+        )
+        assert normalized.home == StorageHomeDef(device="/dev/sdb", fstype="xfs")
+        assert normalized.volumes == (
+            StorageVolumeDef(
+                name="archive",
+                device="/dev/sdc",
+                mountpoint="/mnt/archive",
+                fstype="btrfs",
+            ),
+        )
+
+        # Duplicate volume name
+        with pytest.raises(ValidationError) as exc_name:
+            validate_storage_config(
+                StorageConfigDef(
+                    volumes=(
+                        StorageVolumeDef("archive", "/dev/sdb", "/mnt/a"),
+                        StorageVolumeDef("archive", "/dev/sdc", "/mnt/b"),
+                    )
+                )
+            )
+        assert "重複" in str(exc_name.value)
+
+        # Duplicate device across home and volumes
+        with pytest.raises(ValidationError) as exc_home_dev:
+            validate_storage_config(
+                StorageConfigDef(
+                    home=StorageHomeDef("/dev/sdb"),
+                    volumes=(StorageVolumeDef("archive", "/dev/sdb/", "/mnt/archive"),),
+                )
+            )
+        assert "重複" in str(exc_home_dev.value)
+
+        # Duplicate device across volumes
+        with pytest.raises(ValidationError) as exc_vol_dev:
+            validate_storage_config(
+                StorageConfigDef(
+                    volumes=(
+                        StorageVolumeDef("a", "/dev/sdb", "/mnt/a"),
+                        StorageVolumeDef("b", "/dev/sdb/", "/mnt/b"),
+                    )
+                )
+            )
+        assert "重複" in str(exc_vol_dev.value)
+
+        # Duplicate mountpoint across volumes
+        with pytest.raises(ValidationError) as exc_mp:
+            validate_storage_config(
+                StorageConfigDef(
+                    volumes=(
+                        StorageVolumeDef("a", "/dev/sdb", "/mnt/shared"),
+                        StorageVolumeDef("b", "/dev/sdc", "/mnt/shared/"),
+                    )
+                )
+            )
+        assert "重複" in str(exc_mp.value)

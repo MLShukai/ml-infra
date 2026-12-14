@@ -8,8 +8,20 @@ from typing import Literal, cast
 import yaml
 
 from mlgate_core.errors import ValidationError
-from mlgate_core.types import AlertRuleFile, BasePackages, MachineDef
-from mlgate_core.validation import validate_package_name, validate_tag_name
+from mlgate_core.types import (
+    AlertRuleFile,
+    BasePackages,
+    MachineDef,
+    StorageConfigDef,
+    StorageHomeDef,
+    StorageVolumeDef,
+)
+from mlgate_core.validation import (
+    validate_package_name,
+    validate_storage_config,
+    validate_storage_volume_name,
+    validate_tag_name,
+)
 
 _MACHINE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _VALID_OS: frozenset[str] = frozenset({"debian", "ubuntu", "arch", "fedora"})
@@ -67,6 +79,77 @@ def _require_bool(mapping: dict[str, object], key: str, context: str) -> bool:
     if not isinstance(val, bool):
         raise ValidationError(f"{context}.{key} は真偽値である必要があります")
     return val
+
+
+def _optional_str(
+    mapping: dict[str, object], key: str, default: str, context: str
+) -> str:
+    if key not in mapping:
+        return default
+    return _require_str(mapping, key, context)
+
+
+def _reject_unknown_keys(
+    mapping: dict[str, object], allowed: frozenset[str], context: str
+) -> None:
+    unknown = sorted(set(mapping) - allowed)
+    if unknown:
+        raise ValidationError(
+            f"{context} に未知のキーが含まれています: {', '.join(unknown)}"
+        )
+
+
+def _parse_storage_config(raw_storage: object, context: str) -> StorageConfigDef | None:
+    if raw_storage is None:
+        return None
+    storage_map = _as_mapping(raw_storage, context)
+    _reject_unknown_keys(storage_map, frozenset({"home", "volumes"}), context)
+
+    home_def: StorageHomeDef | None = None
+    raw_home = storage_map.get("home")
+    if raw_home is not None:
+        home_ctx = f"{context}.home"
+        home_map = _as_mapping(raw_home, home_ctx)
+        _reject_unknown_keys(home_map, frozenset({"device", "fstype"}), home_ctx)
+        home_def = StorageHomeDef(
+            device=_require_str(home_map, "device", home_ctx),
+            fstype=_optional_str(home_map, "fstype", "ext4", home_ctx),
+        )
+
+    volumes_list: list[StorageVolumeDef] = []
+    raw_volumes = storage_map.get("volumes")
+    if raw_volumes is not None:
+        if not isinstance(raw_volumes, list):
+            raise ValidationError(f"{context}.volumes はリストである必要があります")
+        raw_vol_items = cast(list[object], raw_volumes)
+        for v_idx, raw_vol in enumerate(raw_vol_items):
+            vol_ctx = f"{context}.volumes[{v_idx}]"
+            vol_map = _as_mapping(raw_vol, vol_ctx)
+            _reject_unknown_keys(
+                vol_map,
+                frozenset({"name", "device", "mountpoint", "fstype"}),
+                vol_ctx,
+            )
+            vol_name = validate_storage_volume_name(
+                _require_str(vol_map, "name", vol_ctx)
+            )
+            volumes_list.append(
+                StorageVolumeDef(
+                    name=vol_name,
+                    device=_require_str(vol_map, "device", vol_ctx),
+                    mountpoint=_optional_str(
+                        vol_map, "mountpoint", f"/mnt/{vol_name}", vol_ctx
+                    ),
+                    fstype=_optional_str(vol_map, "fstype", "ext4", vol_ctx),
+                )
+            )
+
+    if home_def is None and not volumes_list:
+        return None
+
+    return validate_storage_config(
+        StorageConfigDef(home=home_def, volumes=tuple(volumes_list))
+    )
 
 
 class YamlConfigParser:
@@ -161,6 +244,8 @@ class YamlConfigParser:
                     )
                 branch_val = branch_str
 
+            storage_def = _parse_storage_config(entry.get("storage"), f"{ctx}.storage")
+
             parsed.append(
                 MachineDef(
                     name=name,
@@ -174,6 +259,7 @@ class YamlConfigParser:
                     sort_order=sort_raw,
                     state=state_val,
                     nvidia_driver_branch=branch_val,
+                    storage=storage_def,
                 )
             )
 
