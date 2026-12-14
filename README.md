@@ -5,6 +5,7 @@ Machine learning cluster management infrastructure for shared GPU machines (`ml-
 [![Test](https://github.com/MLShukai/ml-infra/actions/workflows/test.yml/badge.svg)](https://github.com/MLShukai/ml-infra/actions/workflows/test.yml)
 [![Type Check](https://github.com/MLShukai/ml-infra/actions/workflows/type-check.yml/badge.svg)](https://github.com/MLShukai/ml-infra/actions/workflows/type-check.yml)
 [![Format & Lint](https://github.com/MLShukai/ml-infra/actions/workflows/pre-commit.yml/badge.svg)](https://github.com/MLShukai/ml-infra/actions/workflows/pre-commit.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/MLShukai/ml-infra/blob/main/LICENSE)
 
 ## Overview
 
@@ -39,3 +40,7 @@ just setup   # uv venv --clear, uv sync, pre-commit install
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for project layout, architectural rules, testing strategy, and Git workflow.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
