@@ -1,115 +1,108 @@
-# ソフトウェア構成（叩き台 v0.1）
+# リモートデスクトップ（叩き台 v0.1）
 
 最終更新: 2026-12-12
-関連: `02_user_management_spec.md`、`07_test_environment.md`
+関連: `02_user_management_spec.md`（`/request`、占有）／ `10_machine_onboarding.md`（構成管理）／ `06_investigations.md`（#11、#12）
 
 ---
 
 ## 1. 方針
 
-- **機能の中身（コア）と、Discord を切り離す。** Discord は入口と出口の1つにすぎず、コアは Discord を知らない
-- コアは、CLI からも同じように呼べるようにする。Discord がなくても、全機能を開発・試験できる
-- 外部とつながる部分（SSH、Tailscale、Prometheus、通知、時計）は、すべて差し替えられる形にする。試験では偽物に替える
+- 普段の利用は SSH だけで済ませる。デスクトップは、VRChat や Resonite などの 3D 空間を使う開発のときだけ、**`/request` で頼んだ人にだけ**用意する
+- 1台を1人で占有する方式なので、デスクトップもマシンに1つだけでよい。占有者のためのデスクトップを、GPU の上で1つ動かす
+- 見る手段は2つ用意し、どちらも同じデスクトップを映す
+  - **RDP**（GNOME Remote Desktop）: 普通の作業用。Windows や macOS に標準か公式のクライアントがあり、追加で覚えることが少ない
+  - **Sunshine**（Moonlight で見る）: 3D の表示やゲームのように、遅延と画質が大事なとき用。NVENC で GPU が直接エンコードする
+- デスクトップを頼まなかった占有では、画面のセッションを一切動かさない（GPU のメモリを使わない）
 
-## 2. 構成
+## 2. Debian で使える主なリモートデスクトップ
 
-```
-            入口（呼び出す側）                     コア                          出口（呼ばれる側）
-┌───────────────────────────┐     ┌──────────────────────────┐     ┌──────────────────────────────┐
-│ Discord アダプタ（discord.py） │──▶│ ユースケース               │──▶│ Registry（SQLite）             │
-│ CLI アダプタ（mlgatectl）      │──▶│  register / key / request │──▶│ MachineAgent（SSH → mlgate）   │
-│ 定期処理（スケジューラ）        │──▶│  release / wipe / delete  │──▶│ Tailscale（HTTP API）          │
-└───────────────────────────┘     │  package / config / status│──▶│ Metrics（Prometheus HTTP API） │
-                                    │ 状態遷移・検証・権限        │──▶│ Notifier（Discord / 画面 / メモリ）│
-                                    └──────────────────────────┘     │ Clock、GitSource              │
-                                                                       └──────────────────────────────┘
-```
+| ツール | 方式 | 特徴 | 採否 |
+|---|---|---|---|
+| GNOME Remote Desktop | RDP | GNOME 標準。今の GNOME の画面をそのまま共有する方式と、GDM から別のセッションにログインする方式がある。Wayland で動く | **採用**（共有する方式） |
+| xrdp | RDP | 接続ごとに独立した X11 のセッションを作る。標準のままでは GPU を使わない | 不採用（GPU の 3D を映せない） |
+| KRdp | RDP | KDE Plasma 6 の RDP サーバー | 不採用（デスクトップは GNOME に統一する） |
+| TigerVNC / x11vnc | VNC | 古くからある。遅く、暗号化は別に考える必要がある | 不採用 |
+| Sunshine | 独自（Moonlight） | ゲーム配信用。遅延が小さく、NVENC を使う | **採用**（3D 用） |
 
-### 2.1 コア（`mlgate_core`）
+## 3. 使い方（利用者から見た流れ）
 
-- ユースケースは、`Actor`（誰が、どの権限で）と引数を受け取り、結果のデータを返す。Discord のオブジェクトは一切受け取らない
-- 権限の判定（利用者か管理者か）もコアで行う。入口側は「この人は管理者ロールを持っている」という事実を `Actor` に詰めて渡すだけにする
-- 通知は「誰に・どの種類の知らせを・どの内容で」というデータ（`Notification`）としてコアが作り、`Notifier` に渡す。宛先は `dm:<user>`、`channel:activity`、`channel:admin` のような論理名にする（実際のチャンネル ID はアダプタ側の設定で決まる）
+1. Discord で `/request gpu-a 2d desktop:True`
+2. 占有が始まると、DM に接続情報が届く
+   - RDP: `gpu-a:3389`、ユーザー名と、この占有のためだけのパスワード
+   - Sunshine: Moonlight で `gpu-a` を追加する。初回はペアリングの PIN を `https://gpu-a:47990` に入れる（ログインは RDP と同じパスワード）
+3. Tailscale につながっていれば、RDP クライアントか Moonlight でそのまま開ける
+4. Steam（VRChat、Resonite など）は、デスクトップの中で普通に起動する。ゲーム本体は各自のホームに入る
 
-### 2.2 入口
+- `desktop` を付けなかった占有では、これまでどおり SSH だけになる
+- 占有の途中でも `/desktop gpu-a on` で付けられ、`/desktop gpu-a off` で外せる（§3.1）
+- 予約のときに `desktop:True` を付けておけば、明け渡された時点でデスクトップも用意される
 
-| 入口 | 役割 |
+### 3.1 `/desktop <machine...> on|off`
+
+- 使えるのは、そのマシンの占有者だけ（管理者は他人の占有にも使える）
+- `on`: §4.2 の「始まる」と同じ準備をし、接続情報を DM で送る。すでに `on` なら、接続情報を送り直すだけ
+- `off`: 確認ボタンのあと、デスクトップのセッションだけを止める（画面の中のアプリ、Steam などは終了する）。SSH のセッションやジョブ、Docker のコンテナは止めない。ポートを閉じ、パスワードを捨てる
+- `on` と `off` は何度でも切り替えられる。`on` にするたびにパスワードは作り直す
+- `remote-desktop` タグのないマシンではエラーにする
+- 返信は本人だけ。`#ml-activity` には出さない
+
+## 4. 仕組み
+
+### 4.1 画面
+
+- デスクトップ環境は GNOME（Wayland）に統一する
+- 対象は `remote-desktop` タグの付いたマシン
+- 画面をどの GPU で描くかは、マシン定義の `display` でマシンごとに決める
+
+| `display` | 画面を描く GPU | NVIDIA ドライバ | 仮想モニター | Sunshine のエンコード |
+|---|---|---|---|---|
+| `nvidia`（既定） | NVIDIA の GPU | 画面用の部品も含む `nvidia-driver` | NVIDIA の映像出力に EDID を読み込ませる（ダミープラグは使わない） | NVENC |
+| `igpu` | CPU 内蔵の GPU（Ryzen の内蔵グラフィックなど） | 計算用だけの `nvidia-driver-cuda`（画面用の部品を入れない） | マザーボードの HDMI にダミープラグ、または内蔵 GPU の出力に EDID | VAAPI（内蔵 GPU） |
+
+- `igpu` は、NVIDIA の GPU を計算だけに使い、画面の描画に一切使わせたいマシン用。画面用の部品を含むドライバを入れると、内蔵 GPU の出力にダミープラグを挿していても、GNOME が NVIDIA の GPU で描画してしまうことがあった。計算用だけのドライバにすると、NVIDIA の GPU は画面に使われなくなる
+- `display` を書かなければ `nvidia` として扱う
+- マシンの普段の起動先は `multi-user.target`（画面なし）にしておく
+
+### 4.2 占有の開始と終了
+
+| 場面 | `mlgate` がすること |
 |---|---|
-| Discord アダプタ | スラッシュコマンドとボタンを `Actor`＋引数に変換してコアを呼び、結果を表示用のデータに変換して返す。Discord のロールから `Actor` の権限を決める |
-| CLI アダプタ `mlgatectl` | 同じユースケースをコマンドラインから呼ぶ。開発環境では `--as alice` で誰としても実行できる（本番では管理者の操作用） |
-| 定期処理 | 期限切れの確認、イベントの取り込み、削除の実行、git の同期などを、時刻に合わせてコアに依頼する |
+| `desktop:True` の占有が始まる、または `/desktop on` | 占有者を GDM の自動ログインに設定し、`graphical.target` に切り替える。この占有だけのパスワードを作り、GNOME Remote Desktop（RDP）と Sunshine の Web 画面に設定する。占有者のユーザーサービスとして Sunshine を起動する。RDP と Sunshine のポートを開ける |
+| `/desktop off` | ポートを閉じ、デスクトップのセッションだけを `loginctl terminate-session` で止める。自動ログインを外して `multi-user.target` に戻す。パスワードを捨てる |
+| 占有が終わる（期限切れ、`/release`、明け渡し） | ポートを閉じ、自動ログインを外して `multi-user.target` に戻す。パスワードを捨てる |
 
-### 2.3 表示
+- 予約者がいない期限切れでは、これまでどおりプロセスを止めない。ただし、デスクトップのポートは閉じ、パスワードも捨てる（期限が切れた人は入れない）。セッションは、次の占有のときにほかのプロセスと一緒に止まる
+- 明け渡しでは、`user-<uid>.slice` を止めるときにデスクトップのセッションも一緒に止まる
+- マシンが再起動したときは、`mlgate-boot.service` がデスクトップを自動で立ち上げ直す。だめなら占有者に `/desktop on` のやり直しを DM で頼む（`02` §8.5）
+- Sunshine のペアリング情報は、利用者のホームの `~/.config/sunshine/` に残る。次に同じマシンを使うときは、ペアリングし直さなくてよい
 
-- コアの結果を Discord のメッセージ（本文、埋め込み、ボタン）に変える処理は、**純粋な関数**（`render(result) -> DiscordMessage`）にする。`DiscordMessage` は自前のデータクラスで、送るのは Discord アダプタだけ
-- これにより、表示の内容は Discord なしでスナップショットテストできる
+### 4.3 ポート
 
-### 2.4 出口
+| 用途 | ポート |
+|---|---|
+| RDP | 3389/tcp |
+| Sunshine | 47984、47989、47990、48010/tcp、47998〜48000/udp |
 
-| 差し替え口 | 本番 | 開発・試験 |
-|---|---|---|
-| `Registry` | SQLite | SQLite（一時ファイル） |
-| `MachineAgent` | SSH で各マシンの `mlgate` を呼ぶ | 偽物（呼び出しを記録し、決めた結果を返す）、または試験環境の VM |
-| `Tailscale` | Tailscale API | 偽物の HTTP サーバー |
-| `Metrics` | Prometheus | 決めた値を返す偽物、または試験環境の Prometheus |
-| `Notifier` | Discord | 画面に出すだけ（`console`）、メモリにためる（`memory`、テスト用） |
-| `Clock` | 実際の時刻 | 進められる時計 |
-| `GitSource` | `ml-infra` リポジトリ | 手元のディレクトリ |
+- 普段は nftables で閉じておき、デスクトップ付きの占有の間だけ開ける
+- 共有を受けている人は、占有していなくてもポートに届く。そのため、接続にはこの占有だけのパスワードを必須にする
 
-## 3. 設定
+### 4.4 入れるもの（`remote-desktop` タグ）
 
-- **環境の名前**を `ML_GATES_ENV`（`dev` / `test` / `prod`）で決め、`config/<env>.toml` を読む
-- **秘密情報は環境変数だけ**で渡す（設定ファイルにも git にも入れない）。本番は `/etc/ml-gates/env`、開発は `.env`（git 管理外）から読む
+- `gdm3`、GNOME の最小構成（`gnome-session`、`gnome-shell`、`nautilus`、`gnome-terminal`）、`gnome-remote-desktop`
+- Sunshine（公式の .deb）。KMS で画面を取り込むため、`cap_sys_admin` を付ける
+- Steam（`steam-installer`。32bit のライブラリが要る）
+- 仮想モニターの EDID と、カーネルの起動オプション
 
-| 種類 | 例 | 置き場所 |
-|---|---|---|
-| 秘密情報 | `DISCORD_TOKEN`、`TS_OAUTH_CLIENT_ID`、`TS_OAUTH_CLIENT_SECRET`、`RESTIC_PASSWORD` | 環境変数 |
-| 環境ごとの設定 | Discord のサーバー ID とチャンネル ID（`status`、`activity`、`commands`、`admin`、`alerts`）、ロール ID、`Notifier` の種類、Prometheus の URL、レジストリの場所、`machines.yaml` の場所、tailnet 名 | `config/<env>.toml` |
-| 個別の上書き | 上の設定のどれでも | 環境変数 `MLGATES_<セクション>__<キー>`（例: `MLGATES_DISCORD__CHANNEL_ADMIN`） |
+## 5. 決めたこと
 
-- 設定の読み込みは pydantic-settings を使い、型と必須項目を起動時に検証する
-- 開発（`dev`）の既定値は `notifier = "console"` にする。Discord のトークンがなくても全機能が動く
-- `prod` 以外で動いているときは、Bot の投稿の末尾に環境名（例: `[test]`）を付ける。試験用の投稿を本番と取り違えないため
+- デスクトップは、`/request` の `desktop` オプションか `/desktop on` で頼んだ占有にだけ用意する。占有の途中で `/desktop on|off` で切り替えられる
+- RDP（GNOME Remote Desktop）と Sunshine の両方を用意し、同じデスクトップを映す
+- 接続のパスワードは占有ごとに作り直し、DM で渡す
+- デスクトップ環境は GNOME に統一する
+- 画面を描く GPU はマシンごとに `display: nvidia | igpu` で決める。`igpu` のマシンでは NVIDIA のドライバを計算用だけにする
+- KVM over IP（と、サーバー向けマザーボードの BMC）は管理者だけが使う。利用者のデスクトップには使わない。BIOS、電源、OS の入れ直しまで触れるため、利用者に渡すと「普通の PC として使える」範囲を超える（`01_resources.md` の「管理者の遠隔操作」）
 
-## 4. 試験の分け方
+## 6. 未決事項
 
-| 試験 | 対象 | Discord |
-|---|---|---|
-| コアの単体テスト | ユースケース、状態遷移、検証、権限 | 不要 |
-| 表示のスナップショットテスト | `render` の出力 | 不要 |
-| Discord アダプタの契約テスト | 偽のインタラクションを入れて、正しいユースケースが正しい引数で呼ばれるか | 不要 |
-| 結合試験 | 試験環境の VM 上の `mlgate`、Prometheus など（CLI アダプタから操作） | 不要 |
-| Discord の動作確認 | 権限の設定、本人だけに見える返信、ボタン、DM が届くか | 試験用サーバーで最小限だけ |
-
-- Discord に依存するのは最後の1つだけになる。試験用サーバーで確かめるのは「Discord の仕組みとして正しく見えるか」に絞る
-
-## 5. リポジトリの構成（案）
-
-```
-ml-gates/
-├── src/mlgate_core/        # ユースケース、状態遷移、差し替え口（Protocol）
-├── src/mlgate_adapters/    # discord/、cli/、sqlite/、ssh/、tailscale/、prometheus/、notify/
-├── agent/                  # マシン側の mlgate、mlgate-keys（標準ライブラリだけで書く）
-├── config/                 # dev.toml、test.toml、prod.toml（秘密情報は入れない）
-├── tests/                  # 単体テスト、表示のテスト、Discord アダプタの契約テスト
-├── e2e/                    # 結合試験: answer.toml、first-boot.sh、tofu/、machines.test.yaml、シナリオ（07 §4.0）
-├── Makefile                # pve-base / e2e-up / e2e-test / e2e-down
-└── pyproject.toml          # uv、pytest、pyright（strict）
-```
-
-- マシン側の `agent/` も、判定のロジックは純粋な関数にして単体テストする。systemd や sshd が絡む部分は試験環境の VM で確かめる
-
-## 6. ml-gates の自動更新
-
-ml-gates は、自分のコードの main ブランチを見て、自分で更新する。人が ml-gates に入って作業しなくてよいようにする。
-
-1. 5分ごとに main を確認する（`ml-infra` の確認と同じ仕組み）
-2. 新しいコミットがあっても、**CI（GitHub Actions）が成功したコミットだけ**を取り込む
-3. 取り込む前に、レジストリのバックアップ（`02` §14）を1回取る
-4. `uv sync` → データベースの移行（マイグレーション）→ Bot と定期処理を再起動する
-5. マシン側の `agent/`（`mlgate`、`mlgate-keys`）が変わっていれば、全マシンに配る（構成管理の `mlgate` デプロイだけを流す）
-6. 起動後の確認（Bot が Discord につながる、全マシンの `mlgate` に届く）が通れば完了。`#ml-admin` に、前のコミットと新しいコミットを投稿する
-
-- 確認が通らなければ、前のコミットとバックアップに戻して再起動し、`#ml-alerts` に知らせる。戻したコミットは、次の新しいコミットが来るまで取り込まない
-- マシン側の `mlgate` は、古い形式の `state.json` も読めるようにしておく（更新の途中で、新旧が混ざっても壊れないように）
-- 占有中のマシンに配っても、利用者のプロセスには触れない（`mlgate` の入れ替えと設定の再読み込みだけ）
+- 計算用に AMD の GPU を積んだマシンにも対応するか（`display: igpu` と同じく VAAPI で動く見込み）
+- 調査事項 #11、#12（`06_investigations.md`）

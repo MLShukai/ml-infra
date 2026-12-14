@@ -12,7 +12,7 @@
 
 - [プロジェクトの目的](project_purpose.md) — 共用 ML マシンを Discord から占有・予約・管理するインフラソフトウェア（`ml-gates`・`mlgate`・構成管理・監視・試験環境）
 - [ソフトウェア構成と設計境界](project_architecture.md) — `mlgate_core` は外部 I/O 非依存、`agent/` は標準ライブラリのみ・占有状態の正本はマシン側・`flock`・冪等・`shell=True` 禁止
-- [仕様書（specs/）の索引](project_specs_overview.md) — `specs/` 配下の各ファイルの実体タイトル対応表（ファイル名と中身がずれている点に注意）
+- [仕様書（specs/）の索引](project_specs_overview.md) — `specs/` 配下の各仕様書ファイルと担当範囲の一覧
 
 ## feedback
 

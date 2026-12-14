@@ -3,6 +3,8 @@ name = "ml-infra"
 version = "0.1.0"
 description = "Machine learning cluster management infrastructure (ml-gates, mlgate agent, provisioning, and monitoring)"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = []
 

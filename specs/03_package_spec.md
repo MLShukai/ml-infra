@@ -1,124 +1,199 @@
-# マシンの受け入れと取り外し（叩き台 v0.2）
+# パッケージ管理 仕様書（叩き台 v0.3）
 
-最終更新: 2026-12-13
-関連: `01_resources.md`（マシン定義・タグ）／ `02_user_management_spec.md`（`mlgate`、sshd）／ `03_package_spec.md`（パッケージ）／ `04_status_spec.md`（監視）
+最終更新: 2026-12-14
+関連: `01_resources.md`（マシン定義・タグ）／ `02_user_management_spec.md`（Bot、`mlgate` CLI、レジストリ）／ `11_remote_desktop.md`（`remote-desktop` タグ）
 
 ---
 
-## 1. 方針
+## 1. 範囲
 
-- 人がやるのは「OS を入れて SSH でつなげる状態にする」ことと「git のマシン定義に1件足す」ことだけにする。そこから先（ソフトの導入、NAS、監視、Tailscale、動作確認、公開）は ml-gates が自動で行う
-- 受け入れの処理は何度やり直しても同じ結果になるようにする（途中で失敗しても、もう一度流せば続きから終わる）
-- 本番の受け入れと、試験環境（`07_test_environment.md`）の VM の構成は、同じ構成管理のコードで行う
+- ML マシンに入れる **OS パッケージ（apt など）** を、Discord から申請・追加・削除できるようにする
+- 対象外
+  - Python などの言語パッケージ。これは各自がホームかコンテナで管理する（利用者は sudo なしで uv や conda を使う）
+  - 外部リポジトリ（PPA など）の追加、URL を指定した `.deb` の導入。これらは管理者が構成管理で行う
+  - OS のアップグレード方針（unattended-upgrades など）
 
-## 2. 前提（人が用意する状態）
+## 2. 2種類のパッケージ
 
-| 項目 | 内容 |
-|---|---|
-| OS | Debian / Ubuntu / Arch / Fedora のいずれか（v1 で自動化に対応するのは Debian だけ。§6） |
-| ネットワーク | 192.168.200.0/24 につながり、IP が固定されている（RTX1300 で MAC アドレスに IP を割り当てる） |
-| SSH | sshd が動いている |
-| 管理用アカウント | ユーザー名 `gop`。ml-gates の SSH 公開鍵が `~gop/.ssh/authorized_keys` に入っている。パスワードなしで sudo できる |
+| 種類 | 入れ方 | 正本 | `/package` で消せるか |
+|---|---|---|---|
+| **基本パッケージ** | git の `packages/base.yaml` に書く。ml-gates が変更を見つけて、全マシンに同期する | git | 消せない（git から消す） |
+| **追加パッケージ** | `/package` で入れる | レジストリの `packages` テーブル | 管理者が消せる |
 
-- 管理用アカウントの名前は、`ml-infra` の設定 `admin_user`（既定 `gop`）に1か所だけ書く。受け入れと構成管理のコードは、名前を直接書かずにここから読む
-- すでに `gop` で動いているマシン（CI マシンなど）を受け入れるときは、ml-gates の公開鍵と NOPASSWD の sudoers を足してから `machines.yaml` に載せる
+- **承認なしで入れてよいものは、すべて基本パッケージにする**。追加パッケージは、承認を必要とするものだけになる
+- ドライバ（NVIDIA、ROCm）、外部リポジトリの追加、設定ファイルのように、パッケージ名だけでは済まないものは構成管理（`provision/`）で入れる。`base.yaml` には、設定済みのリポジトリから入れられるパッケージ名だけを書く
+- マシンごとに、`mlgate` が入れたもの（基本と追加の両方）の一覧を `/etc/mlgate/packages.json` に記録する。どちら由来かも残す。削除の対象になるのは、この一覧にあるパッケージだけ
 
-## 3. 受け入れの流れ
-
-### 3.1 人がやること
-
-1. 上の前提の状態にする（OS のインストールは Ventoy の USB で行う）
-2. `ml-infra/machines.yaml` に1件足して git に取り込む
+### `packages/base.yaml`（案）
 
 ```yaml
-  gpu-4070ti-a:
-    ip: 192.168.200.30
-    os: debian
-    gpu: nvidia
-    gpus: 8
-    shared: true
-    tags: [mujou]
+all:
+  # 基本ツール
+  - ca-certificates
+  - curl
+  - wget
+  - gnupg
+  - git
+  - git-lfs
+  - gh            # GitHub CLI（Debian の main にある版）
+  - vim
+  - tmux
+  - htop
+  - btop
+  - nvtop
+  - tree
+  - jq
+  - rsync
+  - zip
+  - unzip
+  - build-essential
+  # メディア（動画・音声・画像・カメラ）
+  - ffmpeg
+  - sox
+  - imagemagick
+  - mediainfo
+  - v4l-utils
+tags:
+  nvidia: []
+  remote-desktop:
+    - obs-studio
+    - firefox-esr
+    - mpv
+    - pavucontrol
+    - v4l2loopback-dkms   # OBS の仮想カメラ
 ```
 
-3. `#ml-admin` に Tailscale のログイン用 URL が届いたら、開いて管理者アカウントでログインする（§3.3 の手順 8）
+- マシンに入るべき基本パッケージは「`all` ＋ そのマシンに付いたタグの分」
+- git から行を消すと、そのパッケージは同期のときにマシンから消える（§5 と同じく模擬実行で確認する）
+- `gh` は Debian の main の版を使う（GitHub 公式の apt リポジトリより古い）。新しい版が要るようになったら、構成管理で公式リポジトリを足し、パッケージ名はそのまま `base.yaml` に残す
+- `build-essential` は、pip や uv がソースからビルドする拡張（C/C++）のために入れる
+- メディア系は `all` に入れる。前処理やデータセット作り（動画の切り出し、音声の変換、カメラの確認）はデスクトップなしの SSH でも使うため
+- **Steam は `base.yaml` に書かず、構成管理の `remote_desktop` デプロイで入れる**。パッケージ名だけでは済まないため
+  - `contrib` リポジトリと i386 の multiarch（`dpkg --add-architecture i386`）を有効にする
+  - 利用許諾の debconf の質問（`steam/question`、`steam/license`）を事前に答えておく。答えていないと、noninteractive の apt で入れられない
+  - `steam-installer` と、32bit の GL ライブラリを入れる。`display: nvidia` のマシンは NVIDIA の 32bit ライブラリ（`nvidia-driver-libs:i386`）、`display: igpu` のマシンは Mesa の 32bit ライブラリ（`libgl1-mesa-dri:i386`）
+- `v4l2loopback-dkms` のモジュールの読み込みは、構成管理の `remote_desktop` デプロイで設定する
+  - `/etc/modules-load.d/v4l2loopback.conf` で起動時に読み込む。`/etc/modprobe.d/v4l2loopback.conf` に `options v4l2loopback exclusive_caps=1 card_label="OBS Virtual Camera"` を書く
+  - 前もって読み込んでおくのは、OBS が仮想カメラを始めるときに `pkexec modprobe` を呼び、利用者に root の認証を求めてしまうため（利用者は root のパスワードを持たない）
+  - DKMS のビルドに要るカーネルヘッダーは、NVIDIA ドライバの DKMS のために入っている（`remote-desktop` のマシンは `display: igpu` でも `nvidia-kernel-open-dkms` を使う）
+- GNOME 一式、`gdm3`、`gnome-remote-desktop`、Sunshine も、設定と組で入れるので構成管理側に置く（`11_remote_desktop.md` §4.4）
 
-### 3.2 ml-gates が自動でやること
+## 3. データモデル（レジストリに追加するテーブル）
 
-ml-gates は git の変更（5分ごとに確認）で新しいマシンを見つけると、`machines` テーブルに `state = onboarding` で登録し、下の手順を順に行う。各手順が終わるたびに `onboard_step` を記録する。進み具合は `#ml-admin` の1つの投稿を書き換えて見せる。
+```sql
+CREATE TABLE packages (
+  id            INTEGER PRIMARY KEY,
+  name          TEXT NOT NULL,              -- apt のパッケージ名
+  target        TEXT NOT NULL,              -- 対象の指定（例: all, tag:nvidia, gpu-4090-a）
+  state         TEXT NOT NULL,              -- pending | approved | rejected | removed
+  reason        TEXT,                       -- 申請理由
+  requested_by  INTEGER REFERENCES users(id),
+  requested_at  TEXT NOT NULL,
+  decided_by    INTEGER REFERENCES users(id),
+  decided_at    TEXT,
+  reject_reason TEXT
+);
+CREATE UNIQUE INDEX packages_live ON packages(name) WHERE state IN ('pending', 'approved');
 
-| # | 手順 | 内容 | 失敗したとき |
-|---|---|---|---|
-| 1 | 接続の確認 | `gop@<ip>`（`admin_user`）に SSH でつなぎ、`sudo -n true` が通ることを確かめる | 中止して `#ml-admin` に理由を出す |
-| 2 | OS の確認 | `/etc/os-release` を読み、マシン定義の `os` と一致するか、対応している OS とバージョンかを確かめる | 中止する |
-| 3 | ハードウェアの確認 | CPU、メモリ、ディスク、NIC、PCI 上の GPU を集めて `inventory` に保存する。マシン定義の `gpu` と `gpus` と食い違えば知らせる | 食い違いは警告だけ（管理者が定義を直すか、そのまま進める） |
-| 4 | 基本の設定 | ホスト名（マシン定義の名前）、タイムゾーン、NTP（systemd-timesyncd）、apt のリポジトリ（Debian の non-free-firmware を含む） | 中止する |
-| 5 | GPU ドライバ | `nvidia` タグ: NVIDIA 公式の apt リポジトリから、ドライバの系列を固定して入れる（§5.1）。`amd` タグ: ROCm。入れたあとに再起動し、戻ってくるのを待って `nvidia-smi` / `rocm-smi` が動くことを確かめる | 中止する |
-| 6 | ソフトの導入 | 基本パッケージ（`base.yaml` の `all` とタグの分）、Docker Engine（公式リポジトリ。データの置き場はローカルディスク）、nvidia-container-toolkit（`nvidia` タグのとき）、`prometheus-node-exporter`（textfile collector を有効にする）、`nfs-common`、auditd（docker の操作の記録。提案） | 中止する |
-| 7 | 管理システムの部品 | グループ `mlusers`、`mlgate` アカウント（forced command と sudoers）、`/usr/local/sbin/mlgate`、利用者の sudoers（`02` §8.4）、`mlgate-keys`、`mlgate-tick.timer`、`/etc/mlgate/`（admins、空の state.json）、sshd の設定（`sshd -t` で検証してから再読み込み）、NAS の `/nas` マウント（systemd の automount） | 中止する。sshd の設定が不正なら、元に戻してから中止する |
-| 8 | Tailscale | Tailscale を入れて `tailscale up --hostname=<名前>` を実行し、表示されたログイン用 URL を `#ml-admin` に投稿する。管理者がログインするまで待つ（タグは付けない）。ログインできたら、API でキーの期限切れを無効にし、デバイス ID を `machines.ts_device_id` に保存する | 24時間待ってもログインされなければ、`#ml-admin` に再通知する |
-| 9 | 動作確認 | 下の §3.4 の確認を流す | 中止する |
-| 10 | 公開 | `state = active` にする。Prometheus の収集先に加える（ml-gates がマシン一覧から収集先のファイルを作り直す）。`shared: true` なら `/request` の対象にする。`#ml-admin` に完了を、`#ml-activity` に「新しいマシンが使えるようになった」を投稿する | — |
+CREATE TABLE package_requesters (           -- 同じパッケージを複数人が申請したときにまとめる
+  package_id  INTEGER NOT NULL REFERENCES packages(id),
+  user_id     INTEGER NOT NULL REFERENCES users(id),
+  PRIMARY KEY (package_id, user_id)
+);
 
-- 途中で止まったときは、管理者が原因を直してから `mlgatectl machine onboard <名前>` で再実行する。済んだ手順も含めて最初から流すが、どの手順も冪等なので、終わっているものは何もせずに通過する
-- 手順 4〜7 は構成管理（pyinfra）のコードで、本番でも試験環境でも同じものを使う
+CREATE TABLE package_status (               -- マシンごとの反映状況
+  package_id  INTEGER NOT NULL REFERENCES packages(id),
+  machine     TEXT NOT NULL,
+  state       TEXT NOT NULL,                -- installed | failed | removed
+  version     TEXT,
+  message     TEXT,
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (package_id, machine)
+);
+```
 
-### 3.3 Tailscale の登録を手作業のログインにする理由
+- `machines` テーブルに `packages_synced INTEGER NOT NULL DEFAULT 1` を追加する。0 なら、そのマシンへの再適用が必要
+- 「あるマシンに入るべきパッケージ」は、基本パッケージ（`base.yaml`）と、`state = 'approved'` の追加パッケージのうち `target` がそのマシンに当てはまるもの、の和集合とする
 
-- マシンを利用者に共有するには、タグを付けずに管理者ユーザーの持ち物として登録する必要がある
-- API（OAuth クライアント）で作る登録用の鍵（auth key）には、必ずタグを付けなければならない。タグ付きのマシンは共有できないので、この方法は使えない
-- 管理者が管理画面で作るタグなしの登録用の鍵なら使えるが、最長 90 日で期限が切れ、長く保管しておくと漏れたときの危険が残る
-- マシンの受け入れはまれなので、ログイン用 URL を 1 回クリックしてもらう方式にする（保管する秘密情報が増えない）
+## 4. コマンド
 
-### 3.4 動作確認
+対象 `[target]` の書き方は `01_resources.md` の「対象の指定方法」と同じ（マシン名、`tag:...`、`all`）。省略したら `all` になる。
 
-| 確認 | 内容 |
+### `/package request <name> [target] [reason]`（全員）
+
+1. 名前を検証する（`^[a-z0-9][a-z0-9+.-]+$`）
+2. 対象の中で動いているマシンを1台選び、`mlgate pkg-check <name>` でリポジトリにあるかを確かめる。候補のバージョンと説明文（`apt-cache show` の Description）を取る
+   - 見つからなければエラーを返す
+   - 基本パッケージに入っている場合や、承認済みで対象も含まれている場合は、「入っています」と返す
+   - 同じ名前の申請が審査待ちになっていれば、申請者として追加するだけにする
+3. 管理者チャンネルに投稿する。載せる内容は、申請者、パッケージ名、バージョン、説明文、展開後の対象マシン、理由。**［承認］［却下］ボタン**を付け、却下のときは理由を入力する
+4. 結果は申請者全員に DM で知らせる。承認されたときは、マシンごとの反映結果も送る
+
+### `/package add <name> [target]`（管理者のみ）
+
+- `request` と同じ検証をして、承認を待たずに `approved` として登録し、すぐに反映する
+- すでに承認済みのパッケージに使うと、対象を書き換える（対象から外れたマシンでは削除される）
+
+### `/package remove <name> [target]`（管理者のみ）
+
+- 確認ボタンのあとに削除する。`target` を省略したら **全マシンから**削除する（パッケージを `state = 'removed'` にする）
+- `target` を指定したときは、そのマシン群だけを対象から外す（`target` を書き換える）
+- 基本パッケージや、`/package` で入れたものでないパッケージは消せない（エラーを返す）
+- 削除の前に `apt-get -s remove` で模擬実行し、**基本パッケージまで一緒に消えてしまう場合は中止する**（どのパッケージが消えるかを返す）
+
+### `/package list [target]`（全員）
+
+- 追加パッケージの一覧: 名前、対象、申請者、承認者、マシンごとの状態（入っている／失敗／反映待ち）
+- 審査待ちの申請も表示する
+
+## 5. マシンへの反映（`mlgate` に追加するサブコマンド）
+
+| サブコマンド | 処理 |
 |---|---|
-| GPU | `nvidia-smi` / `rocm-smi` で、マシン定義どおりの枚数が見える |
-| Docker | `docker run --rm hello-world` が動く。`nvidia` タグなら、GPU を渡したコンテナから GPU が見える |
-| NAS | `/nas` がマウントでき、`/nas/datasets` が読める |
-| 監視 | ml-gates から node_exporter に届き、`mlgate.prom` が出ている |
-| アクセス制御 | 登録されていないユーザーの鍵を `mlgate-keys` が返さない。`gop` は今まで通りログインできる |
-| 占有 | 試験用のユーザーで `mlgate request` と `release` が通り、イベントが出る（試験用のユーザーは確認後に消す） |
-| Tailscale | tailnet に参加していて、キーの期限切れが無効になっている |
+| `pkg-check <name>` | `apt-cache policy` と `apt-cache show` で、候補のバージョンと説明文を返す。基本パッケージかどうかも返す |
+| `pkg-apply`（stdin で、そのマシンに入るべきパッケージの一覧を、基本・追加の区別付きで渡す） | 今の `packages.json` との差分を計算して、入れる・消すを行う。結果を `packages.json` に書き、パッケージごとの結果を JSON で返す |
 
-## 4. 取り外し
+`pkg-apply` の中身:
 
-1. 管理者が `machines.yaml` からそのマシンを消す（または `state: retire` を書く）
-2. ml-gates は `state = retiring` にして、新しい `/request` を受け付けなくする。占有者と予約者には DM で知らせる
-3. 占有が終わるのを待つか、管理者が `/release` で外す
-4. ml-gates が後片付けをする: 利用者アカウントの削除（`mlgate wipe` を全員分）、Tailscale の招待の削除（共有の取り消しは `02` §11 の手順）、Tailscale からデバイスを削除、Prometheus の収集先から外す
-5. `state = retired` にして、`#ml-admin` と `#ml-activity` に知らせる
+```
+apt-get update                                   # 一覧が1時間より古いときだけ
+DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=600 <追加分>
+DEBIAN_FRONTEND=noninteractive apt-get remove  -y -o DPkg::Lock::Timeout=600 <削除分>
+```
 
-- ディスクの消去や OS の入れ直しは、管理者が手作業で行う
+- パッケージ名は配列のまま渡し、シェルを経由させない
+- `autoremove` は行わない（依存関係で入ったパッケージは残す）
+- ほかの処理と同時に動かさないよう、flock で排他する
 
-## 5. 構成管理の作り
+**反映のタイミング**
 
-- pyinfra で書き、手順ごとに「デプロイ」を分ける（`base`、`gpu_nvidia`、`gpu_amd`、`docker`、`mlgate`、`nas`、`monitoring`、`tailscale`、`remote_desktop`。最後のものは `remote-desktop` タグのマシンだけ。`11_remote_desktop.md`）
-- ml-gates は管理用アカウント（`gop`）で SSH して流す。日常の操作（占有、アカウント作成）は `mlgate` アカウントで行い、`gop` は使わない
-- 基本パッケージの同期（`03_package_spec.md`）も、このデプロイの一部として流せるようにする
+- 承認したとき、`add` したとき、`remove` したとき: 対象のマシンにすぐ反映する
+- git の `base.yaml` が変わったとき（ml-gates が5分ごとに確認する）: 全マシンに反映し、結果を管理者チャンネルに投稿する
+- 1時間ごとの定期処理: `packages_synced = 0` のマシン（停止していたマシンなど）に再適用する
+- マシン定義やタグが変わったとき: 全マシンの「入るべき一覧」を計算し直して再適用する。タグが付いたマシンには入り、外れたマシンからは消える
+- 新しいマシンを追加したとき: 初めて構成管理を流したあとに適用する
+- 失敗したら `package_status` を `failed` にし、管理者チャンネルに通知する
 
-### 5.1 NVIDIA ドライバ
+## 6. OS の違いへの対応
 
-- Debian の標準パッケージではなく、NVIDIA 公式の apt リポジトリ（CUDA リポジトリ）を使う。Debian 13 の標準パッケージのドライバは 550 系で、CUDA 13 のコンテナが動かない（CUDA 13 には 580 系以上が要る）。GeForce では、古いドライバで新しい CUDA を動かす仕組み（forward compatibility）も使えない
-- 計算用の構成だけを入れる: `nvidia-driver-cuda nvidia-kernel-open-dkms`（open カーネルモジュール。公式ではこれだけになった。Turing 以降の GPU に対応）。ホストに CUDA Toolkit は入れない（コンテナが持ってくる）。`remote-desktop` タグがあり、`display: nvidia`（既定）のマシンだけは、画面の描画に要る部品も含む `nvidia-driver` を入れる。`display: igpu` のマシンは計算用だけのままにする（`11_remote_desktop.md` §4.1）
-- 系列は `nvidia-driver-pinning-<系列>` で固定する。使う系列は git の `ml-infra` に1か所だけ書く（例: `nvidia_driver_branch: 580`）
-- ドライバのパッケージは自動更新（unattended-upgrades）から外す。ドライバの本体だけが更新されて再起動していないと、カーネル側と食い違って GPU が使えなくなるため
-- 系列を上げるときは、git の系列を書き換えたあと、マシンが空いているときに `/maintenance` を入れてから `mlgatectl machine driver-upgrade <selector>` で1台ずつ更新して再起動する。まず1台で新しい CUDA のコンテナが動くことを確かめてから残りに広げる
-- カーネルはセキュリティ更新として自動で入れる。DKMS が新しいカーネル用のモジュールを作り、再起動は誰も使っていないときに `mlgate tick` が行う（`02` §8.6）
+- v0.1 は Debian（apt）だけを対象にする
+- 他の OS を足すときは、`packages` に OS ごとのパッケージ名の対応（例: `{"debian": "build-essential", "fedora": "@development-tools"}`）を持たせる。`mlgate pkg-apply` は OS ごとのパッケージマネージャーを使い分ける
 
-## 6. OS ごとの対応
+## 7. セキュリティ
 
-| OS | v1 での扱い | 主な違い |
-|---|---|---|
-| Debian | 自動化に対応する | apt、non-free の NVIDIA ドライバ、Docker と ROCm の公式リポジトリ |
-| Ubuntu | 未対応（手順 2 で止める） | apt。ドライバは ubuntu-drivers |
-| Fedora | 未対応 | dnf。NVIDIA は RPM Fusion |
-| Arch | 未対応 | pacman |
+- 入れられるのは、構成管理で設定済みのリポジトリにあるパッケージだけ
+- 承認するのは管理者だけ。`/package add` と `/package remove` も管理者だけが使える
+- 名前を検証し、引数は配列で渡すので、コマンドの注入はできない
+- 操作はすべて `events` に記録し、管理者チャンネルに投稿する
 
-- デプロイの中で OS ごとに分岐する部分は、パッケージ名、リポジトリの追加、ドライバの入れ方に限る。それ以外（`mlgate`、sshd の設定、監視）は共通にする
-- 対応する OS を増やすときは、試験環境で OS ごとのテンプレートを用意し、受け入れの試験シナリオを流してから有効にする
+## 8. 決定ログ
 
-## 7. 未決事項
+- 承認なしで入れてよいものは、すべて基本パッケージにする（自動承認の許可リストは作らない）
+- 基本パッケージは git で管理し、ml-gates が変更を監視して全マシンに同期する
+- `/package remove` は管理者だけ。対象を省略すると全マシンから消す
+- 2026-12-14: `all` に基本ツール（`ca-certificates`、`gh`、`wget`、`gnupg`、`jq`、`rsync`、`zip`/`unzip`、`tree`、`btop`、`build-essential` など）とメディア系（`ffmpeg`、`sox`、`imagemagick`、`mediainfo`、`v4l-utils`）を入れる。`remote-desktop` タグに `obs-studio`、`firefox-esr`、`mpv`、`pavucontrol`、`v4l2loopback-dkms`（OBS の仮想カメラ。モジュールの設定は構成管理）を入れる。Steam は事前設定（contrib、i386、debconf）が要るので構成管理で入れる
 
-- Tailscale のキーの期限切れを無効にする API に、どの権限（OAuth のスコープ）が必要か（調査事項 #2 に含める）。API で無効にできない場合は、ログインのついでに管理画面で無効にしてもらう
-- 最初に固定するドライバの系列（580 か、それより新しい系列か）
+## 9. 未決事項
+
+- サービスとして常駐するパッケージ（デーモンが起動するもの）を、追加パッケージで許すか
+- 削除したときに設定ファイルまで消すか（今の案では `remove` なので残す。`purge` にはしない）

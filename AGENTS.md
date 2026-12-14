@@ -16,7 +16,7 @@ Google Antigravity（Gemini）がこのリポジトリを扱う際の常駐ル�
 - **コントロールプレーン（`ml-gates`）**：Discord Bot・CLI アダプタ（`mlgatectl`）・定期処理・SQLite レジストリ・Prometheus/Alertmanager 連携を担う。コア（`src/mlgate_core/`）とアダプタ（`src/mlgate_adapters/`）を分離する
 - **マシン側エージェント（`agent/`）**：各 ML マシンに配置する `mlgate` CLI と `mlgate-keys`（sshd `AuthorizedKeysCommand`）。占有状態の正本はマシン側（`/etc/mlgate/state.json`）に置き、`ml-gates` 停止中もログイン制御・期限切れ・明け渡しが単独で動き続ける
 - **構成管理・監視・試験環境**：マシン定義（`machines.yaml`）、基本パッケージ（`packages/base.yaml`）、アラートルール（`alerts/`）、pyinfra 構成管理（`provision/`）、Proxmox VE 上の結合試験環境（`e2e/`）
-- **設計仕様**：`specs/` にまとまっている（ファイル名と中身の対応は [memory/project_specs_overview.md](memory/project_specs_overview.md) を参照）
+- **設計仕様**：`specs/` にまとまっている（一覧は [memory/project_specs_overview.md](memory/project_specs_overview.md) を参照）
 
 ## 開発原則
 

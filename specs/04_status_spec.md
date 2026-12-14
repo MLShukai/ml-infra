@@ -1,199 +1,181 @@
-# パッケージ管理 仕様書（叩き台 v0.3）
+# /status と監視 仕様書（叩き台 v1.0）
 
-最終更新: 2026-12-14
-関連: `01_resources.md`（マシン定義・タグ）／ `02_user_management_spec.md`（Bot、`mlgate` CLI、レジストリ）／ `11_remote_desktop.md`（`remote-desktop` タグ）
+最終更新: 2026-12-12
+関連: `02_user_management_spec.md`（Bot、`mlgate` CLI）／ `05_discord_spec.md`（チャンネル）／ `08_core_tools.md`（ツールの選定）／ Whiteboard の「/status と監視」ページ
 
 ---
 
 ## 1. 範囲
 
-- ML マシンに入れる **OS パッケージ（apt など）** を、Discord から申請・追加・削除できるようにする
-- 対象外
-  - Python などの言語パッケージ。これは各自がホームかコンテナで管理する（利用者は sudo なしで uv や conda を使う）
-  - 外部リポジトリ（PPA など）の追加、URL を指定した `.deb` の導入。これらは管理者が構成管理で行う
-  - OS のアップグレード方針（unattended-upgrades など）
+- Discord から全マシンの今の状態を見られるようにする（`/status` と `#ml-status`）
+- 異常を管理者に知らせる（アラート）
+- 範囲外: グラフ（Grafana は入れない）
 
-## 2. 2種類のパッケージ
+## 2. 構成
 
-| 種類 | 入れ方 | 正本 | `/package` で消せるか |
-|---|---|---|---|
-| **基本パッケージ** | git の `packages/base.yaml` に書く。ml-gates が変更を見つけて、全マシンに同期する | git | 消せない（git から消す） |
-| **追加パッケージ** | `/package` で入れる | レジストリの `packages` テーブル | 管理者が消せる |
-
-- **承認なしで入れてよいものは、すべて基本パッケージにする**。追加パッケージは、承認を必要とするものだけになる
-- ドライバ（NVIDIA、ROCm）、外部リポジトリの追加、設定ファイルのように、パッケージ名だけでは済まないものは構成管理（`provision/`）で入れる。`base.yaml` には、設定済みのリポジトリから入れられるパッケージ名だけを書く
-- マシンごとに、`mlgate` が入れたもの（基本と追加の両方）の一覧を `/etc/mlgate/packages.json` に記録する。どちら由来かも残す。削除の対象になるのは、この一覧にあるパッケージだけ
-
-### `packages/base.yaml`（案）
-
-```yaml
-all:
-  # 基本ツール
-  - ca-certificates
-  - curl
-  - wget
-  - gnupg
-  - git
-  - git-lfs
-  - gh            # GitHub CLI（Debian の main にある版）
-  - vim
-  - tmux
-  - htop
-  - btop
-  - nvtop
-  - tree
-  - jq
-  - rsync
-  - zip
-  - unzip
-  - build-essential
-  # メディア（動画・音声・画像・カメラ）
-  - ffmpeg
-  - sox
-  - imagemagick
-  - mediainfo
-  - v4l-utils
-tags:
-  nvidia: []
-  remote-desktop:
-    - obs-studio
-    - firefox-esr
-    - mpv
-    - pavucontrol
-    - v4l2loopback-dkms   # OBS の仮想カメラ
+```
+各 ML マシン                                  ml-gates
+┌───────────────────────────┐               ┌──────────────────────────────┐
+│ mlgate tick（1分ごと）      │               │ Prometheus（30秒ごとに収集）   │──▶ /status、#ml-status（Bot が問い合わせる）
+│  └▶ mlgate.prom を書き出す  │◀── 収集 ────│   └▶ アラートルール（git）      │
+│ node_exporter               │               │ Alertmanager                  │──▶ #ml-alerts（Discord に直接通知）
+│  （textfile collector で    │               │ node_exporter（ml-gates 自身） │
+│   mlgate.prom も公開）      │               └──────────────────────────────┘
+└───────────────────────────┘
+イベント（明け渡し・期限切れなど）は、今まで通り Bot が SSH で `mlgate events` を取りに行く
 ```
 
-- マシンに入るべき基本パッケージは「`all` ＋ そのマシンに付いたタグの分」
-- git から行を消すと、そのパッケージは同期のときにマシンから消える（§5 と同じく模擬実行で確認する）
-- `gh` は Debian の main の版を使う（GitHub 公式の apt リポジトリより古い）。新しい版が要るようになったら、構成管理で公式リポジトリを足し、パッケージ名はそのまま `base.yaml` に残す
-- `build-essential` は、pip や uv がソースからビルドする拡張（C/C++）のために入れる
-- メディア系は `all` に入れる。前処理やデータセット作り（動画の切り出し、音声の変換、カメラの確認）はデスクトップなしの SSH でも使うため
-- **Steam は `base.yaml` に書かず、構成管理の `remote_desktop` デプロイで入れる**。パッケージ名だけでは済まないため
-  - `contrib` リポジトリと i386 の multiarch（`dpkg --add-architecture i386`）を有効にする
-  - 利用許諾の debconf の質問（`steam/question`、`steam/license`）を事前に答えておく。答えていないと、noninteractive の apt で入れられない
-  - `steam-installer` と、32bit の GL ライブラリを入れる。`display: nvidia` のマシンは NVIDIA の 32bit ライブラリ（`nvidia-driver-libs:i386`）、`display: igpu` のマシンは Mesa の 32bit ライブラリ（`libgl1-mesa-dri:i386`）
-- `v4l2loopback-dkms` のモジュールの読み込みは、構成管理の `remote_desktop` デプロイで設定する
-  - `/etc/modules-load.d/v4l2loopback.conf` で起動時に読み込む。`/etc/modprobe.d/v4l2loopback.conf` に `options v4l2loopback exclusive_caps=1 card_label="OBS Virtual Camera"` を書く
-  - 前もって読み込んでおくのは、OBS が仮想カメラを始めるときに `pkexec modprobe` を呼び、利用者に root の認証を求めてしまうため（利用者は root のパスワードを持たない）
-  - DKMS のビルドに要るカーネルヘッダーは、NVIDIA ドライバの DKMS のために入っている（`remote-desktop` のマシンは `display: igpu` でも `nvidia-kernel-open-dkms` を使う）
-- GNOME 一式、`gdm3`、`gnome-remote-desktop`、Sunshine も、設定と組で入れるので構成管理側に置く（`11_remote_desktop.md` §4.4）
+| 部品 | 置き場所 | 入れ方 |
+|---|---|---|
+| node_exporter | 全 ML マシンと ml-gates | Debian のパッケージ（`prometheus-node-exporter`）。textfile collector を有効にする |
+| `mlgate tick` | 全 ML マシン | 1分ごとに占有状態・GPU・プロセスの持ち主を調べ、`mlgate.prom` に書き出す（§3） |
+| Prometheus | ml-gates | Debian のパッケージ。収集間隔は30秒、データの保持は2日 |
+| Alertmanager | ml-gates | Debian のパッケージ。Discord への通知機能（`discord_configs`）を使う |
+| アラートルール | git（`ml-infra/alerts/`） | ml-gates が git の変更を見つけたら取り込み、Prometheus を再読み込みする |
 
-## 3. データモデル（レジストリに追加するテーブル）
+- GPU 専用の exporter は入れない。`mlgate` がもともと `nvidia-smi` / `rocm-smi` を呼んで GPU の持ち主を調べるので、そのついでに使用率なども書き出す。NVIDIA と AMD を同じ形で扱える
+- Prometheus と Alertmanager は ml-gates 上で動かす。台数が少ないので Raspberry Pi で足りる見込み（試験環境で確かめる）
 
-```sql
-CREATE TABLE packages (
-  id            INTEGER PRIMARY KEY,
-  name          TEXT NOT NULL,              -- apt のパッケージ名
-  target        TEXT NOT NULL,              -- 対象の指定（例: all, tag:nvidia, gpu-4090-a）
-  state         TEXT NOT NULL,              -- pending | approved | rejected | removed
-  reason        TEXT,                       -- 申請理由
-  requested_by  INTEGER REFERENCES users(id),
-  requested_at  TEXT NOT NULL,
-  decided_by    INTEGER REFERENCES users(id),
-  decided_at    TEXT,
-  reject_reason TEXT
-);
-CREATE UNIQUE INDEX packages_live ON packages(name) WHERE state IN ('pending', 'approved');
+## 3. `mlgate` が書き出すメトリクス
 
-CREATE TABLE package_requesters (           -- 同じパッケージを複数人が申請したときにまとめる
-  package_id  INTEGER NOT NULL REFERENCES packages(id),
-  user_id     INTEGER NOT NULL REFERENCES users(id),
-  PRIMARY KEY (package_id, user_id)
-);
+`/var/lib/prometheus/node-exporter/mlgate.prom`（一時ファイルに書いてから置き換える）
 
-CREATE TABLE package_status (               -- マシンごとの反映状況
-  package_id  INTEGER NOT NULL REFERENCES packages(id),
-  machine     TEXT NOT NULL,
-  state       TEXT NOT NULL,                -- installed | failed | removed
-  version     TEXT,
-  message     TEXT,
-  updated_at  TEXT NOT NULL,
-  PRIMARY KEY (package_id, machine)
-);
-```
+| メトリクス | ラベル | 内容 |
+|---|---|---|
+| `mlgate_holder_info` | `user` | 占有者（いなければ出さない） |
+| `mlgate_holder_expires_seconds` | — | 占有の期限（UNIX 時刻） |
+| `mlgate_queue_length` | — | 予約の数 |
+| `mlgate_queue_info` | `user`、`position` | 予約者と順番 |
+| `mlgate_last_holder_info` | `user` | 最後の占有者 |
+| `mlgate_maintenance` | — | メンテナンス中なら 1 |
+| `mlgate_leftover_info` | `user`、`kind`（`process` / `container`） | 残りプロセスの持ち主 |
+| `mlgate_logged_in_info` | `user` | ログイン中のユーザー |
+| `mlgate_nas_mounted` | — | `/nas` がマウントできていれば 1 |
+| `mlgate_gpu_info` | `gpu`、`name` | GPU の名前 |
+| `mlgate_gpu_utilization_ratio` | `gpu` | 使用率（0〜1） |
+| `mlgate_gpu_memory_used_bytes` / `_total_bytes` | `gpu` | VRAM |
+| `mlgate_gpu_temperature_celsius` | `gpu` | 温度 |
+| `mlgate_gpu_power_watts` | `gpu` | 電力 |
+| `mlgate_gpu_user_memory_bytes` | `gpu`、`user`、`kind`（`process` / `container`） | GPU を使っている人と、その人が使っている VRAM |
+| `mlgate_tick_timestamp_seconds` | — | 最後に書き出した時刻（書き出しが止まっていないかの確認用） |
 
-- `machines` テーブルに `packages_synced INTEGER NOT NULL DEFAULT 1` を追加する。0 なら、そのマシンへの再適用が必要
-- 「あるマシンに入るべきパッケージ」は、基本パッケージ（`base.yaml`）と、`state = 'approved'` の追加パッケージのうち `target` がそのマシンに当てはまるもの、の和集合とする
+CPU・メモリ・ディスクは node_exporter の標準のメトリクスを使う。
 
-## 4. コマンド
+**GPU の情報の取り方**
 
-対象 `[target]` の書き方は `01_resources.md` の「対象の指定方法」と同じ（マシン名、`tag:...`、`all`）。省略したら `all` になる。
+- NVIDIA の場合
+  - `nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits`
+  - `nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits`
+- AMD の場合: `amd-smi` か `rocm-smi` の JSON 出力を使う（調査事項 #5）
 
-### `/package request <name> [target] [reason]`（全員）
+**プロセスの持ち主の判定**
 
-1. 名前を検証する（`^[a-z0-9][a-z0-9+.-]+$`）
-2. 対象の中で動いているマシンを1台選び、`mlgate pkg-check <name>` でリポジトリにあるかを確かめる。候補のバージョンと説明文（`apt-cache show` の Description）を取る
-   - 見つからなければエラーを返す
-   - 基本パッケージに入っている場合や、承認済みで対象も含まれている場合は、「入っています」と返す
-   - 同じ名前の申請が審査待ちになっていれば、申請者として追加するだけにする
-3. 管理者チャンネルに投稿する。載せる内容は、申請者、パッケージ名、バージョン、説明文、展開後の対象マシン、理由。**［承認］［却下］ボタン**を付け、却下のときは理由を入力する
-4. 結果は申請者全員に DM で知らせる。承認されたときは、マシンごとの反映結果も送る
+- PID から `/proc/<pid>/cgroup` を読み、どの cgroup に属しているかで判定する
+- `user-<uid>.slice` の中（UID が 20000〜59999）: その UID の利用者（SSH でログインして直接動かしたプロセス）
+- `docker-<id>.scope` の中: Docker コンテナのプロセス。`mlgate.keep=true` ラベルのあるコンテナは、管理者やシステムのものとして扱う。それ以外は、そのマシンの占有者（占有者がいなければ `last_holder`）のものとみなす
+- それ以外: システムか管理者のプロセスとして扱い、利用者ごとの集計には入れない
 
-### `/package add <name> [target]`（管理者のみ）
+**残りプロセス（`leftover`）**: 占有者がいないマシンで動き続けている、管理者以外の利用者のプロセスと、`mlgate.keep` ラベルのない Docker コンテナ。期限が切れたあとも動いているジョブなどが該当する。コンテナは `last_holder` のものとして表示する。
 
-- `request` と同じ検証をして、承認を待たずに `approved` として登録し、すぐに反映する
-- すでに承認済みのパッケージに使うと、対象を書き換える（対象から外れたマシンでは削除される）
+## 4. 表示する状態
 
-### `/package remove <name> [target]`（管理者のみ）
+上から順に判定し、最初に当てはまったものを表示する。
 
-- 確認ボタンのあとに削除する。`target` を省略したら **全マシンから**削除する（パッケージを `state = 'removed'` にする）
-- `target` を指定したときは、そのマシン群だけを対象から外す（`target` を書き換える）
-- 基本パッケージや、`/package` で入れたものでないパッケージは消せない（エラーを返す）
-- 削除の前に `apt-get -s remove` で模擬実行し、**基本パッケージまで一緒に消えてしまう場合は中止する**（どのパッケージが消えるかを返す）
-
-### `/package list [target]`（全員）
-
-- 追加パッケージの一覧: 名前、対象、申請者、承認者、マシンごとの状態（入っている／失敗／反映待ち）
-- 審査待ちの申請も表示する
-
-## 5. マシンへの反映（`mlgate` に追加するサブコマンド）
-
-| サブコマンド | 処理 |
+| 表示 | 条件（PromQL の考え方） |
 |---|---|
-| `pkg-check <name>` | `apt-cache policy` と `apt-cache show` で、候補のバージョンと説明文を返す。基本パッケージかどうかも返す |
-| `pkg-apply`（stdin で、そのマシンに入るべきパッケージの一覧を、基本・追加の区別付きで渡す） | 今の `packages.json` との差分を計算して、入れる・消すを行う。結果を `packages.json` に書き、パッケージごとの結果を JSON で返す |
+| ⚫ 応答なし | `up{job="node"} == 0`、または `mlgate_tick_timestamp_seconds` が3分以上前 |
+| 🟡 メンテ中 | `mlgate_maintenance == 1` |
+| 🔴 占有中 | `mlgate_holder_info` がある |
+| 🟠 空き（残りあり） | `mlgate_leftover_info` がある |
+| 🟢 空き | 上のどれでもない |
 
-`pkg-apply` の中身:
+- 「空き（残りあり）」のマシンに `/request` すると、残っているプロセスは止められる（`02_user_management_spec.md` §6）。申請する前に、この表示で分かる
+
+## 5. `/status` コマンド
+
+| 書き方 | 表示 |
+|---|---|
+| `/status` | 全マシンの一覧 |
+| `/status tag:multigpu` など | 対象を絞った一覧 |
+| `/status mine` | 自分が占有・予約しているマシンと、自分の残りプロセスがあるマシン |
+| `/status <マシン名>`（1台に決まるとき） | 詳細表示 |
+
+- 返信は本人にだけ見える。全員で見る一覧は `#ml-status` の常設メッセージ（§6）
+- Bot は Prometheus の HTTP API に問い合わせて表示を作る。［更新］ボタンを押すと問い合わせ直す
+- 一覧と詳細の両方に［更新］ボタンを付ける。一覧には、詳細を開くためのマシン選択メニューも付ける
+
+### 5.1 一覧表示（1行に1台）
 
 ```
-apt-get update                                   # 一覧が1時間より古いときだけ
-DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=600 <追加分>
-DEBIAN_FRONTEND=noninteractive apt-get remove  -y -o DPkg::Lock::Timeout=600 <削除分>
+🔴 gpu-b   [nvidia multigpu]  @alice 残り18時間・予約1     GPU 92%・80/96GB
+🟠 gpu-c   [nvidia]           @bob のジョブが動作中         GPU 100%・20/24GB
+🟢 gpu-a   [nvidia]           —                             GPU 0%・0/24GB
+⚫ gpu-d   [nvidia]           12分前から応答なし
 ```
 
-- パッケージ名は配列のまま渡し、シェルを経由させない
-- `autoremove` は行わない（依存関係で入ったパッケージは残す）
-- ほかの処理と同時に動かさないよう、flock で排他する
+- 並び順はマシン定義（`machines.yaml`）の順にする
+- GPU 欄には、全 GPU の使用率の平均と、VRAM の合計を出す
+- 1ページ20台までにする。超えたらページ送りのボタンを付ける（Discord の埋め込みの文字数制限に収めるため）
+- 末尾に「取得: 12:34」の形で、データの時刻を出す
+- 「応答なし」の経過時間は、最後に `up == 1` だった時刻から計算する（保持期間の2日以内であれば分かる）
 
-**反映のタイミング**
+### 5.2 詳細表示
 
-- 承認したとき、`add` したとき、`remove` したとき: 対象のマシンにすぐ反映する
-- git の `base.yaml` が変わったとき（ml-gates が5分ごとに確認する）: 全マシンに反映し、結果を管理者チャンネルに投稿する
-- 1時間ごとの定期処理: `packages_synced = 0` のマシン（停止していたマシンなど）に再適用する
-- マシン定義やタグが変わったとき: 全マシンの「入るべき一覧」を計算し直して再適用する。タグが付いたマシンには入り、外れたマシンからは消える
-- 新しいマシンを追加したとき: 初めて構成管理を流したあとに適用する
-- 失敗したら `package_status` を `failed` にし、管理者チャンネルに通知する
+| 項目 | 内容 |
+|---|---|
+| 占有 | 占有者、期限（残り時間）、予約者（順番付き） |
+| GPU（1枚ずつ） | `0: RTX 4090  92%  22.1/24GB  71°C  350W  @alice` |
+| CPU・メモリ | 負荷（load1 / コア数）、メモリの使用量 |
+| ディスク | `/` と `/home` の使用率 |
+| NAS | マウントできているか |
+| ログイン中 | ユーザーの一覧 |
+| 残りプロセス | 利用者ごと・種類ごと（プロセス / コンテナ） |
+| パッケージ | 同期できているか（レジストリから） |
+| データの時刻 | 最後に収集できた時刻 |
+| タグ・IP・接続先 | タグ、LAN の IP、Tailscale の名前（`<host>.<tailnet>.ts.net`） |
 
-## 6. OS の違いへの対応
+## 6. ステータスチャンネル（`#ml-status`）
 
-- v0.1 は Debian（apt）だけを対象にする
-- 他の OS を足すときは、`packages` に OS ごとのパッケージ名の対応（例: `{"debian": "build-essential", "fedora": "@development-tools"}`）を持たせる。`mlgate pkg-apply` は OS ごとのパッケージマネージャーを使い分ける
+- 専用のチャンネル `#ml-status` に、一覧表示と同じ内容のメッセージを常設する。書き込めるのは Bot だけ
+- Bot は1分ごとに Prometheus に問い合わせ、内容が変わっていればメッセージを書き換える（投稿を増やさない）
+- メッセージの扱い（ID の保存、消されたときの再投稿、台数が多いときの分割）は `05_discord_spec.md` §5.1
 
-## 7. セキュリティ
+## 7. アラート（`#ml-alerts`）
 
-- 入れられるのは、構成管理で設定済みのリポジトリにあるパッケージだけ
-- 承認するのは管理者だけ。`/package add` と `/package remove` も管理者だけが使える
-- 名前を検証し、引数は配列で渡すので、コマンドの注入はできない
-- 操作はすべて `events` に記録し、管理者チャンネルに投稿する
+アラートルールは git（`ml-infra/alerts/`）で管理する。変更の履歴を git で追える。
 
-## 8. 決定ログ
+| アラート名 | 条件 | 既定のしきい値 |
+|---|---|---|
+| `MachineDown` | `up{job="node"} == 0` が続く | 5分 |
+| `MlgateTickStale` | `mlgate_tick_timestamp_seconds` が古い | 5分 |
+| `DiskUsageHigh` | `/` か `/home` の使用率 | 90% |
+| `GpuTemperatureHigh` | `mlgate_gpu_temperature_celsius` | 85°C |
+| `NasNotMounted` | `mlgate_nas_mounted == 0` | 5分 |
+| `BackupStale` | ml-gates のバックアップが最後に成功した時刻（restic のジョブが textfile に書き出す） | 2時間 |
 
-- 承認なしで入れてよいものは、すべて基本パッケージにする（自動承認の許可リストは作らない）
-- 基本パッケージは git で管理し、ml-gates が変更を監視して全マシンに同期する
-- `/package remove` は管理者だけ。対象を省略すると全マシンから消す
-- 2026-12-14: `all` に基本ツール（`ca-certificates`、`gh`、`wget`、`gnupg`、`jq`、`rsync`、`zip`/`unzip`、`tree`、`btop`、`build-essential` など）とメディア系（`ffmpeg`、`sox`、`imagemagick`、`mediainfo`、`v4l-utils`）を入れる。`remote-desktop` タグに `obs-studio`、`firefox-esr`、`mpv`、`pavucontrol`、`v4l2loopback-dkms`（OBS の仮想カメラ。モジュールの設定は構成管理）を入れる。Steam は事前設定（contrib、i386、debconf）が要るので構成管理で入れる
+- Alertmanager の Discord 通知（Webhook）で `#ml-alerts` に投稿する。同じアラートはまとめて1回だけ送り、解消したら「解消」を送る（`send_resolved: true`）
+- 繰り返しの通知は、解消しないまま長く続いたときだけにする（`repeat_interval: 24h`）
+- `MachineDown` は通知に `@ml-admin` を含める（テンプレートでロールをメンションできるかは調査事項 #8）
+- タグやマシンごとにしきい値を変えたいときは、ルールの中で書き分ける（マシンのタグはラベルとして Prometheus に渡す）
+- パッケージの同期失敗は、レジストリにある情報なので、Bot が直接 `#ml-alerts` に投稿する
 
-## 9. 未決事項
+## 8. データ
 
-- サービスとして常駐するパッケージ（デーモンが起動するもの）を、追加パッケージで許すか
-- 削除したときに設定ファイルまで消すか（今の案では `remove` なので残す。`purge` にはしない）
+- 状態の履歴は Prometheus が2日分だけ持つ。レジストリには状態を保存しない
+- アラートの状態（発生中か、解消したか）は Alertmanager が持つ
+
+## 9. 決定ログ
+
+- 状態の収集とアラートは、Prometheus と Alertmanager に任せる。`mlgate` は状態と GPU の情報を textfile に書き出すだけにする
+- GPU 専用の exporter は入れない（`mlgate` が書き出す）
+- `#ml-status` に常設のメッセージを置く。`/status` の返信は本人にだけ見せる
+- グラフは今は作らない（Grafana は入れない）
+- アラートのしきい値は既定値のままにし、git で管理する
+- GPU を使っている人は cgroup で判定する。Docker コンテナは、占有者（いなければ最後の占有者）のものとみなす
+- 空いているマシンに前の人のプロセスが残っている場合は「空き（残りあり）」と表示する。次に占有した人が来た時点で、そのプロセスを止める
+- 「空いている1台だけを取る」指定は作らない
+
+## 10. 未決事項
+
+- AMD の情報を `amd-smi` と `rocm-smi` のどちらで取るか（調査事項 #5）
+- Alertmanager の Discord 通知で、`@ml-admin` をメンションできるか（調査事項 #8）
