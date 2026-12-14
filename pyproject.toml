@@ -1,0 +1,110 @@
+[project]
+name = "ml-infra"
+version = "0.1.0"
+description = "Machine learning cluster management infrastructure (ml-gates, mlgate agent, provisioning, and monitoring)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/MLShukai/ml-infra"
+Issues = "https://github.com/MLShukai/ml-infra/issues"
+Changelog = "https://github.com/MLShukai/ml-infra/blob/main/CHANGELOG.md"
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mlgate_core", "src/mlgate_adapters"]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.2.0",
+    "pyright[nodejs]>=1.1.400",
+    "pytest>=8.3.5",
+    "pytest-asyncio>=0.25.0",
+    "pytest-cov>=6.1.1",
+    "ruff>=0.8.4",
+]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = [
+    "--color=yes",
+    "--durations=10",
+    "--strict-markers",
+]
+markers = [
+    "slow: long-running tests (deselect with -m 'not slow')",
+    "e2e: end-to-end tests requiring the Proxmox VM environment",
+]
+
+[tool.coverage.run]
+source = ["src/mlgate_core", "src/mlgate_adapters", "agent"]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]
+
+[tool.pyright]
+pythonVersion = "3.12"
+strict = ["./src/", "./agent/"]
+exclude = [
+    "**/__pycache__",
+    "**/.venv",
+    ".agents/skills/yomiyasu/",
+    ".agents/worktrees/",
+    ".claude/worktrees/",
+    "e2e/.tofu/",
+    "artifacts/",
+]
+reportImplicitOverride = true
+reportPrivateUsage = "warning"
+
+[tool.ruff]
+line-length = 88
+indent-width = 4
+target-version = "py312"
+exclude = [
+    ".git",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".venv",
+    ".vscode",
+    ".agents/skills/yomiyasu",
+    ".agents/worktrees",
+    ".claude/worktrees",
+    "build",
+    "dist",
+    "e2e/.tofu",
+    "artifacts",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = [
+    "E203", # Whitespace before ':'
+    "E501", # Line too long (formatter owns this)
+]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"

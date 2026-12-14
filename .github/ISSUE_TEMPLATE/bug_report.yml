@@ -1,0 +1,25 @@
+name: Bug report
+description: Something in ml-infra does not work as specified. Write in English or Japanese.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Include relevant logs or tracebacks (redact secrets).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Minimal command or scenario to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Target machine or environment (dev / test / prod), OS version, and Python version.
+    validations:
+      required: true

@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Testing / coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Tooling caches
+.ruff_cache/
+.mypy_cache/
+.pyright/
+
+# Build output
+dist/
+build/
+
+# Local databases & secrets
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+
+# E2E / VM / OpenTofu artifacts
+artifacts/
+*.qcow2
+*.iso
+*.raw
+.terraform/
+.tofu/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
+
+# AI coding agents
+.agents/worktrees/
+.claude/worktrees/
+
+# OS
+.DS_Store
+Thumbs.db

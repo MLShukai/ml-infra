@@ -1,0 +1,64 @@
+# Contributing to ml-infra
+
+Keep each pull request focused on a single concern. You may write issues and pull requests in English or Japanese.
+
+## Prerequisites
+
+| Tool                             | Version and notes                                          |
+| -------------------------------- | ---------------------------------------------------------- |
+| [uv](https://docs.astral.sh/uv/) | Manages Python, the virtualenv, and locked dependencies    |
+| [just](https://just.systems/)    | Task runner for setup, formatting, testing, and type check |
+| Python                           | 3.12 or later (`.python-version` pins `3.12`)              |
+
+## Setup
+
+```sh
+git clone https://github.com/MLShukai/ml-infra.git
+cd ml-infra
+just setup   # uv venv --clear, uv sync, pre-commit install
+```
+
+## Commands
+
+| Recipe           | What it does                                               |
+| ---------------- | ---------------------------------------------------------- |
+| `just setup`     | Recreate `.venv/`, install dependencies and pre-commit     |
+| `just format`    | Run every pre-commit hook on all files                     |
+| `just test`      | Run pytest with coverage                                   |
+| `just test-fast` | Run pytest excluding `slow` and `e2e` tests                |
+| `just type`      | Run pyright (strict on `src/` and `agent/`, standard else) |
+| `just run`       | Run `format`, `test`, and `type` in order                  |
+| `just clean`     | Remove build, coverage, and cache artifacts                |
+
+Run a single test file with `uv run pytest tests/test_agent_hooks.py -v`, or filter with `uv run pytest -k "<expr>"`.
+
+**`just run` must pass before you commit or open a pull request.**
+
+## Project layout
+
+| Path                   | Contents                                                                      |
+| ---------------------- | ----------------------------------------------------------------------------- |
+| `src/mlgate_core/`     | Pure domain use cases, state transitions, validation, authorization, ports    |
+| `src/mlgate_adapters/` | Discord, CLI (`mlgatectl`), SQLite, SSH, Tailscale, Prometheus, notifications |
+| `agent/`               | Machine-side `mlgate` CLI and `mlgate-keys` (Python standard library only)    |
+| `tests/`               | Unit tests, render snapshot tests, adapter contract tests, hook & layer tests |
+| `specs/`               | Design specifications in Japanese                                             |
+| `memory/`              | Project decisions, feedback, and agent working notes                          |
+
+## Design rules
+
+- **Core / adapter separation**: `src/mlgate_core/` never imports `discord`, `asyncssh`, `httpx`, `sqlite3`, `pyinfra`, or `mlgate_adapters`. External boundaries are injected via abstractions.
+- **Machine-side agent independence**: `agent/` uses only Python's standard library, keeps occupancy state authoritative on the machine with `flock`, makes every subcommand idempotent with JSON output, and passes external command arguments as lists (never `shell=True`).
+- **Secrets out of git**: Never commit tokens, OAuth credentials, passwords, or private keys. Pass secrets via environment variables only (`.env` locally, `/etc/ml-gates/env` in production).
+- **Encapsulation**: Prefix internals, including attributes set in `__init__`, with `_`. Expose only what callers need.
+- **Typing & style**: pyright strict on `src/` and `agent/`, standard elsewhere. ruff formats and lints with line length 88.
+- **Docstrings and comments**: Write in English. Specifications (`specs/`), plans, and `memory/` are written in Japanese.
+- **Dependencies**: Add dependencies with `uv add` / `uv add --dev` and commit `uv.lock`. Do not use `pip install`.
+
+## Git and pull requests
+
+- Branch from `main` as `<type>/<YYYY-MM-DD>/<topic>` (types: `feature`, `fix`, `refactor`, `docs`, `chore`).
+- Write commit messages and PR titles in English as `<type>(<scope>): <summary>`, one concern per commit.
+- Do not commit to `main` directly, force-push, or skip hooks with `--no-verify`.
+- Merge the latest `main` into your branch and run `just run` before opening a pull request.
+- Record user-visible or operator-visible changes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
