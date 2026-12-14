@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Fake rocm-smi executable for E2E VMs without physical AMD GPU hardware."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+DEFAULT_STATE_FILE = Path("/etc/mlgate/fake-rocm.json")
+
+_DEFAULT_PAYLOAD: dict[str, dict[str, object]] = {
+    "card0": {
+        "Card Series": "AMD Radeon Instinct MI210",
+        "Card Model": "0x0c34",
+        "GPU use (%)": "15",
+        "VRAM Total Memory (B)": "68719476736",
+        "VRAM Total Used Memory (B)": "2147483648",
+        "Temperature (Sensor edge) (C)": "46.0",
+        "Average Graphics Package Power (W)": "68.0",
+        "PIDs": [],
+    }
+}
+
+
+def _load_payload() -> dict[str, dict[str, object]]:
+    override = os.environ.get("MLGATE_FAKE_ROCM_FILE")
+    path = Path(override) if override else DEFAULT_STATE_FILE
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return dict(_DEFAULT_PAYLOAD)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--showuse", action="store_true")
+    parser.add_argument("--showmeminfo", nargs="*", default=None)
+    parser.add_argument("--showtemp", action="store_true")
+    parser.add_argument("--showpower", action="store_true")
+    parser.add_argument("--showpids", action="store_true")
+    parser.add_argument("--showproductname", action="store_true")
+    args, _ = parser.parse_known_args(argv)
+
+    payload = _load_payload()
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    for card, info in sorted(payload.items()):
+        print(
+            f"{card}: {info.get('Card Series', 'AMD GPU')} "
+            f"use={info.get('GPU use (%)', '0')}% "
+            f"temp={info.get('Temperature (Sensor edge) (C)', '0')}C"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

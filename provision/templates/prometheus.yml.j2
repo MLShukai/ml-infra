@@ -1,0 +1,27 @@
+global:
+  scrape_interval: {{ scrape_interval | default('30s') }}
+  evaluation_interval: {{ evaluation_interval | default('30s') }}
+
+rule_files:
+  - "{{ rules_glob | default('/etc/prometheus/rules/*.yml') }}"
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - "{{ alertmanager_target | default('127.0.0.1:9093') }}"
+
+scrape_configs:
+  - job_name: "node"
+    file_sd_configs:
+      - files:
+          - "{{ targets_path | default('/etc/prometheus/targets/mlgate.json') }}"
+        refresh_interval: 30s
+{% if include_self_node_exporter | default(true) %}
+  - job_name: "ml-gates"
+    static_configs:
+      - targets:
+          - "127.0.0.1:9100"
+        labels:
+          machine: "ml-gates"
+{% endif %}

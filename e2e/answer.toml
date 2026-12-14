@@ -1,0 +1,23 @@
+# Proxmox VE automated installation answer file for the isolated E2E test VM.
+# Never put real passwords, SSH keys, or production subnet addresses here.
+
+[global]
+keyboard = "en-us"
+country = "jp"
+fqdn = "pve-e2e.test.local"
+mailto = "e2e@example.invalid"
+timezone = "Asia/Tokyo"
+# Dummy placeholder hash for automated test installation only.
+root-password-hashed = "$6$e2etestplaceholder$examplehashonlydonotuseinproduction"
+reboot-on-error = false
+
+[network]
+source = "from-dhcp"
+
+[disk-setup]
+filesystem = "ext4"
+disk-list = ["vda"]
+
+[first-boot]
+source = "from-iso"
+ordering = "fully-up"

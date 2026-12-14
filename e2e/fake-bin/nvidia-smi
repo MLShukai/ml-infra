@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Fake nvidia-smi executable for E2E VMs without physical NVIDIA hardware."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+DEFAULT_STATE_FILE = Path("/etc/mlgate/fake-nvidia.json")
+
+_DEFAULT_PAYLOAD: dict[str, object] = {
+    "driver_version": "580.65.06",
+    "gpus": [
+        {
+            "index": 0,
+            "uuid": "GPU-00000000-0000-0000-0000-000000000000",
+            "name": "NVIDIA GeForce RTX 4090",
+            "utilization_gpu": 12,
+            "memory_used_mib": 1024,
+            "memory_total_mib": 24576,
+            "temperature_c": 42,
+            "power_draw_w": 55.2,
+        },
+        {
+            "index": 1,
+            "uuid": "GPU-11111111-1111-1111-1111-111111111111",
+            "name": "NVIDIA GeForce RTX 4090",
+            "utilization_gpu": 0,
+            "memory_used_mib": 0,
+            "memory_total_mib": 24576,
+            "temperature_c": 36,
+            "power_draw_w": 22.0,
+        },
+    ],
+    "compute_apps": [],
+}
+
+
+def _load_payload() -> dict[str, object]:
+    override = os.environ.get("MLGATE_FAKE_GPU_FILE")
+    path = Path(override) if override else DEFAULT_STATE_FILE
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    count_env = os.environ.get("MLGATE_FAKE_GPUS")
+    payload = dict(_DEFAULT_PAYLOAD)
+    if count_env and count_env.isdigit():
+        count = max(1, int(count_env))
+        gpus = list(_DEFAULT_PAYLOAD["gpus"])  # type: ignore[arg-type]
+        while len(gpus) < count:
+            idx = len(gpus)
+            gpus.append(
+                {
+                    "index": idx,
+                    "uuid": f"GPU-{idx:08d}-0000-0000-0000-000000000000",
+                    "name": "NVIDIA GeForce RTX 4090",
+                    "utilization_gpu": 0,
+                    "memory_used_mib": 0,
+                    "memory_total_mib": 24576,
+                    "temperature_c": 38,
+                    "power_draw_w": 25.0,
+                }
+            )
+        payload["gpus"] = gpus[:count]
+    return payload
+
+
+def _gpu_field(gpu: dict[str, object], driver_version: str, field: str) -> str:
+    mapping: dict[str, object] = {
+        "index": gpu.get("index", 0),
+        "uuid": gpu.get("uuid", ""),
+        "gpu_uuid": gpu.get("uuid", ""),
+        "name": gpu.get("name", "NVIDIA GeForce RTX 4090"),
+        "utilization.gpu": gpu.get("utilization_gpu", 0),
+        "memory.used": gpu.get("memory_used_mib", 0),
+        "memory.total": gpu.get("memory_total_mib", 24576),
+        "temperature.gpu": gpu.get("temperature_c", 40),
+        "power.draw": gpu.get("power_draw_w", 30.0),
+        "driver_version": driver_version,
+    }
+    return str(mapping.get(field.strip(), "0"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--query-gpu", default=None)
+    parser.add_argument("--query-compute-apps", default=None)
+    parser.add_argument("--format", default="")
+    parser.add_argument("-L", "--list-gpus", action="store_true")
+    args, _ = parser.parse_known_args(argv)
+
+    payload = _load_payload()
+    driver_version = str(payload.get("driver_version", "580.65.06"))
+    gpus = payload.get("gpus", [])
+    apps = payload.get("compute_apps", [])
+
+    if args.list_gpus:
+        for gpu in gpus:  # type: ignore[union-attr]
+            print(f"GPU {gpu['index']}: {gpu['name']} (UUID: {gpu['uuid']})")
+        return 0
+
+    if args.query_gpu is not None:
+        fields = [f.strip() for f in args.query_gpu.split(",") if f.strip()]
+        if "noheader" not in args.format:
+            print(", ".join(fields))
+        for gpu in gpus:  # type: ignore[union-attr]
+            print(", ".join(_gpu_field(gpu, driver_version, f) for f in fields))
+        return 0
+
+    if args.query_compute_apps is not None:
+        fields = [f.strip() for f in args.query_compute_apps.split(",") if f.strip()]
+        if "noheader" not in args.format:
+            print(", ".join(fields))
+        for app in apps:  # type: ignore[union-attr]
+            vals = [str(app.get(f, "")) for f in fields]
+            print(", ".join(vals))
+        return 0
+
+    print(f"Fake NVIDIA-SMI {driver_version} | GPUs: {len(gpus)}")  # type: ignore[arg-type]
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

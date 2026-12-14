@@ -1,0 +1,13 @@
+[Unit]
+Description=ML Shared NAS NFS mount ({{ nas_mount_point | default('/nas') }})
+After=network-online.target
+Wants=network-online.target
+
+[Mount]
+What={{ nas_export }}
+Where={{ nas_mount_point | default('/nas') }}
+Type=nfs
+Options=vers=3,nconnect=8,hard,_netdev,nofail
+
+[Install]
+WantedBy=multi-user.target

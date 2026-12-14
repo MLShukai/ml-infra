@@ -1,0 +1,19 @@
+[Unit]
+Description=ml-gates control plane (Discord bot and periodic scheduler)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ ml_gates_user | default('root') }}
+WorkingDirectory={{ ml_gates_workdir | default('/etc/ml-gates/ml-infra') }}
+Environment=ML_GATES_ENV={{ ml_gates_env | default('prod') }}
+EnvironmentFile=/etc/ml-gates/env
+ExecStart={{ ml_gates_bin | default('/opt/ml-gates/.venv/bin/ml-gates') }}
+Restart=on-failure
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

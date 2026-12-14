@@ -1,0 +1,26 @@
+# Isolated E2E test cluster machine definitions (192.168.250.0/24).
+machines:
+  t-ml-1:
+    ip: 192.168.250.21
+    os: debian
+    gpu: nvidia
+    gpus: 2
+    shared: true
+    tags: []
+
+  t-ml-2:
+    ip: 192.168.250.22
+    os: debian
+    gpu: nvidia
+    gpus: 1
+    shared: true
+    tags: [remote-desktop]
+    display: nvidia
+
+  t-ml-3:
+    ip: 192.168.250.23
+    os: debian
+    gpu: amd
+    gpus: 1
+    shared: true
+    tags: []
