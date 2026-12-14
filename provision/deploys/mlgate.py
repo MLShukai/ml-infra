@@ -10,7 +10,10 @@ from pathlib import Path
 from pyinfra.api.deploy import deploy
 from pyinfra.operations import files, server, systemd
 
+from mlgate_core.types import StorageVolumeDef
+
 from ._common import DEFAULT_AGENT_DIR, template_path
+from .storage import render_storage_json
 
 _MLGATE_HOME = "/var/lib/mlgate-ssh"
 
@@ -110,6 +113,7 @@ def deploy_mlgate(
     ssh_public_key: str = "",
     admins: Sequence[str] = (),
     config_payload: Mapping[str, object] | None = None,
+    storage_volumes: Sequence[StorageVolumeDef] | None = None,
     agent_src_dir: Path | None = None,
 ) -> None:
     """Deploy the machine-side ``mlgate`` agent, service account, and SSH access rules."""
@@ -242,6 +246,15 @@ def deploy_mlgate(
         files.put(
             src=io.StringIO(json.dumps(dict(config_payload), indent=2) + "\n"),
             dest="/etc/mlgate/config.json",
+            user="root",
+            group="root",
+            mode="0644",
+        )
+
+    if storage_volumes is not None:
+        files.put(
+            src=io.StringIO(render_storage_json(storage_volumes)),
+            dest="/etc/mlgate/storage.json",
             user="root",
             group="root",
             mode="0644",

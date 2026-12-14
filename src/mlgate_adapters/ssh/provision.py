@@ -15,6 +15,8 @@ from mlgate_core.types import (
     Machine,
     MachineDef,
     OnboardProvisionResult,
+    StorageConfigDef,
+    StorageVolumeDef,
 )
 from provision.deploys import (
     MachineProvisionSpec,
@@ -35,6 +37,7 @@ _SUPPORTED_OS: frozenset[str] = frozenset({"debian"})
 
 _MODULE_STEP_MAP: dict[str, str] = {
     "base": "4_base",
+    "storage": "4_base",
     "gpu_nvidia": "5_gpu_driver",
     "gpu_amd": "5_gpu_driver",
     "docker": "6_software",
@@ -125,6 +128,8 @@ class PyinfraProvisionRunner:
         admins: tuple[str, ...] = (),
         config_payload: dict[str, object] | None = None,
         skip_hardware_gpu: bool = False,
+        storage: StorageConfigDef | None = None,
+        storage_volumes: Sequence[StorageVolumeDef] | None = None,
     ) -> MachineProvisionSpec:
         return MachineProvisionSpec(
             name=name,
@@ -145,6 +150,8 @@ class PyinfraProvisionRunner:
             admins=admins,
             config_payload=config_payload,
             skip_hardware_gpu=skip_hardware_gpu,
+            storage=storage,
+            storage_volumes=storage_volumes,
         )
 
     async def run_onboard_steps(
@@ -220,6 +227,10 @@ class PyinfraProvisionRunner:
             admins=admins,
             config_payload=config_payload,
             skip_hardware_gpu=skip_hardware_gpu,
+            storage=machine.storage,
+            storage_volumes=(
+                machine.storage.volumes if machine.storage is not None else ()
+            ),
         )
         modules = resolve_modules_for_spec(spec)
         if not self._tailscale_enabled:

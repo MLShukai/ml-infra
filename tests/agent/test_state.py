@@ -12,6 +12,7 @@ from agent.state import (
     QueueEntry,
     State,
     StateStore,
+    StorageVolumeSpec,
     apply_disable,
     apply_maintenance,
     apply_release,
@@ -401,3 +402,56 @@ class TestStateStore:
         assert problem.startswith("unreadable:")
         assert loaded.corrupted is True
         assert loaded.holder is None
+
+    def test_load_storage_volumes_missing_and_malformed_return_empty(
+        self, tmp_path: Path
+    ):
+        store = StateStore(root=tmp_path / "etc", var_dir=tmp_path / "var")
+        assert store.load_storage_volumes() == ()
+
+        store.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        store.storage_path.write_text("{corrupt", encoding="utf-8")
+        assert store.load_storage_volumes() == ()
+
+        store.storage_path.write_bytes(b"\xff\xfe\x00\x80")
+        assert store.load_storage_volumes() == ()
+
+        store.storage_path.write_text(json.dumps(["not", "dict"]), encoding="utf-8")
+        assert store.load_storage_volumes() == ()
+
+        store.storage_path.write_text(
+            json.dumps({"volumes": "not-a-list"}), encoding="utf-8"
+        )
+        assert store.load_storage_volumes() == ()
+
+    def test_load_storage_volumes_valid_and_ignores_invalid_or_traversal(
+        self, tmp_path: Path
+    ):
+        store = StateStore(root=tmp_path / "etc", var_dir=tmp_path / "var")
+        store.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "volumes": [
+                {"name": "archive", "base_dir": "/mnt/archive/users"},
+                {"name": "scratch_01", "base_dir": "/mnt/scratch/users"},
+                # Duplicate name ignored.
+                {"name": "archive", "base_dir": "/mnt/other/users"},
+                # Reserved / invalid / traversal names ignored.
+                {"name": "all", "base_dir": "/mnt/all/users"},
+                {"name": "lost+found", "base_dir": "/mnt/lost/users"},
+                {"name": ".ssh", "base_dir": "/mnt/ssh/users"},
+                {"name": "../evil", "base_dir": "/mnt/evil/users"},
+                {"name": "UPPER", "base_dir": "/mnt/upper/users"},
+                # Relative or traversal base_dir ignored.
+                {"name": "rel", "base_dir": "relative/users"},
+                {"name": "trav", "base_dir": "/mnt/../etc"},
+                # Wrong shapes ignored.
+                "not-a-dict",
+                {"name": "missing_dir"},
+            ]
+        }
+        store.storage_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        assert store.load_storage_volumes() == (
+            StorageVolumeSpec(name="archive", base_dir=Path("/mnt/archive/users")),
+            StorageVolumeSpec(name="scratch_01", base_dir=Path("/mnt/scratch/users")),
+        )

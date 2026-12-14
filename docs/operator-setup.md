@@ -231,6 +231,10 @@ ______________________________________________________________________
 2. **`machines.yaml` への登録と git 反映**
 
    - 実機情報を `machines.yaml` に追記して commit & push します（`display`: `nvidia` または `igpu`、リモートデスクトップ対象機には `tags: [remote-desktop]` を付与）。
+   - サブ SSD に `/home` を置く場合や、追加 HDD/SSD を各利用者の `~/<name>` として公開する場合は、マシン定義に任意の `storage:` セクションを追加します（物理マシンではドライブ名ズレを防ぐため `/dev/disk/by-id/...` の指定を推奨します）。
+     - `storage.home`: `{ device: /dev/disk/by-id/..., fstype: ext4 }`（`/home` 用サブ SSD。既存の `/home/<admin_user>/.ssh/authorized_keys` 等を `/run/mlgate-home-stage` 経由でコピーしてから切り替えるため SSH 鍵が失われず、すでに別ディスクが `/home` にマウント済みの場合は二重マウントを防ぐため中断します）
+     - `storage.volumes`: `[{ name: archive, device: /dev/disk/by-id/..., mountpoint: /mnt/archive, fstype: ext4 }]`（`mountpoint` 既定値は `/mnt/<name>`。受け入れ時に `<mountpoint>/users` と `/etc/mlgate/storage.json` を構成し、`mlgate account-create` が `0700` の個人ディレクトリと `~/<name>` シンボリックリンクを自動作成、`wipe` / `account-purge` が後片付けします）
+     - 受け入れ処理は OS ルート／`/boot`／`/boot/efi`／スワップと共有するブロックデバイスへの操作を拒否し、`blkid` で未フォーマット時のみ `mkfs` を実行する（異なるファイルシステムが残っている場合は上書きせず停止）うえで `UUID=` と `nofail` 付きで `/etc/fstab` に永続化します。`alerts/mlgate.rules.yml` の `DiskUsageHigh` も `/|/home|/mnt/.*` を監視します。
    - `ml-gates` 側へマシン定義を取り込みます。
 
    ```bash
@@ -258,7 +262,7 @@ ______________________________________________________________________
 
 ## ステップ 5: Proxmox 上での E2E 検証
 
-本番導入前や大きな仕様変更時は、隔離ネットワーク（`192.168.250.0/24`）上の使い捨て Proxmox VE で結合試験（シナリオ 1–15）を通します。詳細は [`specs/07_test_environment.md`](../specs/07_test_environment.md) を参照してください。
+本番導入前や大きな仕様変更時は、隔離ネットワーク（`192.168.250.0/24`）上の使い捨て Proxmox VE で結合試験（シナリオ 1–16、仮想追加ディスク `scsi1` 上での `storage.volumes` 検証を含む）を通します。詳細は [`specs/07_test_environment.md`](../specs/07_test_environment.md) を参照してください。
 
 ```bash
 # 初回のみ: Proxmox 自動インストールとベースイメージ作成

@@ -16,6 +16,10 @@ machines:
     shared: true
     tags: [remote-desktop]
     display: nvidia
+    storage:
+      volumes:
+        - name: archive
+          device: /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
 
   t-ml-3:
     ip: 192.168.250.23

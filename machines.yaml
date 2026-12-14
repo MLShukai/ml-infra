@@ -8,4 +8,13 @@
 #     shared: true
 #     tags: [remote-desktop]
 #     display: nvidia
+#     storage:
+#       home:
+#         device: /dev/disk/by-id/<sub-ssd-id>
+#         fstype: ext4
+#       volumes:
+#         - name: archive
+#           device: /dev/disk/by-id/<hdd-id>
+#           mountpoint: /mnt/archive
+#           fstype: ext4
 machines: {}

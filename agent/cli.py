@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import os
 import re
+import shutil
 import sys
 from collections import defaultdict
 from collections.abc import Sequence
@@ -32,6 +34,7 @@ from agent.state import (
     Holder,
     PendingEvent,
     StateStore,
+    StorageVolumeSpec,
     apply_disable,
     apply_maintenance,
     apply_release,
@@ -57,6 +60,7 @@ _DEFAULT_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _DEFAULT_REBOOT_REQUIRED_PATH = Path("/run/reboot-required")
 _DEFAULT_NAS_PATH = Path("/nas")
 _DEFAULT_APT_LISTS_DIR = Path("/var/lib/apt/lists")
+_DEFAULT_HOME_ROOT = Path("/home")
 
 _SUDO_REBOOT_RE = re.compile(
     r"^\s*([a-z][a-z0-9_-]{1,31})\s*:\s*.*COMMAND=/(?:usr/)?sbin/reboot(?:\s|$)"
@@ -276,11 +280,65 @@ def _check_reboot_required(
     return days, True
 
 
+def _ensure_user_storage_volumes(
+    user: str,
+    uid: int,
+    volumes: Sequence[StorageVolumeSpec],
+    *,
+    home_root: Path,
+) -> None:
+    if not volumes:
+        return
+    user_home = home_root / user
+    user_home.mkdir(parents=True, exist_ok=True)
+    for vol in volumes:
+        vol.base_dir.mkdir(parents=True, exist_ok=True)
+        target = vol.base_dir / user
+        if target.is_symlink() or (target.exists() and not target.is_dir()):
+            raise ValueError(f"Refusing non-directory volume path {target}")
+        target.mkdir(exist_ok=True)
+        os.chown(target, uid, uid)
+        os.chmod(target, 0o700)
+
+        link_path = user_home / vol.name
+        if link_path.is_symlink():
+            if os.readlink(link_path) != str(target):
+                link_path.unlink()
+                link_path.symlink_to(target)
+            os.lchown(link_path, uid, uid)
+        elif link_path.exists():
+            raise ValueError(f"Refusing to overwrite non-symlink path {link_path}")
+        else:
+            link_path.symlink_to(target)
+            os.lchown(link_path, uid, uid)
+
+
+def _remove_user_storage_volumes(
+    user: str,
+    volumes: Sequence[StorageVolumeSpec],
+) -> None:
+    for vol in volumes:
+        target = vol.base_dir / user
+        if target.is_symlink():
+            target.unlink()
+        elif target.exists():
+            if target.resolve().parent != vol.base_dir.resolve():
+                raise ValueError(
+                    f"Refusing to remove path outside volume base directory: {target}"
+                )
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+
+
 def _handle_account_create(
     args: argparse.Namespace,
     store: StateStore,
     runner: CommandRunner,
     stdin_text: str,
+    *,
+    home_root: Path = _DEFAULT_HOME_ROOT,
 ) -> dict[str, object]:
     user = validate_username(args.user)
     uid = validate_uid(args.uid)
@@ -320,6 +378,9 @@ def _handle_account_create(
         created = False
 
     store.save_keys(user, stdin_text)
+    _ensure_user_storage_volumes(
+        user, uid, store.load_storage_volumes(), home_root=home_root
+    )
     return {"ok": True, "user": user, "uid": uid, "created": created}
 
 
@@ -407,6 +468,7 @@ def _handle_account_purge(
         if uid is not None:
             runner.run(["userdel", "-r", user], check=True)
             purged = True
+        _remove_user_storage_volumes(user, store.load_storage_volumes())
 
         store.save_state(transition.state)
         store.save_banner(transition.state, now=now)
@@ -641,6 +703,7 @@ def _handle_wipe(
         store.remove_keys(user)
         if uid is not None:
             runner.run(["userdel", "-r", user], check=True)
+        _remove_user_storage_volumes(user, store.load_storage_volumes())
 
         store.save_state(transition.state)
         store.save_banner(transition.state, now=now)
@@ -927,11 +990,14 @@ def _dispatch(
     nas_path: Path,
     gdm_conf_path: Path,
     apt_lists_dir: Path,
+    home_root: Path = _DEFAULT_HOME_ROOT,
 ) -> dict[str, object]:
     cmd: str = args.command
 
     if cmd == "account-create":
-        return _handle_account_create(args, store, runner, stdin_text)
+        return _handle_account_create(
+            args, store, runner, stdin_text, home_root=home_root
+        )
     if cmd == "keys-set":
         user = validate_username(args.user)
         count = store.save_keys(user, stdin_text)
@@ -1058,6 +1124,7 @@ def main(
     nas_path: Path = _DEFAULT_NAS_PATH,
     gdm_conf_path: Path = GDM_CONF_PATH,
     apt_lists_dir: Path = _DEFAULT_APT_LISTS_DIR,
+    home_root: Path = _DEFAULT_HOME_ROOT,
 ) -> int:
     """Entrypoint for the ``mlgate`` machine-side CLI."""
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
@@ -1100,6 +1167,7 @@ def main(
             nas_path=nas_path,
             gdm_conf_path=gdm_conf_path,
             apt_lists_dir=apt_lists_dir,
+            home_root=home_root,
         )
     except (ValueError, json.JSONDecodeError, CommandError, RuntimeError) as exc:
         out.write(
