@@ -15,6 +15,8 @@ from mlgate_core.types import StorageVolumeDef
 from ._common import DEFAULT_AGENT_DIR, template_path
 from .storage import render_storage_json
 
+# Pinned below the 20000..59999 user UID range so NFSv3 sec=sys checks match across machines.
+MLUSERS_GID = 19999
 _MLGATE_HOME = "/var/lib/mlgate-ssh"
 
 
@@ -121,7 +123,7 @@ def deploy_mlgate(
     """Deploy the machine-side ``mlgate`` agent, service account, and SSH access rules."""
     agent_dir = DEFAULT_AGENT_DIR if agent_src_dir is None else agent_src_dir
 
-    server.group(group="mlusers", present=True)
+    server.group(group="mlusers", gid=MLUSERS_GID, present=True)
     server.user(
         user="mlgate",
         present=True,

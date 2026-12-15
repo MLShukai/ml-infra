@@ -549,6 +549,30 @@ class TestDeployOrchestration:
             ]
         }
 
+    def test_deploy_mlgate_pins_mlusers_gid(self, monkeypatch: pytest.MonkeyPatch):
+        assert mlgate_deploy.MLUSERS_GID == 19999
+        group_calls: list[dict[str, object]] = []
+
+        monkeypatch.setattr(
+            mlgate_deploy.server,
+            "group",
+            lambda **kw: group_calls.append(dict(kw)),
+        )
+        monkeypatch.setattr(mlgate_deploy.server, "user", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.server, "shell", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.files, "directory", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.files, "put", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.files, "sync", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.systemd, "daemon_reload", lambda **kw: None)
+        monkeypatch.setattr(mlgate_deploy.systemd, "service", lambda **kw: None)
+
+        state = build_pyinfra_state(_sample_spec())
+        for host in state.inventory:
+            state.activate_host(host)
+
+        deploys_init.add_deploy(state, mlgate_deploy.deploy_mlgate)
+        assert group_calls == [{"group": "mlusers", "gid": 19999, "present": True}]
+
     def test_deploy_storage_writes_storage_json_even_when_storage_is_none(
         self, monkeypatch: pytest.MonkeyPatch
     ):
