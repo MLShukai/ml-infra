@@ -16,6 +16,8 @@ from mlgate_adapters.discord.views import (
     InteractiveViewFactory,
     PackageApproveButton,
     PackageRejectButton,
+    StatusBoardDetailSelect,
+    StatusBoardMineButton,
     TailscaleRevokeButton,
 )
 from mlgate_adapters.runtime import RuntimeContainer
@@ -145,6 +147,8 @@ class MlgateDiscordBot(discord.Client):
         self.add_dynamic_items(
             PackageApproveButton,
             PackageRejectButton,
+            StatusBoardMineButton,
+            StatusBoardDetailSelect,
             TailscaleRevokeButton,
         )
         guild_id = self._settings.discord.guild_id
@@ -197,6 +201,25 @@ class MlgateDiscordBot(discord.Client):
                 await self.sync_guild_admins(guild=after.guild)
             except Exception:
                 _LOGGER.exception("Failed to sync guild admin roles on member update")
+
+    async def on_message(self, message: discord.Message) -> None:
+        """Delete non-bot messages in ``#ml-status`` to keep the status board clean."""
+        status_channel_id = self._settings.discord.channel_status
+        if status_channel_id is None:
+            return
+        if message.channel.id != status_channel_id or message.author.bot:
+            return
+        try:
+            await message.delete()
+        except discord.NotFound:
+            return
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            _LOGGER.warning(
+                "Failed to delete stray message in #ml-status (channel=%s, author=%s): %s",
+                status_channel_id,
+                message.author.id,
+                exc,
+            )
 
     async def health_check(self) -> bool:
         """Return whether the Discord gateway connection is healthy."""

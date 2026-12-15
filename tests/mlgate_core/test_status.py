@@ -2,7 +2,7 @@
 
 from datetime import timedelta
 
-from mlgate_core.types import Actor, CoreConfig, MachineMetrics
+from mlgate_core.types import Actor, CoreConfig, MachineMetrics, StatusMessageRecord
 from mlgate_core.usecases.status import (
     classify_visual_status,
     get_status_detail,
@@ -184,3 +184,33 @@ class TestStatusUseCases:
         )
         assert res4.reposted == 1
         assert len(notifier.sent) == 3
+
+        # Board posts include interactive persistent UI components
+        board_msg = notifier.sent[0].message
+        assert len(board_msg.components) == 2
+        assert board_msg.components[0].components[0].custom_id == "board:mine"
+        assert board_msg.components[1].components[0].custom_id == "board:detail:0"
+
+        # Legacy hash computed without components triggers an edit to attach UI components
+        existing_p0 = registry.get_status_message("channel:status", 0)
+        assert existing_p0 is not None
+        legacy_record = StatusMessageRecord(
+            channel_id=existing_p0.channel_id,
+            page_index=existing_p0.page_index,
+            message_id=existing_p0.message_id,
+            content_hash="legacy-hash-without-components",
+            updated_at=existing_p0.updated_at,
+        )
+        registry.upsert_status_message(legacy_record)
+        edits_before = len(notifier.edited)
+        res5 = await sync_status_board(
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res5.edited == 1
+        assert res5.unchanged == 1
+        assert len(notifier.edited) == edits_before + 1
+        assert len(notifier.edited[-1][2].components) == 2

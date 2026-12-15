@@ -18,6 +18,9 @@ from mlgate_adapters.discord import (
     PackageRejectButton,
     PackageRejectModal,
     RegisterModal,
+    StatusBoardDetailSelect,
+    StatusBoardMineButton,
+    StatusBoardView,
     StatusView,
     TailscaleRevokeButton,
     TailscaleRevokeView,
@@ -25,11 +28,12 @@ from mlgate_adapters.discord import (
 )
 from mlgate_adapters.notify import DiscordNotifier, MemoryNotifier
 from mlgate_core.ports import Notifier
-from mlgate_core.render import render_tailscale_revoke_notice
+from mlgate_core.render import render_status_board_page, render_tailscale_revoke_notice
 from mlgate_core.types import (
     BasePackages,
     CoreConfig,
     MachineMetrics,
+    MachineStatusEntry,
 )
 from tests.mlgate_core.conftest import (
     FakeClock,
@@ -286,7 +290,7 @@ class _FakeDiscordContext:
             channel_activity=301,
             channel_admin=302,
             channel_alerts=303,
-            channel_commands=304,
+            channel_general=304,
             channel_status=305,
         )
         self.core_config = CoreConfig(
@@ -662,6 +666,201 @@ class TestDiscordModalsAndViews:
         assert isinstance(
             det_ref_inter.response.edited_messages[-1]["view"], StatusView
         )
+
+
+class _FakeGatewayMessage:
+    def __init__(
+        self,
+        *,
+        channel_id: int,
+        author_bot: bool,
+        delete_error: Exception | None = None,
+    ) -> None:
+        self.channel = type("Channel", (), {"id": channel_id})()
+        self.author = type("Author", (), {"bot": author_bot, "id": 999})()
+        self.deleted = False
+        self._delete_error = delete_error
+
+    async def delete(self) -> None:
+        if self._delete_error is not None:
+            raise self._delete_error
+        self.deleted = True
+
+
+class TestDiscordStatusBoardAndModeration:
+    async def test_persistent_status_board_view_mine_and_detail_ephemeral_replies(self):
+        ctx = _FakeDiscordContext()
+        machine_a = make_machine("gpu-a")
+        machine_b = make_machine("gpu-b", sort_order=2)
+        ctx.registry.upsert_machine(machine_a)
+        ctx.registry.upsert_machine(machine_b)
+        ctx.registry.create_user(
+            discord_id="111",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=ctx.clock.now(),
+        )
+        ctx.metrics.metrics_by_machine["gpu-a"] = MachineMetrics(
+            machine="gpu-a",
+            up=True,
+            tick_timestamp=ctx.clock.now(),
+            down_since_seconds=None,
+            cpu_cores=8,
+            load1=0.5,
+            mem_used_bytes=1024**3,
+            mem_total_bytes=8 * 1024**3,
+            disk_root_ratio=0.2,
+            disk_home_ratio=0.1,
+            nas_mounted=True,
+            maintenance=False,
+            holder="alice",
+            holder_expires=None,
+            queue=(),
+            last_holder=None,
+            leftovers=(),
+            logged_in_users=(),
+            gpus=(),
+        )
+        bot_client = _FakeBotClient(ctx)
+
+        board_msg = render_status_board_page(
+            [
+                MachineStatusEntry(
+                    machine=machine_a,
+                    metrics=ctx.metrics.metrics_by_machine["gpu-a"],
+                    visual_status="occupied",
+                ),
+                MachineStatusEntry(
+                    machine=machine_b,
+                    metrics=None,
+                    visual_status="down",
+                ),
+            ],
+            ctx.clock.now(),
+            page=0,
+            total_pages=1,
+            env_tag="[test]",
+        )
+        view = InteractiveViewFactory(ctx)(board_msg)
+        assert isinstance(view, StatusBoardView)
+        assert view.timeout is None
+
+        alice = _FakeMember(111, "alice", roles=[_FakeRole(100)])
+        norole = _FakeMember(333, "norole", roles=[])
+
+        # Clicking "自分のマシン" replies ephemerally without editing the board
+        mine_btn = await StatusBoardMineButton.from_custom_id(
+            cast(discord.Interaction, _FakeInteraction(alice, client=bot_client)),
+            discord.ui.Button(label="自分のマシン"),
+            re_match(r"^board:mine$", "board:mine"),
+        )
+        mine_inter = _FakeInteraction(alice, client=bot_client)
+        await mine_btn.callback(cast(discord.Interaction, mine_inter))
+        assert mine_inter.response.deferred is True
+        assert mine_inter.response.edited_messages == []
+        assert len(mine_inter.followup.sent) == 1
+        sent_mine = mine_inter.followup.sent[0]
+        assert sent_mine["ephemeral"] is True
+        assert isinstance(sent_mine["view"], StatusView)
+        mine_embeds = sent_mine["embeds"]
+        assert isinstance(mine_embeds, list) and "gpu-a" in (
+            mine_embeds[0].description or ""
+        )
+        assert "gpu-b" not in (mine_embeds[0].description or "")
+
+        # Selecting a machine opens ephemeral detail without editing the board
+        raw_select: discord.ui.Select[discord.ui.View] = discord.ui.Select(
+            custom_id="board:detail:0",
+            options=[discord.SelectOption(label="gpu-a", value="gpu-a")],
+        )
+        detail_sel = await StatusBoardDetailSelect.from_custom_id(
+            cast(discord.Interaction, _FakeInteraction(alice, client=bot_client)),
+            raw_select,
+            re_match(r"^board:detail:(?P<page>\d+)$", "board:detail:0"),
+        )
+        sel_inter = _FakeInteraction(alice, client=bot_client)
+        detail_sel._refresh_state(  # type: ignore[reportPrivateUsage]  # simulate discord.py Select dispatch
+            cast(discord.Interaction, sel_inter),
+            {"values": ["gpu-a"]},
+        )
+        await detail_sel.callback(cast(discord.Interaction, sel_inter))
+        assert sel_inter.response.deferred is True
+        assert sel_inter.response.edited_messages == []
+        assert len(sel_inter.followup.sent) == 1
+        sent_detail = sel_inter.followup.sent[0]
+        assert sent_detail["ephemeral"] is True
+        assert isinstance(sent_detail["view"], StatusView)
+        det_embeds = sent_detail["embeds"]
+        assert isinstance(det_embeds, list) and "gpu-a" in (det_embeds[0].title or "")
+
+        # User without role receives ephemeral error on both button and select
+        denied_inter = _FakeInteraction(norole, client=bot_client)
+        await mine_btn.callback(cast(discord.Interaction, denied_inter))
+        assert "権限がありません" in denied_inter.last_reply_text()
+        assert denied_inter.followup.sent[0]["ephemeral"] is True
+
+        denied_sel_inter = _FakeInteraction(norole, client=bot_client)
+        detail_sel._refresh_state(  # type: ignore[reportPrivateUsage]  # simulate discord.py Select dispatch
+            cast(discord.Interaction, denied_sel_inter),
+            {"values": ["gpu-a"]},
+        )
+        await detail_sel.callback(cast(discord.Interaction, denied_sel_inter))
+        assert "権限がありません" in denied_sel_inter.last_reply_text()
+        assert denied_sel_inter.followup.sent[0]["ephemeral"] is True
+
+    async def test_on_message_deletes_non_bot_messages_in_status_channel_only(self):
+        settings = load_settings(
+            env="dev",
+            environ={
+                "MLGATES_DISCORD__CHANNEL_STATUS": "305",
+                "MLGATES_DISCORD__CHANNEL_GENERAL": "304",
+            },
+        )
+        bot = MlgateDiscordBot(settings)
+
+        # Human message in #ml-status -> deleted
+        human_in_status = _FakeGatewayMessage(channel_id=305, author_bot=False)
+        await bot.on_message(cast(discord.Message, human_in_status))
+        assert human_in_status.deleted is True
+
+        # Bot's own persistent board post in #ml-status -> preserved
+        bot_in_status = _FakeGatewayMessage(channel_id=305, author_bot=True)
+        await bot.on_message(cast(discord.Message, bot_in_status))
+        assert bot_in_status.deleted is False
+
+        # Human message in #ml-general -> preserved
+        human_in_general = _FakeGatewayMessage(channel_id=304, author_bot=False)
+        await bot.on_message(cast(discord.Message, human_in_general))
+        assert human_in_general.deleted is False
+
+        # Missing Manage Messages permission or already deleted -> swallowed gracefully
+        forbidden_msg = _FakeGatewayMessage(
+            channel_id=305,
+            author_bot=False,
+            delete_error=discord.Forbidden(
+                Mock(status=403, reason="Forbidden"), "Missing Permissions"
+            ),
+        )
+        await bot.on_message(cast(discord.Message, forbidden_msg))
+        assert forbidden_msg.deleted is False
+
+        not_found_msg = _FakeGatewayMessage(
+            channel_id=305,
+            author_bot=False,
+            delete_error=discord.NotFound(
+                Mock(status=404, reason="Not Found"), "Unknown Message"
+            ),
+        )
+        await bot.on_message(cast(discord.Message, not_found_msg))
+        assert not_found_msg.deleted is False
+
+        # When channel_status is unset (None), on_message does nothing
+        unset_bot = MlgateDiscordBot(load_settings(env="dev", environ={}))
+        msg_when_unset = _FakeGatewayMessage(channel_id=305, author_bot=False)
+        await unset_bot.on_message(cast(discord.Message, msg_when_unset))
+        assert msg_when_unset.deleted is False
 
 
 def re_match(pattern: str, text: str) -> re.Match[str]:
