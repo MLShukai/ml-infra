@@ -72,6 +72,84 @@ clean:
     find . -type d -name "__pycache__" -prune -exec rm -r {} +
     find . -type d -name ".pytest_cache" -prune -exec rm -r {} +
 
+# Bootstrap ml-gates control-plane host prerequisites, venv, SSH keys, and env template
+gates-bootstrap:
+    ./install.sh bootstrap
+
+# Mount and verify no_root_squash on /nas-admin and initialize NAS directories
+gates-nas:
+    ./install.sh nas
+
+# Verify SFTP access and initialize local & remote restic backup repositories
+gates-backup-init:
+    ./install.sh backup-init
+
+# Configure and restart Prometheus, Node Exporter, and Alertmanager
+gates-monitoring:
+    ./install.sh monitoring
+
+# Validate config, Tailscale OAuth, NAS mount, restic backup, and Discord readiness
+gates-check:
+    ./install.sh check
+
+# Enable and start ml-gates.service (requires real DISCORD_TOKEN)
+gates-enable:
+    ./install.sh services
+
+# Run mlgatectl with /etc/ml-gates/env loaded under sudo
+[positional-arguments]
+ctl *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sudo_cmd="${SUDO-sudo}"
+    etc_dir="${MLGATES_ETC_DIR:-/etc/ml-gates}"
+    opt_dir="${MLGATES_OPT_DIR:-/opt/ml-gates}"
+    env_file="${etc_dir}/env"
+    bin="${opt_dir}/.venv/bin/mlgatectl"
+
+    run_ctl='
+        set -euo pipefail
+        env_file="$1"
+        bin="$2"
+        shift 2
+        if [[ ! -x "${bin}" ]]; then
+            printf "ERROR: %s not found. Run ./install.sh python (or just gates-bootstrap) first.\n" "${bin}" >&2
+            exit 1
+        fi
+        if [[ ! -f "${env_file}" ]]; then
+            printf "ERROR: %s not found. Run ./install.sh env (or just gates-bootstrap) first.\n" "${env_file}" >&2
+            exit 1
+        fi
+        printf -v sq "\047"
+        printf -v cr "\r"
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            line="${line%"${cr}"}"
+            [[ "${line}" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+            if [[ "${line}" =~ ^[[:space:]]*export[[:space:]]+(.*)$ ]]; then
+                line="${BASH_REMATCH[1]}"
+            fi
+            if [[ "${line}" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+                key="${BASH_REMATCH[1]}"
+                val="${BASH_REMATCH[2]}"
+                if [[ ${#val} -ge 2 && "${val:0:1}" == "\"" && "${val: -1}" == "\"" ]]; then
+                    val="${val:1:${#val}-2}"
+                elif [[ ${#val} -ge 2 && "${val:0:1}" == "${sq}" && "${val: -1}" == "${sq}" ]]; then
+                    val="${val:1:${#val}-2}"
+                fi
+                export "${key}=${val}"
+            fi
+        done < "${env_file}"
+        unset MLGATES_ETC_DIR MLGATES_OPT_DIR MLGATES_VAR_DIR
+        export ML_GATES_ENV="${ML_GATES_ENV:-prod}"
+        exec "${bin}" "$@"
+    '
+
+    if [[ -n "${sudo_cmd}" ]]; then
+        exec "${sudo_cmd}" bash -c "${run_ctl}" _ "${env_file}" "${bin}" "$@"
+    else
+        exec bash -c "${run_ctl}" _ "${env_file}" "${bin}" "$@"
+    fi
+
 # Build disposable Proxmox VE base image (artifacts/pve-base.qcow2)
 pve-base:
     #!/usr/bin/env bash
