@@ -8,10 +8,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TextIO, cast
+from typing import Protocol, TextIO, cast, runtime_checkable
 
 from mlgate_adapters.config import AppSettings, EnvironmentName, load_settings
 from mlgate_adapters.runtime import RuntimeContainer
+from mlgate_adapters.tailscale import HttpxTailscaleClient, TailscaleCheckResult
 from mlgate_core.errors import MlgateError, ValidationError
 from mlgate_core.render import (
     render_add_keys_reply,
@@ -75,6 +76,11 @@ from mlgate_core.usecases import (
 from mlgate_core.validation import USERNAME_RE, expand_target_selector
 
 type ContainerFactory = Callable[[AppSettings], RuntimeContainer]
+
+
+@runtime_checkable
+class _TailscaleConnectivityClient(Protocol):
+    async def check_connectivity(self) -> TailscaleCheckResult: ...
 
 
 def _to_jsonable(value: object) -> object:
@@ -294,6 +300,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "check-config",
         parents=[gp],
         help="Validate environment configuration and print non-secret summary.",
+    )
+
+    # check-tailscale
+    subparsers.add_parser(
+        "check-tailscale",
+        parents=[gp],
+        help="Verify Tailscale OAuth credentials, tailnet devices, and invite access.",
     )
 
     # register
@@ -973,6 +986,71 @@ async def _dispatch_async(
     raise ValidationError(f"Unknown command: {cmd}")
 
 
+async def _run_check_tailscale(
+    settings: AppSettings,
+    *,
+    container_factory: ContainerFactory | None = None,
+) -> tuple[TailscaleCheckResult, str]:
+    client_id = (
+        settings.ts_oauth_client_id.get_secret_value()
+        if settings.ts_oauth_client_id is not None
+        else ""
+    )
+    client_secret = (
+        settings.ts_oauth_client_secret.get_secret_value()
+        if settings.ts_oauth_client_secret is not None
+        else ""
+    )
+    if not client_id or not client_secret:
+        raise ValidationError(
+            "TS_OAUTH_CLIENT_ID and TS_OAUTH_CLIENT_SECRET must be set"
+        )
+
+    if container_factory is not None:
+        container = container_factory(settings)
+        try:
+            if not isinstance(container.tailscale, _TailscaleConnectivityClient):
+                raise ValidationError(
+                    "Tailscale client does not support connectivity checks"
+                )
+            res = await container.tailscale.check_connectivity()
+        finally:
+            await container.aclose()
+    else:
+        client = HttpxTailscaleClient(
+            tailnet=settings.tailscale.tailnet,
+            api_base_url=settings.tailscale.api_base_url,
+            client_id=client_id,
+            client_secret=client_secret,
+        )
+        try:
+            res = await client.check_connectivity()
+        finally:
+            await client.aclose()
+
+    if not res.oauth_ok:
+        raise ValidationError(
+            f"Tailscale OAuth check failed for tailnet={res.tailnet!r}"
+        )
+    if not res.device_invites_ok:
+        scopes_display = (
+            ", ".join(res.granted_scopes) if res.granted_scopes else "(none)"
+        )
+        raise ValidationError(
+            "Tailscale device_invites write check failed "
+            f"(granted_scopes={scopes_display}; requires one of "
+            "'device_invites', 'device_invites:write', 'all', 'all:write')"
+        )
+
+    scopes_text = ",".join(res.granted_scopes) if res.granted_scopes else "(none)"
+    human_text = (
+        f"tailscale ok: tailnet={res.tailnet}, "
+        f"devices={res.total_devices} (untagged={res.untagged_devices}), "
+        f"scopes={scopes_text}, device_invites_ok={res.device_invites_ok}"
+    )
+    return res, human_text
+
+
 async def _run_with_container(
     args: argparse.Namespace,
     container: RuntimeContainer,
@@ -1028,13 +1106,20 @@ def main(
         out.flush()
         return 0
 
-    factory: ContainerFactory = (
-        RuntimeContainer.build if container_factory is None else container_factory
-    )
     try:
         _validate_actor_flags(args, settings)
-        container = factory(settings)
-        result, human_text = asyncio.run(_run_with_container(args, container))
+        if args.command == "check-tailscale":
+            result, human_text = asyncio.run(
+                _run_check_tailscale(settings, container_factory=container_factory)
+            )
+        else:
+            factory: ContainerFactory = (
+                RuntimeContainer.build
+                if container_factory is None
+                else container_factory
+            )
+            container = factory(settings)
+            result, human_text = asyncio.run(_run_with_container(args, container))
     except MlgateError as exc:
         if json_mode:
             out.write(
