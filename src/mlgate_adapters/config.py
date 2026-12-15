@@ -42,7 +42,7 @@ class DiscordConfig(BaseModel):
     role_admin: int | None = None
     channel_status: int | None = None
     channel_activity: int | None = None
-    channel_commands: int | None = None
+    channel_general: int | None = None
     channel_admin: int | None = None
     channel_alerts: int | None = None
 

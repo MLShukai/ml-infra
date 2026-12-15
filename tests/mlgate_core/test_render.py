@@ -5,15 +5,20 @@ from datetime import timedelta
 from mlgate_core.render import (
     VISUAL_STATUS_ICON,
     render_confirm_prompt,
+    render_desktop_reply,
     render_package_approval_request,
     render_package_approval_resolved,
     render_register_reply,
+    render_release_reply,
+    render_request_reply,
     render_status_board_page,
     render_status_detail,
     render_status_list,
     render_tailscale_revoke_notice,
 )
 from mlgate_core.types import (
+    DesktopControlResult,
+    DesktopMachineOutcome,
     GpuMetric,
     KeyLineResult,
     MachineMetrics,
@@ -21,6 +26,11 @@ from mlgate_core.types import (
     PackageRecord,
     PackageStatusRecord,
     RegisterResult,
+    ReleaseMachineOutcome,
+    ReleaseMachinesResult,
+    RequestMachineOutcome,
+    RequestMachinesResult,
+    SelectMenuSpec,
     StatusDetailResult,
     StatusListResult,
     User,
@@ -148,6 +158,22 @@ class TestRenderSnapshots:
         assert f"{VISUAL_STATUS_ICON['down']} **gpu-d**" in desc
         assert "12分前から応答なし" in desc
         assert msg.embeds[0].footer == "取得: 12:00 | [test]"
+        assert len(msg.components) == 2
+        assert msg.components[0].components[0].custom_id == "board:mine"
+        select_comp = msg.components[1].components[0]
+        assert isinstance(select_comp, SelectMenuSpec)
+        assert select_comp.custom_id == "board:detail:0"
+        assert [opt.value for opt in select_comp.options] == [
+            "gpu-b",
+            "gpu-c",
+            "gpu-a",
+            "gpu-m",
+            "gpu-d",
+        ]
+
+        empty_msg = render_status_board_page([], now, page=0, total_pages=1)
+        assert len(empty_msg.components) == 1
+        assert empty_msg.components[0].components[0].custom_id == "board:mine"
 
     def test_status_list_and_detail_components(self, clock: FakeClock):
         now = clock.now()
@@ -246,3 +272,73 @@ class TestRenderSnapshots:
         conf_msg = render_confirm_prompt("確認", "実行しますか？", "ok:1", "cancel:1")
         assert conf_msg.ephemeral is True
         assert conf_msg.components[0].components[0].custom_id == "ok:1"
+
+    def test_request_and_desktop_replies_include_ephemeral_dm_blocked_warning(
+        self, clock: FakeClock
+    ):
+        now = clock.now()
+        user = User(1, "d1", "alice", 20000, "alice@example.com", False, now)
+
+        req_msg = render_request_reply(
+            RequestMachinesResult(
+                user=user,
+                duration_s=3600,
+                desktop=True,
+                outcomes=(
+                    RequestMachineOutcome(
+                        machine="gpu-a",
+                        ok=True,
+                        status="acquired",
+                        expires=now + timedelta(hours=1),
+                        first_time_machine=True,
+                        ts_invite_sent=True,
+                        dm_blocked=True,
+                    ),
+                ),
+            ),
+            env_tag="[test]",
+        )
+        assert req_msg.ephemeral is True
+        assert "DM を送信できませんでした" in req_msg.content
+        assert "ダイレクトメッセージを受け取れる設定" in req_msg.content
+        assert "DM の Tailscale 招待を承認" not in req_msg.content
+
+        desk_msg = render_desktop_reply(
+            DesktopControlResult(
+                state="on",
+                outcomes=(
+                    DesktopMachineOutcome(
+                        machine="gpu-a",
+                        ok=True,
+                        state="on",
+                        dm_blocked=True,
+                    ),
+                ),
+            ),
+            env_tag="[test]",
+        )
+        assert desk_msg.ephemeral is True
+        assert "接続情報の DM 送信に失敗しました" in desk_msg.content
+        assert "接続情報を DM で送信しました" not in desk_msg.content
+        assert "DM を送信できませんでした" in desk_msg.content
+        assert "ダイレクトメッセージを受け取れる設定" in desk_msg.content
+
+        rel_msg = render_release_reply(
+            ReleaseMachinesResult(
+                actor_username="alice",
+                is_admin=False,
+                outcomes=(
+                    ReleaseMachineOutcome(
+                        machine="gpu-a",
+                        ok=True,
+                        status="handover",
+                        new_holder="bob",
+                        dm_blocked=True,
+                    ),
+                ),
+            ),
+            env_tag="[test]",
+        )
+        assert rel_msg.ephemeral is True
+        assert "DM を送信できませんでした" in rel_msg.content
+        assert "ダイレクトメッセージを受け取れる設定" in rel_msg.content

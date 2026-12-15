@@ -56,6 +56,7 @@ class TestAppSettings:
             config_dir=CONFIG_DIR,
             environ={
                 "MLGATES_DISCORD__CHANNEL_ADMIN": "123456789012345678",
+                "MLGATES_DISCORD__CHANNEL_GENERAL": "223456789012345678",
                 "MLGATES_PROMETHEUS__URL": "http://127.0.0.1:19090",
                 "MLGATES_PROMETHEUS__RELOAD_URL": "http://127.0.0.1:19090/-/reload",
                 "MLGATES_SSH__PORT": "2222",
@@ -69,6 +70,7 @@ class TestAppSettings:
         )
 
         assert settings.discord.channel_admin == 123456789012345678
+        assert settings.discord.channel_general == 223456789012345678
         assert settings.prometheus.url == "http://127.0.0.1:19090"
         assert settings.prometheus.reload_url == "http://127.0.0.1:19090/-/reload"
         assert settings.ssh.port == 2222
@@ -78,6 +80,13 @@ class TestAppSettings:
         assert settings.git.self_update_enabled is True
         assert settings.git.nvidia_driver_branch == "580"
         assert settings.docs.user_guide_url == "https://discord.com/channels/1/2/3"
+
+    def test_rejects_removed_channel_commands_setting(self):
+        with pytest.raises(ValueError, match="channel_commands"):
+            load_settings(
+                config_dir=CONFIG_DIR,
+                environ={"MLGATES_DISCORD__CHANNEL_COMMANDS": "123456"},
+            )
 
     def test_reads_secrets_from_environment_only(self):
         settings = load_settings(

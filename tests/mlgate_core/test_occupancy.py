@@ -484,3 +484,143 @@ class TestOccupancyUseCases:
         )
         assert too_short.outcomes[0].ok is False
         assert "5m〜336h" in (too_short.outcomes[0].error or "")
+
+    async def test_dm_blocked_request_and_desktop_report_ephemerally_without_public_fallback(
+        self,
+        registry: InMemoryRegistry,
+        key_inspector: FakeKeyInspector,
+        nas: FakeNasManager,
+        tailscale: FakeTailscaleClient,
+        machine_agent: FakeMachineAgent,
+        notifier: MemoryNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        registry.upsert_machine(
+            make_machine("gpu-rd", tags=("nvidia", "remote-desktop"))
+        )
+        await self._register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            nas=nas,
+            tailscale=tailscale,
+            machine_agent=machine_agent,
+            notifier=notifier,
+            clock=clock,
+        )
+        alice = Actor("d-alice", has_user_role=True, has_admin_role=False)
+        notifier.dm_allowed["d-alice"] = False
+        notifier.sent.clear()
+
+        req_res = await request_machines(
+            alice,
+            "gpu-rd",
+            "2h",
+            desktop=True,
+            registry=registry,
+            machine_agent=machine_agent,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req_res.outcomes[0].ok is True
+        assert req_res.outcomes[0].dm_blocked is True
+        assert not any(n.destination == "channel:general" for n in notifier.sent)
+
+        notifier.sent.clear()
+        desk_res = await desktop_control(
+            alice,
+            "gpu-rd",
+            "on",
+            registry=registry,
+            machine_agent=machine_agent,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert desk_res.outcomes[0].ok is True
+        assert desk_res.outcomes[0].dm_blocked is True
+        assert not any(n.destination == "channel:general" for n in notifier.sent)
+
+        # When admin turns on desktop for another user whose DM is blocked,
+        # fallback to channel:general IS emitted since the target user has no interaction.
+        admin = Actor("d-admin", has_user_role=True, has_admin_role=True)
+        notifier.sent.clear()
+        admin_desk_res = await desktop_control(
+            admin,
+            "gpu-rd",
+            "on",
+            admin=True,
+            registry=registry,
+            machine_agent=machine_agent,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert admin_desk_res.outcomes[0].ok is True
+        assert admin_desk_res.outcomes[0].dm_blocked is False
+        assert any(
+            n.destination == "channel:general" and n.kind == "dm_blocked_fallback"
+            for n in notifier.sent
+        )
+
+        # Self /release triggering handover suppresses public fallback for actor's own DM
+        await self._register_user(
+            "d-bob",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            nas=nas,
+            tailscale=tailscale,
+            machine_agent=machine_agent,
+            notifier=notifier,
+            clock=clock,
+        )
+        bob = Actor("d-bob", has_user_role=True, has_admin_role=False)
+        await request_machines(
+            bob,
+            "gpu-rd",
+            "2h",
+            registry=registry,
+            machine_agent=machine_agent,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        notifier.sent.clear()
+        rel_res = await release_machines(
+            alice,
+            "gpu-rd",
+            registry=registry,
+            machine_agent=machine_agent,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert rel_res.outcomes[0].ok is True
+        assert rel_res.outcomes[0].status == "handover"
+        assert rel_res.outcomes[0].dm_blocked is True
+        assert not any(n.destination == "channel:general" for n in notifier.sent)
+
+        # Even if machine_agent.request rejects (res.ok=False) after a blocked invite DM,
+        # dm_blocked is preserved on the outcome.
+        registry.upsert_machine(make_machine("gpu-maint", ts_device_id="dev-maint"))
+        machine_agent.maintenance_flags["gpu-maint"] = True
+        notifier.sent.clear()
+        maint_req = await request_machines(
+            alice,
+            "gpu-maint",
+            "2h",
+            registry=registry,
+            machine_agent=machine_agent,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert maint_req.outcomes[0].ok is False
+        assert maint_req.outcomes[0].ts_invite_sent is True
+        assert maint_req.outcomes[0].dm_blocked is True
+        assert not any(n.destination == "channel:general" for n in notifier.sent)

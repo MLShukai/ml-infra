@@ -1191,6 +1191,23 @@ class MemoryNotifier:
         self._next_msg_id = 1
 
     async def send(self, notification: Notification) -> str | None:
+        if notification.destination.startswith("dm:"):
+            target_id = notification.destination.removeprefix("dm:")
+            if not self.dm_allowed.get(target_id, True):
+                if notification.fallback_on_dm_block:
+                    self.sent.append(
+                        Notification(
+                            destination="channel:general",
+                            kind="dm_blocked_fallback",
+                            message=DiscordMessage(
+                                content=f"<@{target_id}> DM を受け取れる設定にしてください",
+                                ephemeral=False,
+                            ),
+                            target_user_discord_id=target_id,
+                        )
+                    )
+                    self._next_msg_id += 1
+                return None
         self.sent.append(notification)
         msg_id = f"msg-{self._next_msg_id}"
         self._next_msg_id += 1
