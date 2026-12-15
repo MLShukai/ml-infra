@@ -26,3 +26,7 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 - Strengthened `tests/test_layers.py` to enforce top-level imports across `src/` and `agent/` and forbid `yaml`, `pydantic`, and `pydantic_settings` in `src/mlgate_core/`.
 - Containerized Proxmox VE E2E execution (`e2e/Dockerfile`, `compose.e2e.yaml`, `e2e/pve-base.sh`, `e2e/e2e-up.sh`, `e2e/e2e-down.sh`, `e2e/provision-cluster.sh`) and unified E2E orchestration (`pve-base`, `e2e-up`, `e2e-test`, `e2e-down`) into `justfile` (delegating to `compose.e2e.yaml`), removing `Makefile`.
 - Updated `specs/01_resources.md`, `specs/02_user_management_spec.md`, `specs/10_machine_onboarding.md`, `specs/12_user_guide.md`, `docs/operator-setup.md`, and live Proxmox E2E Scenario 16 (`tests/e2e/test_scenarios.py`) to reflect the unified `/etc/mlgate/storage.json` schema (`target`, `managed_local`), automatic `~/nas` and `~/datasets` home links, and differential `/wipe` persistence.
+
+### Fixed
+
+- Pinned the `mlusers` group to `MLUSERS_GID = 19999` (`gid 19999`, directly below the `20000..59999` user UID range) in `provision/deploys/mlgate.py` so NFSv3 `sec=sys` permissions on `/nas/datasets` (`root:mlusers`, mode `3775`) match numerically across all ML machines and `ml-gates` (documented in `docs/operator-setup.md` §2.2).

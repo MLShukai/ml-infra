@@ -151,6 +151,15 @@ ______________________________________________________________________
 
    - `mlgatectl machine onboard` を実行すると、`provision/deploys/nas.py` が各 ML マシンへ `paths.nas_export`（`192.168.200.11:/volume1/public`）の `/nas` 自動マウントを構成し、あわせて `/etc/mlgate/storage.json` に共有 NAS リンク（`nas` → `/nas/users/{user}`、`datasets` → `/nas/datasets`、`managed_local: false`）を書き出します。これにより、`mlgate account-create` 時に各利用者の `~/nas`・`~/datasets` シンボリックリンクが自動作成されます。
 
+   - 共有データセットディレクトリ `/nas-admin/datasets`（ML マシン側からは `/nas/datasets`）は `root:mlusers`・モード `3775` とし、全 ML マシンと `ml-gates` で同一の数値 GID（`gid 19999`）に揃えます（NFSv3 の `sec=sys` はグループ名ではなく数値 GID で権限判定するため）。`provision/deploys/mlgate.py` は各 ML マシンの `mlusers` グループを `MLUSERS_GID = 19999`（利用者 UID 帯域 `20000..59999` の直前）で固定して作成するため、`ml-gates` 側でも `groupadd -g 19999 mlusers` 等で同じ `gid 19999` を割り当ててください。
+
+     ```bash
+     sudo groupadd -g 19999 mlusers
+     sudo mkdir -p /nas-admin/users /nas-admin/datasets
+     sudo chown root:mlusers /nas-admin/datasets
+     sudo chmod 3775 /nas-admin/datasets
+     ```
+
 3. **`restic` ローカル & 遠隔 SFTP バックアップの初期化**
 
    - バックアップ専用の Ed25519 SSH 鍵を生成します（パスフレーズなし、`chmod 600`）。
