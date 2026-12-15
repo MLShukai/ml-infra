@@ -10,6 +10,7 @@ from mlgate_core.ports import Clock, MachineAgent, MetricsClient, Notifier, Regi
 from mlgate_core.render import STATUS_PAGE_SIZE, render_status_board_page
 from mlgate_core.types import (
     Actor,
+    ButtonSpec,
     CoreConfig,
     DiscordMessage,
     Machine,
@@ -60,6 +61,34 @@ def _board_message_hash(msg: DiscordMessage) -> str:
                 "footer": e.footer,
             }
             for e in msg.embeds
+        ],
+        "components": [
+            [
+                {
+                    "kind": "button",
+                    "label": comp.label,
+                    "custom_id": comp.custom_id,
+                    "style": comp.style,
+                    "disabled": comp.disabled,
+                }
+                if isinstance(comp, ButtonSpec)
+                else {
+                    "kind": "select",
+                    "custom_id": comp.custom_id,
+                    "placeholder": comp.placeholder,
+                    "options": [
+                        {
+                            "label": opt.label,
+                            "value": opt.value,
+                            "description": opt.description,
+                            "default": opt.default,
+                        }
+                        for opt in comp.options
+                    ],
+                }
+                for comp in row.components
+            ]
+            for row in msg.components
         ],
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")

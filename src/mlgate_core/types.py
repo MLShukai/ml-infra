@@ -634,6 +634,7 @@ class Notification:
     kind: str
     message: DiscordMessage
     target_user_discord_id: str | None = None
+    fallback_on_dm_block: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -738,6 +739,7 @@ class RequestMachineOutcome:
     ts_invite_sent: bool = False
     desktop_credentials: DesktopCredentials | None = None
     desktop_error: str | None = None
+    dm_blocked: bool = False
     error: str | None = None
 
 
@@ -759,6 +761,7 @@ class ReleaseMachineOutcome:
     ok: bool
     status: Literal["handover", "released", "unbooked", "noop", "error"]
     new_holder: str | None = None
+    dm_blocked: bool = False
     error: str | None = None
 
 
@@ -799,6 +802,7 @@ class DesktopMachineOutcome:
     ok: bool
     state: Literal["on", "off"]
     credentials: DesktopCredentials | None = None
+    dm_blocked: bool = False
     error: str | None = None
 
 

@@ -35,17 +35,18 @@ ______________________________________________________________________
 
    - 以下の 5 つのテキストチャンネルを作成し、各チャンネルの **チャンネルの編集（歯車）** → **権限** で `@everyone`・`ml-user`・`ml-admin`・Bot（招待後に Bot ロールまたは Bot メンバーを追加）の権限を次の表どおり設定します。
 
-   | チャンネル     | `@everyone` | `ml-user`         | `ml-admin`        | Bot                                                           | 用途                                                       |
-   | -------------- | ----------- | ----------------- | ----------------- | ------------------------------------------------------------- | ---------------------------------------------------------- |
-   | `#ml-status`   | 閲覧不可    | 閲覧可 / 送信拒否 | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可   | 全マシンの状態を示す常設メッセージ（20 台ごとに 1 投稿）   |
-   | `#ml-activity` | 閲覧不可    | 閲覧可 / 送信拒否 | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可                            | 占有・予約・明け渡し・メンテナンス・パッケージ追加の履歴   |
-   | `#ml-commands` | 閲覧不可    | 閲覧可 / 送信可   | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可   | コマンド実行場所・利用案内ピン留め・質問窓口               |
-   | `#ml-admin`    | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可   | パッケージ承認待ち・管理者操作監査・削除予定・git 同期結果 |
-   | `#ml-alerts`   | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可（Alertmanager は Webhook） | マシン応答なし・NAS・バックアップ・パッケージ同期の異常    |
+   | チャンネル     | `@everyone` | `ml-user`         | `ml-admin`        | Bot                                                                            | 用途                                                                        |
+   | -------------- | ----------- | ----------------- | ----------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+   | `#ml-status`   | 閲覧不可    | 閲覧可 / 送信可   | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可 / メッセージ管理可 | 全マシン状態の常設ボード（UI 付き）・`/status` 等実行（通常投稿は自動削除） |
+   | `#ml-activity` | 閲覧不可    | 閲覧可 / 送信拒否 | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可                                             | 占有・予約・明け渡し・メンテナンス・パッケージ追加の履歴                    |
+   | `#ml-general`  | 閲覧不可    | 閲覧可 / 送信可   | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可                    | 通常の連絡・相談・雑談・利用案内ピン留め・コマンド実行                      |
+   | `#ml-admin`    | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可                    | パッケージ承認待ち・管理者操作監査・削除予定・git 同期結果                  |
+   | `#ml-alerts`   | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可（Alertmanager は Webhook）                  | マシン応答なし・NAS・バックアップ・パッケージ同期の異常                     |
 
    - **権限設定の要点**:
      - 全チャンネルで `@everyone` の **チャンネルを見る**（`View Channels`）を **✕（拒否）** にし、許可するロールのみ **✓（許可）** にします。
-     - `#ml-status`・`#ml-activity` では `ml-user` / `ml-admin` の **メッセージを送信**（`Send Messages`）を **✕（拒否）** にし、Bot のみ **✓** にします。
+     - `#ml-status` では利用者が `/status` などのスラッシュコマンドを実行できるよう `ml-user` / `ml-admin` の **メッセージを送信**（`Send Messages`）を **✓（許可）** にし、Bot に **メッセージの管理**（`Manage Messages`）を付与します（人間の通常テキスト投稿は Bot が自動削除し、常設ボードを維持します）。
+     - `#ml-activity` では `ml-user` / `ml-admin` の **メッセージを送信**（`Send Messages`）を **✕（拒否）** にし、Bot のみ **✓** にします。
      - `#ml-alerts` では `ml-admin` の **メッセージを送信** を **✕** にし、Bot のみ **✓** にします（Alertmanager からの通知は後述の Webhook 経由で投稿されます）。
    - 各チャンネルを右クリック → **ID をコピー** でチャンネル ID（`MLGATES_DISCORD__CHANNEL_*`）を控えます。サーバーアイコン右クリック → **ID をコピー** でギルド ID（`MLGATES_DISCORD__GUILD_ID`）も控えます。
 
@@ -61,7 +62,7 @@ ______________________________________________________________________
    - 同じ **Bot** ページの **Privileged Gateway Intents** セクションで **Server Members Intent**（`intents.members = True`）を **ON** にして **Save Changes** を押します（`ml-admin` / `ml-user` ロール同期に必須）。
    - 左メニュー **OAuth2** → **URL Generator** を開きます:
      - **SCOPES**: `bot` と `applications.commands` にチェックを入れます。
-     - **BOT PERMISSIONS**: `View Channels`（チャンネルを見る）、`Send Messages`（メッセージを送信）、`Embed Links`（埋め込みリンク）、`Read Message History`（メッセージ履歴を読む、`#ml-status` の常設メッセージ更新用）にチェックを入れます。
+     - **BOT PERMISSIONS**: `View Channels`（チャンネルを見る）、`Send Messages`（メッセージを送信）、`Manage Messages`（メッセージの管理、`#ml-status` の通常投稿自動削除用）、`Embed Links`（埋め込みリンク）、`Read Message History`（メッセージ履歴を読む、`#ml-status` の常設メッセージ更新用）にチェックを入れます。
    - 画面下部に生成された **GENERATED URL** をブラウザで開き、対象サーバーを選択して Bot を招待します。招待後、手順 3 の各チャンネル権限で Bot ロール／メンバーの許可を確認してください。
 
 6. **スラッシュコマンドの実行制限**
@@ -71,7 +72,7 @@ ______________________________________________________________________
 
 7. **利用者向け案内のピン留め**
 
-   - [`specs/12_user_guide.md`](../specs/12_user_guide.md) の案内本文を `#ml-commands` に投稿し、投稿メニューから **メッセージをピン留め** します。
+   - [`specs/12_user_guide.md`](../specs/12_user_guide.md) の案内本文を `#ml-general` に投稿し、投稿メニューから **メッセージをピン留め** します。
    - その投稿を右クリック → **メッセージリンクをコピー** で URL（`https://discord.com/channels/<guild_id>/<channel_id>/<message_id>`）を取得し、`MLGATES_DOCS__USER_GUIDE_URL`（または `config/prod.toml` の `[docs] user_guide_url`）に設定します。設定すると、初回 `/request` 時の DM に案内リンクが自動で添えられます。
 
 8. **秘密情報と環境変数 (`/etc/ml-gates/env`) の設定**
@@ -97,7 +98,7 @@ ______________________________________________________________________
    MLGATES_DISCORD__ROLE_ADMIN=<ml-admin-role-id>
    MLGATES_DISCORD__CHANNEL_STATUS=<ml-status-channel-id>
    MLGATES_DISCORD__CHANNEL_ACTIVITY=<ml-activity-channel-id>
-   MLGATES_DISCORD__CHANNEL_COMMANDS=<ml-commands-channel-id>
+   MLGATES_DISCORD__CHANNEL_GENERAL=<ml-general-channel-id>
    MLGATES_DISCORD__CHANNEL_ADMIN=<ml-admin-channel-id>
    MLGATES_DISCORD__CHANNEL_ALERTS=<ml-alerts-channel-id>
    MLGATES_DOCS__USER_GUIDE_URL=<pinned-guide-message-url>

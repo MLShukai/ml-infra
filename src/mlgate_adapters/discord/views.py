@@ -579,6 +579,189 @@ class StatusView(discord.ui.View):
         await edit_with_message(interaction, rendered, view=next_view)
 
 
+class StatusBoardMineButton(
+    discord.ui.DynamicItem[discord.ui.Button[discord.ui.View]],
+    template=r"^board:mine$",
+):
+    """Persistent ``[自分のマシン]`` button on the ``#ml-status`` board."""
+
+    def __init__(self, *, context: DiscordAppContext | None = None) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label="自分のマシン",
+                style=discord.ButtonStyle.secondary,
+                custom_id="board:mine",
+            )
+        )
+        self._context = context
+
+    @classmethod
+    @override
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item[discord.ui.View],
+        match: re.Match[str],
+        /,
+    ) -> "StatusBoardMineButton":
+        return cls(context=resolve_context_from_interaction(interaction))
+
+    @override
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        ctx = self._context or resolve_context_from_interaction(interaction)
+        if ctx is None:
+            await respond_with_message(
+                interaction,
+                render_error("Bot コンテキストが初期化されていません。"),
+            )
+            return
+
+        env_tag = ctx.core_config.env_tag
+        actor = build_actor_from_interaction(interaction, ctx.discord_config)
+        try:
+            listing = await get_status_list(
+                actor,
+                "mine",
+                registry=ctx.registry,
+                machine_agent=ctx.machine_agent,
+                metrics=ctx.metrics,
+                clock=ctx.clock,
+                config=ctx.core_config,
+            )
+        except MlgateError as exc:
+            await respond_with_message(
+                interaction, render_error(str(exc), env_tag=env_tag)
+            )
+            return
+
+        rendered = render_status_list(listing, env_tag=env_tag)
+        await respond_with_message(
+            interaction, rendered, view=StatusView(rendered, context=ctx)
+        )
+
+
+class StatusBoardDetailSelect(
+    discord.ui.DynamicItem[discord.ui.Select[discord.ui.View]],
+    template=r"^board:detail:(?P<page>\d+)$",
+):
+    """Persistent machine-detail select menu on the ``#ml-status`` board."""
+
+    def __init__(
+        self,
+        page: int,
+        *,
+        placeholder: str = "詳細を見るマシンを選択",
+        options: list[discord.SelectOption] | None = None,
+        context: DiscordAppContext | None = None,
+    ) -> None:
+        super().__init__(
+            discord.ui.Select(
+                custom_id=f"board:detail:{page}",
+                placeholder=placeholder,
+                options=options or [],
+            )
+        )
+        self._context = context
+
+    @classmethod
+    @override
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item[discord.ui.View],
+        match: re.Match[str],
+        /,
+    ) -> "StatusBoardDetailSelect":
+        options: list[discord.SelectOption] = []
+        placeholder = "詳細を見るマシンを選択"
+        if isinstance(item, discord.ui.Select):
+            options = list(item.options)
+            if item.placeholder:
+                placeholder = item.placeholder
+        return cls(
+            int(match.group("page")),
+            placeholder=placeholder,
+            options=options,
+            context=resolve_context_from_interaction(interaction),
+        )
+
+    @override
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if not self.item.values:
+            return
+        await interaction.response.defer(ephemeral=True)
+        ctx = self._context or resolve_context_from_interaction(interaction)
+        if ctx is None:
+            await respond_with_message(
+                interaction,
+                render_error("Bot コンテキストが初期化されていません。"),
+            )
+            return
+
+        env_tag = ctx.core_config.env_tag
+        actor = build_actor_from_interaction(interaction, ctx.discord_config)
+        machine_name = self.item.values[0]
+        try:
+            detail = await get_status_detail(
+                actor,
+                machine_name,
+                registry=ctx.registry,
+                machine_agent=ctx.machine_agent,
+                metrics=ctx.metrics,
+                clock=ctx.clock,
+                config=ctx.core_config,
+            )
+        except MlgateError as exc:
+            await respond_with_message(
+                interaction, render_error(str(exc), env_tag=env_tag)
+            )
+            return
+
+        rendered = render_status_detail(detail, env_tag=env_tag)
+        await respond_with_message(
+            interaction, rendered, view=StatusView(rendered, context=ctx)
+        )
+
+
+class StatusBoardView(discord.ui.View):
+    """Persistent ``timeout=None`` view attached to ``#ml-status`` board messages."""
+
+    def __init__(
+        self,
+        message: DiscordMessage,
+        *,
+        context: DiscordAppContext | None = None,
+    ) -> None:
+        super().__init__(timeout=None)
+        for row in message.components:
+            for comp in row.components:
+                if isinstance(comp, ButtonSpec) and comp.custom_id == "board:mine":
+                    self.add_item(StatusBoardMineButton(context=context))
+                elif isinstance(comp, SelectMenuSpec) and comp.custom_id.startswith(
+                    "board:detail:"
+                ):
+                    raw_page = comp.custom_id.removeprefix("board:detail:")
+                    page = int(raw_page) if raw_page.isdigit() else 0
+                    options = [
+                        discord.SelectOption(
+                            label=opt.label,
+                            value=opt.value,
+                            description=opt.description,
+                            default=opt.default,
+                        )
+                        for opt in comp.options
+                    ]
+                    self.add_item(
+                        StatusBoardDetailSelect(
+                            page,
+                            placeholder=comp.placeholder,
+                            options=options,
+                            context=context,
+                        )
+                    )
+
+
 class InteractiveViewFactory:
     """``ViewFactory`` wiring ``DiscordMessage`` specs to interactive Discord views."""
 
@@ -606,6 +789,8 @@ class InteractiveViewFactory:
                     return TailscaleRevokeView(
                         int(parts[1]), parts[2], context=self._context
                     )
+            if cid.startswith("board:"):
+                return StatusBoardView(message, context=self._context)
             if cid.startswith("status:"):
                 return StatusView(message, context=self._context)
 

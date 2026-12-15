@@ -165,9 +165,23 @@ class TestMemoryAndConsoleNotifiers:
         )
         assert dm_blocked_id is None
         fallback = notifier.sent[-1]
-        assert fallback.destination == "channel:commands"
+        assert fallback.destination == "channel:general"
         assert "<@222>" in fallback.message.content
         assert "SUPER_SECRET_PASSWORD" not in fallback.message.content
+
+        # Synchronous command DM with fallback_on_dm_block=False does not post publicly
+        prev_count = len(notifier.sent)
+        suppressed_id = await proto.send(
+            Notification(
+                destination="dm:222",
+                kind="desktop_credentials",
+                message=DiscordMessage(content="SECRET_NO_FALLBACK"),
+                target_user_discord_id="222",
+                fallback_on_dm_block=False,
+            )
+        )
+        assert suppressed_id is None
+        assert len(notifier.sent) == prev_count
 
         assert (
             await proto.edit("channel:status", dm_ok_id, DiscordMessage(content="new"))
@@ -319,17 +333,17 @@ class TestDiscordNotifier:
         assert adm_id == "1001"
         assert admin_ch.sent[0]["content"] == "admin audit"
 
-    async def test_dm_forbidden_falls_back_to_commands_without_secret_leak(self):
+    async def test_dm_forbidden_falls_back_to_general_without_secret_leak(self):
         client = _FakeDiscordClient()
-        commands_ch = _FakeChannel(200)
-        client.channels[200] = commands_ch
+        general_ch = _FakeChannel(200)
+        client.channels[200] = general_ch
 
         good_user = _FakeUser(111, block_dm=False)
         blocked_user = _FakeUser(222, block_dm=True)
         client.users[111] = good_user
         client.fetched_users[222] = blocked_user
 
-        cfg = DiscordConfig(channel_commands=200)
+        cfg = DiscordConfig(channel_general=200)
         notifier = DiscordNotifier(client, cfg)
 
         assert await notifier.test_dm("111") is True
@@ -345,8 +359,21 @@ class TestDiscordNotifier:
             )
         )
         assert msg_id is None
-        assert len(commands_ch.sent) == 1
-        fallback_text = str(commands_ch.sent[0]["content"])
+        assert len(general_ch.sent) == 1
+        fallback_text = str(general_ch.sent[0]["content"])
         assert "<@222>" in fallback_text
         assert "DM を受け取れる設定にしてください" in fallback_text
         assert secret_payload not in fallback_text
+
+        # When fallback_on_dm_block=False, no public fallback is posted to #ml-general
+        msg_id_suppressed = await notifier.send(
+            Notification(
+                destination="dm:222",
+                kind="desktop_credentials",
+                message=DiscordMessage(content=f"Password: {secret_payload}"),
+                target_user_discord_id="222",
+                fallback_on_dm_block=False,
+            )
+        )
+        assert msg_id_suppressed is None
+        assert len(general_ch.sent) == 1

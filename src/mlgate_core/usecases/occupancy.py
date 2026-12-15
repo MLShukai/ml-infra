@@ -143,6 +143,9 @@ async def request_machines(
             )
             continue
 
+        first_time = False
+        ts_invite_sent = False
+        dm_blocked = False
         try:
             acct = registry.get_account(user.id, machine.name)
             if acct is None or acct.state == "purged":
@@ -158,8 +161,6 @@ async def request_machines(
                     created_at=now,
                 )
 
-            first_time = False
-            ts_invite_sent = False
             if machine.ts_device_id:
                 invites = await tailscale.list_device_invites(machine.ts_device_id)
                 matching = next(
@@ -179,7 +180,7 @@ async def request_machines(
                     )
                     first_time = True
                     ts_invite_sent = True
-                    await notifier.send(
+                    inv_msg_id = await notifier.send(
                         Notification(
                             destination=f"dm:{user.discord_id}",
                             kind="tailscale_invite",
@@ -191,14 +192,17 @@ async def request_machines(
                                 env_tag=cfg.env_tag,
                             ),
                             target_user_discord_id=user.discord_id,
+                            fallback_on_dm_block=False,
                         )
                     )
+                    if inv_msg_id is None:
+                        dm_blocked = True
                 elif not matching.accepted:
                     resent = await tailscale.resend_device_invite(matching.id)
                     registry.set_account_ts_invite_id(user.id, machine.name, resent.id)
                     first_time = True
                     ts_invite_sent = True
-                    await notifier.send(
+                    inv_msg_id = await notifier.send(
                         Notification(
                             destination=f"dm:{user.discord_id}",
                             kind="tailscale_invite",
@@ -210,8 +214,11 @@ async def request_machines(
                                 env_tag=cfg.env_tag,
                             ),
                             target_user_discord_id=user.discord_id,
+                            fallback_on_dm_block=False,
                         )
                     )
+                    if inv_msg_id is None:
+                        dm_blocked = True
 
             current_holder_before: str | None = None
             try:
@@ -231,6 +238,7 @@ async def request_machines(
                         status="error",
                         first_time_machine=first_time,
                         ts_invite_sent=ts_invite_sent,
+                        dm_blocked=dm_blocked,
                         error=res.message or res.error_code or "申請が拒否されました",
                     )
                 )
@@ -261,7 +269,7 @@ async def request_machines(
                     )
                 )
                 if res.desktop is not None:
-                    await notifier.send(
+                    desk_msg_id = await notifier.send(
                         Notification(
                             destination=f"dm:{user.discord_id}",
                             kind="desktop_credentials",
@@ -272,8 +280,11 @@ async def request_machines(
                                 env_tag=cfg.env_tag,
                             ),
                             target_user_discord_id=user.discord_id,
+                            fallback_on_dm_block=False,
                         )
                     )
+                    if desk_msg_id is None:
+                        dm_blocked = True
                 for killed_user in res.leftover_killed:
                     await send_dm_by_username(
                         registry,
@@ -320,6 +331,7 @@ async def request_machines(
                     ts_invite_sent=ts_invite_sent,
                     desktop_credentials=res.desktop,
                     desktop_error=res.desktop_error,
+                    dm_blocked=dm_blocked,
                 )
             )
         except Exception as exc:
@@ -328,6 +340,9 @@ async def request_machines(
                     machine=machine.name,
                     ok=False,
                     status="error",
+                    first_time_machine=first_time,
+                    ts_invite_sent=ts_invite_sent,
+                    dm_blocked=dm_blocked,
                     error=str(exc),
                 )
             )
@@ -386,6 +401,7 @@ async def release_machines(
                     payload={"actor": actor_username, "admin": admin},
                 )
 
+            dm_blocked = False
             if res.status == "handover":
                 old_user = res.previous_holder
                 new_user = res.new_holder or ""
@@ -399,15 +415,28 @@ async def release_machines(
                     )
                 )
                 if old_user:
-                    await send_dm_by_username(
-                        registry,
-                        notifier,
-                        old_user,
-                        "handover",
-                        render_handover_old_dm(
-                            machine.name, new_user, env_tag=cfg.env_tag
-                        ),
+                    old_dm = render_handover_old_dm(
+                        machine.name, new_user, env_tag=cfg.env_tag
                     )
+                    if actor_user is not None and old_user == actor_user.username:
+                        sent_id = await notifier.send(
+                            Notification(
+                                destination=f"dm:{actor_user.discord_id}",
+                                kind="handover",
+                                message=old_dm,
+                                target_user_discord_id=actor_user.discord_id,
+                                fallback_on_dm_block=False,
+                            )
+                        )
+                        dm_blocked = sent_id is None
+                    else:
+                        await send_dm_by_username(
+                            registry,
+                            notifier,
+                            old_user,
+                            "handover",
+                            old_dm,
+                        )
                 if new_user:
                     await send_dm_by_username(
                         registry,
@@ -482,6 +511,7 @@ async def release_machines(
                     ok=True,
                     status=res.status,
                     new_holder=res.new_holder,
+                    dm_blocked=dm_blocked,
                 )
             )
         except Exception as exc:
@@ -718,25 +748,43 @@ async def desktop_control(
             res = await machine_agent.desktop(
                 machine, action, actor_username, admin=admin
             )
+            dm_blocked = False
             if action == "on" and res.credentials is not None:
-                await send_dm_by_username(
-                    registry,
-                    notifier,
-                    res.credentials.user,
-                    "desktop_credentials",
-                    render_desktop_credentials_dm(
-                        machine.name,
-                        res.credentials,
-                        tailnet=cfg.tailnet,
-                        env_tag=cfg.env_tag,
-                    ),
+                creds_msg = render_desktop_credentials_dm(
+                    machine.name,
+                    res.credentials,
+                    tailnet=cfg.tailnet,
+                    env_tag=cfg.env_tag,
                 )
+                if (
+                    actor_user is not None
+                    and res.credentials.user == actor_user.username
+                ):
+                    sent_id = await notifier.send(
+                        Notification(
+                            destination=f"dm:{actor_user.discord_id}",
+                            kind="desktop_credentials",
+                            message=creds_msg,
+                            target_user_discord_id=actor_user.discord_id,
+                            fallback_on_dm_block=False,
+                        )
+                    )
+                    dm_blocked = sent_id is None
+                else:
+                    await send_dm_by_username(
+                        registry,
+                        notifier,
+                        res.credentials.user,
+                        "desktop_credentials",
+                        creds_msg,
+                    )
             outcomes.append(
                 DesktopMachineOutcome(
                     machine=machine.name,
                     ok=True,
                     state=res.state,
                     credentials=res.credentials,
+                    dm_blocked=dm_blocked,
                 )
             )
         except Exception as exc:
