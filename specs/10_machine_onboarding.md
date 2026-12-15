@@ -27,7 +27,7 @@
 
 ### 3.1 人がやること
 
-1. 上の前提の状態にする（OS のインストールは Ventoy の USB で行う）
+1. 上の前提の状態にする（OS のインストールは Ventoy の USB で行う。設定テンプレートと手順は `provision/ventoy/` と `docs/os-install.md` を参照）
 2. `ml-infra/machines.yaml` に1件足して git に取り込む
 
 ```yaml

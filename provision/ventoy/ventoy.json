@@ -1,0 +1,8 @@
+{
+  "auto_install": [
+    {
+      "image": "/debian-13.8.0-amd64-netinst.iso",
+      "template": "/ventoy/script/debian-preseed.cfg"
+    }
+  ]
+}
