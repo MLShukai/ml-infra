@@ -123,6 +123,12 @@ ______________________________________________________________________
 
    - 発行された `TS_OAUTH_CLIENT_ID` と `TS_OAUTH_CLIENT_SECRET` を `/etc/ml-gates/env` に設定します。
 
+   - 設定後、`mlgatectl check-tailscale`（JSON 出力は `--json`）で OAuth トークン取得・デバイス一覧・招待権限（`device_invites`）の疎通を確認できます。
+
+     ```bash
+     mlgatectl check-tailscale --env prod --json
+     ```
+
 2. **UGREEN NAS NFS エクスポート確認と 2 ルール設定・`/nas-admin` マウント**
 
    - `ml-gates` ホスト等から UGREEN NAS（`192.168.200.11`）の NFS エクスポートを確認し、`/volume1/public` が公開されていることを確かめます。

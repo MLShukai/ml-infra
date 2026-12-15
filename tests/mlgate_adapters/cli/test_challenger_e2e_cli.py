@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -279,6 +280,8 @@ class TestHeadlessMlgatectlWorkflow:
         assert code == 0 and req2_json["ok"] is True
 
     def test_real_subprocess_check_config_and_prod_as_rejection(self, tmp_path: Path):
+        cfg_dir = tmp_path / "config"
+        shutil.copytree(CONFIG_DIR, cfg_dir)
         env_clean = {
             k: v for k, v in os.environ.items() if not k.startswith("MLGATES_")
         }
@@ -292,8 +295,9 @@ class TestHeadlessMlgatectlWorkflow:
                 "--env",
                 "dev",
                 "--config-dir",
-                str(CONFIG_DIR),
+                str(cfg_dir),
             ],
+            cwd=tmp_path,
             env=env_clean,
             capture_output=True,
             text=True,
@@ -316,12 +320,13 @@ class TestHeadlessMlgatectlWorkflow:
                 "--env",
                 "prod",
                 "--config-dir",
-                str(CONFIG_DIR),
+                str(cfg_dir),
                 "--as",
                 "alice",
                 "--json",
                 "status",
             ],
+            cwd=tmp_path,
             env=prod_env,
             capture_output=True,
             text=True,

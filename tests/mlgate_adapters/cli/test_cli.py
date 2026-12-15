@@ -4,6 +4,7 @@ import json
 from io import StringIO
 from pathlib import Path
 
+import httpx
 import pytest
 
 import mlgate_adapters.runtime as runtime_mod
@@ -12,6 +13,7 @@ from mlgate_adapters.config import AppSettings, SshConfig, load_settings
 from mlgate_adapters.notify import MemoryNotifier
 from mlgate_adapters.runtime import RuntimeContainer, SystemClock, open_runtime
 from mlgate_adapters.ssh import PyinfraProvisionRunner
+from mlgate_adapters.tailscale import HttpxTailscaleClient
 from mlgate_core.types import BasePackages, CoreConfig, GitSyncState, MachineDef
 from tests.mlgate_core.conftest import (
     FakeBackupRunner,
@@ -178,6 +180,225 @@ class TestMlgatectlCli:
         payload = json.loads(out.getvalue())
         assert payload["env"] == "dev"
         assert payload["notifier"] == "console"
+
+    def test_check_tailscale_requires_oauth_credentials(self):
+        out = StringIO()
+        err = StringIO()
+        code = cli_main(
+            [
+                "--json",
+                "check-tailscale",
+                "--env",
+                "dev",
+                "--config-dir",
+                str(CONFIG_DIR),
+            ],
+            environ={},
+            stdout=out,
+            stderr=err,
+        )
+        assert code == 1
+        payload = json.loads(out.getvalue())
+        assert payload["ok"] is False
+        assert payload["error_type"] == "ValidationError"
+        assert "TS_OAUTH_CLIENT_ID" in payload["error"]
+
+        out_txt = StringIO()
+        err_txt = StringIO()
+        code_txt = cli_main(
+            ["check-tailscale", "--env", "dev", "--config-dir", str(CONFIG_DIR)],
+            environ={},
+            stdout=out_txt,
+            stderr=err_txt,
+        )
+        assert code_txt == 1
+        assert "TS_OAUTH_CLIENT_ID" in err_txt.getvalue()
+
+    def test_check_tailscale_outputs_json_and_summary(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "secret-tok",
+                        "expires_in": 3600,
+                        "scope": "devices:core device_invites",
+                    },
+                )
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/tailnet/dev.example.ts.net/devices"
+            ):
+                return httpx.Response(
+                    200,
+                    json={
+                        "devices": [
+                            {"id": "d-1", "hostname": "laptop", "tags": []},
+                            {"id": "d-2", "hostname": "gpu-1", "tags": ["tag:ml"]},
+                        ]
+                    },
+                )
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/device/d-1/device-invites"
+            ):
+                return httpx.Response(200, content=b"null")
+            return httpx.Response(404)
+
+        settings = load_settings(env="dev", config_dir=CONFIG_DIR, environ={})
+        creds_env = {
+            "TS_OAUTH_CLIENT_ID": "secret-cid",
+            "TS_OAUTH_CLIENT_SECRET": "secret-csec",
+        }
+
+        rt_json = _FakeCliRuntime(settings)
+        rt_json.tailscale = HttpxTailscaleClient(  # type: ignore[assignment]
+            tailnet=settings.tailscale.tailnet,
+            client_id="secret-cid",
+            client_secret="secret-csec",
+            transport=httpx.MockTransport(handler),
+        )
+        code_json, out_json, err_json = _run_cli(
+            [
+                "--json",
+                "check-tailscale",
+                "--env",
+                "dev",
+                "--config-dir",
+                str(CONFIG_DIR),
+            ],
+            rt_json,
+            environ=creds_env,
+        )
+        assert code_json == 0
+        assert err_json == ""
+        assert rt_json.closed is True
+        for secret in ("secret-tok", "secret-cid", "secret-csec"):
+            assert secret not in out_json
+        payload = json.loads(out_json)
+        assert payload["ok"] is True
+        assert payload["result"] == {
+            "tailnet": "dev.example.ts.net",
+            "oauth_ok": True,
+            "granted_scopes": ["devices:core", "device_invites"],
+            "total_devices": 2,
+            "untagged_devices": 1,
+            "tagged_devices": 1,
+            "device_invites_ok": True,
+            "checked_device_hostname": "laptop",
+        }
+
+        rt_txt = _FakeCliRuntime(settings)
+        rt_txt.tailscale = HttpxTailscaleClient(  # type: ignore[assignment]
+            tailnet=settings.tailscale.tailnet,
+            client_id="secret-cid",
+            client_secret="secret-csec",
+            transport=httpx.MockTransport(handler),
+        )
+        code_txt, out_txt, err_txt = _run_cli(
+            ["check-tailscale", "--env", "dev", "--config-dir", str(CONFIG_DIR)],
+            rt_txt,
+            environ=creds_env,
+        )
+        assert code_txt == 0
+        assert err_txt == ""
+        assert "tailscale ok: tailnet=dev.example.ts.net" in out_txt
+        assert "devices=2 (untagged=1)" in out_txt
+        assert "device_invites_ok=True" in out_txt
+        for secret in ("secret-tok", "secret-cid", "secret-csec"):
+            assert secret not in out_txt
+
+    def test_check_tailscale_fails_on_insufficient_scope_or_http_error(self):
+        def read_only_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "secret-tok",
+                        "expires_in": 3600,
+                        "scope": "devices:core device_invites:read",
+                    },
+                )
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/tailnet/dev.example.ts.net/devices"
+            ):
+                return httpx.Response(200, json={"devices": []})
+            return httpx.Response(404)
+
+        def http_error_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(401, json={"message": "unauthorized"})
+            return httpx.Response(404)
+
+        settings = load_settings(env="dev", config_dir=CONFIG_DIR, environ={})
+        creds_env = {
+            "TS_OAUTH_CLIENT_ID": "secret-cid",
+            "TS_OAUTH_CLIENT_SECRET": "secret-csec",
+        }
+
+        rt_ro = _FakeCliRuntime(settings)
+        rt_ro.tailscale = HttpxTailscaleClient(  # type: ignore[assignment]
+            tailnet=settings.tailscale.tailnet,
+            client_id="secret-cid",
+            client_secret="secret-csec",
+            transport=httpx.MockTransport(read_only_handler),
+        )
+        code_ro, out_ro, err_ro = _run_cli(
+            [
+                "--json",
+                "check-tailscale",
+                "--env",
+                "dev",
+                "--config-dir",
+                str(CONFIG_DIR),
+            ],
+            rt_ro,
+            environ=creds_env,
+        )
+        assert code_ro == 1
+        assert err_ro == ""
+        assert rt_ro.closed is True
+        ro_payload = json.loads(out_ro)
+        assert ro_payload["ok"] is False
+        assert ro_payload["error_type"] == "ValidationError"
+        assert "device_invites:read" in ro_payload["error"]
+
+        rt_err = _FakeCliRuntime(settings)
+        rt_err.tailscale = HttpxTailscaleClient(  # type: ignore[assignment]
+            tailnet=settings.tailscale.tailnet,
+            client_id="secret-cid",
+            client_secret="secret-csec",
+            transport=httpx.MockTransport(http_error_handler),
+        )
+        code_err, out_err, err_err = _run_cli(
+            ["check-tailscale", "--env", "dev", "--config-dir", str(CONFIG_DIR)],
+            rt_err,
+            environ=creds_env,
+        )
+        assert code_err == 1
+        assert out_err == ""
+        assert "401" in err_err
+        for secret in ("secret-tok", "secret-cid", "secret-csec"):
+            assert secret not in err_err
+
+        # Injected container without check_connectivity fails cleanly instead of hitting network
+        rt_fake = _FakeCliRuntime(settings)
+        code_fake, out_fake, _ = _run_cli(
+            [
+                "--json",
+                "check-tailscale",
+                "--env",
+                "dev",
+                "--config-dir",
+                str(CONFIG_DIR),
+            ],
+            rt_fake,
+            environ=creds_env,
+        )
+        assert code_fake == 1
+        assert rt_fake.closed is True
+        assert json.loads(out_fake)["error_type"] == "ValidationError"
 
     @pytest.mark.parametrize(
         "argv_tail",

@@ -132,6 +132,7 @@ class TestAppSettings:
         assert settings.env == "prod"
         assert settings.notifier == "discord"
         assert settings.env_tag == ""
+        assert settings.tailscale.tailnet == "tailf96df.ts.net"
         assert settings.paths.git_repo_dir == Path("/etc/ml-gates/ml-infra")
         assert settings.paths.nas_export == "192.168.200.11:/volume1/public"
         assert settings.paths.prometheus_targets_path == Path(
@@ -173,10 +174,62 @@ class TestAppSettings:
 
     def test_cli_check_config_succeeds_for_dev(self):
         exit_code = cli_main(
-            ["check-config", "--env", "dev", "--config-dir", str(CONFIG_DIR)]
+            ["check-config", "--env", "dev", "--config-dir", str(CONFIG_DIR)],
+            environ={},
         )
 
         assert exit_code == 0
+
+    def test_loads_dotenv_fallback_only_when_environ_is_none(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        repo_dir = tmp_path / "repo"
+        cfg_dir = repo_dir / "config"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "dev.toml").write_text('notifier = "console"\n', encoding="utf-8")
+        (repo_dir / ".env").write_text(
+            "TS_OAUTH_CLIENT_ID=repo-dotenv-id\n", encoding="utf-8"
+        )
+
+        cwd_dir = tmp_path / "cwd"
+        cwd_dir.mkdir()
+        (cwd_dir / ".env").write_text(
+            "TS_OAUTH_CLIENT_ID=dotenv-client-id\n"
+            "TS_OAUTH_CLIENT_SECRET=dotenv-client-secret\n"
+            "MLGATES_TAILSCALE__TAILNET=from-dotenv.ts.net\n"
+            "KEY_WITHOUT_VALUE\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(cwd_dir)
+        monkeypatch.delenv("TS_OAUTH_CLIENT_ID", raising=False)
+        monkeypatch.delenv("TS_OAUTH_CLIENT_SECRET", raising=False)
+        monkeypatch.setenv("MLGATES_TAILSCALE__TAILNET", "from-os-env.ts.net")
+
+        loaded = load_settings(env="dev", config_dir=cfg_dir)
+        assert loaded.ts_oauth_client_id is not None
+        assert loaded.ts_oauth_client_id.get_secret_value() == "dotenv-client-id"
+        assert loaded.ts_oauth_client_secret is not None
+        assert (
+            loaded.ts_oauth_client_secret.get_secret_value() == "dotenv-client-secret"
+        )
+        # os.environ takes precedence over .env
+        assert loaded.tailscale.tailnet == "from-os-env.ts.net"
+
+        # Passing explicit environ={} ignores .env and os.environ completely
+        isolated = load_settings(env="dev", config_dir=cfg_dir, environ={})
+        assert isolated.ts_oauth_client_id is None
+        assert isolated.ts_oauth_client_secret is None
+        assert isolated.tailscale.tailnet == "dev.example.ts.net"
+
+        # When cwd has no .env, fallback checks base_dir.parent / ".env"
+        empty_cwd = tmp_path / "empty-cwd"
+        empty_cwd.mkdir()
+        monkeypatch.chdir(empty_cwd)
+        from_repo_dotenv = load_settings(env="dev", config_dir=cfg_dir)
+        assert from_repo_dotenv.ts_oauth_client_id is not None
+        assert (
+            from_repo_dotenv.ts_oauth_client_id.get_secret_value() == "repo-dotenv-id"
+        )
 
 
 class TestRepoDeclarativeFiles:

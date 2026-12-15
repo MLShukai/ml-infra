@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, Self, cast, override
 
+from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, SecretStr, model_validator
 from pydantic_settings import (
     BaseSettings,
@@ -182,6 +183,14 @@ def _default_config_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "config"
 
 
+def _load_dotenv_fallback(base_dir: Path) -> dict[str, str]:
+    for candidate in (Path.cwd() / ".env", base_dir.parent / ".env"):
+        if candidate.is_file():
+            raw = dotenv_values(candidate)
+            return {key: val for key, val in raw.items() if val is not None}
+    return {}
+
+
 def _resolve_env_name(
     env: EnvironmentName | None, environ: Mapping[str, str]
 ) -> EnvironmentName:
@@ -228,9 +237,15 @@ def load_settings(
     environ: Mapping[str, str] | None = None,
 ) -> AppSettings:
     """Load and validate ``AppSettings`` for the selected environment."""
-    effective_env: Mapping[str, str] = os.environ if environ is None else environ
-    resolved_env = _resolve_env_name(env, effective_env)
     base_dir = _default_config_dir() if config_dir is None else config_dir
+    if environ is None:
+        effective_env: Mapping[str, str] = {
+            **_load_dotenv_fallback(base_dir),
+            **os.environ,
+        }
+    else:
+        effective_env = environ
+    resolved_env = _resolve_env_name(env, effective_env)
     toml_path = base_dir / f"{resolved_env}.toml"
 
     if not toml_path.is_file():

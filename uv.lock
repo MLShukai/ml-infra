@@ -1118,6 +1118,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "pyinfra" },
+    { name = "python-dotenv" },
     { name = "pyyaml" },
 ]
 
@@ -1140,6 +1141,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.10" },
     { name = "pydantic-settings", specifier = ">=2.7" },
     { name = "pyinfra", specifier = ">=3.1" },
+    { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "pyyaml", specifier = ">=6.0.2" },
 ]
 
