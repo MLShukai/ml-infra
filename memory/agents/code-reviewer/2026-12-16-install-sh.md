@@ -29,4 +29,4 @@
 - `just run`: **pass**
   - `just format` (`uv run pre-commit run -a`): 23/23 hooks passed
   - `just test` (`uv run pytest -v --cov`): 539 passed, 16 skipped（うち `tests/test_install_sh.py` 22 passed）
-  - `just type` (`uv run pyright`): 0 errors, 0 warnings, 0 informations
+  - `just type` (`uv run pyright`): 0 errors, 0 warnings (0 info diagnostics)

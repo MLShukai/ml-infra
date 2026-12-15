@@ -132,7 +132,14 @@ class TestInstallScript:
         assert "TS_OAUTH_CLIENT_SECRET=" in out
         assert "RESTIC_PASSWORD=" in out
         assert "# MLGATES_DISCORD__GUILD_ID=" in out
+        assert "# MLGATES_DISCORD__ROLE_USER=" in out
         assert "# MLGATES_DISCORD__ROLE_ADMIN=" in out
+        assert "# MLGATES_DISCORD__CHANNEL_STATUS=" in out
+        assert "# MLGATES_DISCORD__CHANNEL_ACTIVITY=" in out
+        assert "# MLGATES_DISCORD__CHANNEL_GENERAL=" in out
+        assert "# MLGATES_DISCORD__CHANNEL_ADMIN=" in out
+        assert "# MLGATES_DISCORD__CHANNEL_ALERTS=" in out
+        assert "CHANNEL_COMMANDS" not in out
         assert "# MLGATES_DOCS__USER_GUIDE_URL=" in out
         assert "# DISCORD_ALERT_WEBHOOK_URL=" in out
 
@@ -142,8 +149,12 @@ class TestInstallScript:
         assert res.returncode == 0
         out = res.stdout
         assert f"WorkingDirectory={env['MLGATES_ETC_DIR']}/ml-infra" in out
-        assert f"Environment=UV_PROJECT_ENVIRONMENT={env['MLGATES_OPT_DIR']}/.venv" in out
-        assert f"Environment=UV_PYTHON_INSTALL_DIR={env['MLGATES_OPT_DIR']}/python" in out
+        assert (
+            f"Environment=UV_PROJECT_ENVIRONMENT={env['MLGATES_OPT_DIR']}/.venv" in out
+        )
+        assert (
+            f"Environment=UV_PYTHON_INSTALL_DIR={env['MLGATES_OPT_DIR']}/python" in out
+        )
         assert f"Environment=PATH={env['UV_INSTALL_DIR']}:" in out
         assert f"EnvironmentFile={env['MLGATES_ETC_DIR']}/env" in out
         assert f"ExecStart={env['MLGATES_OPT_DIR']}/.venv/bin/ml-gates\n" in out
@@ -248,7 +259,7 @@ class TestInstallScript:
             uv_dir,
             "uv",
             f"#!/usr/bin/env bash\n"
-            f"printf 'CMD=%s|PY=%s|ENV=%s\\n' \"$*\" \"${{UV_PYTHON_INSTALL_DIR:-}}\" \"${{UV_PROJECT_ENVIRONMENT:-}}\" >> {str(uv_log)!r}\n"
+            f'printf \'CMD=%s|PY=%s|ENV=%s\\n\' "$*" "${{UV_PYTHON_INSTALL_DIR:-}}" "${{UV_PROJECT_ENVIRONMENT:-}}" >> {str(uv_log)!r}\n'
             'if [[ "$1" == "venv" ]]; then\n'
             '    mkdir -p "$2/bin"\n'
             '    printf "#!/usr/bin/env bash\\nexit 0\\n" > "$2/bin/python"\n'
@@ -396,7 +407,7 @@ class TestInstallScript:
             "sftp",
             f"#!/usr/bin/env bash\n"
             f"stdin_data=$(cat)\n"
-            f"printf '%s|STDIN=%s\\n' \"$*\" \"${{stdin_data}}\" >> {str(sftp_log)!r}\n"
+            f'printf \'%s|STDIN=%s\\n\' "$*" "${{stdin_data}}" >> {str(sftp_log)!r}\n'
             "exit 0\n",
         )
         restic_log = tmp_path / "restic.log"
@@ -405,7 +416,7 @@ class TestInstallScript:
             fake_bin,
             "restic",
             f"#!/usr/bin/env bash\n"
-            f"printf 'PW=%s|ARGS=%s\\n' \"${{RESTIC_PASSWORD:-}}\" \"$*\" >> {str(restic_log)!r}\n"
+            f'printf \'PW=%s|ARGS=%s\\n\' "${{RESTIC_PASSWORD:-}}" "$*" >> {str(restic_log)!r}\n'
             'if [[ "$*" == *" init"* ]]; then\n'
             f'    if [[ "$*" == *"-r {local_repo}"* ]]; then\n'
             f'        mkdir -p "{local_repo}" && touch "{local_repo}/config"\n'
@@ -424,7 +435,7 @@ class TestInstallScript:
         fake_ctl = opt_dir / ".venv" / "bin" / "mlgatectl"
         fake_ctl.write_text(
             f"#!/usr/bin/env bash\n"
-            f"printf 'PW=%s|ARGS=%s\\n' \"${{RESTIC_PASSWORD:-}}\" \"$*\" >> {str(ctl_log)!r}\n"
+            f'printf \'PW=%s|ARGS=%s\\n\' "${{RESTIC_PASSWORD:-}}" "$*" >> {str(ctl_log)!r}\n'
             'echo \'{"ok": true, "result": {"local_ok": true, "remote_ok": true}}\'\n',
             encoding="utf-8",
         )
@@ -476,7 +487,7 @@ class TestInstallScript:
         fake_ctl = opt_dir / ".venv" / "bin" / "mlgatectl"
         fake_ctl.write_text(
             "#!/usr/bin/env bash\n"
-            f"printf 'TOK=%s|ARGS=%s\\n' \"${{DISCORD_TOKEN:-}}\" \"$*\" >> {str(ctl_log)!r}\n"
+            f'printf \'TOK=%s|ARGS=%s\\n\' "${{DISCORD_TOKEN:-}}" "$*" >> {str(ctl_log)!r}\n'
             'if [[ "$*" == *"backup --json"* ]]; then\n'
             '    echo \'{"ok": true, "result": {"local_ok": true, "remote_ok": true}}\'\n'
             "fi\n",
@@ -565,8 +576,14 @@ class TestInstallScript:
             in (default_dir / "prometheus-node-exporter").read_text(encoding="utf-8")
         )
         calls = systemctl_log.read_text(encoding="utf-8").splitlines()
-        assert "enable prometheus-node-exporter prometheus prometheus-alertmanager" in calls
-        assert "restart prometheus-node-exporter prometheus prometheus-alertmanager" in calls
+        assert (
+            "enable prometheus-node-exporter prometheus prometheus-alertmanager"
+            in calls
+        )
+        assert (
+            "restart prometheus-node-exporter prometheus prometheus-alertmanager"
+            in calls
+        )
 
     def test_preflight_rejects_non_trixie(self, tmp_path: Path):
         env = _base_env(tmp_path)
