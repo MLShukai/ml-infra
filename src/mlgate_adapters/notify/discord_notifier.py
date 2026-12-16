@@ -160,7 +160,7 @@ class DiscordNotifier:
             "channel:activity": discord_config.channel_activity,
             "channel:admin": discord_config.channel_admin,
             "channel:alerts": discord_config.channel_alerts,
-            "channel:commands": discord_config.channel_commands,
+            "channel:general": discord_config.channel_general,
             "channel:status": discord_config.channel_status,
         }
 
@@ -203,11 +203,11 @@ class DiscordNotifier:
         return build_discord_view(message)
 
     async def _send_dm_blocked_fallback(self, discord_id: str) -> None:
-        commands_channel = await self._resolve_channel("channel:commands")
-        if commands_channel is None:
+        general_channel = await self._resolve_channel("channel:general")
+        if general_channel is None:
             return
         try:
-            await commands_channel.send(
+            await general_channel.send(
                 content=f"<@{discord_id}> DM を受け取れる設定にしてください",
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
@@ -232,7 +232,8 @@ class DiscordNotifier:
                     view=view,
                 )
             except discord.Forbidden:
-                await self._send_dm_blocked_fallback(raw_id)
+                if notification.fallback_on_dm_block:
+                    await self._send_dm_blocked_fallback(raw_id)
                 return None
             except discord.HTTPException:
                 return None

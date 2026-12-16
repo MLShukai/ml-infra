@@ -51,17 +51,18 @@ class MemoryNotifier:
         if notification.destination.startswith("dm:"):
             target_id = notification.destination.removeprefix("dm:")
             if target_id in self._dm_blocked_users:
-                fallback = Notification(
-                    destination="channel:commands",
-                    kind="dm_blocked_fallback",
-                    message=DiscordMessage(
-                        content=f"<@{target_id}> DM を受け取れる設定にしてください",
-                        ephemeral=False,
-                    ),
-                    target_user_discord_id=target_id,
-                )
-                self._sent.append(fallback)
-                self._next_msg_id += 1
+                if notification.fallback_on_dm_block:
+                    fallback = Notification(
+                        destination="channel:general",
+                        kind="dm_blocked_fallback",
+                        message=DiscordMessage(
+                            content=f"<@{target_id}> DM を受け取れる設定にしてください",
+                            ephemeral=False,
+                        ),
+                        target_user_discord_id=target_id,
+                    )
+                    self._sent.append(fallback)
+                    self._next_msg_id += 1
                 return None
 
         self._sent.append(notification)

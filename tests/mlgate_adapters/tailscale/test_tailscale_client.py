@@ -162,3 +162,218 @@ class TestHttpxTailscaleClient:
 
         with pytest.raises(httpx.HTTPStatusError):
             await client.delete_device("dev-err")
+
+    @pytest.mark.parametrize(
+        "response_factory",
+        [
+            lambda: httpx.Response(200, content=b"null"),
+            lambda: httpx.Response(200, content=b""),
+            lambda: httpx.Response(200, json={"invites": None}),
+            lambda: httpx.Response(200, json={"deviceInvites": None}),
+        ],
+    )
+    async def test_list_device_invites_handles_null_and_empty_responses(
+        self, response_factory
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200, json={"access_token": "tok-1", "expires_in": 3600}
+                )
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/device/dev-empty/device-invites"
+            ):
+                return response_factory()
+            return httpx.Response(404)
+
+        client = HttpxTailscaleClient(
+            tailnet="test.ts.net",
+            client_id="cid",
+            client_secret="csec",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            assert await client.list_device_invites("dev-empty") == []
+        finally:
+            await client.aclose()
+
+    async def test_check_connectivity_verifies_oauth_devices_and_untagged_invites(self):
+        seen_paths: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_paths.append(f"{request.method} {request.url.path}")
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "secret-token-value",
+                        "expires_in": 3600,
+                        "scope": "devices:core device_invites",
+                    },
+                )
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/tailnet/tailf96df.ts.net/devices"
+            ):
+                return httpx.Response(
+                    200,
+                    json={
+                        "devices": [
+                            {
+                                "id": "dev-tagged",
+                                "hostname": "ml-gpu-01",
+                                "tags": ["tag:ml"],
+                            },
+                            {
+                                "id": "dev-untagged",
+                                "hostname": "user-macbook",
+                                "tags": [],
+                            },
+                        ]
+                    },
+                )
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/device/dev-untagged/device-invites"
+            ):
+                return httpx.Response(200, content=b"null")
+            return httpx.Response(404)
+
+        client = HttpxTailscaleClient(
+            tailnet="tailf96df.ts.net",
+            client_id="secret-client-id",
+            client_secret="secret-client-secret",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            result = await client.check_connectivity()
+        finally:
+            await client.aclose()
+
+        assert result.tailnet == "tailf96df.ts.net"
+        assert result.oauth_ok is True
+        assert result.granted_scopes == ("devices:core", "device_invites")
+        assert result.total_devices == 2
+        assert result.untagged_devices == 1
+        assert result.tagged_devices == 1
+        assert result.device_invites_ok is True
+        assert result.checked_device_hostname == "user-macbook"
+        for secret in (
+            "secret-token-value",
+            "secret-client-id",
+            "secret-client-secret",
+        ):
+            assert secret not in repr(result)
+        assert seen_paths == [
+            "POST /api/v2/oauth/token",
+            "GET /api/v2/tailnet/tailf96df.ts.net/devices",
+            "GET /api/v2/device/dev-untagged/device-invites",
+        ]
+
+    @pytest.mark.parametrize(
+        ("scope", "devices", "expected_invites_ok", "expected_hostname"),
+        [
+            (
+                "devices:core device_invites:read",
+                [{"id": "dev-u", "hostname": "user-box", "tags": []}],
+                False,
+                "user-box",
+            ),
+            (
+                "devices:core device_invites:read",
+                [{"id": "dev-t", "hostname": "ml-01", "tags": ["tag:ml"]}],
+                False,
+                None,
+            ),
+            (
+                "all",
+                [{"id": "dev-t", "hostname": "ml-01", "tags": ["tag:ml"]}],
+                True,
+                None,
+            ),
+            (
+                "all:write",
+                [{"id": "dev-t", "hostname": "ml-01", "tags": ["tag:ml"]}],
+                True,
+                None,
+            ),
+        ],
+    )
+    async def test_check_connectivity_scope_permissions(
+        self,
+        scope: str,
+        devices: list[dict[str, object]],
+        expected_invites_ok: bool,
+        expected_hostname: str | None,
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "tok",
+                        "expires_in": 3600,
+                        "scope": scope,
+                    },
+                )
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/tailnet/test.ts.net/devices"
+            ):
+                return httpx.Response(200, json={"devices": devices})
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/device/dev-u/device-invites"
+            ):
+                return httpx.Response(200, content=b"null")
+            return httpx.Response(404)
+
+        client = HttpxTailscaleClient(
+            tailnet="test.ts.net",
+            client_id="cid",
+            client_secret="csec",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            result = await client.check_connectivity()
+        finally:
+            await client.aclose()
+
+        assert result.device_invites_ok is expected_invites_ok
+        assert result.checked_device_hostname == expected_hostname
+
+    async def test_check_connectivity_handles_null_devices_response(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "tok",
+                        "expires_in": 3600,
+                        "scope": "devices:core device_invites",
+                    },
+                )
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/tailnet/test.ts.net/devices"
+            ):
+                return httpx.Response(200, content=b"null")
+            return httpx.Response(404)
+
+        client = HttpxTailscaleClient(
+            tailnet="test.ts.net",
+            client_id="cid",
+            client_secret="csec",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            result = await client.check_connectivity()
+        finally:
+            await client.aclose()
+
+        assert result.total_devices == 0
+        assert result.untagged_devices == 0
+        assert result.tagged_devices == 0
+        assert result.device_invites_ok is True
+        assert result.checked_device_hostname is None

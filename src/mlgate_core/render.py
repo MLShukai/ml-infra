@@ -65,6 +65,11 @@ _COLOR_SUCCESS = 0x2ECC71
 _COLOR_WARNING = 0xF39C12
 _COLOR_DANGER = 0xE74C3C
 
+_DM_BLOCKED_WARNING = (
+    "\n\n⚠️ **注意**: DM を送信できませんでした。"
+    "サーバーのメンバーからのダイレクトメッセージを受け取れる設定にしてください。"
+)
+
 
 def _apply_env_tag(msg: DiscordMessage, env_tag: str) -> DiscordMessage:
     tag = env_tag.strip()
@@ -200,8 +205,44 @@ def render_status_board_page(
         color=_COLOR_INFO,
         footer=f"取得: {collected_at.strftime('%H:%M')}",
     )
+    rows: list[ActionRowSpec] = [
+        ActionRowSpec(
+            components=(
+                ButtonSpec(
+                    label="自分のマシン",
+                    custom_id="board:mine",
+                    style="secondary",
+                ),
+            )
+        )
+    ]
+    if entries:
+        options = tuple(
+            SelectOptionSpec(
+                label=entry.machine.name,
+                value=entry.machine.name,
+                description=_VISUAL_STATUS_LABEL[entry.visual_status],
+            )
+            for entry in entries[:25]
+        )
+        rows.append(
+            ActionRowSpec(
+                components=(
+                    SelectMenuSpec(
+                        custom_id=f"board:detail:{page}",
+                        placeholder="詳細を見るマシンを選択",
+                        options=options,
+                    ),
+                )
+            )
+        )
     return _apply_env_tag(
-        DiscordMessage(embeds=(embed,), ephemeral=False, suppress_mentions=True),
+        DiscordMessage(
+            embeds=(embed,),
+            components=tuple(rows),
+            ephemeral=False,
+            suppress_mentions=True,
+        ),
         env_tag,
     )
 
@@ -600,13 +641,17 @@ def render_request_reply(
         else:
             msg = f"- `{out.machine}`: 🟡 予約に入りました（順番: {out.position}番目）"
         if out.first_time_machine:
-            msg += " ※初めて使うマシンのため、DM の Tailscale 招待を承認してから接続してください"
+            if out.dm_blocked:
+                msg += " ※初めて使うマシンですが、DM を送信できませんでした（Tailscale の招待はメールにも届きます）"
+            else:
+                msg += " ※初めて使うマシンのため、DM の Tailscale 招待を承認してから接続してください"
         if out.desktop_error:
             msg += f" ⚠️ デスクトップ準備失敗: {out.desktop_error}"
         lines.append(msg)
-    return _apply_env_tag(
-        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
-    )
+    content = "\n".join(lines)
+    if any(out.dm_blocked for out in result.outcomes):
+        content += _DM_BLOCKED_WARNING
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
 
 
 def render_release_reply(
@@ -627,9 +672,10 @@ def render_release_reply(
             lines.append(f"- `{out.machine}`: 予約を取り消しました")
         else:
             lines.append(f"- `{out.machine}`: 占有・予約はありませんでした")
-    return _apply_env_tag(
-        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
-    )
+    content = "\n".join(lines)
+    if any(out.dm_blocked for out in result.outcomes):
+        content += _DM_BLOCKED_WARNING
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
 
 
 def render_wipe_reply(
@@ -657,14 +703,20 @@ def render_desktop_reply(
         if not out.ok:
             lines.append(f"- `{out.machine}`: ❌ {action_label}失敗 ({out.error})")
         elif result.state == "on":
-            lines.append(
-                f"- `{out.machine}`: ✅ リモートデスクトップを有効化しました（接続情報を DM で送信しました）"
-            )
+            if out.dm_blocked:
+                lines.append(
+                    f"- `{out.machine}`: ✅ リモートデスクトップを有効化しました（接続情報の DM 送信に失敗しました）"
+                )
+            else:
+                lines.append(
+                    f"- `{out.machine}`: ✅ リモートデスクトップを有効化しました（接続情報を DM で送信しました）"
+                )
         else:
             lines.append(f"- `{out.machine}`: ✅ リモートデスクトップを停止しました")
-    return _apply_env_tag(
-        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
-    )
+    content = "\n".join(lines)
+    if any(out.dm_blocked for out in result.outcomes):
+        content += _DM_BLOCKED_WARNING
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
 
 
 def render_maintenance_reply(
