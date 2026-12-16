@@ -1,8 +1,8 @@
-#!/usr/bin/env python3
-"""Fake rocm-smi executable for E2E VMs without physical AMD GPU hardware."""
+#!/usr/bin/env bash
+# Fake rocm-smi executable for E2E VMs without physical AMD GPU hardware.
+set -euo pipefail
 
-from __future__ import annotations
-
+exec python3 - "$@" <<'PYEOF'
 import argparse
 import json
 import os
@@ -13,11 +13,12 @@ DEFAULT_STATE_FILE = Path("/etc/mlgate/fake-rocm.json")
 
 _DEFAULT_PAYLOAD: dict[str, dict[str, object]] = {
     "card0": {
-        "Card Series": "AMD Radeon Instinct MI210",
-        "Card Model": "0x0c34",
+        "Card series": "AMD Radeon RX 9060 XT",
+        "Card Series": "AMD Radeon RX 9060 XT",
+        "Card Model": "0x7550",
         "GPU use (%)": "15",
-        "VRAM Total Memory (B)": "68719476736",
-        "VRAM Total Used Memory (B)": "2147483648",
+        "VRAM Total Memory (B)": "17179869184",
+        "VRAM Total Used Memory (B)": "1073741824",
         "Temperature (Sensor edge) (C)": "46.0",
         "Average Graphics Package Power (W)": "68.0",
         "PIDs": [],
@@ -51,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for card, info in sorted(payload.items()):
         print(
-            f"{card}: {info.get('Card Series', 'AMD GPU')} "
+            f"{card}: {info.get('Card series', info.get('Card Series', 'AMD GPU'))} "
             f"use={info.get('GPU use (%)', '0')}% "
             f"temp={info.get('Temperature (Sensor edge) (C)', '0')}C"
         )
@@ -60,3 +61,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+PYEOF

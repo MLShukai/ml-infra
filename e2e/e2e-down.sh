@@ -4,6 +4,8 @@ set -euo pipefail
 
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-artifacts}"
 PVE_OVERLAY_IMAGE="${PVE_OVERLAY_IMAGE:-${ARTIFACTS_DIR}/pve-e2e.qcow2}"
+PVE_FAST_OVERLAY="${PVE_FAST_OVERLAY:-${PVE_OVERLAY_IMAGE%.qcow2}-fast.qcow2}"
+PVE_HDD_OVERLAY="${PVE_HDD_OVERLAY:-${PVE_OVERLAY_IMAGE%.qcow2}-hdd.qcow2}"
 PVE_PID_FILE="${PVE_PID_FILE:-${ARTIFACTS_DIR}/pve-e2e.pid}"
 PVE_SSH_PORT="${PVE_SSH_PORT:-2222}"
 E2E_SSH_KEY="${E2E_SSH_KEY:-${ARTIFACTS_DIR}/e2e_id_ed25519}"
@@ -27,8 +29,8 @@ if [ -f "${E2E_SSH_KEY}" ]; then
     "${SSH_PVE[@]}" "journalctl -n 500 --no-pager" > "${ARTIFACTS_DIR}/logs/pve-journal.log" 2>/dev/null || true
     ssh -n -i "${E2E_SSH_KEY}" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 \
         -o "ProxyCommand=ssh -i ${E2E_SSH_KEY} -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p ${PVE_SSH_PORT} -W %h:%p root@127.0.0.1" \
-        gop@192.168.250.10 "sudo journalctl -u ml-gates -u prometheus -u prometheus-alertmanager -u mlgate-alert-webhook -n 500 --no-pager" \
-        > "${ARTIFACTS_DIR}/logs/t-gates-journal.log" 2>/dev/null || true
+        gop@192.168.250.10 "sudo journalctl -u ml-gate -u prometheus -u prometheus-alertmanager -u mlgate-alert-webhook -u pve-e2e-api-shim -n 500 --no-pager" \
+        > "${ARTIFACTS_DIR}/logs/t-gate-journal.log" 2>/dev/null || true
 fi
 
 if [ -f "${PVE_PID_FILE}" ]; then
@@ -48,4 +50,5 @@ if [ -f "${PVE_PID_FILE}" ]; then
     rm -f "${PVE_PID_FILE}"
 fi
 
-rm -f "${PVE_OVERLAY_IMAGE}" "${TOFU_DIR}/terraform.tfstate" "${TOFU_DIR}/terraform.tfstate.backup"
+rm -f "${PVE_OVERLAY_IMAGE}" "${PVE_FAST_OVERLAY}" "${PVE_HDD_OVERLAY}" \
+    "${TOFU_DIR}/terraform.tfstate" "${TOFU_DIR}/terraform.tfstate.backup"

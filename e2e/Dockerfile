@@ -78,6 +78,7 @@ RUN mkdir -p /opt/venv /root/.cache /var/cache/apt-cacher-ng /workspace
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     UV_LINK_MODE=copy \
     E2E_IN_CONTAINER=1 \
+    ML_GATE_ENV=test \
     PATH="/opt/venv/bin:${PATH}"
 
 WORKDIR /workspace

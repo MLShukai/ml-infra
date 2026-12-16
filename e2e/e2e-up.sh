@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Boot disposable Proxmox VE overlay VM, deploy 5-VM cluster via OpenTofu, and provision it.
+# Boot disposable Proxmox VE overlay VM, deploy t-gate & t-smb via OpenTofu, and provision cluster.
 set -euo pipefail
 
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-artifacts}"
 PVE_BASE_IMAGE="${PVE_BASE_IMAGE:-${ARTIFACTS_DIR}/pve-base.qcow2}"
+PVE_FAST_BASE_IMAGE="${PVE_FAST_BASE_IMAGE:-${PVE_BASE_IMAGE%.qcow2}-fast.qcow2}"
+PVE_HDD_BASE_IMAGE="${PVE_HDD_BASE_IMAGE:-${PVE_BASE_IMAGE%.qcow2}-hdd.qcow2}"
 PVE_OVERLAY_IMAGE="${PVE_OVERLAY_IMAGE:-${ARTIFACTS_DIR}/pve-e2e.qcow2}"
+PVE_FAST_OVERLAY="${PVE_FAST_OVERLAY:-${PVE_OVERLAY_IMAGE%.qcow2}-fast.qcow2}"
+PVE_HDD_OVERLAY="${PVE_HDD_OVERLAY:-${PVE_OVERLAY_IMAGE%.qcow2}-hdd.qcow2}"
 PVE_PID_FILE="${PVE_PID_FILE:-${ARTIFACTS_DIR}/pve-e2e.pid}"
 PVE_API_URL="${PVE_API_URL:-https://127.0.0.1:8006/api2/json/version}"
 PVE_SSH_PORT="${PVE_SSH_PORT:-2222}"
@@ -12,6 +16,8 @@ E2E_SSH_KEY="${E2E_SSH_KEY:-${ARTIFACTS_DIR}/e2e_id_ed25519}"
 TOFU_DIR="${TOFU_DIR:-e2e/tofu}"
 
 test -f "${PVE_BASE_IMAGE}" || { echo "Run 'just pve-base' first to create ${PVE_BASE_IMAGE}" >&2; exit 1; }
+test -f "${PVE_FAST_BASE_IMAGE}" || { echo "Run 'just pve-base' first to create ${PVE_FAST_BASE_IMAGE}" >&2; exit 1; }
+test -f "${PVE_HDD_BASE_IMAGE}" || { echo "Run 'just pve-base' first to create ${PVE_HDD_BASE_IMAGE}" >&2; exit 1; }
 test -f "${E2E_SSH_KEY}" || { echo "Run 'just pve-base' first to create ${E2E_SSH_KEY}" >&2; exit 1; }
 
 mkdir -p "${ARTIFACTS_DIR}"
@@ -41,13 +47,21 @@ if [ -f "${PVE_PID_FILE}" ]; then
     rm -f "${PVE_PID_FILE}"
 fi
 
-rm -f "${PVE_OVERLAY_IMAGE}" "${TOFU_DIR}/terraform.tfstate" "${TOFU_DIR}/terraform.tfstate.backup"
+rm -f "${PVE_OVERLAY_IMAGE}" "${PVE_FAST_OVERLAY}" "${PVE_HDD_OVERLAY}" \
+    "${TOFU_DIR}/terraform.tfstate" "${TOFU_DIR}/terraform.tfstate.backup"
 qemu-img create -f qcow2 -b "$(basename "${PVE_BASE_IMAGE}")" -F qcow2 "${PVE_OVERLAY_IMAGE}"
+qemu-img create -f qcow2 -b "$(basename "${PVE_FAST_BASE_IMAGE}")" -F qcow2 "${PVE_FAST_OVERLAY}"
+qemu-img create -f qcow2 -b "$(basename "${PVE_HDD_BASE_IMAGE}")" -F qcow2 "${PVE_HDD_OVERLAY}"
 
-echo "==> Booting disposable PVE overlay VM..."
+echo "==> Booting disposable PVE overlay VM (local-zfs + fast + hdd)..."
 qemu-system-x86_64 \
     -enable-kvm -cpu host -smp 8 -m 12288 \
-    -drive "file=${PVE_OVERLAY_IMAGE},if=virtio,format=qcow2" \
+    -drive "file=${PVE_OVERLAY_IMAGE},if=none,id=drive-os,format=qcow2" \
+    -device virtio-blk-pci,drive=drive-os,serial=mlgate-os \
+    -drive "file=${PVE_FAST_OVERLAY},if=none,id=drive-fast,format=qcow2" \
+    -device virtio-blk-pci,drive=drive-fast,serial=mlgate-fast \
+    -drive "file=${PVE_HDD_OVERLAY},if=none,id=drive-hdd,format=qcow2" \
+    -device virtio-blk-pci,drive=drive-hdd,serial=mlgate-hdd \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:8006-:8006,hostfwd=tcp:127.0.0.1:${PVE_SSH_PORT}-:22" \
     -device virtio-net-pci,netdev=net0 \
     -display none -daemonize -pidfile "${PVE_PID_FILE}" </dev/null
@@ -68,7 +82,7 @@ ready=0
 for _ in $(seq 1 90); do
     api_code=$(curl -sk -o /dev/null -w '%{http_code}' "${PVE_API_URL}" || true)
     if { [ "${api_code}" = "200" ] || [ "${api_code}" = "401" ]; } \
-        && "${SSH_PVE[@]}" "pvesh get /version >/dev/null 2>&1 && qm status 9000 >/dev/null 2>&1"; then
+        && "${SSH_PVE[@]}" "pvesh get /version >/dev/null 2>&1 && qm status 9900 >/dev/null 2>&1"; then
         ready=1
         break
     fi

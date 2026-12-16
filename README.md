@@ -1,6 +1,6 @@
 # ml-infra
 
-Machine learning cluster management infrastructure for shared GPU machines (`ml-gates`, machine-side `mlgate` agent, provisioning, monitoring, and E2E test environment).
+Machine learning cluster management infrastructure for on-demand GPU VMs on standalone Proxmox VE nodes (`ml-gate` control plane, `ml-smb` Samba gateway, unattended node provisioning, monitoring, and Proxmox E2E test environment).
 
 [![Test](https://github.com/MLShukai/ml-infra/actions/workflows/test.yml/badge.svg)](https://github.com/MLShukai/ml-infra/actions/workflows/test.yml)
 [![Type Check](https://github.com/MLShukai/ml-infra/actions/workflows/type-check.yml/badge.svg)](https://github.com/MLShukai/ml-infra/actions/workflows/type-check.yml)
@@ -9,24 +9,26 @@ Machine learning cluster management infrastructure for shared GPU machines (`ml-
 
 ## Overview
 
-`ml-infra` manages shared ML machines so team members and external researchers can reserve machines via Discord, connect over Tailscale SSH (or optional Remote Desktop), and share datasets safely on NAS.
+`ml-infra` lets team members and external researchers request isolated GPU VMs via Discord, connect directly over a Tailscale Subnet Router (SSH, VSCode, RDP, and Sunshine), and persist work across 3-tier local storage (`~/`, `~/fast`, `~/hdd`) and shared NAS shares (`~/nas`, `~/datasets`).
 
-- **Control plane (`ml-gates`)**: Core domain logic (`src/mlgate_core/`) decoupled from Discord, CLI (`mlgatectl`), daemon scheduler (`ml-gates`), SQLite registry, SSH, Tailscale, Prometheus, and notifications (`src/mlgate_adapters/`).
-- **Machine-side agent (`agent/`)**: `mlgate` CLI and `mlgate-keys` (`sshd` `AuthorizedKeysCommand`), written with Python's standard library only. Machine occupancy state (`/etc/mlgate/state.json`) is authoritative on each machine so access control, expiry, and handover continue working even if `ml-gates` is down.
-- **Provisioning & E2E**: `pyinfra` deploy modules and templates (`provision/`), Ventoy Debian preseed auto-install templates (`provision/ventoy/`), hardware inventory probe (`provision/inventory_probe.py`), Prometheus alert rules (`alerts/`), base package list (`packages/base.yaml`), and disposable containerized Proxmox VE E2E test environment (`e2e/`, `compose.e2e.yaml`, `justfile`).
-- **Documentation & specs**: Operator setup guide in [`docs/operator-setup.md`](docs/operator-setup.md), initial Ventoy OS installation guide in [`docs/os-install.md`](docs/os-install.md), and Japanese design specifications in [`specs/`](specs/).
+- **Control plane (`ml-gate`, `192.168.200.2`)**: Pure domain logic (`src/mlgate_core/`) decoupled from Discord, CLI (`mlgatectl`), HTTP unattended installer (`POST /pve-install`, `POST /pve-firstboot`), daemon scheduler (`ml-gate`), SQLite WAL registry, Proxmox VE REST API v2, SSH, Tailscale API, Prometheus/Alertmanager, and `restic` backups (`src/mlgate_adapters/`).
+- **Standalone Proxmox VE GPU nodes (`192.168.200.20–199`)**: Independent Proxmox VE hosts (no Corosync cluster) with VFIO PCIe GPU passthrough, ZFS (`local-zfs`, `fast`) + LVM-thin (`hdd`) pools, host-enforced Proxmox Firewall isolation, and prebuilt Ubuntu 24.04 LTS templates (`default`, `desktop`, `raw`).
+- **Leased VMs (`192.168.201.1–192.168.203.254`)**: Per-user VMs with immutable IP allocation, full `sudo`, Cloud-Init + QEMU Guest Agent initialization, and direct home mounts (`~/fast`, `~/hdd`, `~/nas`, `~/datasets`).
+- **Samba gateway (`ml-smb`, `192.168.200.3`)**: Dedicated Debian Samba Docker container (`provision/smb_container/`) on the UGREEN NAS (macvlan 10GbE), serving per-user `~/nas` and Sticky-Bit-protected `~/datasets`.
+- **Provisioning & E2E**: Shared unattended Proxmox VE ISO builder (`provision/pve_iso/`), automated node onboarding (`provision/node_onboard/`), Prometheus/Alertmanager templates (`provision/templates/`, `alerts/`), and a disposable Proxmox VE E2E suite covering 10 scenarios (`e2e/`, `compose.e2e.yaml`, `tests/e2e/`).
+- **Documentation & specs**: Operator setup guide in [`docs/operator-setup.md`](docs/operator-setup.md), unattended Proxmox VE installation guide in [`docs/os-install.md`](docs/os-install.md), and Japanese design specifications in [`specs/`](specs/).
 
 ## Architecture
 
-| Path                   | Role                                                                                                                                                                                                                                |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/mlgate_core/`     | Pure domain types, validation, ports, use cases, and pure `render(...) -> DiscordMessage` (Python stdlib only)                                                                                                                      |
-| `src/mlgate_adapters/` | Discord Bot/Views/Modals, `mlgatectl` CLI, `ml-gates` daemon, SQLite WAL registry, `asyncssh`, Tailscale API, Prometheus, `restic` backup, git sync                                                                                 |
-| `agent/`               | Machine-side `mlgate` CLI, `mlgate-keys`, cgroup/Docker attribution, GPU metrics textfile emitter, desktop & apt package manager (Python stdlib only)                                                                               |
-| `provision/`           | `pyinfra` deploy modules (`base`, `storage`, `gpu_nvidia`, `gpu_amd`, `docker`, `mlgate`, `nas`, `monitoring`, `tailscale`, `remote_desktop`), templates, Ventoy OS install configs (`provision/ventoy/`), and `inventory_probe.py` |
-| `e2e/`                 | Proxmox auto-install config, OpenTofu VM definitions (`t-gates`, `t-ml-1`..`3`, `t-nas`), `machines.test.yaml`, fake `nvidia-smi` / `rocm-smi`                                                                                      |
-| `config/`              | Environment TOML files (`dev.toml`, `test.toml`, `prod.toml`); secrets live only in env vars (`.env` / `/etc/ml-gates/env`)                                                                                                         |
-| `tests/`               | Unit, render snapshot, adapter contract, layer/hook, provisioning, and `@pytest.mark.e2e` scenario tests                                                                                                                            |
+| Path                   | Role                                                                                                                                                                                                           |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/mlgate_core/`     | Pure domain types, `machines.yaml` parser, Best-Fit & FIFO queue scheduler, validation, `answer.toml` renderer, ports, use cases, and pure `render(...) -> DiscordMessage` (Python stdlib only)                |
+| `src/mlgate_adapters/` | Discord Bot/Views/Modals, `mlgatectl` CLI, `ml-gate` daemon, `http_install` server, SQLite WAL registry, Proxmox VE REST API client, `ml-smb` SSH client, Tailscale API, Prometheus, `restic` backup, git sync |
+| `provision/`           | Unattended PVE ISO builder (`pve_iso/`), `ml-smb` Docker container (`smb_container/`), node onboarding & Ubuntu 24.04 template builder (`node_onboard/`), and monitoring templates (`templates/`)              |
+| `e2e/`                 | Disposable Proxmox VE E2E automation (`pve-base.sh`, `e2e-up.sh`, `e2e-down.sh`), OpenTofu definitions (`t-gate`, `t-smb`), `machines.test.yaml`, and fake `nvidia-smi` / `rocm-smi`                           |
+| `config/`              | Environment TOML files (`dev.toml`, `test.toml`, `prod.toml`); secrets live only in env vars (`.env` / `/etc/ml-gate/env`)                                                                                     |
+| `alerts/`              | Git-managed Prometheus alert rules (`mlgate.rules.yml`)                                                                                                                                                        |
+| `tests/`               | Unit, render snapshot, adapter contract, layer/hook, provisioning, installer, and 10 `@pytest.mark.e2e` Proxmox scenarios                                                                                      |
 
 ## Setup & Containerized Development
 
@@ -48,35 +50,36 @@ just setup   # uv venv --clear, uv sync, pre-commit install
 
 ## Commands & CLI
 
-| Recipe / Command          | Description                                                                              |
-| ------------------------- | ---------------------------------------------------------------------------------------- |
-| `just setup`              | Recreate `.venv/`, install dependencies and pre-commit                                   |
-| `just format`             | Run all pre-commit hooks (ruff, mdformat, codespell, ...)                                |
-| `just test`               | Run pytest with coverage                                                                 |
-| `just test-fast`          | Run pytest excluding `slow` and `e2e` tests                                              |
-| `just type`               | Run pyright (strict on `src/` and `agent/`, standard else)                               |
-| `just run`                | Run `format`, `test`, and `type` (gate before commit)                                    |
-| `just clean`              | Remove build, coverage, and cache artifacts                                              |
-| `just pve-base`           | Build the disposable Proxmox VE base image inside `compose.e2e.yaml`                     |
-| `just e2e-up`             | Start `compose.e2e.yaml`, boot disposable PVE, create 5 VMs, and provision               |
-| `just e2e-test`           | Run `@pytest.mark.e2e` scenarios inside the `e2e` container                              |
-| `just e2e-down`           | Collect E2E logs, stop the disposable PVE VM, and tear down `compose.e2e.yaml`           |
-| `./install.sh`            | Stage-based idempotent `ml-gates` host installer (`bootstrap` / `nas` / `monitoring`...) |
-| `just gates-bootstrap`    | Run `./install.sh bootstrap` (preflight, apt packages, `uv` venv, SSH keys, env)         |
-| `just gates-nas`          | Mount `/nas-admin` and verify `no_root_squash` (`./install.sh nas`)                      |
-| `just gates-backup-init`  | Verify SFTP access and initialize local & remote `restic` repos                          |
-| `just gates-monitoring`   | Configure and restart Prometheus, Node Exporter, and Alertmanager                        |
-| `just gates-check`        | Validate config, Tailscale OAuth, NAS mount, `restic` backup, and Discord readiness      |
-| `just gates-enable`       | Enable and start `ml-gates.service` once Discord is configured                           |
-| `just ctl ...`            | Run `mlgatectl` with `/etc/ml-gates/env` loaded under `sudo`                             |
-| `uv run mlgatectl --help` | Control-plane CLI (`check-config`, user/occupancy/package/config/machine ops)            |
-| `uv run ml-gates --help`  | Control-plane daemon (`--once` for headless single cycle, or full Discord + scheduler)   |
+| Recipe / Command          | Description                                                                             |
+| ------------------------- | --------------------------------------------------------------------------------------- |
+| `just setup`              | Recreate `.venv/`, install dependencies and pre-commit                                  |
+| `just format`             | Run all pre-commit hooks (ruff, mdformat, codespell, ...)                               |
+| `just test`               | Run pytest with coverage                                                                |
+| `just test-fast`          | Run pytest excluding `slow` and `e2e` tests                                             |
+| `just type`               | Run pyright (strict on `src/`, standard elsewhere)                                      |
+| `just run`                | Run `format`, `test`, and `type` (gate before commit)                                   |
+| `just clean`              | Remove build, coverage, and cache artifacts                                             |
+| `just pve-base`           | Build the disposable Proxmox VE base image inside `compose.e2e.yaml`                    |
+| `just e2e-up`             | Start `compose.e2e.yaml`, boot disposable PVE, deploy `t-gate`/`t-smb`, and onboard     |
+| `just e2e-test`           | Execute all 10 Proxmox `@pytest.mark.e2e` scenarios inside the `e2e` container          |
+| `just e2e-down`           | Collect E2E logs, stop the disposable PVE VM, and tear down `compose.e2e.yaml`          |
+| `./install.sh`            | Stage-based idempotent `ml-gate` host installer (`bootstrap` / `nas` / `monitoring`...) |
+| `just gate-bootstrap`     | Run `./install.sh bootstrap` (preflight, apt packages, `uv` venv, SSH keys, env)        |
+| `just gate-nas`           | Mount `/nas-admin` and verify `no_root_squash` (`./install.sh nas`)                     |
+| `just gate-backup-init`   | Verify SFTP access and initialize local & remote `restic` repos                         |
+| `just gate-monitoring`    | Configure and restart Prometheus, Node Exporter, and Alertmanager                       |
+| `just gate-check`         | Validate config, Tailscale OAuth, NAS mount, `restic` backup, and Discord readiness     |
+| `just gate-enable`        | Enable and start `ml-gate.service` once Discord is configured                           |
+| `just pve-iso`            | Build unattended Proxmox VE installer ISO via `provision/pve_iso/build_iso.sh`          |
+| `just ctl ...`            | Run `mlgatectl` with `/etc/ml-gate/env` loaded under `sudo`                             |
+| `uv run mlgatectl --help` | Control-plane CLI (`check-config`, user/key/VM/config/node ops, `tick`, `backup`)       |
+| `uv run ml-gate --help`   | Control-plane daemon (HTTP install server, periodic scheduler, and Discord bot)         |
 
 For Proxmox E2E automation, use the `justfile` recipes (`just pve-base`, `just e2e-up`, `just e2e-test`, `just e2e-down`), which automatically delegate into [`compose.e2e.yaml`](compose.e2e.yaml) when run on a host with `just` (see [`specs/07_test_environment.md`](specs/07_test_environment.md)). When `just` is not installed on the host, invoke them inside the container (for example, `docker compose -f compose.e2e.yaml run --rm -T e2e just pve-base`, or `docker compose -f compose.e2e.yaml up -d --build e2e` followed by `docker compose -f compose.e2e.yaml exec -T e2e just e2e-up`, `just e2e-test`, and `just e2e-down`, then `docker compose -f compose.e2e.yaml down`).
 
 ## Operator Setup
 
-See [`docs/operator-setup.md`](docs/operator-setup.md) for production setup instructions using [`install.sh`](install.sh) and `just gates-*` / `just ctl` (host bootstrap, Tailscale OAuth, NAS & `restic` backups, Prometheus/Alertmanager, machine onboarding, and final Discord Bot & `systemd` enablement), and [`docs/os-install.md`](docs/os-install.md) for initial bare-metal Debian installation via Ventoy.
+See [`docs/operator-setup.md`](docs/operator-setup.md) for production setup instructions using [`install.sh`](install.sh), `provision/smb_container/`, and `just gate-*` / `just ctl` (control-plane bootstrap, Tailscale Subnet Router & OAuth, `ml-smb` & `restic` backups, Prometheus/Alertmanager, Proxmox node onboarding, and Discord Bot & `systemd` enablement), and [`docs/os-install.md`](docs/os-install.md) for shared-USB unattended Proxmox VE installation (`POST /pve-install` / `POST /pve-firstboot`).
 
 ## Contributing
 
