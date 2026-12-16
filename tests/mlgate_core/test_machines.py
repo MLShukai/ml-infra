@@ -1,264 +1,190 @@
-"""Tests for ``mlgate_core.usecases.machines``."""
+"""Tests for ``mlgate_core.machines``."""
 
-from typing import cast
+import copy
+from typing import Any
 
-from mlgate_core.types import (
-    AlertRuleFile,
-    BasePackages,
-    CoreConfig,
-    GitSyncState,
-    MachineDef,
-)
-from mlgate_core.usecases.machines import (
-    onboard_machine,
-    reconcile_accounts,
-    retire_machine,
-    sync_admin_roles,
-    sync_machines_from_yaml,
-)
-from tests.mlgate_core.conftest import (
-    FakeClock,
-    FakeMachineAgent,
-    FakeMetricsClient,
-    FakeProvisionRunner,
-    FakeTailscaleClient,
-    InMemoryRegistry,
-    MemoryNotifier,
-    make_machine,
-)
+import pytest
+
+from mlgate_core.errors import ValidationError
+from mlgate_core.machines import MachinesConfig, normalize_mac, parse_machines_data
 
 
-class TestMachinesUseCases:
-    async def test_onboard_11_steps_and_publish(
-        self,
-        registry: InMemoryRegistry,
-        machine_agent: FakeMachineAgent,
-        provision: FakeProvisionRunner,
-        tailscale: FakeTailscaleClient,
-        metrics: FakeMetricsClient,
-        notifier: MemoryNotifier,
-        clock: FakeClock,
-        base_packages: BasePackages,
-        core_config: CoreConfig,
-    ):
-        mdef = MachineDef(
-            name="gpu-new",
-            ip="192.168.250.30",
-            os="debian",
-            gpu="nvidia",
-            gpus=4,  # differs from FakeProvisionRunner inventory gpus=2 -> warning
-            shared=True,
-            manual_tags=("remote-desktop",),
-        )
-        # Seed approved extra packages matching all, tag:remote-desktop, and gpu-new
-        for pkg_name, target in (
-            ("ripgrep", "all"),
-            ("obs-extra", "tag:remote-desktop"),
-            ("gpu-new-tool", "gpu-new"),
-            ("other-only", "other-box"),
-        ):
-            registry.create_package(
-                name=pkg_name,
-                target=target,
-                state="approved",
-                reason=None,
-                requested_by=None,
-                requested_at=clock.now(),
-            )
+def _valid_raw_machines() -> dict[str, Any]:
+    return {
+        "gpu_types": {
+            "rtx4090": {"vendor": "nvidia", "vram_gb": 24},
+            "radeon-pro": {"vendor": "amd", "vram_gb": 48},
+            "mi100": {"vendor": "amd", "vram_gb": 32},
+        },
+        "flavors": {
+            "4090-1": {
+                "gpus": {"rtx4090": 1},
+                "vcpus": 8,
+                "ram_gb": 32,
+                "disk_gb": 100,
+            },
+            "4090-2": {
+                "gpus": {"rtx4090": 2},
+                "vcpus": 16,
+                "ram_gb": 64,
+                "disk_gb": 200,
+            },
+            "radeon-set": {
+                "gpus": {"radeon-pro": 1, "mi100": 1},
+                "vcpus": 16,
+                "ram_gb": 64,
+                "disk_gb": 200,
+            },
+        },
+        "nodes": {
+            "gpu-01": {
+                "ip": "192.168.250.21",
+                "mac": "AA-BB-CC-DD-EE-01",
+                "install_disk": "/dev/nvme0n1",
+                "gpus": {"rtx4090": 2},
+                "extra_pools": {
+                    "fast": {
+                        "device": "/dev/nvme1n1",
+                        "kind": "zfs",
+                        "vm_quota_gb": 200,
+                    },
+                    "hdd": {
+                        "device": "/dev/sda",
+                        "kind": "lvmthin",
+                        "vm_quota_gb": 1000,
+                    },
+                },
+                "pci_devices": ["0000:01:00.0", "0000:02:00.0"],
+            },
+            "amd-set": {
+                "ip": "192.168.250.22",
+                "mac": "aa:bb:cc:dd:ee:02",
+                "install_disk": "/dev/sda",
+                "gpus": {"radeon-pro": 1, "mi100": 1},
+                "allow_flavors": ["radeon-set"],
+            },
+        },
+    }
 
-        # First pass without ts_device_id stops at step 8 awaiting login URL
-        res_wait = await onboard_machine(
-            mdef,
-            base_packages,
-            registry=registry,
-            machine_agent=machine_agent,
-            provision=provision,
-            tailscale=tailscale,
-            metrics=metrics,
-            notifier=notifier,
-            clock=clock,
-            config=core_config,
-        )
-        assert res_wait.machine.state == "onboarding"
-        assert res_wait.ts_login_url is not None
-        assert len(res_wait.inventory_warnings) == 1
 
-        # Re-run once ts_device_id is available -> completes steps 9-11 and publishes
-        res_done = await onboard_machine(
-            mdef,
-            base_packages,
-            ts_device_id="ts-dev-30",
-            registry=registry,
-            machine_agent=machine_agent,
-            provision=provision,
-            tailscale=tailscale,
-            metrics=metrics,
-            notifier=notifier,
-            clock=clock,
-            config=core_config,
-        )
-        assert res_done.machine.state == "active"
-        assert "11_remote_desktop" in res_done.completed_steps
-        assert "ts-dev-30" in tailscale.key_expiry_disabled
-        assert "gpu-new" in metrics.synced_targets[-1]
-        assert any(n.destination == "channel:activity" for n in notifier.sent)
-        pkg_calls = [
-            c for c in machine_agent.calls if c[0] == "pkg_apply" and c[1] == "gpu-new"
-        ]
-        assert pkg_calls
-        _, applied_extras = cast(tuple[list[str], list[str]], pkg_calls[-1][2])
-        assert set(applied_extras) == {"ripgrep", "obs-extra", "gpu-new-tool"}
+class TestMachinesParser:
+    def test_valid_multi_gpu_heterogeneous_and_json_roundtrip(self):
+        raw = _valid_raw_machines()
+        cfg = parse_machines_data(raw)
 
-    async def test_yaml_sync_tag_conflict_warning_and_retire_workflow(
-        self,
-        registry: InMemoryRegistry,
-        machine_agent: FakeMachineAgent,
-        tailscale: FakeTailscaleClient,
-        metrics: FakeMetricsClient,
-        notifier: MemoryNotifier,
-        clock: FakeClock,
-        base_packages: BasePackages,
-        core_config: CoreConfig,
-    ):
-        now = clock.now()
-        registry.upsert_machine(make_machine("gpu-a", tags=("nvidia", "debian")))
-        registry.upsert_machine(
-            make_machine("gpu-old", tags=("nvidia", "debian"), ts_device_id="dev-old")
-        )
-        registry.set_setting(
-            key="kill.term_grace",
-            scope="tag:nvidia",
-            value="20s",
-            updated_by=None,
-            updated_at=now,
-        )
-        registry.set_setting(
-            key="kill.term_grace",
-            scope="tag:multigpu",
-            value="30s",
-            updated_by=None,
-            updated_at=now,
-        )
+        assert cfg.gpu_types["rtx4090"].vendor == "nvidia"
+        assert cfg.flavors["radeon-set"].gpus == {"radeon-pro": 1, "mi100": 1}
+        assert cfg.nodes["gpu-01"].mac == "aa:bb:cc:dd:ee:01"
+        assert cfg.nodes["gpu-01"].extra_pools["fast"].kind == "zfs"
+        assert cfg.nodes["gpu-01"].extra_pools["hdd"].kind == "lvmthin"
+        assert cfg.nodes["gpu-01"].pci_devices == ("0000:01:00.0", "0000:02:00.0")
+        assert cfg.nodes["amd-set"].allow_flavors == ("radeon-set",)
 
-        # User active on gpu-old -> retiring waits until released
-        user = registry.create_user(
-            discord_id="d-alice",
-            username="alice",
-            uid=20000,
-            ts_email="alice@example.com",
-            is_admin=False,
-            created_at=now,
-        )
-        registry.upsert_account(
-            user_id=user.id,
-            machine="gpu-old",
-            state="active",
-            keys_synced=True,
-            ts_invite_id="inv-1",
-            created_at=now,
-        )
-        await machine_agent.request(make_machine("gpu-old"), "alice", 3600)
+        json_text = cfg.to_json()
+        reloaded = MachinesConfig.from_json(json_text)
+        assert reloaded == cfg
 
-        git_state = GitSyncState(
-            commit_sha="abc123",
-            machines=(
-                MachineDef(
-                    name="gpu-a",
-                    ip="192.168.250.21",
-                    os="debian",
-                    gpu="nvidia",
-                    gpus=2,  # triggers multigpu auto-tag -> conflicts with tag:nvidia!
-                    shared=True,
-                ),
-                MachineDef(
-                    name="gpu-old",
-                    ip="192.168.250.22",
-                    os="debian",
-                    gpu="nvidia",
-                    gpus=1,
-                    shared=True,
-                    state="retire",
-                ),
-            ),
-            base_packages=base_packages,
-            alerts=(AlertRuleFile("mlgate.rules.yml", "groups: []"),),
-            machines_yaml_hash="h1",
-            base_packages_hash="b1",
-            alerts_hash="a1",
-        )
+    @pytest.mark.parametrize(
+        ("raw_mac", "expected"),
+        [
+            ("AA:BB:CC:DD:EE:FF", "aa:bb:cc:dd:ee:ff"),
+            ("aa-bb-cc-dd-ee-01", "aa:bb:cc:dd:ee:01"),
+            (" 00:11:22:33:44:55 ", "00:11:22:33:44:55"),
+        ],
+    )
+    def test_normalize_mac_valid(self, raw_mac, expected):
+        assert normalize_mac(raw_mac) == expected
 
-        sync_res = await sync_machines_from_yaml(
-            git_state,
-            registry=registry,
-            machine_agent=machine_agent,
-            tailscale=tailscale,
-            metrics=metrics,
-            notifier=notifier,
-            clock=clock,
-            config=core_config,
-        )
-        assert "gpu-a" in sync_res.updated
-        assert "gpu-old" in sync_res.retiring
-        assert len(sync_res.tag_conflicts) == 1
-        assert sync_res.base_packages_synced is True
-        assert sync_res.alerts_synced is True
-        # Holder notified on retire
-        assert any(
-            n.destination == "dm:d-alice" and n.kind == "machine_retiring"
-            for n in notifier.sent
-        )
-        assert registry.get_machine("gpu-old").state == "retiring"  # type: ignore[union-attr]
+    @pytest.mark.parametrize(
+        "bad_mac",
+        [
+            "",
+            "aabbccddeeff",
+            "aa:bb:cc:dd:ee",
+            "gg:bb:cc:dd:ee:ff",
+            "aa:bb:cc:dd:ee:fff",
+        ],
+    )
+    def test_normalize_mac_invalid(self, bad_mac):
+        with pytest.raises(ValidationError):
+            normalize_mac(bad_mac)
 
-        # Release gpu-old -> retire_machine finishes wipe & device deletion
-        await machine_agent.release(make_machine("gpu-old"), "alice", admin=True)
-        ret_res = await retire_machine(
-            "gpu-old",
-            registry=registry,
-            machine_agent=machine_agent,
-            tailscale=tailscale,
-            metrics=metrics,
-            notifier=notifier,
-            clock=clock,
-            config=core_config,
-        )
-        assert ret_res.completed is True
-        assert ret_res.wiped_users == ("alice",)
-        assert "dev-old" in tailscale.deleted_devices
-        assert registry.get_machine("gpu-old").state == "retired"  # type: ignore[union-attr]
+    def test_extra_pool_kind_constraints(self):
+        raw_fast_bad = copy.deepcopy(_valid_raw_machines())
+        raw_fast_bad["nodes"]["gpu-01"]["extra_pools"]["fast"]["kind"] = "lvmthin"  # type: ignore[index]
+        with pytest.raises(ValidationError) as exc_fast:
+            parse_machines_data(raw_fast_bad)
+        assert "zfs" in str(exc_fast.value)
 
-    async def test_sync_admin_roles_and_reconcile_accounts(
-        self,
-        registry: InMemoryRegistry,
-        machine_agent: FakeMachineAgent,
-        notifier: MemoryNotifier,
-        clock: FakeClock,
-        core_config: CoreConfig,
-    ):
-        now = clock.now()
-        registry.upsert_machine(make_machine("gpu-a"))
-        registry.create_user(
-            discord_id="d-alice",
-            username="alice",
-            uid=20000,
-            ts_email="alice@example.com",
-            is_admin=False,
-            created_at=now,
-        )
-        admin_res = await sync_admin_roles(
-            {"d-alice"},
-            registry=registry,
-            machine_agent=machine_agent,
-        )
-        assert admin_res.updated_users == ("alice",)
-        assert machine_agent.machine_admins["gpu-a"] == ["alice"]
+        raw_hdd_bad = copy.deepcopy(_valid_raw_machines())
+        raw_hdd_bad["nodes"]["gpu-01"]["extra_pools"]["hdd"]["kind"] = "zfs"  # type: ignore[index]
+        with pytest.raises(ValidationError) as exc_hdd:
+            parse_machines_data(raw_hdd_bad)
+        assert "lvmthin" in str(exc_hdd.value)
 
-        machine_agent.machine_accounts["gpu-a"] = {"alice": 20000, "ghost": 20050}
-        rec = await reconcile_accounts(
-            registry=registry,
-            machine_agent=machine_agent,
-            notifier=notifier,
-            config=core_config,
+        raw_unknown_pool = copy.deepcopy(_valid_raw_machines())
+        raw_unknown_pool["nodes"]["gpu-01"]["extra_pools"]["nvme"] = {  # type: ignore[index]
+            "device": "/dev/sdb",
+            "kind": "zfs",
+            "vm_quota_gb": 100,
+        }
+        with pytest.raises(ValidationError):
+            parse_machines_data(raw_unknown_pool)
+
+    @pytest.mark.parametrize(
+        "bad_path",
+        ["/tmp/disk", "dev/nvme0n1", "/dev/../etc/passwd", "/dev/disk/../sda", "/dev/"],
+    )
+    def test_rejects_path_traversal_and_non_dev_paths(self, bad_path):
+        raw = copy.deepcopy(_valid_raw_machines())
+        raw["nodes"]["gpu-01"]["install_disk"] = bad_path  # type: ignore[index]
+        with pytest.raises(ValidationError):
+            parse_machines_data(raw)
+
+    def test_rejects_same_disk_for_install_and_extra_pool(self):
+        raw = copy.deepcopy(_valid_raw_machines())
+        raw["nodes"]["gpu-01"]["extra_pools"]["fast"]["device"] = "/dev/nvme0n1"  # type: ignore[index]
+        with pytest.raises(ValidationError) as exc:
+            parse_machines_data(raw)
+        assert "重複" in str(exc.value)
+
+        raw_dup_pools = copy.deepcopy(_valid_raw_machines())
+        raw_dup_pools["nodes"]["gpu-01"]["extra_pools"]["hdd"]["device"] = (
+            "/dev/nvme1n1"
         )
-        assert rec.max_uid_found == 20050
-        assert rec.unmanaged_accounts == (("gpu-a", "ghost", 20050),)
-        assert registry.allocate_next_uid() == 20051
+        with pytest.raises(ValidationError) as exc2:
+            parse_machines_data(raw_dup_pools)
+        assert "重複" in str(exc2.value)
+
+    def test_rejects_invalid_allow_flavors_empty_gpus_and_duplicates(self):
+        raw_af = copy.deepcopy(_valid_raw_machines())
+        raw_af["nodes"]["amd-set"]["allow_flavors"] = ["nonexistent"]  # type: ignore[index]
+        with pytest.raises(ValidationError) as exc_af:
+            parse_machines_data(raw_af)
+        assert "Flavor" in str(exc_af.value)
+
+        raw_empty_flavor_gpus = copy.deepcopy(_valid_raw_machines())
+        raw_empty_flavor_gpus["flavors"]["4090-1"]["gpus"] = {}  # type: ignore[index]
+        with pytest.raises(ValidationError):
+            parse_machines_data(raw_empty_flavor_gpus)
+
+        raw_empty_node_gpus = copy.deepcopy(_valid_raw_machines())
+        raw_empty_node_gpus["nodes"]["gpu-01"]["gpus"] = {}  # type: ignore[index]
+        with pytest.raises(ValidationError):
+            parse_machines_data(raw_empty_node_gpus)
+
+        raw_dup_ip = copy.deepcopy(_valid_raw_machines())
+        raw_dup_ip["nodes"]["amd-set"]["ip"] = "192.168.250.21"  # type: ignore[index]
+        with pytest.raises(ValidationError) as exc_ip:
+            parse_machines_data(raw_dup_ip)
+        assert "IP" in str(exc_ip.value)
+
+        raw_dup_mac = copy.deepcopy(_valid_raw_machines())
+        raw_dup_mac["nodes"]["amd-set"]["mac"] = "aa:bb:cc:dd:ee:01"  # type: ignore[index]
+        with pytest.raises(ValidationError) as exc_mac:
+            parse_machines_data(raw_dup_mac)
+        assert "MAC" in str(exc_mac.value)
+
+    def test_from_json_rejects_non_object(self):
+        with pytest.raises(ValidationError):
+            MachinesConfig.from_json("[]")

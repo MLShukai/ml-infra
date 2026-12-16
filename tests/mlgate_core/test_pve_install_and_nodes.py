@@ -1,0 +1,409 @@
+"""Tests for ``mlgate_core.usecases.pve_install`` and ``mlgate_core.usecases.nodes``."""
+
+from datetime import timedelta
+
+import pytest
+
+from mlgate_core.errors import NotFoundError, PermissionDeniedError
+from mlgate_core.machines import parse_machines_data
+from mlgate_core.types import (
+    Actor,
+    AlertRuleFile,
+    CoreConfig,
+    NodeInventory,
+    PveInstallDisk,
+    PveInstallProbe,
+)
+from mlgate_core.usecases.nodes import (
+    maintenance_control,
+    onboard_node,
+    retire_node,
+    sync_machines_from_yaml,
+)
+from mlgate_core.usecases.pve_install import (
+    handle_pve_firstboot,
+    handle_pve_install,
+    unlock_node_install,
+)
+from tests.mlgate_core.conftest import (
+    FakeClock,
+    FakeMetricsClient,
+    FakeNodeProvisioner,
+    FakeNotifier,
+    FakeRegistry,
+    make_node,
+)
+
+
+class TestPveInstallAndFirstboot:
+    async def test_pve_install_200_403_404_and_unlock(
+        self,
+        registry: FakeRegistry,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        node = make_node(
+            "gpu-01",
+            ip="192.168.250.21",
+            mac="aa:bb:cc:dd:ee:01",
+            state="pending_install",
+            install_locked=False,
+            install_disk="/dev/nvme0n1",
+            with_inventory=False,
+        )
+        registry.upsert_node(node)
+
+        # 1. Unknown MAC -> 404 + #ml-admin notice with MAC/DMI/disks
+        res_unknown = await handle_pve_install(
+            PveInstallProbe(
+                macs=("ff:ee:dd:cc:bb:aa",),
+                dmi_manufacturer="Supermicro",
+                dmi_product="AS-4124GS",
+                disks=(PveInstallDisk("/dev/nvme0n1", "Samsung PM9A3", 1024**4),),
+            ),
+            registry=registry,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert res_unknown.status_code == 404
+        assert any(
+            n.destination == "channel:admin"
+            and n.kind == "pve_install_unknown"
+            and "ff:ee:dd:cc:bb:aa" in n.message.content
+            and "/dev/nvme0n1" in n.message.content
+            for n in notifier.sent
+        )
+
+        # 2. Known unlocked MAC -> 200 answer.toml + install_locked=1 + state='installing'
+        res_ok = await handle_pve_install(
+            PveInstallProbe(macs=("AA-BB-CC-DD-EE-01",)),
+            registry=registry,
+            notifier=notifier,
+            config=core_config,
+            root_password_hash="$6$hashed",
+        )
+        assert res_ok.status_code == 200
+        assert res_ok.answer_toml is not None
+        assert 'root-password-hashed = "$6$hashed"' in res_ok.answer_toml
+        assert 'disk-list = ["/dev/nvme0n1"]' in res_ok.answer_toml
+        assert "[first-boot]" in res_ok.answer_toml
+        assert (
+            f"http://{core_config.ml_gate_ip}:{core_config.http_install_port}/pve-firstboot"
+            in res_ok.answer_toml
+        )
+
+        locked_node = registry.get_node("gpu-01")
+        assert locked_node is not None
+        assert locked_node.install_locked is True
+        assert locked_node.state == "installing"
+
+        # 3. Second POST while locked -> 403
+        res_locked = await handle_pve_install(
+            PveInstallProbe(macs=("aa:bb:cc:dd:ee:01",)),
+            registry=registry,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert res_locked.status_code == 403
+        assert res_locked.locked_node == "gpu-01"
+
+        # 4. Non-admin cannot unlock; admin can unlock back to pending_install
+        non_admin = Actor("d-user", has_user_role=True, has_admin_role=False)
+        with pytest.raises(PermissionDeniedError):
+            await unlock_node_install(
+                non_admin, "gpu-01", registry=registry, clock=clock
+            )
+
+        admin = Actor("d-admin", has_user_role=True, has_admin_role=True)
+        unlocked = await unlock_node_install(
+            admin, "gpu-01", registry=registry, clock=clock
+        )
+        assert unlocked.install_locked is False
+        assert unlocked.state == "pending_install"
+
+    async def test_pve_firstboot_only_triggers_when_installing(
+        self,
+        registry: FakeRegistry,
+        provisioner: FakeNodeProvisioner,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        node = make_node(
+            "gpu-01",
+            mac="aa:bb:cc:dd:ee:01",
+            state="pending_install",
+            install_locked=False,
+            with_inventory=False,
+        )
+        registry.upsert_node(node)
+
+        # Ignored when pending_install
+        ignored = await handle_pve_firstboot(
+            "gpu-01",
+            registry=registry,
+            provisioner=provisioner,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert ignored.triggered is False
+        assert provisioner.calls == []
+
+        # Triggered when installing -> transitions to active
+        registry.update_node_state("gpu-01", "installing")
+        triggered = await handle_pve_firstboot(
+            "AA:BB:CC:DD:EE:01",
+            registry=registry,
+            provisioner=provisioner,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert triggered.triggered is True
+        assert triggered.onboard_result is not None
+        assert triggered.node.state == "active"
+
+        # Re-posting while active is idempotent no-op
+        second = await handle_pve_firstboot(
+            "gpu-01",
+            registry=registry,
+            provisioner=provisioner,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert second.triggered is False
+        assert len(provisioner.calls) == 1
+
+
+class TestNodeLifecycleUseCases:
+    async def test_sync_machines_from_yaml_add_update_retire_and_alerts(
+        self,
+        registry: FakeRegistry,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        cfg1 = parse_machines_data(
+            {
+                "gpu_types": {"rtx4090": {"vendor": "nvidia", "vram_gb": 24}},
+                "flavors": {
+                    "4090-1": {
+                        "gpus": {"rtx4090": 1},
+                        "vcpus": 8,
+                        "ram_gb": 32,
+                        "disk_gb": 100,
+                    }
+                },
+                "nodes": {
+                    "gpu-01": {
+                        "ip": "192.168.250.21",
+                        "mac": "aa:bb:cc:dd:ee:01",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx4090": 1},
+                    },
+                    "gpu-02": {
+                        "ip": "192.168.250.22",
+                        "mac": "aa:bb:cc:dd:ee:02",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx4090": 1},
+                    },
+                },
+            }
+        )
+        alerts = (AlertRuleFile("mlgate.rules.yml", "groups: []"),)
+        res1 = await sync_machines_from_yaml(
+            cfg1,
+            alerts,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert set(res1.added) == {"gpu-01", "gpu-02"}
+        assert res1.alerts_synced is True
+        assert len(metrics.synced_alerts) == 1
+
+        # Update gpu-01 pci_devices and remove/retire gpu-02
+        cfg2 = parse_machines_data(
+            {
+                "gpu_types": {"rtx4090": {"vendor": "nvidia", "vram_gb": 24}},
+                "flavors": {
+                    "4090-1": {
+                        "gpus": {"rtx4090": 1},
+                        "vcpus": 8,
+                        "ram_gb": 32,
+                        "disk_gb": 100,
+                    }
+                },
+                "nodes": {
+                    "gpu-01": {
+                        "ip": "192.168.250.21",
+                        "mac": "aa:bb:cc:dd:ee:01",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx4090": 1},
+                        "pci_devices": ["0000:01:00.0"],
+                    },
+                },
+            }
+        )
+        res2 = await sync_machines_from_yaml(
+            cfg2,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res2.updated == ("gpu-01",)
+        assert res2.retiring == ("gpu-02",)
+        assert registry.get_node("gpu-01").pci_devices == ("0000:01:00.0",)  # type: ignore[union-attr]
+        assert registry.get_node("gpu-02").state == "retired"  # type: ignore[union-attr]
+
+    async def test_onboard_node_passes_pci_filter_and_handles_failures(
+        self,
+        registry: FakeRegistry,
+        provisioner: FakeNodeProvisioner,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        registry.upsert_node(
+            make_node(
+                "gpu-01",
+                state="pending_install",
+                install_locked=False,
+                gpus={"rtx4090": 2},
+                pci_devices=("0000:01:00.0", "0000:02:00.0"),
+                with_inventory=False,
+            )
+        )
+        ok_res = await onboard_node(
+            "gpu-01",
+            registry=registry,
+            provisioner=provisioner,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert ok_res.error is None
+        assert ok_res.node.state == "active"
+        assert provisioner.calls[-1] == ("gpu-01", ("0000:01:00.0", "0000:02:00.0"))
+        assert any(n.destination == "channel:activity" for n in notifier.sent)
+
+        # Non-isolated IOMMU triggers failure alert to admin & alerts
+        provisioner.inventories["gpu-01"] = NodeInventory(
+            cpu_cores=32, ram_gb=128, gpus=(), iommu_isolated=False
+        )
+        notifier.sent.clear()
+        fail_res = await onboard_node(
+            "gpu-01",
+            registry=registry,
+            provisioner=provisioner,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert fail_res.error is not None
+        assert any(n.destination == "channel:alerts" for n in notifier.sent)
+
+    async def test_retire_node_waits_for_vms_then_completes_and_maintenance(
+        self,
+        registry: FakeRegistry,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        user = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=clock.now(),
+        )
+        vm = registry.create_vm(
+            name="alice-1",
+            user_id=user.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.1",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=clock.now(),
+            expires_at=clock.now() + timedelta(hours=1),
+            created_at=clock.now(),
+        )
+
+        # Maintenance toggles and immediately syncs Prometheus targets
+        admin = Actor(
+            "d-admin", has_user_role=True, has_admin_role=True, username="gop"
+        )
+        targets_before = len(metrics.synced_targets)
+        m_res = await maintenance_control(
+            admin,
+            "gpu-01",
+            True,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert m_res.maintenance is True
+        assert len(metrics.synced_targets) == targets_before + 1
+
+        # Retire while VM exists -> retiring, DM sent to alice
+        notifier.sent.clear()
+        ret1 = await retire_node(
+            "gpu-01",
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert ret1.completed is False
+        assert ret1.waiting_for_destroy is True
+        assert ret1.notified_users == ("alice",)
+        assert any(n.destination == "dm:d-alice" for n in notifier.sent)
+
+        # Once VM is destroyed, retire completes -> retired
+        registry.update_vm(vm.id, state="destroyed", destroyed_at=clock.now())
+        ret2 = await retire_node(
+            "gpu-01",
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert ret2.completed is True
+        assert ret2.node.state == "retired"
+
+        with pytest.raises(NotFoundError):
+            await retire_node(
+                "missing-node",
+                registry=registry,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )

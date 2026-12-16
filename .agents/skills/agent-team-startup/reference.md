@@ -4,7 +4,7 @@ skill `agent-team-startup` の補助資料。判断に必要になった時点�
 
 ## 並列化パターン A：spec-test-author × plan-implementer
 
-`tests/` と `src/`・`agent/` は disjoint なので、両 agent は同じ計画書を入力に同時起動できる。仕様 first フローでも、2 つを順番に実行する必要はない。
+`tests/` と `src/` は disjoint なので、両 agent は同じ計画書を入力に同時起動できる。仕様 first フローでも、2 つを順番に実行する必要はない。
 
 ```
 implementation-planner
@@ -36,7 +36,7 @@ spec-test-author  plan-implementer   ← 並列起動（同じ計画書を入力
 
 ## 並列化パターン B：モジュール分割
 
-- **独立したモジュール・機能**ごとに implementer / spec-test-author を分割する（例：`src/mlgate_core/`、`src/mlgate_adapters/discord/`、`agent/`）
+- **独立したモジュール・機能**ごとに implementer / spec-test-author を分割する（例：`src/mlgate_core/`、`src/mlgate_adapters/discord/`、`provision/`）
 - **インターフェース境界が明確**で、互いの実装詳細に依存しないときに使う
 - パターン A と組み合わせ、各モジュール内でさらに spec-test-author × plan-implementer の並列も可能
 - レビューは実装完了後にモジュール単位で並列起動できる
@@ -75,7 +75,7 @@ spec-test-author  plan-implementer   ← 並列起動（同じ計画書を入力
 
 ## 起動の流れ（例）
 
-ユーザー指示「エージェントチームで `/request` の占有・予約ユースケースと `mlgate request` を実装して」に対し、orchestrator は次の順に進める。
+ユーザー指示「エージェントチームで `/request` の VM 確保・予約ユースケースと `mlgatectl request` を実装して」に対し、orchestrator は次の順に進める。
 
 1. 要件を確認し、ブランチを作成する
 2. `implementation-planner` を起動して計画策定（1 モジュールに収まるなら orchestrator が自分で計画する）

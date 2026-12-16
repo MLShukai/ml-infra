@@ -22,7 +22,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task]
 - 単純さ > 賢さ、明示 > 暗黙
 - 重複・無用な抽象は削除する。早すぎる抽象化は導入しない
 - 「ただ違うコード」ではなく「明確に簡素化された」と説明できる変更だけを行う
-- 設計境界（`mlgate_core` の独立性、`agent/` の標準ライブラリ限定）を壊さない
+- 設計境界（`mlgate_core` の独立性）を壊さない
 
 ## スコープ
 

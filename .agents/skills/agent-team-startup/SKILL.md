@@ -26,14 +26,14 @@ description: orchestrator（メインエージェント）が implementation-pla
 | code-reviewer          | `inherit`（`pro`）  | レビュー（仕様準拠・バグ・設計境界・規約・テスト品質）。コードは修正しない |
 | implementation-planner | `inherit`           | 要件の仕様化・計画書作成（コードは書かない）                             |
 | plan-implementer       | `inherit` / `flash` | 計画に基づく実装・テスト・グリーン化                                     |
-| spec-test-author       | `inherit`           | 仕様テスト（`tests/` のみ、`src/`・`agent/` は触らない）                 |
+| spec-test-author       | `inherit`           | 仕様テスト（`tests/` のみ、`src/` は触らない）                           |
 | code-simplifier        | `inherit`           | 公開 IF 維持の簡素化 + docstring / README 同期（レビューはしない）       |
 
 ## 標準サイクル
 
 ```
 0. orchestrator（メイン）
-   - 要件確認・ブランチ作成・以降の統括。src/ agent/ tests/ は自分で編集しない
+   - 要件確認・ブランチ作成・以降の統括。src/ tests/ は自分で編集しない
    - ユーザーへの質問はここだけが行える（サブエージェントは ask_question を持たない）
 
 1. implementation-planner  [複数モジュールにまたがるとき。1 モジュールに収まるなら orchestrator が自分で計画]
@@ -42,7 +42,7 @@ description: orchestrator（メインエージェント）が implementation-pla
 
 2. spec-test-author  [任意 — 仕様 first フロー時のみ]
    - 計画書を読み、tests/ 配下にテスト（生きた仕様書）を書く
-   - 本番コード（src/ agent/）は触らない
+   - 本番コード（src/）は触らない
    - 期待される失敗と仕様根拠を memory/agents/spec-test-author/<task>.md に記録
    - plan-implementer と並列実行可能（reference.md パターン A）
 
@@ -91,7 +91,7 @@ approve（should-fix は残ってよい）の後に 5 を行う。5 で大きく
 
 ## 並列化の基本条件
 
-`tests/` と `src/`（または `agent/`）は disjoint なので、`spec-test-author` と `plan-implementer` は同時起動できる。前提条件は次のとおり。
+`tests/` と `src/` は disjoint なので、`spec-test-author` と `plan-implementer` は同時起動できる。前提条件は次のとおり。
 
 - planner の「公開インターフェース案」が**シグネチャレベル**（関数名・引数・戻り値型・JSON 契約）で確定していること
 - `tests/conftest.py` の更新は spec-test-author 側に寄せること

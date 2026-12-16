@@ -5,8 +5,8 @@
 ## Test plan
 
 - [ ] `just run` passes (format, pytest, pyright)
-- [ ] Core/adapter boundaries and `agent/` stdlib-only constraints are preserved
-- [ ] New behavior has deterministic unit/contract tests (and E2E scenarios if touching provisioning/agent/systemd)
+- [ ] Core/adapter separation (`mlgate_core` has no external I/O imports) is preserved
+- [ ] New behavior has deterministic unit/contract tests (and E2E scenarios if touching provisioning/VM lifecycle)
 - [ ] Relevant documents (`specs/`, `README.md`, `CHANGELOG.md`) updated if behavior changed
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md).

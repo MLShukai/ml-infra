@@ -5,27 +5,34 @@ import os
 import sqlite3
 import tempfile
 import threading
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from mlgate_adapters.sqlite.migrations import apply_migrations, get_user_version
+from mlgate_core.errors import ValidationError
+from mlgate_core.machines import (
+    ExtraPoolDef,
+    ExtraPoolKind,
+    ExtraPoolName,
+    normalize_mac,
+)
 from mlgate_core.types import (
-    Account,
-    AccountState,
+    UNSET,
     AuditEvent,
-    Machine,
-    MachineState,
-    PackageInstallState,
-    PackageRecord,
-    PackageState,
-    PackageStatusRecord,
+    Node,
+    NodeInventory,
+    NodeState,
     SettingRecord,
     SshKey,
     StatusMessageRecord,
+    UnsetType,
     User,
+    Vm,
+    VmImage,
+    VmState,
 )
 
 _UID_MIN = 20000
@@ -104,12 +111,112 @@ def _row_json_dict(row: sqlite3.Row, key: str) -> dict[str, object] | None:
     return cast(dict[str, object], loaded)
 
 
-def _row_json_str_tuple(row: sqlite3.Row, key: str) -> tuple[str, ...]:
-    loaded = cast(object, json.loads(_row_str(row, key)))
+def _row_opt_str_tuple(row: sqlite3.Row, key: str) -> tuple[str, ...] | None:
+    raw = _row_opt_str(row, key)
+    if raw is None:
+        return None
+    loaded = cast(object, json.loads(raw))
     if not isinstance(loaded, list):
         raise TypeError(f"Expected JSON array for column {key!r}")
     items = cast(list[object], loaded)
     return tuple(str(item) for item in items)
+
+
+def _normalize_mac_lookup(mac: str) -> str:
+    try:
+        return normalize_mac(mac)
+    except ValidationError:
+        return mac.strip().lower()
+
+
+def _encode_node_spec(node: Node) -> str:
+    payload: dict[str, object] = {
+        "install_disk": node.install_disk,
+        "gpus": dict(node.gpus),
+        "extra_pools": {
+            pname: {
+                "name": pool.name,
+                "device": pool.device,
+                "kind": pool.kind,
+                "vm_quota_gb": pool.vm_quota_gb,
+            }
+            for pname, pool in node.extra_pools.items()
+        },
+        "allow_flavors": list(node.allow_flavors),
+        "pci_devices": list(node.pci_devices),
+    }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _decode_node_spec(
+    raw_json: str,
+) -> tuple[
+    str,
+    dict[str, int],
+    dict[ExtraPoolName, ExtraPoolDef],
+    tuple[str, ...],
+    tuple[str, ...],
+]:
+    loaded = cast(object, json.loads(raw_json or "{}"))
+    if not isinstance(loaded, Mapping):
+        raise TypeError("Expected JSON object for nodes.spec_json")
+    spec = cast(Mapping[str, object], loaded)
+
+    raw_disk = spec.get("install_disk", "")
+    if not isinstance(raw_disk, str):
+        raise TypeError("Expected str for nodes.spec_json.install_disk")
+    install_disk = raw_disk
+
+    raw_gpus = spec.get("gpus", {})
+    if not isinstance(raw_gpus, Mapping):
+        raise TypeError("Expected mapping for nodes.spec_json.gpus")
+    gpus: dict[str, int] = {}
+    for gkey, gval in cast(Mapping[object, object], raw_gpus).items():
+        if (
+            not isinstance(gkey, str)
+            or not isinstance(gval, int)
+            or isinstance(gval, bool)
+        ):
+            raise TypeError("Invalid entry in nodes.spec_json.gpus")
+        gpus[gkey] = gval
+
+    raw_pools = spec.get("extra_pools", {})
+    if not isinstance(raw_pools, Mapping):
+        raise TypeError("Expected mapping for nodes.spec_json.extra_pools")
+    extra_pools: dict[ExtraPoolName, ExtraPoolDef] = {}
+    for pname, pval in cast(Mapping[object, object], raw_pools).items():
+        if pname not in {"fast", "hdd"} or not isinstance(pval, Mapping):
+            raise TypeError("Invalid pool entry in nodes.spec_json.extra_pools")
+        pmap = cast(Mapping[str, object], pval)
+        device = pmap.get("device")
+        kind = pmap.get("kind")
+        quota = pmap.get("vm_quota_gb")
+        if (
+            not isinstance(device, str)
+            or kind not in {"zfs", "lvmthin"}
+            or not isinstance(quota, int)
+            or isinstance(quota, bool)
+        ):
+            raise TypeError("Invalid pool fields in nodes.spec_json.extra_pools")
+        pool_name = cast(ExtraPoolName, pname)
+        extra_pools[pool_name] = ExtraPoolDef(
+            name=pool_name,
+            device=device,
+            kind=cast(ExtraPoolKind, kind),
+            vm_quota_gb=quota,
+        )
+
+    raw_allow = spec.get("allow_flavors", [])
+    if not isinstance(raw_allow, list):
+        raise TypeError("Expected list for nodes.spec_json.allow_flavors")
+    allow_flavors = tuple(str(item) for item in cast(list[object], raw_allow))
+
+    raw_pci = spec.get("pci_devices", [])
+    if not isinstance(raw_pci, list):
+        raise TypeError("Expected list for nodes.spec_json.pci_devices")
+    pci_devices = tuple(str(item) for item in cast(list[object], raw_pci))
+
+    return install_disk, gpus, extra_pools, allow_flavors, pci_devices
 
 
 def _row_to_user(row: sqlite3.Row) -> User:
@@ -138,37 +245,50 @@ def _row_to_ssh_key(row: sqlite3.Row) -> SshKey:
     )
 
 
-def _row_to_account(row: sqlite3.Row) -> Account:
-    return Account(
-        user_id=_row_int(row, "user_id"),
-        machine=_row_str(row, "machine"),
-        state=cast(AccountState, _row_str(row, "state")),
-        keys_synced=_row_bool(row, "keys_synced"),
-        ts_invite_id=_row_opt_str(row, "ts_invite_id"),
-        created_at=_row_dt(row, "created_at"),
+def _row_to_node(row: sqlite3.Row) -> Node:
+    inv_raw = _row_opt_str(row, "inventory")
+    inventory = NodeInventory.from_json(inv_raw) if inv_raw is not None else None
+    install_disk, gpus, extra_pools, allow_flavors, pci_devices = _decode_node_spec(
+        _row_str(row, "spec_json")
+    )
+    return Node(
+        name=_row_str(row, "name"),
+        ip=_row_str(row, "ip"),
+        mac=_row_opt_str(row, "mac"),
+        state=cast(NodeState, _row_str(row, "state")),
+        install_locked=_row_bool(row, "install_locked"),
+        maintenance=_row_bool(row, "maintenance"),
+        onboard_step=_row_opt_str(row, "onboard_step"),
+        inventory=inventory,
+        templates_rev=_row_opt_str(row, "templates_rev"),
+        install_disk=install_disk,
+        gpus=gpus,
+        extra_pools=extra_pools,
+        allow_flavors=allow_flavors,
+        pci_devices=pci_devices,
     )
 
 
-def _row_to_machine(row: sqlite3.Row) -> Machine:
-    return Machine(
+def _row_to_vm(row: sqlite3.Row) -> Vm:
+    return Vm(
+        id=_row_int(row, "id"),
         name=_row_str(row, "name"),
+        user_id=_row_int(row, "user_id"),
+        node=_row_opt_str(row, "node"),
+        vmid=_row_opt_int(row, "vmid"),
         ip=_row_str(row, "ip"),
-        ts_device_id=_row_str(row, "ts_device_id"),
-        tags=_row_json_str_tuple(row, "tags"),
-        state=cast(MachineState, _row_str(row, "state")),
-        onboard_step=_row_opt_str(row, "onboard_step"),
-        inventory=_row_json_dict(row, "inventory"),
-        enabled=_row_bool(row, "enabled"),
-        events_seq=_row_int(row, "events_seq"),
-        config_synced=_row_bool(row, "config_synced"),
-        packages_synced=_row_bool(row, "packages_synced"),
-        admins_synced=_row_bool(row, "admins_synced"),
-        os=_row_str(row, "os"),
-        gpu=_row_str(row, "gpu"),
-        gpus=_row_int(row, "gpus"),
-        shared=_row_bool(row, "shared"),
-        display=_row_str(row, "display"),
-        sort_order=_row_int(row, "sort_order"),
+        flavor=_row_str(row, "flavor"),
+        image=cast(VmImage, _row_str(row, "image")),
+        state=cast(VmState, _row_str(row, "state")),
+        assigned_gpus=_row_opt_str_tuple(row, "assigned_gpus"),
+        requested_duration_s=_row_int(row, "requested_duration_s"),
+        queued_at=_row_opt_dt(row, "queued_at"),
+        started_at=_row_opt_dt(row, "started_at"),
+        expires_at=_row_opt_dt(row, "expires_at"),
+        expiring_notified=_row_bool(row, "expiring_notified"),
+        created_at=_row_dt(row, "created_at"),
+        destroyed_at=_row_opt_dt(row, "destroyed_at"),
+        needs_identity_regen=_row_bool(row, "needs_identity_regen"),
     )
 
 
@@ -186,40 +306,11 @@ def _row_to_event(row: sqlite3.Row) -> AuditEvent:
     return AuditEvent(
         id=_row_int(row, "id"),
         at=_row_dt(row, "at"),
-        machine=_row_opt_str(row, "machine"),
-        seq=_row_opt_int(row, "seq"),
         kind=_row_str(row, "kind"),
         user_id=_row_opt_int(row, "user_id"),
+        vm_id=_row_opt_int(row, "vm_id"),
+        node=_row_opt_str(row, "node"),
         payload=_row_json_dict(row, "payload"),
-        notified=_row_bool(row, "notified"),
-    )
-
-
-def _row_to_package(row: sqlite3.Row) -> PackageRecord:
-    return PackageRecord(
-        id=_row_int(row, "id"),
-        name=_row_str(row, "name"),
-        target=_row_str(row, "target"),
-        state=cast(PackageState, _row_str(row, "state")),
-        reason=_row_opt_str(row, "reason"),
-        requested_by=_row_opt_int(row, "requested_by"),
-        requested_at=_row_dt(row, "requested_at"),
-        decided_by=_row_opt_int(row, "decided_by"),
-        decided_at=_row_opt_dt(row, "decided_at"),
-        reject_reason=_row_opt_str(row, "reject_reason"),
-        admin_message_id=_row_opt_str(row, "admin_message_id"),
-        reminded_at=_row_opt_dt(row, "reminded_at"),
-    )
-
-
-def _row_to_package_status(row: sqlite3.Row) -> PackageStatusRecord:
-    return PackageStatusRecord(
-        package_id=_row_int(row, "package_id"),
-        machine=_row_str(row, "machine"),
-        state=cast(PackageInstallState, _row_str(row, "state")),
-        version=_row_opt_str(row, "version"),
-        message=_row_opt_str(row, "message"),
-        updated_at=_row_dt(row, "updated_at"),
     )
 
 
@@ -265,6 +356,20 @@ class SqliteRegistry:
             raise
         self._conn.commit()
 
+    def _ensure_uid_floor_in_tx(self, min_next_uid: int) -> None:
+        floor_row = self._conn.execute(
+            "SELECT value FROM bot_state WHERE key = ?",
+            (_UID_FLOOR_KEY,),
+        ).fetchone()
+        current_floor = (
+            int(_row_str(floor_row, "value")) if floor_row is not None else _UID_MIN
+        )
+        new_floor = max(_UID_MIN, current_floor, min_next_uid)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO bot_state (key, value) VALUES (?, ?)",
+            (_UID_FLOOR_KEY, str(new_floor)),
+        )
+
     def close(self) -> None:
         """Close the underlying SQLite connection."""
         with self._lock:
@@ -280,13 +385,14 @@ class SqliteRegistry:
         with self._lock:
             return apply_migrations(self._conn)
 
-    def backup_to(self, dest_path: Path) -> None:
+    def backup_to(self, dest_path: Path | str) -> None:
         """Create a consistent SQLite snapshot at ``dest_path`` atomically."""
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{dest_path.name}.",
+            prefix=f".{dest.name}.",
             suffix=".tmp",
-            dir=dest_path.parent,
+            dir=dest.parent,
         )
         os.close(fd)
         tmp_path = Path(tmp_name)
@@ -297,23 +403,64 @@ class SqliteRegistry:
                     self._conn.backup(dest_conn)
                 finally:
                     dest_conn.close()
-            os.replace(tmp_path, dest_path)
+            os.replace(tmp_path, dest)
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
 
-    def restore_from(self, src_path: Path) -> None:
+    def restore_from(self, src_path: Path | str) -> None:
         """Restore the active database contents from a SQLite backup file."""
-        if not src_path.is_file():
-            raise FileNotFoundError(f"SQLite backup file not found: {src_path}")
+        src = Path(src_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"SQLite backup file not found: {src}")
+        src_uri = f"{src.resolve().as_uri()}?mode=ro"
         with self._lock:
-            src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
+            if self._db_target == ":memory:" or self._db_target.startswith("file:"):
+                src_conn = sqlite3.connect(src_uri, uri=True)
+                try:
+                    src_conn.backup(self._conn)
+                finally:
+                    src_conn.close()
+                self._configure_connection()
+                apply_migrations(self._conn)
+                return
+
+            db_path = Path(self._db_target)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{db_path.name}.",
+                suffix=".restore.tmp",
+                dir=db_path.parent,
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
             try:
-                src_conn.backup(self._conn)
-            finally:
-                src_conn.close()
-            self._configure_connection()
-            apply_migrations(self._conn)
+                src_conn = sqlite3.connect(src_uri, uri=True)
+                try:
+                    stage_conn = sqlite3.connect(str(tmp_path))
+                    try:
+                        src_conn.backup(stage_conn)
+                    finally:
+                        stage_conn.close()
+                finally:
+                    src_conn.close()
+                self._conn.close()
+                os.replace(tmp_path, db_path)
+                for sidecar in (
+                    db_path.with_name(f"{db_path.name}-wal"),
+                    db_path.with_name(f"{db_path.name}-shm"),
+                ):
+                    sidecar.unlink(missing_ok=True)
+                self._conn = sqlite3.connect(
+                    self._db_target,
+                    detect_types=0,
+                    check_same_thread=False,
+                )
+                self._conn.row_factory = sqlite3.Row
+                self._configure_connection()
+                apply_migrations(self._conn)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
     # ------------------------------------------------------------------
     # Users
@@ -376,8 +523,15 @@ class SqliteRegistry:
                 max_existing = (
                     _row_int(row, "max_uid") if row is not None else _UID_MIN - 1
                 )
-                floor_raw = self.get_bot_state(_UID_FLOOR_KEY)
-                floor_val = int(floor_raw) if floor_raw is not None else _UID_MIN
+                floor_row = self._conn.execute(
+                    "SELECT value FROM bot_state WHERE key = ?",
+                    (_UID_FLOOR_KEY,),
+                ).fetchone()
+                floor_val = (
+                    int(_row_str(floor_row, "value"))
+                    if floor_row is not None
+                    else _UID_MIN
+                )
                 next_uid = max(_UID_MIN, floor_val, max_existing + 1)
                 self._conn.execute(
                     "INSERT OR REPLACE INTO bot_state (key, value) VALUES (?, ?)",
@@ -388,13 +542,7 @@ class SqliteRegistry:
     def ensure_uid_floor(self, min_next_uid: int) -> None:
         with self._lock:
             with self._write_tx():
-                floor_raw = self.get_bot_state(_UID_FLOOR_KEY)
-                current_floor = int(floor_raw) if floor_raw is not None else _UID_MIN
-                new_floor = max(_UID_MIN, current_floor, min_next_uid)
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO bot_state (key, value) VALUES (?, ?)",
-                    (_UID_FLOOR_KEY, str(new_floor)),
-                )
+                self._ensure_uid_floor_in_tx(min_next_uid)
 
     def create_user(
         self,
@@ -424,6 +572,7 @@ class SqliteRegistry:
                     ),
                 )
                 user_id = cur.lastrowid
+                self._ensure_uid_floor_in_tx(uid + 1)
             assert user_id is not None
             user = self.get_user_by_id(user_id)
             assert user is not None
@@ -543,294 +692,418 @@ class SqliteRegistry:
                 self._conn.execute("DELETE FROM ssh_keys WHERE user_id = ?", (user_id,))
 
     # ------------------------------------------------------------------
-    # Machine accounts
+    # Nodes
     # ------------------------------------------------------------------
 
-    def get_account(self, user_id: int, machine: str) -> Account | None:
+    def get_node(self, name: str) -> Node | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM accounts WHERE user_id = ? AND machine = ?",
-                (user_id, machine),
-            ).fetchone()
-            return _row_to_account(row) if row is not None else None
-
-    def list_accounts_for_user(self, user_id: int) -> list[Account]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM accounts WHERE user_id = ? ORDER BY machine",
-                (user_id,),
-            ).fetchall()
-            return [_row_to_account(row) for row in rows]
-
-    def list_accounts_for_machine(self, machine: str) -> list[Account]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM accounts WHERE machine = ? ORDER BY user_id",
-                (machine,),
-            ).fetchall()
-            return [_row_to_account(row) for row in rows]
-
-    def list_unsynced_key_accounts(self) -> list[Account]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM accounts WHERE keys_synced = 0 ORDER BY user_id, machine"
-            ).fetchall()
-            return [_row_to_account(row) for row in rows]
-
-    def upsert_account(
-        self,
-        *,
-        user_id: int,
-        machine: str,
-        state: AccountState,
-        keys_synced: bool,
-        ts_invite_id: str | None,
-        created_at: datetime,
-    ) -> Account:
-        with self._lock:
-            with self._write_tx():
-                self._conn.execute(
-                    """
-                    INSERT INTO accounts (
-                        user_id, machine, state, keys_synced, ts_invite_id, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(user_id, machine) DO UPDATE SET
-                        state = excluded.state,
-                        keys_synced = excluded.keys_synced,
-                        ts_invite_id = excluded.ts_invite_id,
-                        created_at = excluded.created_at
-                    """,
-                    (
-                        user_id,
-                        machine,
-                        state,
-                        1 if keys_synced else 0,
-                        ts_invite_id,
-                        _encode_dt(created_at),
-                    ),
-                )
-            acct = self.get_account(user_id, machine)
-            assert acct is not None
-            return acct
-
-    def set_account_keys_synced(self, user_id: int, machine: str, synced: bool) -> None:
-        with self._lock:
-            with self._write_tx():
-                cur = self._conn.execute(
-                    "UPDATE accounts SET keys_synced = ? WHERE user_id = ? AND machine = ?",
-                    (1 if synced else 0, user_id, machine),
-                )
-                if cur.rowcount == 0:
-                    raise KeyError((user_id, machine))
-
-    def set_account_ts_invite_id(
-        self, user_id: int, machine: str, ts_invite_id: str | None
-    ) -> None:
-        with self._lock:
-            with self._write_tx():
-                cur = self._conn.execute(
-                    "UPDATE accounts SET ts_invite_id = ? WHERE user_id = ? AND machine = ?",
-                    (ts_invite_id, user_id, machine),
-                )
-                if cur.rowcount == 0:
-                    raise KeyError((user_id, machine))
-
-    def delete_account(self, user_id: int, machine: str) -> None:
-        with self._lock:
-            with self._write_tx():
-                self._conn.execute(
-                    "DELETE FROM accounts WHERE user_id = ? AND machine = ?",
-                    (user_id, machine),
-                )
-
-    # ------------------------------------------------------------------
-    # Machines
-    # ------------------------------------------------------------------
-
-    def get_machine(self, name: str) -> Machine | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM machines WHERE name = ?",
+                "SELECT * FROM nodes WHERE name = ?",
                 (name,),
             ).fetchone()
-            return _row_to_machine(row) if row is not None else None
+            return _row_to_node(row) if row is not None else None
 
-    def list_machines(
-        self, *, states: frozenset[MachineState] | None = None
-    ) -> list[Machine]:
+    def get_node_by_mac(self, mac: str) -> Node | None:
+        norm_mac = _normalize_mac_lookup(mac)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM nodes WHERE REPLACE(LOWER(mac), '-', ':') = ?",
+                (norm_mac,),
+            ).fetchone()
+            return _row_to_node(row) if row is not None else None
+
+    def list_nodes(self, *, states: frozenset[NodeState] | None = None) -> list[Node]:
         with self._lock:
             if states is not None:
                 if not states:
                     return []
                 placeholders = ", ".join("?" for _ in states)
                 rows = self._conn.execute(
-                    f"SELECT * FROM machines WHERE state IN ({placeholders}) "
-                    "ORDER BY sort_order ASC, name ASC",
+                    f"SELECT * FROM nodes WHERE state IN ({placeholders}) ORDER BY name ASC",
                     tuple(sorted(states)),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT * FROM machines ORDER BY sort_order ASC, name ASC"
+                    "SELECT * FROM nodes ORDER BY name ASC"
                 ).fetchall()
-            return [_row_to_machine(row) for row in rows]
+            return [_row_to_node(row) for row in rows]
 
-    def upsert_machine(self, machine: Machine) -> Machine:
-        tags_json = json.dumps(list(machine.tags), ensure_ascii=False)
-        inv_json = (
-            json.dumps(machine.inventory, ensure_ascii=False)
-            if machine.inventory is not None
-            else None
-        )
+    def upsert_node(self, node: Node) -> Node:
+        inv_json = node.inventory.to_json() if node.inventory is not None else None
+        spec_json = _encode_node_spec(node)
         with self._lock:
             with self._write_tx():
                 self._conn.execute(
                     """
-                    INSERT INTO machines (
-                        name, ip, ts_device_id, tags, state, onboard_step, inventory,
-                        enabled, events_seq, config_synced, packages_synced, admins_synced,
-                        os, gpu, gpus, shared, display, sort_order
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO nodes (
+                        name, ip, mac, state, install_locked, maintenance,
+                        onboard_step, inventory, templates_rev, spec_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(name) DO UPDATE SET
                         ip = excluded.ip,
-                        ts_device_id = excluded.ts_device_id,
-                        tags = excluded.tags,
+                        mac = excluded.mac,
                         state = excluded.state,
+                        install_locked = excluded.install_locked,
+                        maintenance = excluded.maintenance,
                         onboard_step = excluded.onboard_step,
                         inventory = excluded.inventory,
-                        enabled = excluded.enabled,
-                        events_seq = excluded.events_seq,
-                        config_synced = excluded.config_synced,
-                        packages_synced = excluded.packages_synced,
-                        admins_synced = excluded.admins_synced,
-                        os = excluded.os,
-                        gpu = excluded.gpu,
-                        gpus = excluded.gpus,
-                        shared = excluded.shared,
-                        display = excluded.display,
-                        sort_order = excluded.sort_order
+                        templates_rev = excluded.templates_rev,
+                        spec_json = excluded.spec_json
                     """,
                     (
-                        machine.name,
-                        machine.ip,
-                        machine.ts_device_id,
-                        tags_json,
-                        machine.state,
-                        machine.onboard_step,
+                        node.name,
+                        node.ip,
+                        node.mac,
+                        node.state,
+                        1 if node.install_locked else 0,
+                        1 if node.maintenance else 0,
+                        node.onboard_step,
                         inv_json,
-                        1 if machine.enabled else 0,
-                        machine.events_seq,
-                        1 if machine.config_synced else 0,
-                        1 if machine.packages_synced else 0,
-                        1 if machine.admins_synced else 0,
-                        machine.os,
-                        machine.gpu,
-                        machine.gpus,
-                        1 if machine.shared else 0,
-                        machine.display,
-                        machine.sort_order,
+                        node.templates_rev,
+                        spec_json,
                     ),
                 )
-            stored = self.get_machine(machine.name)
+            stored = self.get_node(node.name)
             assert stored is not None
             return stored
 
-    def update_machine_state(
+    def update_node_state(
         self,
         name: str,
-        state: MachineState,
+        state: NodeState,
         *,
         onboard_step: str | None = None,
-        enabled: bool | None = None,
-    ) -> Machine:
-        with self._lock:
-            with self._write_tx():
-                existing = self.get_machine(name)
-                if existing is None:
-                    raise KeyError(name)
-                new_step = (
-                    onboard_step if onboard_step is not None else existing.onboard_step
-                )
-                new_enabled = enabled if enabled is not None else existing.enabled
-                self._conn.execute(
-                    """
-                    UPDATE machines
-                    SET state = ?, onboard_step = ?, enabled = ?
-                    WHERE name = ?
-                    """,
-                    (state, new_step, 1 if new_enabled else 0, name),
-                )
-            updated = self.get_machine(name)
-            assert updated is not None
-            return updated
-
-    def update_machine_inventory(self, name: str, inventory: dict[str, object]) -> None:
-        inv_json = json.dumps(inventory, ensure_ascii=False)
+    ) -> Node:
         with self._lock:
             with self._write_tx():
                 cur = self._conn.execute(
-                    "UPDATE machines SET inventory = ? WHERE name = ?",
+                    "UPDATE nodes SET state = ?, onboard_step = ? WHERE name = ?",
+                    (state, onboard_step, name),
+                )
+                if cur.rowcount == 0:
+                    raise KeyError(name)
+            updated = self.get_node(name)
+            assert updated is not None
+            return updated
+
+    def set_node_install_locked(self, name: str, locked: bool) -> Node:
+        with self._lock:
+            with self._write_tx():
+                cur = self._conn.execute(
+                    "UPDATE nodes SET install_locked = ? WHERE name = ?",
+                    (1 if locked else 0, name),
+                )
+                if cur.rowcount == 0:
+                    raise KeyError(name)
+            updated = self.get_node(name)
+            assert updated is not None
+            return updated
+
+    def set_node_maintenance(self, name: str, maintenance: bool) -> Node:
+        with self._lock:
+            with self._write_tx():
+                cur = self._conn.execute(
+                    "UPDATE nodes SET maintenance = ? WHERE name = ?",
+                    (1 if maintenance else 0, name),
+                )
+                if cur.rowcount == 0:
+                    raise KeyError(name)
+            updated = self.get_node(name)
+            assert updated is not None
+            return updated
+
+    def update_node_inventory(self, name: str, inventory: NodeInventory) -> Node:
+        inv_json = inventory.to_json()
+        with self._lock:
+            with self._write_tx():
+                cur = self._conn.execute(
+                    "UPDATE nodes SET inventory = ? WHERE name = ?",
                     (inv_json, name),
                 )
                 if cur.rowcount == 0:
                     raise KeyError(name)
+            updated = self.get_node(name)
+            assert updated is not None
+            return updated
 
-    def update_machine_ts_device_id(self, name: str, ts_device_id: str) -> None:
+    def update_node_templates_rev(self, name: str, templates_rev: str) -> Node:
         with self._lock:
             with self._write_tx():
                 cur = self._conn.execute(
-                    "UPDATE machines SET ts_device_id = ? WHERE name = ?",
-                    (ts_device_id, name),
+                    "UPDATE nodes SET templates_rev = ? WHERE name = ?",
+                    (templates_rev, name),
                 )
                 if cur.rowcount == 0:
                     raise KeyError(name)
+            updated = self.get_node(name)
+            assert updated is not None
+            return updated
 
-    def update_machine_events_seq(self, name: str, seq: int) -> None:
+    def atomic_lock_node_for_install(
+        self, mac: str
+    ) -> tuple[Literal["ok", "locked", "unknown"], Node | None]:
+        norm_mac = _normalize_mac_lookup(mac)
         with self._lock:
             with self._write_tx():
-                cur = self._conn.execute(
-                    "UPDATE machines SET events_seq = ? WHERE name = ?",
-                    (seq, name),
-                )
-                if cur.rowcount == 0:
-                    raise KeyError(name)
-
-    def set_machine_sync_flags(
-        self,
-        name: str,
-        *,
-        config_synced: bool | None = None,
-        packages_synced: bool | None = None,
-        admins_synced: bool | None = None,
-    ) -> None:
-        with self._lock:
-            with self._write_tx():
-                existing = self.get_machine(name)
-                if existing is None:
-                    raise KeyError(name)
-                cfg_val = (
-                    existing.config_synced if config_synced is None else config_synced
-                )
-                pkg_val = (
-                    existing.packages_synced
-                    if packages_synced is None
-                    else packages_synced
-                )
-                adm_val = (
-                    existing.admins_synced if admins_synced is None else admins_synced
-                )
+                row = self._conn.execute(
+                    "SELECT * FROM nodes WHERE REPLACE(LOWER(mac), '-', ':') = ?",
+                    (norm_mac,),
+                ).fetchone()
+                if row is None:
+                    return "unknown", None
+                node = _row_to_node(row)
+                if node.install_locked:
+                    return "locked", node
                 self._conn.execute(
+                    "UPDATE nodes SET install_locked = 1, state = 'installing' WHERE name = ?",
+                    (node.name,),
+                )
+                updated_row = self._conn.execute(
+                    "SELECT * FROM nodes WHERE name = ?",
+                    (node.name,),
+                ).fetchone()
+                assert updated_row is not None
+                return "ok", _row_to_node(updated_row)
+
+    # ------------------------------------------------------------------
+    # VMs
+    # ------------------------------------------------------------------
+
+    def get_vm_by_id(self, vm_id: int) -> Vm | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM vms WHERE id = ?",
+                (vm_id,),
+            ).fetchone()
+            return _row_to_vm(row) if row is not None else None
+
+    def get_vm_by_name(self, name: str) -> Vm | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM vms WHERE name = ? AND state != 'destroyed'",
+                (name,),
+            ).fetchone()
+            return _row_to_vm(row) if row is not None else None
+
+    def list_vms(
+        self,
+        *,
+        user_id: int | None = None,
+        node: str | None = None,
+        states: frozenset[VmState] | None = None,
+        include_destroyed: bool = False,
+    ) -> list[Vm]:
+        if states is not None and not states:
+            return []
+        clauses: list[str] = []
+        params: list[object] = []
+        if not include_destroyed:
+            clauses.append("state != 'destroyed'")
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        if node is not None:
+            clauses.append("node = ?")
+            params.append(node)
+        if states is not None:
+            placeholders = ", ".join("?" for _ in states)
+            clauses.append(f"state IN ({placeholders})")
+            params.extend(sorted(states))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM vms {where} ORDER BY id ASC",
+                params,
+            ).fetchall()
+            return [_row_to_vm(row) for row in rows]
+
+    def list_live_vm_ips(self) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ip FROM vms WHERE state != 'destroyed'"
+            ).fetchall()
+            return {_row_str(row, "ip") for row in rows}
+
+    def list_live_vmids(self, node: str) -> set[int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT vmid FROM vms WHERE node = ? AND state != 'destroyed' AND vmid IS NOT NULL",
+                (node,),
+            ).fetchall()
+            return {_row_int(row, "vmid") for row in rows}
+
+    def create_vm(
+        self,
+        *,
+        name: str,
+        user_id: int,
+        node: str | None,
+        vmid: int | None,
+        ip: str,
+        flavor: str,
+        image: VmImage,
+        state: VmState,
+        assigned_gpus: tuple[str, ...] | None,
+        requested_duration_s: int,
+        queued_at: datetime | None,
+        started_at: datetime | None,
+        expires_at: datetime | None,
+        created_at: datetime,
+        needs_identity_regen: bool = False,
+    ) -> Vm:
+        gpus_json = (
+            json.dumps(list(assigned_gpus), ensure_ascii=False)
+            if assigned_gpus is not None
+            else None
+        )
+        with self._lock:
+            with self._write_tx():
+                cur = self._conn.execute(
                     """
-                    UPDATE machines
-                    SET config_synced = ?, packages_synced = ?, admins_synced = ?
-                    WHERE name = ?
+                    INSERT INTO vms (
+                        name, user_id, node, vmid, ip, flavor, image, state,
+                        assigned_gpus, requested_duration_s, queued_at, started_at,
+                        expires_at, expiring_notified, created_at, destroyed_at,
+                        needs_identity_regen
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?)
                     """,
                     (
-                        1 if cfg_val else 0,
-                        1 if pkg_val else 0,
-                        1 if adm_val else 0,
                         name,
+                        user_id,
+                        node,
+                        vmid,
+                        ip,
+                        flavor,
+                        image,
+                        state,
+                        gpus_json,
+                        requested_duration_s,
+                        _encode_dt(queued_at) if queued_at is not None else None,
+                        _encode_dt(started_at) if started_at is not None else None,
+                        _encode_dt(expires_at) if expires_at is not None else None,
+                        _encode_dt(created_at),
+                        1 if needs_identity_regen else 0,
                     ),
                 )
+                vm_id = cur.lastrowid
+            assert vm_id is not None
+            created = self.get_vm_by_id(vm_id)
+            assert created is not None
+            return created
+
+    def update_vm(
+        self,
+        vm_id: int,
+        *,
+        node: str | None | UnsetType = UNSET,
+        vmid: int | None | UnsetType = UNSET,
+        flavor: str | UnsetType = UNSET,
+        state: VmState | UnsetType = UNSET,
+        assigned_gpus: tuple[str, ...] | None | UnsetType = UNSET,
+        requested_duration_s: int | UnsetType = UNSET,
+        queued_at: datetime | None | UnsetType = UNSET,
+        started_at: datetime | None | UnsetType = UNSET,
+        expires_at: datetime | None | UnsetType = UNSET,
+        expiring_notified: bool | UnsetType = UNSET,
+        destroyed_at: datetime | None | UnsetType = UNSET,
+        needs_identity_regen: bool | UnsetType = UNSET,
+    ) -> Vm:
+        with self._lock:
+            with self._write_tx():
+                existing = self.get_vm_by_id(vm_id)
+                if existing is None:
+                    raise KeyError(vm_id)
+
+                new_node = existing.node if isinstance(node, UnsetType) else node
+                new_vmid = existing.vmid if isinstance(vmid, UnsetType) else vmid
+                new_flavor = (
+                    existing.flavor if isinstance(flavor, UnsetType) else flavor
+                )
+                new_state = existing.state if isinstance(state, UnsetType) else state
+                new_gpus = (
+                    existing.assigned_gpus
+                    if isinstance(assigned_gpus, UnsetType)
+                    else assigned_gpus
+                )
+                new_duration = (
+                    existing.requested_duration_s
+                    if isinstance(requested_duration_s, UnsetType)
+                    else requested_duration_s
+                )
+                new_queued_at = (
+                    existing.queued_at
+                    if isinstance(queued_at, UnsetType)
+                    else queued_at
+                )
+                new_started_at = (
+                    existing.started_at
+                    if isinstance(started_at, UnsetType)
+                    else started_at
+                )
+                new_expires_at = (
+                    existing.expires_at
+                    if isinstance(expires_at, UnsetType)
+                    else expires_at
+                )
+                new_expiring = (
+                    existing.expiring_notified
+                    if isinstance(expiring_notified, UnsetType)
+                    else expiring_notified
+                )
+                new_destroyed_at = (
+                    existing.destroyed_at
+                    if isinstance(destroyed_at, UnsetType)
+                    else destroyed_at
+                )
+                new_regen = (
+                    existing.needs_identity_regen
+                    if isinstance(needs_identity_regen, UnsetType)
+                    else needs_identity_regen
+                )
+
+                self._conn.execute(
+                    """
+                    UPDATE vms
+                    SET node = ?, vmid = ?, flavor = ?, state = ?, assigned_gpus = ?,
+                        requested_duration_s = ?, queued_at = ?, started_at = ?,
+                        expires_at = ?, expiring_notified = ?, destroyed_at = ?,
+                        needs_identity_regen = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_node,
+                        new_vmid,
+                        new_flavor,
+                        new_state,
+                        json.dumps(list(new_gpus), ensure_ascii=False)
+                        if new_gpus is not None
+                        else None,
+                        new_duration,
+                        _encode_dt(new_queued_at)
+                        if new_queued_at is not None
+                        else None,
+                        _encode_dt(new_started_at)
+                        if new_started_at is not None
+                        else None,
+                        _encode_dt(new_expires_at)
+                        if new_expires_at is not None
+                        else None,
+                        1 if new_expiring else 0,
+                        _encode_dt(new_destroyed_at)
+                        if new_destroyed_at is not None
+                        else None,
+                        1 if new_regen else 0,
+                        vm_id,
+                    ),
+                )
+            updated = self.get_vm_by_id(vm_id)
+            assert updated is not None
+            return updated
+
+    def delete_vm_record(self, vm_id: int) -> None:
+        with self._lock:
+            with self._write_tx():
+                self._conn.execute("DELETE FROM vms WHERE id = ?", (vm_id,))
 
     # ------------------------------------------------------------------
     # Settings
@@ -901,39 +1174,23 @@ class SqliteRegistry:
         self,
         *,
         at: datetime,
-        machine: str | None,
-        seq: int | None,
         kind: str,
-        user_id: int | None,
-        payload: dict[str, object] | None,
-        notified: bool,
-    ) -> tuple[AuditEvent, bool]:
+        user_id: int | None = None,
+        vm_id: int | None = None,
+        node: str | None = None,
+        payload: dict[str, object] | None = None,
+    ) -> AuditEvent:
         payload_json = (
             json.dumps(payload, ensure_ascii=False) if payload is not None else None
         )
         with self._lock:
             with self._write_tx():
-                if machine is not None and seq is not None:
-                    existing = self._conn.execute(
-                        "SELECT * FROM events WHERE machine = ? AND seq = ?",
-                        (machine, seq),
-                    ).fetchone()
-                    if existing is not None:
-                        return _row_to_event(existing), False
                 cur = self._conn.execute(
                     """
-                    INSERT INTO events (at, machine, seq, kind, user_id, payload, notified)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO events (at, kind, user_id, vm_id, node, payload)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        _encode_dt(at),
-                        machine,
-                        seq,
-                        kind,
-                        user_id,
-                        payload_json,
-                        1 if notified else 0,
-                    ),
+                    (_encode_dt(at), kind, user_id, vm_id, node, payload_json),
                 )
                 ev_id = cur.lastrowid
             row = self._conn.execute(
@@ -941,251 +1198,16 @@ class SqliteRegistry:
                 (ev_id,),
             ).fetchone()
             assert row is not None
-            return _row_to_event(row), True
+            return _row_to_event(row)
 
-    def has_machine_event(self, machine: str, seq: int) -> bool:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT 1 FROM events WHERE machine = ? AND seq = ?",
-                (machine, seq),
-            ).fetchone()
-            return row is not None
-
-    def mark_event_notified(self, event_id: int) -> None:
-        with self._lock:
-            with self._write_tx():
-                self._conn.execute(
-                    "UPDATE events SET notified = 1 WHERE id = ?",
-                    (event_id,),
-                )
-
-    # ------------------------------------------------------------------
-    # Packages
-    # ------------------------------------------------------------------
-
-    def get_package_by_id(self, package_id: int) -> PackageRecord | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM packages WHERE id = ?",
-                (package_id,),
-            ).fetchone()
-            return _row_to_package(row) if row is not None else None
-
-    def get_live_package_by_name(self, name: str) -> PackageRecord | None:
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT * FROM packages
-                WHERE name = ? AND state IN ('pending', 'approved')
-                """,
-                (name,),
-            ).fetchone()
-            return _row_to_package(row) if row is not None else None
-
-    def list_packages(
-        self, *, states: frozenset[PackageState] | None = None
-    ) -> list[PackageRecord]:
-        with self._lock:
-            if states is not None:
-                if not states:
-                    return []
-                placeholders = ", ".join("?" for _ in states)
-                rows = self._conn.execute(
-                    f"SELECT * FROM packages WHERE state IN ({placeholders}) ORDER BY id",
-                    tuple(sorted(states)),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM packages ORDER BY id"
-                ).fetchall()
-            return [_row_to_package(row) for row in rows]
-
-    def create_package(
-        self,
-        *,
-        name: str,
-        target: str,
-        state: PackageState,
-        reason: str | None,
-        requested_by: int | None,
-        requested_at: datetime,
-        decided_by: int | None = None,
-        decided_at: datetime | None = None,
-    ) -> PackageRecord:
-        with self._lock:
-            with self._write_tx():
-                cur = self._conn.execute(
-                    """
-                    INSERT INTO packages (
-                        name, target, state, reason, requested_by, requested_at,
-                        decided_by, decided_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        name,
-                        target,
-                        state,
-                        reason,
-                        requested_by,
-                        _encode_dt(requested_at),
-                        decided_by,
-                        _encode_dt(decided_at) if decided_at is not None else None,
-                    ),
-                )
-                pkg_id = cur.lastrowid
-            assert pkg_id is not None
-            pkg = self.get_package_by_id(pkg_id)
-            assert pkg is not None
-            return pkg
-
-    def update_package(
-        self,
-        package_id: int,
-        *,
-        target: str | None = None,
-        state: PackageState | None = None,
-        decided_by: int | None = None,
-        decided_at: datetime | None = None,
-        reject_reason: str | None = None,
-        admin_message_id: str | None = None,
-        reminded_at: datetime | None = None,
-    ) -> PackageRecord:
-        with self._lock:
-            with self._write_tx():
-                existing = self.get_package_by_id(package_id)
-                if existing is None:
-                    raise KeyError(package_id)
-                new_target = target if target is not None else existing.target
-                new_state = state if state is not None else existing.state
-                new_decided_by = (
-                    decided_by if decided_by is not None else existing.decided_by
-                )
-                new_decided_at = (
-                    decided_at if decided_at is not None else existing.decided_at
-                )
-                new_reject = (
-                    reject_reason
-                    if reject_reason is not None
-                    else existing.reject_reason
-                )
-                new_admin_msg = (
-                    admin_message_id
-                    if admin_message_id is not None
-                    else existing.admin_message_id
-                )
-                new_reminded = (
-                    reminded_at if reminded_at is not None else existing.reminded_at
-                )
-                self._conn.execute(
-                    """
-                    UPDATE packages
-                    SET target = ?, state = ?, decided_by = ?, decided_at = ?,
-                        reject_reason = ?, admin_message_id = ?, reminded_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        new_target,
-                        new_state,
-                        new_decided_by,
-                        _encode_dt(new_decided_at)
-                        if new_decided_at is not None
-                        else None,
-                        new_reject,
-                        new_admin_msg,
-                        _encode_dt(new_reminded) if new_reminded is not None else None,
-                        package_id,
-                    ),
-                )
-            updated = self.get_package_by_id(package_id)
-            assert updated is not None
-            return updated
-
-    def add_package_requester(self, package_id: int, user_id: int) -> None:
-        with self._lock:
-            with self._write_tx():
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO package_requesters (package_id, user_id)
-                    VALUES (?, ?)
-                    """,
-                    (package_id, user_id),
-                )
-
-    def list_package_requesters(self, package_id: int) -> list[int]:
+    def list_events(self, *, limit: int = 100) -> list[AuditEvent]:
+        capped = max(0, limit)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT user_id FROM package_requesters WHERE package_id = ? ORDER BY rowid",
-                (package_id,),
+                "SELECT * FROM events ORDER BY id DESC LIMIT ?",
+                (capped,),
             ).fetchall()
-            return [_row_int(row, "user_id") for row in rows]
-
-    def upsert_package_status(
-        self,
-        *,
-        package_id: int,
-        machine: str,
-        state: PackageInstallState,
-        version: str | None,
-        message: str | None,
-        updated_at: datetime,
-    ) -> PackageStatusRecord:
-        with self._lock:
-            with self._write_tx():
-                self._conn.execute(
-                    """
-                    INSERT INTO package_status (
-                        package_id, machine, state, version, message, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(package_id, machine) DO UPDATE SET
-                        state = excluded.state,
-                        version = excluded.version,
-                        message = excluded.message,
-                        updated_at = excluded.updated_at
-                    """,
-                    (
-                        package_id,
-                        machine,
-                        state,
-                        version,
-                        message,
-                        _encode_dt(updated_at),
-                    ),
-                )
-            row = self._conn.execute(
-                "SELECT * FROM package_status WHERE package_id = ? AND machine = ?",
-                (package_id, machine),
-            ).fetchone()
-            assert row is not None
-            return _row_to_package_status(row)
-
-    def list_package_statuses(
-        self, *, package_id: int | None = None, machine: str | None = None
-    ) -> list[PackageStatusRecord]:
-        clauses: list[str] = []
-        params: list[object] = []
-        if package_id is not None:
-            clauses.append("package_id = ?")
-            params.append(package_id)
-        if machine is not None:
-            clauses.append("machine = ?")
-            params.append(machine)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM package_status {where} ORDER BY package_id, machine",
-                params,
-            ).fetchall()
-            return [_row_to_package_status(row) for row in rows]
-
-    def delete_package_statuses_for_machine(
-        self, package_id: int, machine: str
-    ) -> None:
-        with self._lock:
-            with self._write_tx():
-                self._conn.execute(
-                    "DELETE FROM package_status WHERE package_id = ? AND machine = ?",
-                    (package_id, machine),
-                )
+            return [_row_to_event(row) for row in rows]
 
     # ------------------------------------------------------------------
     # Status messages & bot state

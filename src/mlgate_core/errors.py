@@ -23,3 +23,7 @@ class ConflictError(MlgateError):
 
 class StateError(MlgateError):
     """Raised when an entity is in an invalid state for the requested action."""
+
+
+class ExternalServiceError(MlgateError):
+    """Raised when an external service port operation fails."""

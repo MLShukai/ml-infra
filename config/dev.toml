@@ -1,16 +1,32 @@
-# Local development settings (ML_GATES_ENV=dev). Never put secrets in this file.
+# Local development settings (ML_GATE_ENV=dev). Never put secrets in this file.
 notifier = "console"
 
 [discord]
 # Optional in dev when notifier = "console".
 
 [paths]
-registry_db = "/tmp/ml-gates-dev/registry.db"
+registry_db = "/tmp/ml-gate-dev/registry.db"
 machines_yaml = "machines.yaml"
-base_packages_yaml = "packages/base.yaml"
 alerts_dir = "alerts"
 git_repo_dir = "."
-snapshot_dir = "/tmp/ml-gates-dev/snapshot"
+snapshot_dir = "/tmp/ml-gate-dev/snapshot"
+pve_tokens_file = "/tmp/ml-gate-dev/pve-tokens.json"
+smb_users_file = "/tmp/ml-gate-dev/smb-users.json"
+
+[proxmox]
+verify_ssl = false
+timeout_s = 30.0
+task_poll_interval_s = 1.0
+qga_poll_timeout_s = 120.0
+
+[http_install]
+host = "0.0.0.0"
+port = 8880
+
+[smb]
+host = "127.0.0.1"
+ssh_user = "root"
+ssh_port = 22
 
 [prometheus]
 url = "http://127.0.0.1:9090"
@@ -19,7 +35,6 @@ url = "http://127.0.0.1:9090"
 tailnet = "dev.example.ts.net"
 
 [ssh]
-agent_user = "mlgate"
 admin_user = "gop"
 port = 22
 
@@ -29,7 +44,14 @@ port = 22
 remote = "origin"
 branch = "main"
 self_update_enabled = false
-agent_deploy_enabled = false
-nvidia_driver_branch = "580"
 
 [docs]
+
+[network]
+ml_gate_ip = "127.0.0.1"
+smb_ip = "127.0.0.1"
+gateway_ip = "192.168.250.1"
+vm_subnet_cidr = "192.168.248.0/22"
+corp_subnet_cidr = "192.168.100.0/23"
+vm_ip_range_start = "192.168.249.1"
+vm_ip_range_end = "192.168.249.254"

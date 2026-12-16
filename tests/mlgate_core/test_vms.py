@@ -1,0 +1,949 @@
+"""Tests for ``mlgate_core.usecases.vms``."""
+
+from datetime import timedelta
+
+import pytest
+
+from mlgate_core.errors import (
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    StateError,
+    ValidationError,
+)
+from mlgate_core.types import Actor, CoreConfig
+from mlgate_core.usecases.users import register
+from mlgate_core.usecases.vms import (
+    clone_vm,
+    desktop_control,
+    destroy_vm,
+    dispatch_queue,
+    extend_vm,
+    request_vm,
+    shutdown_vm,
+    start_vm,
+)
+from tests.mlgate_core.conftest import (
+    FakeClock,
+    FakeHypervisor,
+    FakeKeyInspector,
+    FakeMetricsClient,
+    FakeNotifier,
+    FakeRegistry,
+    FakeSmbGateway,
+    FakeTailscaleClient,
+    make_node,
+    seed_machines_config,
+)
+
+
+async def _register_user(
+    discord_id: str,
+    username: str,
+    *,
+    registry: FakeRegistry,
+    key_inspector: FakeKeyInspector,
+    smb: FakeSmbGateway,
+    tailscale: FakeTailscaleClient,
+    notifier: FakeNotifier,
+    clock: FakeClock,
+    core_config: CoreConfig,
+    is_admin: bool = False,
+) -> Actor:
+    actor = Actor(discord_id, has_user_role=True, has_admin_role=is_admin)
+    await register(
+        actor,
+        username,
+        f"ssh-ed25519 AAAAC3Nza{username}Key {username}@pc",
+        f"{username}@example.com",
+        registry=registry,
+        key_inspector=key_inspector,
+        smb=smb,
+        tailscale=tailscale,
+        notifier=notifier,
+        clock=clock,
+        config=core_config,
+    )
+    return actor
+
+
+class TestRequestAndRollback:
+    async def test_request_best_fit_raw_desktop_dm_block_and_first_request(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        # gpu-01 has 2x4090, gpu-02 has 4x4090 -> Best-Fit picks gpu-01 for 4090-1
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        registry.upsert_node(
+            make_node("gpu-02", gpus={"rtx4090": 4}, cpu_cores=64, ram_gb=256)
+        )
+
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        notifier.dm_allowed["d-alice"] = False
+        notifier.sent.clear()
+
+        # First request with desktop image and DM blocked -> ephemeral fallback, NO #ml-general post
+        res1 = await request_vm(
+            alice,
+            "4090-1",
+            duration="2h",
+            image="desktop",
+            name="work",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res1.status == "running"
+        assert res1.vm.node == "gpu-01"
+        assert res1.vm.name == "alice-work"
+        assert res1.is_first_request is True
+        assert res1.dm_blocked is True
+        assert res1.desktop_credentials is not None
+        assert res1.user_guide_url == core_config.user_guide_url
+        assert not any(n.destination == "channel:general" for n in notifier.sent)
+
+        # Second request with raw image -> skips SMB credentials and desktop setup
+        res2 = await request_vm(
+            alice,
+            "4090-1",
+            image="raw",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res2.status == "running"
+        assert res2.is_first_request is False
+        assert res2.vm.name == "alice-1"
+        raw_cfg_call = [
+            c
+            for c in hypervisor.calls
+            if c[0] == "configure_guest" and c[2]["vmid"] == res2.vm.vmid
+        ][-1]
+        assert raw_cfg_call[2]["image"] == "raw"
+        assert raw_cfg_call[2]["smb_secret"] is None
+        assert not any(
+            c[0] == "setup_desktop" and c[2]["vmid"] == res2.vm.vmid
+            for c in hypervisor.calls
+        )
+
+    async def test_request_vm_max_per_user_queue_fallback_and_no_capable_node(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        registry.set_setting(
+            key="vm.max_per_user",
+            scope="*",
+            value="2",
+            updated_by=None,
+            updated_at=clock.now(),
+        )
+
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        r1 = await request_vm(
+            alice,
+            "4090-1",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r1.status == "running"
+
+        # 2nd request queues when gpu-01 is full
+        r2 = await request_vm(
+            alice,
+            "4090-1",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r2.status == "create_queued"
+        assert r2.queue_position == 1
+
+        # 3rd request hits vm.max_per_user = 2
+        with pytest.raises(ValidationError) as exc_max:
+            await request_vm(
+                alice,
+                "4090-1",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "上限" in str(exc_max.value)
+
+        # Flavor with no capable node in cluster raises StateError
+        bob = await _register_user(
+            "d-bob",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        with pytest.raises(StateError):
+            await request_vm(
+                bob,
+                "radeon-set",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+    async def test_request_vm_partial_failure_rolls_back_proxmox_ip_and_acl(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        tailscale.acl_syncs.clear()
+        hypervisor.fail_methods.add(("configure_guest", "gpu-01"))
+
+        with pytest.raises(RuntimeError, match="configure_guest"):
+            await request_vm(
+                alice,
+                "4090-1",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        assert registry.list_vms(include_destroyed=True) == []
+        assert registry.list_live_vm_ips() == set()
+        assert any(c[0] == "destroy_vm" for c in hypervisor.calls)
+        assert tailscale.acl_syncs == []
+
+
+class TestVmLifecycleStartExtendCloneDestroy:
+    async def test_shutdown_start_with_flavor_change_identity_regen_and_guards(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        admin = await _register_user(
+            "d-admin",
+            "gopadmin",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+            is_admin=True,
+        )
+
+        req = await request_vm(
+            alice,
+            "4090-1",
+            name="train",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        # Another non-admin user cannot shutdown/start/extend/clone/destroy Alice's VM
+        bob_other = await _register_user(
+            "d-bob2",
+            "bobother",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        with pytest.raises(PermissionDeniedError):
+            await shutdown_vm(
+                bob_other,
+                "alice-train",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Admin shutdown of alice's VM logs to #ml-admin
+        notifier.sent.clear()
+        sd = await shutdown_vm(
+            admin,
+            "alice-train",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert sd.previous_state == "running"
+        assert sd.vm.state == "stopped"
+        assert sd.vm.assigned_gpus is None
+        assert any(
+            n.destination == "channel:admin" and n.kind == "admin_vm_stopped"
+            for n in notifier.sent
+        )
+
+        # Maintenance rejects /start without queueing
+        registry.set_node_maintenance("gpu-01", True)
+        with pytest.raises(StateError):
+            await start_vm(
+                alice,
+                "alice-train",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert registry.get_vm_by_id(req.vm.id).state == "stopped"  # type: ignore[union-attr]
+
+        registry.set_node_maintenance("gpu-01", False)
+        # Mark needs_identity_regen=True and start with in-node flavor change 4090-1 -> 4090-2
+        registry.update_vm(req.vm.id, needs_identity_regen=True)
+        st = await start_vm(
+            alice,
+            "alice-train",
+            flavor_name="4090-2",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert st.status == "running"
+        assert st.flavor_changed is True
+        assert st.vm.flavor == "4090-2"
+        assert len(st.vm.assigned_gpus or ()) == 2
+        assert st.vm.needs_identity_regen is False
+        cfg_call = [
+            c
+            for c in hypervisor.calls
+            if c[0] == "configure_guest" and c[2]["vmid"] == req.vm.vmid
+        ][-1]
+        assert cfg_call[2]["regenerate_identity"] is True
+
+        # Non-active node state rejects /start
+        await shutdown_vm(
+            alice,
+            "alice-train",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        registry.update_node_state("gpu-01", "retiring")
+        with pytest.raises(StateError):
+            await start_vm(
+                alice,
+                "alice-train",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+    async def test_start_queued_cancel_via_shutdown_and_extend_conflicts(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        bob = await _register_user(
+            "d-bob",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # Alice creates & stops a VM, then Bob occupies the single GPU
+        a_vm = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="a1",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        await shutdown_vm(
+            alice,
+            a_vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        b_vm = (
+            await request_vm(
+                bob,
+                "4090-1",
+                name="b1",
+                duration="1d",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+
+        # Bob can extend while no queue exists, up to max_duration (14d)
+        ext = await extend_vm(
+            bob,
+            b_vm.name,
+            "2d",
+            registry=registry,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert ext.new_expires_at == clock.now() + timedelta(days=3)
+
+        with pytest.raises(ValidationError):
+            await extend_vm(
+                bob,
+                b_vm.name,
+                "2w",
+                registry=registry,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Alice requests start -> enters start_queued
+        st_q = await start_vm(
+            alice,
+            a_vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert st_q.status == "start_queued"
+
+        # Bob cannot extend while Alice's start_queued conflicts on gpu-01
+        with pytest.raises(ConflictError):
+            await extend_vm(
+                bob,
+                b_vm.name,
+                "1h",
+                registry=registry,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Alice cancels start_queued via shutdown_vm
+        cancel = await shutdown_vm(
+            alice,
+            a_vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert cancel.previous_state == "start_queued"
+        assert cancel.vm.state == "stopped"
+
+    async def test_clone_destroy_and_desktop_control(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        bob = await _register_user(
+            "d-bob",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # Desktop VM: desktop_control issues credentials and handles DM block
+        desk_vm = (
+            await request_vm(
+                alice,
+                "4090-1",
+                image="desktop",
+                name="desk",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        notifier.dm_allowed["d-alice"] = False
+        d_info = await desktop_control(
+            alice,
+            desk_vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert d_info.dm_blocked is True
+        assert d_info.credentials.username == "alice"
+
+        # Bob queues behind Alice
+        bob_q = (
+            await request_vm(
+                bob,
+                "4090-1",
+                name="bq",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+
+        # Destroying create_queued skips Hypervisor.destroy_vm
+        calls_before = len(hypervisor.calls)
+        des_q = await destroy_vm(
+            bob,
+            bob_q.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert des_q.previous_state == "create_queued"
+        assert des_q.ip_released == bob_q.ip
+        assert not any(c[0] == "destroy_vm" for c in hypervisor.calls[calls_before:])
+
+        # Shutdown Alice's VM and clone it
+        await shutdown_vm(
+            alice,
+            desk_vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        cloned = await clone_vm(
+            alice,
+            desk_vm.name,
+            new_name="desk2",
+            registry=registry,
+            hypervisor=hypervisor,
+            clock=clock,
+            config=core_config,
+        )
+        assert cloned.cloned_vm.name == "alice-desk2"
+        assert cloned.cloned_vm.state == "stopped"
+        assert cloned.cloned_vm.needs_identity_regen is True
+        assert cloned.cloned_vm.ip != desk_vm.ip
+
+        # Retire rejects clone
+        registry.update_node_state("gpu-01", "retiring")
+        with pytest.raises(StateError):
+            await clone_vm(
+                alice,
+                desk_vm.name,
+                new_name="desk3",
+                registry=registry,
+                hypervisor=hypervisor,
+                clock=clock,
+                config=core_config,
+            )
+        registry.update_node_state("gpu-01", "active")
+
+        # Destroy running VM dispatches queued VM
+        await start_vm(
+            alice,
+            desk_vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        bob_q2 = (
+            await request_vm(
+                bob,
+                "4090-1",
+                name="bq2",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        des_run = await destroy_vm(
+            alice,
+            desk_vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert des_run.previous_state == "running"
+        assert [v.name for v in des_run.dispatched] == [bob_q2.name]
+        assert registry.get_vm_by_id(bob_q2.id).state == "running"  # type: ignore[union-attr]
+
+        with pytest.raises(NotFoundError):
+            await destroy_vm(
+                alice,
+                "alice-nonexistent",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+
+class TestDispatchQueueRollback:
+    async def test_dispatch_queue_rolls_back_failed_item_and_continues_other_nodes(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        registry.upsert_node(
+            make_node(
+                "amd-set",
+                gpus={"radeon-pro": 1, "mi100": 1},
+                allow_flavors=("radeon-set",),
+            )
+        )
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        user_a = registry.get_user_by_discord_id("d-alice")
+        assert user_a is not None
+        now = clock.now()
+
+        q_4090 = registry.create_vm(
+            name="alice-failq",
+            user_id=user_a.id,
+            node=None,
+            vmid=None,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="create_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=now,
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+        )
+        q_amd = registry.create_vm(
+            name="alice-amdq",
+            user_id=user_a.id,
+            node=None,
+            vmid=None,
+            ip="192.168.249.11",
+            flavor="radeon-set",
+            image="default",
+            state="create_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=now + timedelta(seconds=1),
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+        )
+        # Also a start_queued VM on a node that fails start_vm
+        registry.upsert_node(make_node("gpu-02", gpus={"rtx3090": 1}))
+        q_sq = registry.create_vm(
+            name="alice-sqfail",
+            user_id=user_a.id,
+            node="gpu-02",
+            vmid=200,
+            ip="192.168.249.12",
+            flavor="3090-1",
+            image="default",
+            state="start_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=now + timedelta(seconds=2),
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+        )
+
+        hypervisor.fail_methods.add(("create_vm", "gpu-01"))
+        hypervisor.fail_methods.add(("start_vm", "gpu-02"))
+        notifier.sent.clear()
+
+        dispatched = await dispatch_queue(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert [v.name for v in dispatched] == ["alice-amdq"]
+
+        rolled_cq = registry.get_vm_by_id(q_4090.id)
+        assert rolled_cq is not None and rolled_cq.state == "create_queued"
+        assert rolled_cq.node is None and rolled_cq.vmid is None
+
+        rolled_sq = registry.get_vm_by_id(q_sq.id)
+        assert rolled_sq is not None and rolled_sq.state == "stopped"
+        assert rolled_sq.assigned_gpus is None
+
+        assert registry.get_vm_by_id(q_amd.id).state == "running"  # type: ignore[union-attr]
+        assert sum(1 for n in notifier.sent if n.kind == "queue_dispatch_failed") == 2
+        assert alice.discord_id == "d-alice"

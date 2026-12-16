@@ -19,11 +19,11 @@ description: ml-infra のコーディング・リファクタリング規約集�
 - 外部から参照する必要がある属性・関数・クラスだけを公開する
 - 「テストから参照したい」は public 化の理由にならない。公開インターフェース経由でテストする
 - クラスの外から `_` 属性に触らない
-- 便宜的な再 export や不要な互換シムは作らない（0.x の間は消して `CHANGELOG.md` に書く。ただし `agent/` の旧 `state.json` 読み込み互換は自動更新のため維持する）
+- 便宜的な再 export や不要な互換シムは作らない（0.x の間は消して `CHANGELOG.md` に書く）
 
 ## 型
 
-- `src/` と `agent/` は pyright strict を通す。`Any` と `# type: ignore[...]` は具体的なエラーコードと理由コメントを添えたときだけ使う（blanket な ignore は pre-commit が弾く）
+- `src/` は pyright strict を通す。`Any` と `# type: ignore[...]` は具体的なエラーコードと理由コメントを添えたときだけ使う（blanket な ignore は pre-commit が弾く）
 - 型エイリアスは `type X = ...` 構文を使う（Python 3.12+）
 - 変換・検証付きの生成は `@classmethod` ファクトリや専用パーサ関数にまとめる
 - 関数内の循環回避 import や `TYPE_CHECKING` による層違反の隠蔽をしない
@@ -32,7 +32,7 @@ description: ml-infra のコーディング・リファクタリング規約集�
 
 - 入力検証は境界（Discord コマンド、CLI 引数、設定ファイル、YAML、JSON、SSH 入力）で行い、内部で起こり得ない状態への重複防御コードを書かない
 - 外部コマンド実行は `subprocess.run(["cmd", arg1, ...], ...)` の配列渡しを徹底し、`shell=True` や文字列結合コマンドを使わない
-- ファイルの書き換え（`state.json`、`mlgate.prom`、`config.json`、`keys/<user>.pub` など）は一時ファイルへ書いてから `os.replace` で原子的に置き換える
+- ファイルの書き換え（`mlgate.prom`、`pve-tokens.json`、`smb-users.json` など）は一時ファイルへ書いてから `os.replace` で原子的に置き換える
 - 例外を黙って握りつぶさない。ログ・イベント・戻り値のいずれかで原因を追える形にする
 
 ## リファクタリング技法

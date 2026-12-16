@@ -1,145 +1,142 @@
-# マシンリソース
+# マシンリソースとネットワーク
 
-最終更新: 2026-12-12 / ステータス: 草案（ML マシンの実機情報はまだ集めていない）
+最終更新: 2026-12-16 / ステータス: 草案（Proxmox VE オンデマンド VM 方式 v2.2）
 
-## ネットワークの前提
+## 1. 基本方針
 
-- 機械学習系のセグメントは `192.168.200.0/24`（RTX1300 の 10G ポートを使う）。社内系の `192.168.100.0/23` とは分ける
-- **外部からのアクセスには Tailscale の共有機能（link-based node sharing）を使い、マシンを1台ずつ共有する**。サブネットルーターを使う案は採用しない
-  - 共有するマシンは、**タグを付けずに管理者ユーザーの所有**として tailnet に参加させる（タグ付きのマシンは共有できないため）
-  - そのため、**キーの期限切れを無効にしておく**
-  - 共有先では quarantine（隔離）状態になるので、ML マシンの側から利用者の tailnet へは接続できない
-  - 利用者は `100.x.y.z` か `<host>.<tailnet>.ts.net` で接続する
-- マシン同士や NAS との通信は LAN（192.168.200.*）を通す
-- ※ Tailscale の「タグ」と、下で定義するマシンの「グループタグ」は別のもの。グループタグは本システムの中だけで使う
+- すべての GPU マシン（シングル GPU 機から 6〜8 枚積みのマルチ GPU 機まで）のホスト OS を **Proxmox VE** に統一する
+- **Proxmox 標準の Corosync クラスタは組まず、各物理マシンは独立した単体 Proxmox ノードとして運用し、`ml-gate` が各ノードの API を束ねる**（Quorum 割れの制約をなくし、使わないマルチ GPU 機の電源断や 1 台ずつの追加・保守を他ノードと完全に独立して行えるようにするため）
+- 利用者には物理マシンを直接貸し出すのではなく、リクエストされた枠（**Flavor**）に応じて **PCIe パススルー（VFIO）で GPU を割り当てた独立 VM** を切り出して貸し出す
+- コンシューマ向けマザーボードの 2 枚刺し機（`4060 x2` 機、および `Radeon AI PRO R9700 + RX 9060 XT` 機）は切り分けず 2 枚セットの Flavor として丸ごと 1 つの VM に渡し、サーバー・ワークステーション級のマルチ GPU 機（`4090 x6`、`3070 x8` など）は枚数別の Flavor で切り分けて貸し出す
+- GPU なし（CPU のみ）の VM 貸し出しは現時点では対象外とする
 
-## インフラ用マシン（利用者には共有しない）
+## 2. ネットワーク構成
 
-| IP | 名前 | 役割 | Tailscale |
+### 2.1 単一セグメント（`192.168.200.0/22`）
+
+機械学習セグメントは RTX1300 の 10G ポート配下に **`192.168.200.0/22`（ネットマスク `255.255.252.0`、ゲートウェイ `192.168.200.1`）の単一 L2 セグメント** として構成する。社内系（`192.168.100.0/23`）とは分離する。
+
+| アドレス範囲 | 用途 | 割り当て方式 |
+|---|---|---|
+| `192.168.200.1` | デフォルトゲートウェイ兼 DNS（RTX1300） | 固定 |
+| `192.168.200.2` 〜 `192.168.200.19` | インフラ機器（`ml-gate` `.200.2`、Samba ゲートウェイ `.200.3`、CI `.200.10`、UGREEN NAS `.200.11` 等） | 固定 |
+| `192.168.200.20` 〜 `192.168.200.199` | Proxmox VE 物理ノード群 | 固定（無人インストール時の `answer.toml` で静的設定） |
+| `192.168.200.200` 〜 `192.168.200.254` | 新規物理マシンの初回 USB ブート時のみ使う一時 DHCP レンジ | RTX1300 DHCP |
+| `192.168.201.1` 〜 `192.168.203.254` | **貸し出し VM 専用の固定 IP プール（計 762 アドレス）** | `ml-gate` が採番し Cloud-Init で設定 |
+
+- **VM の IP 不変性**: `/request`（予約時を含む）または `/clone` の受付時点で未使用の IP を 1 つ割り当て、**新規予約待ち（`create_queued`）・稼働中（`running`）・停止中（`stopped`）・起動予約待ち（`start_queued`）を通じて、`/destroy` で削除されるまで同じ IP を維持する**
+
+### 2.2 外部・社内からの接続（Tailscale Subnet Router ＋ ACL 自動制御）
+
+拠点側にグローバル IP がない環境で SSH・VSCode・RDP・Sunshine（UDP 映像配信）をすべて直通させるため、**ML 専用 Tailnet** を使う（想定利用者 3〜4 人。Tailscale Free プランの 6 ユーザー枠内で運用する）。
+
+- 利用者（社内メンバー・外部研究者）は初回登録時に **ML 専用 Tailnet へメンバー招待** を受ける。個々の貸し出し VM には Tailscale を入れない
+- LAN 内の **Subnet Router** が VM 専用帯（`192.168.201.0/24`、`192.168.202.0/24`、`192.168.203.0/24`）だけを Tailnet に広報する。インフラ帯（`192.168.200.0/24`）は一般利用者には公開しない
+- `ml-gate` は VM の起動・停止のたびに Tailscale Policy API で ACL を更新し、**「その利用者のメールアドレス → 自分が現在 `running` にしている VM の IP（全 TCP/UDP ポート）」だけを通す**
+
+### 2.3 LAN 内の横通信遮断（Proxmox Firewall）
+
+貸し出し VM 内では利用者に完全な `sudo`（`root`）を渡すため、VM の内側から隣の VM や管理画面・UGREEN NAS 本体へ直接アクセスできないよう、**Proxmox VE ホスト外側の Firewall（VM 側からは解除不可）** で全テナント VM に共通ルールを適用する。
+
+- **許可（OUT）**:
+  - `192.168.200.1`（ゲートウェイ・DNS）および `192.168.200.0/22`・`192.168.100.0/23` 外（インターネット）への通信
+  - `192.168.200.3`（UGREEN NAS 上で macvlan 専用 IP を持つ `ml-smb` コンテナ）の SMB ポート（`445/tcp`）への通信のみ
+- **遮断（OUT / IN）**:
+  - 上記を除く `192.168.200.0/22` および社内系 `192.168.100.0/23` 宛ての通信すべて（他人の VM、Proxmox 管理画面 `:8006`、`ml-gate` `.200.2`、UGREEN NAS 本体 `.200.11` の全ポートなどをすべて遮断。Subnet Router 経由の確立済み・許可インバウンドのみ通す）
+
+## 3. インフラ用マシン・サービス（利用者には直接触らせない）
+
+| IP | 名前 | 役割 |
+|---|---|---|
+| `192.168.200.2` | `ml-gate` | Raspberry Pi。Discord Bot、CLI（`mlgatectl`）、レジストリ（SQLite）、スケジューラ、Proxmox 無人導入 HTTP エンドポイント、Prometheus / Alertmanager（SD カード保護のため TSDB は USB SSD または `tmpfs` 配置）、Tailscale Subnet Router を担う |
+| `192.168.200.3` | `ml-smb` | **UGREEN NAS（`.200.11`）上で稼働する標準 Debian Samba Docker コンテナ**（macvlan で専用 IP `.200.3` を割り当て 10GbE 直結、UGOS 本体の SMB とは完全分離）。NAS ローカルボリュームをバインドマウントし、`ml-gate` からの SSH 制御で利用者別 SMB アカウントを発行して各 VM に `~/nas` と `~/datasets` を配信する。全 GPU マシンを電源断しても常時稼働する |
+| `192.168.200.10` | `(CI)` | CI・検証用の Proxmox 環境 |
+| `192.168.200.11` | `NAS` | UGREEN DXP4800 Plus。実データの保管（`users` と `datasets` の Btrfs 日次スナップショット有効）、`ml-smb` コンテナのホスト、および `ml-gate` の restic バックアップ保存先 |
+
+## 4. 管理者の遠隔操作（BMC・KVM over IP）
+
+- OS の入れ直し、BIOS 設定、固まった物理ホストの電源操作を遠隔で行うためのもの。**管理者だけが使い、利用者には一切公開しない**
+- マルチ GPU サーバーの内蔵 BMC（ASPEED 等）は管理網に置き、Proxmox 自動インストール ISO の Virtual Media マウントにも活用する。BMC の内蔵 VGA はホストコンソール用とし、VFIO パススルー対象から除外する
+
+## 5. 物理ノード・3 階層ストレージ・Flavor の定義
+
+物理マシンの構成（複数ディスク構成を含む）と、利用者が `/request` で選択できるリソース枠（**Flavor**）は git 管理の `machines.yaml` を正本とする。
+
+### 5.1 物理ノードの 3 階層ローカルストレージ
+
+マシンによって単一 SSD 機と複数ディスク機（例: `1TB システム SSD` ＋ `2TB 高速 SSD` ＋ `10TB HDD`）が混在するため、次の 3 階層で統一的に扱う。
+
+| 層 | `machines.yaml` の項目 | Proxmox ストレージ種別 | 役割とゲスト VM からの見え方 |
 |---|---|---|---|
-| 192.168.200.2 | ml-gates | Raspberry Pi。Discord Bot、レジストリ、定期処理、Prometheus を受け持つ。各 ML マシンには、日常の操作で `mlgate` アカウントに、構成管理と受け入れで `admin` アカウントに SSH で接続する | 管理者のアクセス用だけ |
-| 192.168.200.10 | (CI) | Proxmox。CI 専用で、利用者には共有しない | - |
-| 192.168.200.11 | NAS | UGREEN DXP4800 Plus。全 ML マシンから NFS でマウントする | - |
+| **システム層（必須）** | `install_disk` | ZFS（`local-zfs`） | 無人インストーラが使用する 1 本。Proxmox 本体・VM テンプレート・**各 VM のシステムディスク `/`（`~`・OS・`apt`・Docker）** を置く。`/clone` で複製される対象 |
+| **高速データ層（任意）** | `extra_pools.fast` | ZFS（`fast`） | セカンダリの高速 SSD（2TB 等）があるノードで構成。VM に Thin 仮想ディスクとして自動追加し、**ホーム直下の `~/fast`** に直接マウントする |
+| **大容量データ層（任意）** | `extra_pools.hdd` | LVM-thin（`hdd`） | 大容量 HDD（10TB 等）があるノードで構成（HDD で RAM を消費しない LVM-thin）。VM に Thin 仮想ディスクとして自動追加し、**ホーム直下の `~/hdd`** に直接マウントする |
 
-## 管理者の遠隔操作（BMC・KVM over IP）
+- `~/fast` と `~/hdd` は `/shutdown` 中もそのまま保持され、`/destroy` 時に VM 本体と一緒に一括削除される。**`/clone` 時は巨大な一時データのコピーを避けるためシステムディスク（`/`）のみを複製し、`~/fast` と `~/hdd` には新しい空の Thin ボリュームを割り当てる**
 
-- OS の入れ直し、BIOS の設定、固まったマシンの電源の入れ直しを、現地に行かずに行うためのもの。**管理者だけが使い、利用者には共有しない**
-- Threadripper（WRX90 と一部の TRX50）や EPYC のサーバー向けマザーボードは、BMC（ASPEED AST2600 など）を積んでいて、Web 画面からの遠隔 KVM・仮想メディア・電源操作ができる。これらには外付けの KVM は要らない
-- 今は、BMC を積んだマルチ GPU の重要なサーバーだけを、マシンごとに個別に設定する（BMC の LAN の配線と IP、管理者のアカウント）。BMC のないマシンには、何も付けない（外付けの KVM over IP は、必要になったときに考える）
-- BMC と KVM の管理用 LAN は、利用者の届かない場所に置く（Tailscale で共有しない。管理者は ml-gates を踏み台にするか、管理者の tailnet から入る）。ファームウェアの脆弱性が多い機器なので、外から直接届く場所には置かない
-- BMC の内蔵 VGA（ASPEED）も OS からは画面の出力先として見える。`remote-desktop` のマシンで GNOME が ASPEED を使ってしまわないかは、実機で確かめる（調査事項 #12）
+### 5.2 `machines.yaml` の定義形式
 
-## ML マシン（利用者に共有する）
-
-| IP | hostname | OS | CPU / コア数 | RAM | GPU（種類 × 枚数） | ローカルディスク | NIC | タグ | 備考 |
-|---|---|---|---|---|---|---|---|---|---|
-| 192.168.200.? | | Debian | | | | | | | |
-
-※ 計画中のもの: RTX 4090 を積んだ既存マシン群（統合の計画あり）、RTX 3070 ×8 のサーバー（mujou 用）、RTX 4070 Ti ×8 のサーバー（予定）
-
-### 収集方法
-
-ml-gates 上で `inventory_probe.py` を実行し、出力された JSON をもとに上の表を埋める。
-
-```
-python3 inventory_probe.py 192.168.200.20 192.168.200.21 ... > inventory.json
-```
-
-集める項目: hostname / OS / カーネル / CPU / コア数 / RAM / PCI 上の GPU / nvidia-smi・rocm-smi の出力 / ディスク（SSD か HDD か）/ NIC のリンク速度
-
-## マシン定義（構成管理と Bot が読む宣言）
-
-ハードウェアの詳細は自動で集める。人が書くのは次の項目だけにする。このファイルが、マシンとタグの情報の正本になる（git で管理する）。ここに1件足すと、ml-gates が受け入れの処理を自動で始める（`10_machine_onboarding.md`）。
+- 物理ハードウェアの詳細（CPU コア数、RAM 容量、各 GPU の具体的な PCI バスアドレス `0000:01:00` 等）は、Proxmox インストール後の自動受け入れ（`10_machine_onboarding.md`）で Proxmox API から自動検出して `nodes.inventory` に記録する。人が `nodes:` に書くのは **`ip`・`mac`・`install_disk`・期待する搭載 GPU 枚数マップ `gpus`**（および任意の `extra_pools`・`allow_flavors`）だけでよい（特定の PCI アドレスを明示制限したい場合のみ `pci_devices` を任意指定する）
+- Flavor の `gpus` も同様に `{ <gpu_type>: <枚数> }` のマップで表すことで、「同種 GPU N 枚（`4090-4` 等）」も「異種 GPU セット（`radeon-set` = R9700 + 9060XT）」も特別扱いなく同一構造で表現する
 
 ```yaml
-machines:
-  gpu-4090-a:
-    ip: 192.168.200.20
-    os: debian          # debian | ubuntu | arch | fedora
-    gpu: nvidia         # nvidia | amd | none
-    gpus: 4             # GPU の枚数
-    shared: true        # 利用者に共有するか
-    tags: [remote-desktop]
-    display: nvidia     # remote-desktop のときだけ。nvidia（既定）| igpu（画面は CPU 内蔵の GPU、NVIDIA は計算だけ）
-    # storage:          # 任意。省略時は OS ディスクの /home のみ使用
-    #   home:           # 任意。/home を載せるサブ SSD
-    #     device: /dev/disk/by-id/<sub-ssd-id>
-    #     fstype: ext4  # ext4（既定）| xfs | btrfs
-    #   volumes:        # 任意。利用者ごとに ~/<name> としてリンクする追加ディスク
-    #     - name: archive
-    #       device: /dev/disk/by-id/<hdd-id>
-    #       mountpoint: /mnt/archive  # 省略時は /mnt/<name>
-    #       fstype: ext4
+gpu_types:
+  rtx-4060:         { vendor: nvidia, vram_gb: 8 }
+  rtx-5070ti:       { vendor: nvidia, vram_gb: 16 }
+  rtx-4090:         { vendor: nvidia, vram_gb: 24 }
+  rtx-3070:         { vendor: nvidia, vram_gb: 8 }
+  radeon-pro-r9700: { vendor: amd,    vram_gb: 32 }
+  rx-9060xt:        { vendor: amd,    vram_gb: 16 }
+
+nodes:
+  pve-4060-a:
+    ip: 192.168.200.21
+    mac: "aa:bb:cc:dd:ee:01"
+    install_disk: "/dev/disk/by-id/nvme-..."
+    gpus: { rtx-4060: 1 }
+
+  pve-4060-b:
+    ip: 192.168.200.22
+    mac: "aa:bb:cc:dd:ee:02"
+    install_disk: "/dev/disk/by-id/nvme-..."
+    gpus: { rtx-4060: 1 }
+
+  pve-4060-dual:
+    ip: 192.168.200.23
+    mac: "aa:bb:cc:dd:ee:03"
+    install_disk: "/dev/disk/by-id/nvme-1tb-..."
+    extra_pools:
+      fast: { device: "/dev/disk/by-id/nvme-2tb-...", kind: zfs,     vm_quota_gb: 500 }
+      hdd:  { device: "/dev/disk/by-id/ata-10tb-...", kind: lvmthin, vm_quota_gb: 2000 }
+    allow_flavors: [4060-2]                          # 切り分けず 2 枚セット枠のみ許可
+    gpus: { rtx-4060: 2 }
+
+  pve-radeon-a:
+    ip: 192.168.200.24
+    mac: "aa:bb:cc:dd:ee:04"
+    install_disk: "/dev/disk/by-id/nvme-..."
+    allow_flavors: [radeon-set]                      # 切り分けず R9700 + 9060XT セット枠のみ許可
+    gpus: { radeon-pro-r9700: 1, rx-9060xt: 1 }
+
+  pve-5070ti-a:
+    ip: 192.168.200.25
+    mac: "aa:bb:cc:dd:ee:05"
+    install_disk: "/dev/disk/by-id/nvme-..."
+    gpus: { rtx-5070ti: 1 }
+
+  # 今後追加: pve-4090-a (gpus: { rtx-4090: 6 }), pve-3070-a (gpus: { rtx-3070: 8 })
+
+flavors:
+  4060-1:     { gpus: { rtx-4060: 1 },                       vcpus: 12, ram_gb: 48,  disk_gb: 120 }
+  4060-2:     { gpus: { rtx-4060: 2 },                       vcpus: 20, ram_gb: 96,  disk_gb: 150 }
+  radeon-set: { gpus: { radeon-pro-r9700: 1, rx-9060xt: 1 }, vcpus: 20, ram_gb: 96,  disk_gb: 150 }
+  5070ti-1:   { gpus: { rtx-5070ti: 1 },                     vcpus: 12, ram_gb: 48,  disk_gb: 120 }
+  4090-1:     { gpus: { rtx-4090: 1 },                       vcpus: 8,  ram_gb: 64,  disk_gb: 150 }
+  4090-2:     { gpus: { rtx-4090: 2 },                       vcpus: 16, ram_gb: 128, disk_gb: 200 }
+  4090-4:     { gpus: { rtx-4090: 4 },                       vcpus: 32, ram_gb: 256, disk_gb: 300 }
+  4090-6:     { gpus: { rtx-4090: 6 },                       vcpus: 48, ram_gb: 384, disk_gb: 400 }
+  3070-1:     { gpus: { rtx-3070: 1 },                       vcpus: 4,  ram_gb: 24,  disk_gb: 100 }
+  3070-2:     { gpus: { rtx-3070: 2 },                       vcpus: 8,  ram_gb: 48,  disk_gb: 120 }
+  3070-4:     { gpus: { rtx-3070: 4 },                       vcpus: 16, ram_gb: 96,  disk_gb: 180 }
+  3070-8:     { gpus: { rtx-3070: 8 },                       vcpus: 32, ram_gb: 192, disk_gb: 300 }
 ```
-
-### マシン固有ストレージ（`storage:`、任意）
-
-マシンによって「サブ SSD に `/home` を置く」「大容量 HDD に利用者ごとの領域を作り `~/archive` のように見せる」構成を取りたい場合だけ `storage:` を書く。省略したマシンは OS ディスク上の `/home/<user>` をそのまま使う。
-
-- `storage.home`（任意）: `/home` 全体を載せるセカンダリディスク
-  - `device`: `/dev/` で始まるブロックデバイス（`/dev/sdb`、`/dev/nvme0n1p1`、`/dev/disk/by-id/...` など。`..` セグメントは不可）
-  - `fstype`: `ext4`（既定）、`xfs`、`btrfs` のいずれか
-- `storage.volumes`（任意）: 利用者ごとの作業・アーカイブ領域としてマウントする追加ディスクの一覧
-  - `name`: `^[a-z0-9][a-z0-9_-]{0,31}$`（`all`・`lost+found`・`nas`・`datasets`・ドット始まりの名前は禁止。`nas` と `datasets` は、NAS が有効な全マシンで自動作成される `~/nas`・`~/datasets` と衝突しないよう予約語とする）。各利用者の `/home/<user>/<name>` が `<mountpoint>/users/<user>` へのシンボリックリンクになる
-  - `device`: ブロックデバイスパス（`home` や他の `volumes` と重複不可）
-  - `mountpoint`: マウント先ディレクトリ（省略時は `/mnt/<name>`。`/`、`/home`、`/boot`、`/etc`、`/nas`、`/nas-admin` などのシステム領域およびその配下は禁止）
-  - `fstype`: `ext4`（既定）、`xfs`、`btrfs` のいずれか
-- `/etc/mlgate/storage.json` は、`managed_local: false` の共有 NAS リンク（`nas` → `/nas/users/{user}`、`datasets` → `/nas/datasets`）と、`managed_local: true` のマシン固有 `storage.volumes`（`<mountpoint>/users/{user}`）を統一形式で保持する（バックエンドのマウント管理と `/wipe` 時の削除有無は別々に扱う）。
-- 受け入れ時（`10_machine_onboarding.md`）に OS バックエンドデバイスの誤フォーマット防止・`blkid` による冪等フォーマット・UUID 指定の `/etc/fstab` 永続化・`/home` の既存データ移行を行い、Prometheus の `DiskUsageHigh` アラート（`alerts/mlgate.rules.yml`）は `/|/home|/mnt/.*` を監視対象にする。
-
-## グループタグ
-
-マシンをまとめて扱うためのラベル。1台に複数のタグを付けられる。
-
-### 自動で付くタグ
-
-| 元にする項目 | 付くタグ |
-|---|---|
-| `gpu` | `nvidia` / `amd` / `cpu-only` |
-| `gpus` | 2枚以上なら `multigpu` |
-| `os` | `debian` / `ubuntu` / `arch` / `fedora` |
-
-### 手で付けるタグ
-
-- `tags:` に書く。例: `remote-desktop`、`large-vram`、`mujou`
-- 名前の規則: `^[a-z0-9][a-z0-9-]{0,31}$`。`all` は予約語。マシン名と同じ名前は使えない
-- 自動で付くタグと同じ名前を手で書いてもエラーにはならない（重複は無視する）
-
-### タグの使い道
-
-| 使う場所 | 内容 |
-|---|---|
-| 構成管理 | タグごとに入れるものを決める。`nvidia` → NVIDIA ドライバと nvidia-container-toolkit、`amd` → ROCm、`remote-desktop` → リモートデスクトップ一式（`11_remote_desktop.md`） |
-| コマンドの対象指定 | `machine(s)` を受け付けるコマンドすべてで、`tag:<タグ>` と書ける（下の「対象の指定方法」を参照） |
-| `/package` | パッケージを入れる対象にできる。あとからタグが付いたマシンにも自動で入る（`03_package_spec.md`） |
-| `/config` | マシン単位の設定値を、タグごとに上書きできる（`02_user_management_spec.md` §10） |
-| `/status` | タグで絞り込める。一覧にもタグを表示する |
-
-### 対象の指定方法（全コマンド共通）
-
-| 書き方 | 意味 |
-|---|---|
-| `gpu-4090-a` | そのマシン |
-| `tag:nvidia` | `nvidia` タグの付いたマシン全部 |
-| `tag:nvidia+multigpu` | 両方のタグが付いたマシン（AND） |
-| `all` | 共有している全マシン |
-| `a, tag:amd` | カンマで区切ると和集合になる |
-
-- タグを書くと、そのタグが付いたマシン全部に展開してから、マシンごとに処理する
-- `/request` の `tag:` も「該当するマシン全部」を占有・予約する意味になる（「空いている1台だけ取る」指定は今は作らない）
-
-## 管理用の git リポジトリ
-
-マシン定義・タグ・基本パッケージは、1つの git リポジトリで管理する。ml-gates はこのリポジトリを読み取り専用で取り込み、5分ごとに変更を確認する。
-
-```
-ml-infra/
-├── machines.yaml          # マシン定義とタグ（上の「マシン定義」）
-├── packages/base.yaml     # 基本パッケージ（03_package_spec.md §2）
-├── alerts/                # Prometheus のアラートルール（04_status_spec.md §7）
-└── provision/             # 構成管理（ドライバ、リポジトリ追加、各種設定）
-```
-
-- 変更を見つけたら、ml-gates は `machines` テーブルを更新し、パッケージと設定値をマシンごとに計算し直して配る
-- 反映結果（何が変わり、どのマシンで成功・失敗したか）は管理者チャンネルに投稿する
-- 定義に誤りがあるとき（YAML の形式違反、存在しないパッケージ、タグ名の規則違反など）は反映せず、管理者チャンネルに理由を投稿する

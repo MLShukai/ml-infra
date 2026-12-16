@@ -1,7 +1,7 @@
 [project]
 name = "ml-infra"
 version = "0.1.0"
-description = "Machine learning cluster management infrastructure (ml-gates, mlgate agent, provisioning, and monitoring)"
+description = "Machine learning cluster management infrastructure (ml-gate, mlgatectl, Proxmox VM provisioning, and monitoring)"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -24,7 +24,7 @@ Changelog = "https://github.com/MLShukai/ml-infra/blob/main/CHANGELOG.md"
 
 [project.scripts]
 mlgatectl = "mlgate_adapters.cli:main"
-ml-gates = "mlgate_adapters.daemon:main"
+ml-gate = "mlgate_adapters.daemon:main"
 
 [build-system]
 requires = ["hatchling>=1.25.0"]
@@ -65,7 +65,7 @@ markers = [
 ]
 
 [tool.coverage.run]
-source = ["src/mlgate_core", "src/mlgate_adapters", "agent"]
+source = ["src/mlgate_core", "src/mlgate_adapters"]
 
 [tool.coverage.report]
 exclude_lines = [
@@ -78,7 +78,7 @@ exclude_lines = [
 
 [tool.pyright]
 pythonVersion = "3.12"
-strict = ["./src/", "./agent/"]
+strict = ["./src/"]
 exclude = [
     "**/__pycache__",
     "**/.venv",

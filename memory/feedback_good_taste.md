@@ -12,6 +12,6 @@ metadata:
 - データ構造を先に正す。正しければコードは自明になる
 - 関数は短く 1 つのことだけ、インデントは浅く。賢いコードより明白なコード
 - 抽象化・間接層は実在する複数の使用者がいるときだけ作る
-- 境界（`mlgate_core` の差し替え口、`mlgate` CLI の JSON 契約）は小さく安定に、意味を明確に保つ
+- 境界（`mlgate_core` の差し替え口、`mlgatectl` の JSON 契約）は小さく安定に、意味を明確に保つ
 
 [[feedback-guards-within-scenarios]] と組で使う。

@@ -18,13 +18,14 @@ type EnvironmentName = Literal["dev", "test", "prod"]
 type NotifierKind = Literal["discord", "console", "memory"]
 
 _VALID_ENVIRONMENTS: frozenset[str] = frozenset({"dev", "test", "prod"})
-_ENV_OVERRIDE_PREFIX = "MLGATES_"
+_ENV_OVERRIDE_PREFIX = "MLGATE_"
 _ENV_NESTED_DELIMITER = "__"
 _SECRET_ENV_MAP: dict[str, str] = {
     "DISCORD_TOKEN": "discord_token",
     "TS_OAUTH_CLIENT_ID": "ts_oauth_client_id",
     "TS_OAUTH_CLIENT_SECRET": "ts_oauth_client_secret",
     "RESTIC_PASSWORD": "restic_password",
+    "PVE_ADMIN_PASSWORD": "pve_admin_password",
 }
 _FORBIDDEN_TOML_KEYS: frozenset[str] = frozenset(
     {name.lower() for name in _SECRET_ENV_MAP.values()}
@@ -48,21 +49,52 @@ class DiscordConfig(BaseModel):
 
 
 class PathsConfig(BaseModel):
-    """Filesystem paths for the registry database, git definitions, and NAS mount."""
+    """Filesystem paths for the registry database, git definitions, and secrets."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    registry_db: Path = Path("/tmp/ml-gates-dev/registry.db")
+    registry_db: Path = Path("/tmp/ml-gate-dev/registry.db")
     machines_yaml: Path = Path("machines.yaml")
-    base_packages_yaml: Path = Path("packages/base.yaml")
     alerts_dir: Path = Path("alerts")
-    nas_admin_root: Path | None = None
     git_repo_dir: Path = Path(".")
-    prometheus_targets_path: Path | None = None
+    prometheus_node_targets_path: Path | None = None
+    prometheus_vm_targets_path: Path | None = None
     prometheus_alerts_dir: Path | None = None
-    snapshot_dir: Path = Path("/tmp/ml-gates-dev/snapshot")
+    storage_textfile_path: Path | None = None
     backup_textfile_path: Path | None = None
-    nas_export: str | None = None
+    snapshot_dir: Path = Path("/tmp/ml-gate-dev/snapshot")
+    pve_tokens_file: Path = Path("/tmp/ml-gate-dev/pve-tokens.json")
+    smb_users_file: Path = Path("/tmp/ml-gate-dev/smb-users.json")
+
+
+class ProxmoxConfig(BaseModel):
+    """Proxmox VE REST API and QEMU Guest Agent polling settings."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    verify_ssl: bool = False
+    timeout_s: float = 30.0
+    task_poll_interval_s: float = 1.0
+    qga_poll_timeout_s: float = 120.0
+
+
+class HttpInstallConfig(BaseModel):
+    """HTTP server settings for unattended Proxmox installation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    host: str = "0.0.0.0"
+    port: int = 8880
+
+
+class SmbConfig(BaseModel):
+    """SSH connection settings for the ``ml-smb`` Samba gateway."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    host: str = "192.168.200.3"
+    ssh_user: str = "root"
+    ssh_port: int = 22
 
 
 class PrometheusConfig(BaseModel):
@@ -84,11 +116,10 @@ class TailscaleConfig(BaseModel):
 
 
 class SshConfig(BaseModel):
-    """SSH account and key paths used by ml-gates to reach ML machines."""
+    """SSH account and key paths used by ``ml-gate``."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    agent_user: str = "mlgate"
     admin_user: str = "gop"
     private_key_path: Path | None = None
     known_hosts_path: Path | None = None
@@ -106,7 +137,7 @@ class BackupConfig(BaseModel):
 
 
 class GitConfig(BaseModel):
-    """Git synchronization, self-update, and driver branch settings."""
+    """Git synchronization and self-update settings."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -114,8 +145,6 @@ class GitConfig(BaseModel):
     branch: str = "main"
     github_repo: str | None = None
     self_update_enabled: bool = False
-    agent_deploy_enabled: bool = False
-    nvidia_driver_branch: str = "580"
 
 
 class DocsConfig(BaseModel):
@@ -126,8 +155,22 @@ class DocsConfig(BaseModel):
     user_guide_url: str | None = None
 
 
+class NetworkConfig(BaseModel):
+    """Cluster network topology, firewall CIDRs, and VM static IP pool."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ml_gate_ip: str = "192.168.200.2"
+    smb_ip: str = "192.168.200.3"
+    gateway_ip: str = "192.168.200.1"
+    vm_subnet_cidr: str = "192.168.200.0/22"
+    corp_subnet_cidr: str = "192.168.100.0/23"
+    vm_ip_range_start: str = "192.168.201.1"
+    vm_ip_range_end: str = "192.168.203.254"
+
+
 class AppSettings(BaseSettings):
-    """Validated runtime configuration for ml-gates and mlgatectl."""
+    """Validated runtime configuration for ``ml-gate`` and ``mlgatectl``."""
 
     model_config = SettingsConfigDict(extra="forbid", frozen=True)
 
@@ -135,17 +178,22 @@ class AppSettings(BaseSettings):
     notifier: NotifierKind = "console"
     discord: DiscordConfig = DiscordConfig()
     paths: PathsConfig = PathsConfig()
+    proxmox: ProxmoxConfig = ProxmoxConfig()
+    http_install: HttpInstallConfig = HttpInstallConfig()
+    smb: SmbConfig = SmbConfig()
     prometheus: PrometheusConfig = PrometheusConfig()
     tailscale: TailscaleConfig = TailscaleConfig()
     ssh: SshConfig = SshConfig()
     backup: BackupConfig = BackupConfig()
     git: GitConfig = GitConfig()
     docs: DocsConfig = DocsConfig()
+    network: NetworkConfig = NetworkConfig()
 
     discord_token: SecretStr | None = None
     ts_oauth_client_id: SecretStr | None = None
     ts_oauth_client_secret: SecretStr | None = None
     restic_password: SecretStr | None = None
+    pve_admin_password: SecretStr | None = None
 
     @classmethod
     @override
@@ -171,10 +219,10 @@ class AppSettings(BaseSettings):
         if self.env != "prod":
             return self
         if self.notifier != "discord":
-            raise ValueError("notifier must be 'discord' when ML_GATES_ENV='prod'")
+            raise ValueError("notifier must be 'discord' when ML_GATE_ENV='prod'")
         if self.discord_token is None or not self.discord_token.get_secret_value():
             raise ValueError(
-                "DISCORD_TOKEN environment variable is required when ML_GATES_ENV='prod'"
+                "DISCORD_TOKEN environment variable is required when ML_GATE_ENV='prod'"
             )
         return self
 
@@ -194,10 +242,10 @@ def _load_dotenv_fallback(base_dir: Path) -> dict[str, str]:
 def _resolve_env_name(
     env: EnvironmentName | None, environ: Mapping[str, str]
 ) -> EnvironmentName:
-    raw = env if env is not None else environ.get("ML_GATES_ENV", "dev")
+    raw = env if env is not None else environ.get("ML_GATE_ENV", "dev")
     if raw not in _VALID_ENVIRONMENTS:
         raise ValueError(
-            f"Invalid ML_GATES_ENV={raw!r}; expected one of 'dev', 'test', 'prod'"
+            f"Invalid ML_GATE_ENV={raw!r}; expected one of 'dev', 'test', 'prod'"
         )
     return cast(EnvironmentName, raw)
 

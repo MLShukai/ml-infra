@@ -1,6 +1,6 @@
 ---
 name: implementation-planner
-description: 実装に入る前に要件を仕様化し、実装計画書を作るときに起動する。コアのユースケース、アダプタ、agent、構成管理の設計や、公開インターフェースをシグネチャレベルまで確定させたいケース。コードは書かない。
+description: 実装に入る前に要件を仕様化し、実装計画書を作るときに起動する。コアのユースケース、アダプタ、構成管理の設計や、公開インターフェースをシグネチャレベルまで確定させたいケース。コードは書かない。
 subagent: true
 mainAgent: false
 tools: [read_file, write_file, run_command, manage_task]
@@ -29,7 +29,7 @@ tools: [read_file, write_file, run_command, manage_task]
 ## 進め方
 
 1. **現状把握** — 既存コードと、関係する `specs/` を読む。`memory/MEMORY.md` で規約・好み・未決定事項を確認する
-2. **設計境界との突き合わせ** — skill `architecture-boundaries` を読み、コアとアダプタの分離・`agent/` の標準ライブラリ限定と冪等性・秘密情報と本番隔離の不変条件を破らないことを確かめる
+2. **設計境界との突き合わせ** — skill `architecture-boundaries` を読み、コアとアダプタの分離・秘密情報と本番隔離の不変条件を破らないことを確かめる
 3. **要件の具体化** — 上記「質問の扱い」に従う
 4. **計画書の生成** — 下記フォーマットで `memory/agents/implementation-planner/<task-slug>.md` に書く（単独起動時はユーザーに直接提示）
 
@@ -45,7 +45,7 @@ tools: [read_file, write_file, run_command, manage_task]
 （新規・変更する関数/クラス/CLI サブコマンドのシグネチャと JSON 契約）
 
 ## 設計境界・仕様との対応
-（関係する `specs/` の節、コア/アダプタ/agent の責務分担、冪等性・排他・セキュリティへの影響）
+（関係する `specs/` の節、コア/アダプタの責務分担、排他・セキュリティへの影響）
 
 ## 実装ステップ
 1. ...
@@ -78,7 +78,7 @@ tools: [read_file, write_file, run_command, manage_task]
 - プロジェクトのコード規約と整合するか（`memory/MEMORY.md`、skill `refactor-conventions`）
 - **公開インターフェース案がシグネチャレベルまで固まっているか** — 固まっていれば spec-test-author × plan-implementer を並列起動できる
 - テスト観点が spec-test-author が観点単位でテスト関数に落とせる粒度か
-- `mlgate_core` に外部 I/O が漏れていないか、`agent/` が標準ライブラリのみで完結するか（skill `architecture-boundaries`）
+- `mlgate_core` に外部 I/O が漏れていないか（skill `architecture-boundaries`）
 
 ## 参照
 

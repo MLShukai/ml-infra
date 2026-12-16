@@ -1,20 +1,16 @@
 ---
 name: project-architecture
-description: ml-infra のソフトウェア構成と不変条件（コアとアダプタの分離、agent/ の標準ライブラリ限定・マシン側正本・冪等・flock、秘密情報と本番隔離）
+description: ml-infra v2.1 のソフトウェア構成と不変条件（コアとアダプタの分離、単体 Proxmox API・ml-smb・無人導入 HTTP、ゲスト外境界防御、旧 v1 からのクリーンな作り直し）
 metadata:
   type: project
 ---
 
-`specs/` の設計方針に基づく不変条件:
+`specs/`（v2.1 単体 Proxmox VE オンデマンド GPU VM 方式）の設計方針に基づく不変条件:
 
-1. **コアとアダプタの分離**：`src/mlgate_core/` はユースケース・状態遷移・検証・権限判定・純粋な表示変換（`render(result) -> DiscordMessage`）のみを持つ。`discord`・`asyncssh`・`httpx`・`sqlite3`・`pyinfra`・`mlgate_adapters` を import しない
-2. **差し替え口（出口）**：`Registry`（SQLite）、`MachineAgent`（SSH → `mlgate`）、`Tailscale`（HTTP API）、`Metrics`（Prometheus HTTP API）、`Notifier`（Discord / console / memory）、`Clock`、`GitSource` を注入し、Discord や実機なしで単体テストできるようにする
-3. **マシン側 `agent/` の独立性**：
-   - Python 標準ライブラリのみで実装（サードパーティ依存禁止）
-   - 占有状態の正本はマシン側の `/etc/mlgate/state.json` に置き、`/etc/mlgate/state.lock` の `flock` で排他する
-   - 全サブコマンドは冪等かつ JSON 出力。外部コマンドは配列渡しとし `shell=True` を禁止する
-   - 自動更新の移行中に壊れないよう、旧形式の `state.json` を読める後方互換を保つ
-4. **設定と秘密情報**：`ML_GATES_ENV`（`dev` / `test` / `prod`）で `config/<env>.toml` を `pydantic-settings` で読み込み、秘密情報は環境変数（`.env` / `/etc/ml-gates/env`）のみ。`prod` 以外では投稿末尾に環境名を付与する
-5. **技術選定**：Python 3.12+（`uv`）、`pyright` strict（`src/`・`agent/`）、`ruff`、`pytest`。Slurm や systemd userdb は不採用とし、sshd `AuthorizedKeysCommand`・`useradd`・systemd cgroup・Docker・Prometheus/Alertmanager・pyinfra・restic を組み合わせる
+1. **コアとアダプタの分離**：`src/mlgate_core/` はユースケース・スケジューリング（Best-Fit 配置・`allow_flavors`・厳密 FIFO 予約）・無人導入 `answer.toml` 生成とロック判定・状態遷移・検証・権限判定・純粋な表示変換（`render(result) -> DiscordMessage`）のみを持つ。`discord`・`httpx`・`asyncssh`・`sqlite3`・`yaml`・`pydantic`・`pyinfra`・`mlgate_adapters` を import しない
+2. **差し替え口（出口）**：`Registry`（SQLite）、`Hypervisor`（単体 Proxmox VE HTTP API）、`SmbGateway`（`ml-smb` 標準 Debian Samba のアカウント・領域管理）、`Tailscale`（招待・Policy ACL API）、`Metrics`（Prometheus HTTP API + `file_sd`）、`Notifier`（Discord / console / memory）、`Clock`、`GitSource` を注入し、実機なしで単体テストできるようにする
+3. **ゲスト自由度とゲスト外での境界防御**：VM 内では `sudo NOPASSWD: ALL` とホーム直下直接マウント（`~/fast`・`~/hdd`・`~/nas`・`~/datasets`）を提供し、境界防御はすべてゲスト外（Tailscale ACL、Proxmox ホスト側 VM Firewall、`ml-smb` の利用者別 SMB 認証＋`datasets` Sticky Bit）で強制する
+4. **設定と秘密情報**：`ML_GATE_ENV`（`dev` / `test` / `prod`）で `config/<env>.toml` を読み込み、秘密情報は環境変数のみ。本番セグメント（`192.168.200.0/22`）・本番 Discord・本番 Tailnet・本番 NAS にはテストから一切触れない
+5. **クリーンな作り直し方針**：旧 v1（ベアメタル相乗り＋`agent/`）のコードは互換シムを残さず新設計で全面的に作り直す
 
 関連: [[project-purpose]], [[project-specs-overview]]

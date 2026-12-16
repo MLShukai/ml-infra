@@ -6,58 +6,62 @@ from datetime import datetime
 from mlgate_core.types import (
     ActionRowSpec,
     AddKeysResult,
+    BackupResult,
     ButtonSpec,
+    CloneVmResult,
     ConfigListResult,
     ConfigResetResult,
     ConfigSetResult,
     DeleteUserResult,
-    DesktopControlResult,
     DesktopCredentials,
+    DesktopInfoResult,
+    DestroyVmResult,
     DiscordMessage,
     EmbedFieldSpec,
     EmbedSpec,
+    ExtendVmResult,
     ListKeysResult,
-    MachineStatusEntry,
-    MachineSyncResult,
-    MachineVisualStatus,
-    MaintenanceControlResult,
-    OnboardMachineResult,
-    PackageAddResult,
-    PackageDecisionResult,
-    PackageListResult,
-    PackageRecord,
-    PackageRemoveResult,
-    PackageRequestResult,
+    MaintenanceResult,
+    Node,
+    NodeStatusEntry,
+    NodeVisualStatus,
+    OnboardNodeResult,
     PurgedUserSummary,
+    PveInstallProbe,
+    QueueSummaryEntry,
     RegisterResult,
-    ReleaseMachinesResult,
     RemoveKeyResult,
-    RequestMachinesResult,
+    RequestVmResult,
     RestoreUserResult,
+    RetireNodeResult,
     SelectMenuSpec,
     SelectOptionSpec,
+    ShutdownVmResult,
+    StartVmResult,
     StatusDetailResult,
     StatusListResult,
+    SyncMachinesResult,
     User,
-    WipeMachinesResult,
+    Vm,
+    VmStatusEntry,
 )
 
 STATUS_PAGE_SIZE = 20
 
-VISUAL_STATUS_ICON: dict[MachineVisualStatus, str] = {
+VISUAL_STATUS_ICON: dict[NodeVisualStatus, str] = {
     "down": "⚫",
-    "maintenance": "🟡",
-    "occupied": "🔴",
-    "idle_leftover": "🟠",
-    "idle": "🟢",
+    "maintenance": "🔧",
+    "free": "🟢",
+    "partial": "🟡",
+    "full": "🔴",
 }
 
-_VISUAL_STATUS_LABEL: dict[MachineVisualStatus, str] = {
+_VISUAL_STATUS_LABEL: dict[NodeVisualStatus, str] = {
     "down": "応答なし",
     "maintenance": "メンテ中",
-    "occupied": "占有中",
-    "idle_leftover": "空き（残りあり）",
-    "idle": "空き",
+    "free": "全 GPU 空き",
+    "partial": "一部空き",
+    "full": "満杯",
 }
 
 _COLOR_INFO = 0x3498DB
@@ -137,49 +141,101 @@ def _format_down_elapsed(down_since_seconds: int | None) -> str:
     return f"{minutes}分前から応答なし"
 
 
-def _format_gpu_summary(entry: MachineStatusEntry) -> str:
+def _format_dt(dt: datetime | None) -> str:
+    if dt is None:
+        return "—"
+    return dt.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _format_gpu_quota_bracket(entry: NodeStatusEntry) -> str:
+    if not entry.total_gpus:
+        return "[GPU なし]"
+    if len(entry.total_gpus) == 1:
+        gt, total = next(iter(entry.total_gpus.items()))
+        free = entry.free_gpus.get(gt, 0)
+        set_note = " (セット枠)" if entry.node.allow_flavors else ""
+        return f"[{gt} 空き {free}/{total}{set_note}]"
+    parts = [
+        f"{gt}:{entry.free_gpus.get(gt, 0)}/{total}"
+        for gt, total in sorted(entry.total_gpus.items())
+    ]
+    set_note = " (セット枠)" if entry.node.allow_flavors else ""
+    return f"[{' + '.join(parts)}{set_note}]"
+
+
+def _format_vm_gpu_short(entry: VmStatusEntry) -> str:
     metrics = entry.metrics
     if metrics is None or not metrics.gpus:
         return "—"
     avg_util = sum(g.utilization_ratio for g in metrics.gpus) / len(metrics.gpus)
     used_gb = sum(g.memory_used_bytes for g in metrics.gpus) / (1024**3)
     total_gb = sum(g.memory_total_bytes for g in metrics.gpus) / (1024**3)
-    return f"GPU {avg_util * 100:.0f}%・{used_gb:.0f}/{total_gb:.0f}GB"
+    return f"GPU {avg_util * 100:.0f}%・{used_gb:.1f}/{total_gb:.0f}GB"
 
 
-def _format_status_line(entry: MachineStatusEntry, now: datetime) -> str:
+def _format_node_status_line(entry: NodeStatusEntry, now: datetime) -> str:
     icon = VISUAL_STATUS_ICON[entry.visual_status]
-    tags_text = f"[{' '.join(entry.machine.tags)}]" if entry.machine.tags else "[]"
+    bracket = _format_gpu_quota_bracket(entry)
     metrics = entry.metrics
 
     if entry.visual_status == "down":
         down_s = metrics.down_since_seconds if metrics is not None else None
-        return (
-            f"{icon} **{entry.machine.name}** {tags_text}  "
-            f"{_format_down_elapsed(down_s)}"
-        )
+        return f"{icon} **{entry.node.name}** {bracket}  {_format_down_elapsed(down_s)}"
 
     if entry.visual_status == "maintenance":
-        detail = "メンテ中"
-    elif entry.visual_status == "occupied" and metrics is not None:
-        rem = _format_remaining(metrics.holder_expires, now)
-        q_len = len(metrics.queue)
-        q_suffix = f"・予約{q_len}" if q_len > 0 else ""
-        detail = f"@{metrics.holder} {rem}{q_suffix}"
-    elif entry.visual_status == "idle_leftover" and metrics is not None:
-        users = ", ".join(sorted({f"@{u}" for u, _ in metrics.leftovers}))
-        detail = f"{users} のジョブが動作中"
+        detail = f"メンテ中（停止 {entry.stopped_count}）"
+        return f"{icon} **{entry.node.name}** {bracket}  {detail}"
+
+    if entry.running_vms:
+        vm_parts: list[str] = []
+        for vm_entry in entry.running_vms:
+            owner = (
+                f"@{vm_entry.owner_username}" if vm_entry.owner_username else "unknown"
+            )
+            rem = _format_remaining(vm_entry.vm.expires_at, now)
+            gpu_text = _format_vm_gpu_short(vm_entry)
+            vm_parts.append(f"{owner} ({vm_entry.vm.flavor} {rem} / {gpu_text})")
+        detail = ", ".join(vm_parts)
     else:
-        detail = "—"
+        detail = f"稼働 0・停止 {entry.stopped_count}"
 
-    gpu_summary = _format_gpu_summary(entry)
-    return f"{icon} **{entry.machine.name}** {tags_text}  {detail}  {gpu_summary}"
+    if entry.queued_start_count > 0:
+        detail += f"・起動待ち {entry.queued_start_count}"
+
+    return f"{icon} **{entry.node.name}** {bracket}  {detail}"
 
 
-def _format_dt(dt: datetime | None) -> str:
-    if dt is None:
-        return "—"
-    return dt.strftime("%Y-%m-%d %H:%M UTC")
+def _format_desktop_creds_block(creds: DesktopCredentials) -> str:
+    return (
+        f"- ユーザー名: `{creds.username}`\n"
+        f"- 一時パスワード: `{creds.password}`\n"
+        f"- RDP: `{creds.ip}:{creds.rdp_port}`\n"
+        f"- Sunshine Web UI: `https://{creds.ip}:{creds.sunshine_web_port}`"
+    )
+
+
+def _build_cluster_summary_lines(
+    queue_items: Sequence[QueueSummaryEntry],
+    available_flavors: Sequence[str],
+) -> list[str]:
+    lines: list[str] = []
+    if queue_items:
+        grouped: dict[str, list[str]] = {}
+        for q in queue_items:
+            grouped.setdefault(q.gpu_label, []).append(f"@{q.username} {q.flavor}")
+        q_parts = [
+            f"{label} ({len(items)}件: {', '.join(items)})"
+            for label, items in grouped.items()
+        ]
+        lines.append(f"予約待ち: {' / '.join(q_parts)}")
+    else:
+        lines.append("予約待ち: なし")
+
+    if available_flavors:
+        lines.append(f"利用可能な枠 (Flavor): {', '.join(available_flavors)}")
+    else:
+        lines.append("利用可能な枠 (Flavor): 現在空きなし")
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -188,19 +244,24 @@ def _format_dt(dt: datetime | None) -> str:
 
 
 def render_status_board_page(
-    entries: Sequence[MachineStatusEntry],
+    entries: Sequence[NodeStatusEntry],
     collected_at: datetime,
     *,
+    queue_items: Sequence[QueueSummaryEntry] = (),
+    available_flavors: Sequence[str] = (),
     page: int = 0,
     total_pages: int = 1,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render one 20-machine page for the persistent ``#ml-status`` board."""
-    lines = [_format_status_line(e, collected_at) for e in entries]
-    body = "\n".join(lines) if lines else "登録されているマシンはありません。"
+    """Render one page for the persistent ``#ml-status`` board."""
+    lines = [_format_node_status_line(e, collected_at) for e in entries]
+    if lines:
+        lines.append("")
+        lines.extend(_build_cluster_summary_lines(queue_items, available_flavors))
+    body = "\n".join(lines) if lines else "登録されているノードはありません。"
     page_suffix = f" ({page + 1}/{total_pages})" if total_pages > 1 else ""
     embed = EmbedSpec(
-        title=f"ML マシン稼働状況{page_suffix}",
+        title=f"ML クラスタ稼働状況{page_suffix}",
         description=body,
         color=_COLOR_INFO,
         footer=f"取得: {collected_at.strftime('%H:%M')}",
@@ -209,7 +270,7 @@ def render_status_board_page(
         ActionRowSpec(
             components=(
                 ButtonSpec(
-                    label="自分のマシン",
+                    label="自分の VM",
                     custom_id="board:mine",
                     style="secondary",
                 ),
@@ -219,8 +280,8 @@ def render_status_board_page(
     if entries:
         options = tuple(
             SelectOptionSpec(
-                label=entry.machine.name,
-                value=entry.machine.name,
+                label=entry.node.name,
+                value=entry.node.name,
                 description=_VISUAL_STATUS_LABEL[entry.visual_status],
             )
             for entry in entries[:25]
@@ -230,7 +291,7 @@ def render_status_board_page(
                 components=(
                     SelectMenuSpec(
                         custom_id=f"board:detail:{page}",
-                        placeholder="詳細を見るマシンを選択",
+                        placeholder="詳細を見るノードを選択",
                         options=options,
                     ),
                 )
@@ -250,14 +311,75 @@ def render_status_board_page(
 def render_status_list(
     result: StatusListResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ephemeral ``/status`` list with refresh, paging, and machine select."""
-    lines = [_format_status_line(e, result.collected_at) for e in result.entries]
-    body = "\n".join(lines) if lines else "条件に一致するマシンはありません。"
+    """Render ephemeral ``/status`` or ``/status mine`` with ``[更新]`` button."""
+    if result.mode == "mine":
+        lines: list[str] = []
+        for item in result.my_vms:
+            vm = item.vm
+            if vm.state == "running":
+                rem = _format_remaining(vm.expires_at, result.collected_at)
+                gpu_text = _format_vm_gpu_short(item)
+                lines.append(
+                    f"▶️ `{vm.name}` [running] `{vm.ip}` ({vm.node} / {vm.flavor})  "
+                    f"{rem}  {gpu_text}"
+                )
+            elif vm.state == "stopped":
+                lines.append(
+                    f"⏸️ `{vm.name}` [stopped] `{vm.ip}` ({vm.node} / {vm.flavor})  "
+                    f"停止中（再開: `/start {vm.name}`）"
+                )
+            elif vm.state == "create_queued":
+                pos = item.queue_position or "?"
+                lines.append(
+                    f"⏳ `{vm.name}` [create_queued] `{vm.ip}` ({vm.flavor})  "
+                    f"予約 {pos}番目"
+                )
+            else:
+                pos = item.queue_position or "?"
+                lines.append(
+                    f"⏳ `{vm.name}` [start_queued] `{vm.ip}` ({vm.node} / {vm.flavor})  "
+                    f"予約 {pos}番目"
+                )
+        body = "\n".join(lines) if lines else "保有している VM はありません。"
+        embed = EmbedSpec(
+            title=f"あなたの VM（{len(result.my_vms)} / 上限 {result.vm_limit} 台）",
+            description=body,
+            color=_COLOR_INFO,
+            footer=f"取得: {result.collected_at.strftime('%H:%M')}",
+        )
+        rows = (
+            ActionRowSpec(
+                components=(
+                    ButtonSpec(
+                        label="更新",
+                        custom_id="status:refresh:mine:0",
+                        style="primary",
+                    ),
+                )
+            ),
+        )
+        return _apply_env_tag(
+            DiscordMessage(
+                embeds=(embed,),
+                components=rows,
+                ephemeral=True,
+                suppress_mentions=True,
+            ),
+            env_tag,
+        )
+
+    lines = [_format_node_status_line(e, result.collected_at) for e in result.entries]
+    if lines:
+        lines.append("")
+        lines.extend(
+            _build_cluster_summary_lines(result.queue_items, result.available_flavors)
+        )
+    body = "\n".join(lines) if lines else "稼働中のノードはありません。"
     page_suffix = (
         f" ({result.page + 1}/{result.total_pages})" if result.total_pages > 1 else ""
     )
     embed = EmbedSpec(
-        title=f"マシン状況一覧 [{result.selector}]{page_suffix}",
+        title=f"ML クラスタ稼働状況{page_suffix}",
         description=body,
         color=_COLOR_INFO,
         footer=f"取得: {result.collected_at.strftime('%H:%M')}",
@@ -266,7 +388,7 @@ def render_status_list(
     buttons: list[ButtonSpec] = [
         ButtonSpec(
             label="更新",
-            custom_id=f"status:refresh:{result.selector}:{result.page}",
+            custom_id=f"status:refresh:all:{result.page}",
             style="primary",
         )
     ]
@@ -274,7 +396,7 @@ def render_status_list(
         buttons.append(
             ButtonSpec(
                 label="前へ",
-                custom_id=f"status:page:{result.selector}:{max(0, result.page - 1)}",
+                custom_id=f"status:page:all:{max(0, result.page - 1)}",
                 style="secondary",
                 disabled=result.page <= 0,
             )
@@ -282,31 +404,28 @@ def render_status_list(
         buttons.append(
             ButtonSpec(
                 label="次へ",
-                custom_id=(
-                    f"status:page:{result.selector}:"
-                    f"{min(result.total_pages - 1, result.page + 1)}"
-                ),
+                custom_id=f"status:page:all:{min(result.total_pages - 1, result.page + 1)}",
                 style="secondary",
                 disabled=result.page >= result.total_pages - 1,
             )
         )
 
-    rows: list[ActionRowSpec] = [ActionRowSpec(components=tuple(buttons))]
+    action_rows: list[ActionRowSpec] = [ActionRowSpec(components=tuple(buttons))]
     if result.entries:
         options = tuple(
             SelectOptionSpec(
-                label=entry.machine.name,
-                value=entry.machine.name,
+                label=entry.node.name,
+                value=entry.node.name,
                 description=_VISUAL_STATUS_LABEL[entry.visual_status],
             )
             for entry in result.entries[:25]
         )
-        rows.append(
+        action_rows.append(
             ActionRowSpec(
                 components=(
                     SelectMenuSpec(
                         custom_id="status:select",
-                        placeholder="詳細を見るマシンを選択",
+                        placeholder="詳細を見るノードを選択",
                         options=options,
                     ),
                 )
@@ -316,7 +435,7 @@ def render_status_list(
     return _apply_env_tag(
         DiscordMessage(
             embeds=(embed,),
-            components=tuple(rows),
+            components=tuple(action_rows),
             ephemeral=True,
             suppress_mentions=True,
         ),
@@ -327,114 +446,94 @@ def render_status_list(
 def render_status_detail(
     result: StatusDetailResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ephemeral ``/status <machine>`` detailed embed."""
-    m = result.machine
+    """Render ephemeral ``/status <node>`` detailed embed."""
+    n = result.node
     metrics = result.metrics
     icon = VISUAL_STATUS_ICON[result.visual_status]
     status_label = _VISUAL_STATUS_LABEL[result.visual_status]
-
     fields: list[EmbedFieldSpec] = []
-    if metrics is None:
-        fields.append(EmbedFieldSpec(name="状態", value=f"{icon} {status_label}"))
-    else:
-        if metrics.holder:
-            rem = _format_remaining(metrics.holder_expires, result.collected_at)
-            occ_val = f"@{metrics.holder}（{rem}）"
-        else:
-            occ_val = "空き"
-        if metrics.queue:
-            q_str = " → ".join(f"@{u} ({dur // 3600}h)" for u, dur in metrics.queue)
-            occ_val = f"{occ_val}\n予約: {q_str}"
-        fields.append(EmbedFieldSpec(name="占有", value=occ_val))
 
-        if metrics.gpus:
-            gpu_lines: list[str] = []
-            for gpu in metrics.gpus:
-                used_gb = gpu.memory_used_bytes / (1024**3)
-                total_gb = gpu.memory_total_bytes / (1024**3)
-                owners = ", ".join(f"@{u}({k})" for u, k, _ in gpu.user_memories)
-                owner_part = f"  {owners}" if owners else ""
-                gpu_lines.append(
-                    f"`{gpu.index}`: {gpu.name}  {gpu.utilization_ratio * 100:.0f}%  "
-                    f"{used_gb:.1f}/{total_gb:.0f}GB  "
-                    f"{gpu.temperature_celsius:.0f}°C  {gpu.power_watts:.0f}W"
-                    f"{owner_part}"
-                )
-            fields.append(EmbedFieldSpec(name="GPU", value="\n".join(gpu_lines)))
+    if n.inventory is not None and n.inventory.gpus:
+        assigned_map: dict[str, str] = {}
+        for vm_entry in result.running_vms:
+            owner = vm_entry.owner_username or "unknown"
+            for gid in vm_entry.vm.assigned_gpus or ():
+                assigned_map[gid] = f"@{owner} (`{vm_entry.vm.name}`)"
+        gpu_lines: list[str] = []
+        for gpu in n.inventory.gpus:
+            holder = assigned_map.get(gpu.gpu_id, "空き")
+            gpu_lines.append(
+                f"`{gpu.gpu_id}` ({gpu.gpu_type} / {gpu.vram_gb}GB / `{gpu.pci_address}`): {holder}"
+            )
+        fields.append(EmbedFieldSpec(name="GPU 割り当て", value="\n".join(gpu_lines)))
 
-        mem_used_gb = metrics.mem_used_bytes / (1024**3)
-        mem_total_gb = metrics.mem_total_bytes / (1024**3)
-        fields.append(
-            EmbedFieldSpec(
-                name="CPU・メモリ",
-                value=(
-                    f"load1: {metrics.load1:.2f} / {metrics.cpu_cores} cores\n"
-                    f"RAM: {mem_used_gb:.1f} / {mem_total_gb:.1f} GB"
-                ),
-                inline=True,
-            )
-        )
-        fields.append(
-            EmbedFieldSpec(
-                name="ディスク・NAS",
-                value=(
-                    f"`/`: {metrics.disk_root_ratio * 100:.0f}%  "
-                    f"`/home`: {metrics.disk_home_ratio * 100:.0f}%\n"
-                    f"NAS: {'マウント済み' if metrics.nas_mounted else '未マウント'}"
-                ),
-                inline=True,
-            )
-        )
-        logged_in = (
-            ", ".join(f"@{u}" for u in metrics.logged_in_users)
-            if metrics.logged_in_users
-            else "なし"
-        )
-        leftover = (
-            ", ".join(f"@{u}({kind})" for u, kind in metrics.leftovers)
-            if metrics.leftovers
-            else "なし"
-        )
-        fields.append(
-            EmbedFieldSpec(
-                name="ログイン中 / 残りプロセス",
-                value=f"ログイン: {logged_in}\n残り: {leftover}",
-            )
-        )
-        if metrics.reboot_required_days > 0:
-            fields.append(
-                EmbedFieldSpec(
-                    name="再起動待ち",
-                    value=f"OS 更新のため再起動待ち（{metrics.reboot_required_days}日経過）",
-                )
-            )
-
-    pkg_summary = "同期済み" if m.packages_synced else "未同期（再適用待ち）"
-    if result.package_statuses:
-        pkg_lines = [f"`{name}`: {st.state}" for name, st in result.package_statuses]
-        pkg_summary = f"{pkg_summary}\n" + "\n".join(pkg_lines[:10])
-    fields.append(EmbedFieldSpec(name="パッケージ", value=pkg_summary))
-
-    tags_str = ", ".join(m.tags) if m.tags else "なし"
-    ts_host = f"{m.name}.{result.tailnet}" if result.tailnet else m.name
     fields.append(
         EmbedFieldSpec(
-            name="タグ・IP・接続先",
-            value=f"タグ: `{tags_str}`\nLAN IP: `{m.ip}`\nTailscale: `{ts_host}`",
+            name="計算リソース予約状況",
+            value=(
+                f"vCPU: {result.used_vcpus} / {result.total_vcpus}\n"
+                f"RAM: {result.used_ram_gb} / {result.total_ram_gb} GB"
+            ),
+            inline=True,
+        )
+    )
+
+    if metrics is not None:
+        mem_used_gb = metrics.mem_used_bytes / (1024**3)
+        mem_total_gb = metrics.mem_total_bytes / (1024**3)
+        storage_lines = [
+            f"`{sp.pool}`: {sp.used_bytes / (1024**3):.0f}/{sp.total_bytes / (1024**3):.0f}GB"
+            for sp in metrics.storage_pools
+        ]
+        fields.append(
+            EmbedFieldSpec(
+                name="ホスト実測 / ストレージ",
+                value=(
+                    f"load1: {metrics.load1:.2f} / {metrics.cpu_cores} cores\n"
+                    f"RAM: {mem_used_gb:.1f} / {mem_total_gb:.1f} GB\n"
+                    + (
+                        "\n".join(storage_lines)
+                        if storage_lines
+                        else "ストレージ情報なし"
+                    )
+                ),
+                inline=True,
+            )
+        )
+
+    vm_summary_lines = [
+        f"稼働中: {len(result.running_vms)} 台",
+        f"停止中: {len(result.stopped_vms)} 台",
+        f"起動予約待ち: {len(result.start_queued_vms)} 台",
+    ]
+    for vm_entry in result.running_vms:
+        rem = _format_remaining(vm_entry.vm.expires_at, result.collected_at)
+        vm_summary_lines.append(
+            f"- ▶️ `{vm_entry.vm.name}` (@{vm_entry.owner_username or '?'}, {vm_entry.vm.flavor}, {rem})"
+        )
+    fields.append(
+        EmbedFieldSpec(name="ノード上の VM", value="\n".join(vm_summary_lines))
+    )
+
+    allow_str = ", ".join(n.allow_flavors) if n.allow_flavors else "制限なし"
+    fields.append(
+        EmbedFieldSpec(
+            name="ノード情報",
+            value=f"管理 IP: `{n.ip}`\n許可 Flavor: `{allow_str}`\n状態: `{n.state}`",
         )
     )
 
     embed = EmbedSpec(
-        title=f"{icon} {m.name}（{status_label}）",
+        title=f"{icon} {n.name}（{status_label}）",
         color=_COLOR_INFO,
         fields=tuple(fields),
-        footer=f"データの時刻: {result.collected_at.strftime('%H:%M')}",
+        footer=f"取得: {result.collected_at.strftime('%H:%M')}",
     )
     row = ActionRowSpec(
         components=(
             ButtonSpec(
                 label="更新",
-                custom_id=f"status:detail:{m.name}",
+                custom_id=f"status:detail:{n.name}",
                 style="primary",
             ),
         )
@@ -465,13 +564,12 @@ def render_register_reply(
             f"Tailscale メール: `{result.user.ts_email}`）。"
         )
         if result.ts_email_changed:
-            msg += (
-                f"\n既存の Tailscale 招待 {result.invites_cleared} 件を整理しました。"
-            )
+            msg += "\n新しいメールアドレスへ Tailnet 招待を再送し、ACL を更新しました。"
     else:
         lines = [
             f"利用者登録が完了しました（ユーザー名: `{result.user.username}`, "
-            f"UID: `{result.user.uid}`, Tailscale メール: `{result.user.ts_email}`）。"
+            f"UID: `{result.user.uid}`, Tailscale メール: `{result.user.ts_email}`）。",
+            "Tailnet 招待メールを確認して ML 専用 Tailnet に参加してください。",
         ]
         for kr in result.key_results:
             if kr.ok:
@@ -508,35 +606,53 @@ def render_delete_user_reply(
         f"利用者 `{result.user.username}` の削除予定を登録しました"
         f"（実行予定: {_format_dt(result.delete_at)}）。"
     ]
-    for machine, ok, err in result.machine_results:
-        lines.append(f"- `{machine}`: {'無効化完了' if ok else f'失敗 ({err})'}")
+    if result.stopped_vms:
+        lines.append(
+            f"- 即時停止した VM: {', '.join(f'`{v}`' for v in result.stopped_vms)}"
+        )
+    if result.cancelled_queues:
+        lines.append(
+            f"- 取り消した予約: {', '.join(f'`{v}`' for v in result.cancelled_queues)}"
+        )
+    lines.append(f"- SMB アカウント無効化: {'完了' if result.smb_disabled else '失敗'}")
     return _apply_env_tag(
         DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
     )
 
 
 def render_admin_delete_scheduled(
-    user: User, delete_at: datetime, *, env_tag: str = ""
+    user: User,
+    delete_at: datetime,
+    *,
+    stopped_vms: Sequence[str] = (),
+    cancelled_queues: Sequence[str] = (),
+    env_tag: str = "",
 ) -> DiscordMessage:
     """Render ``#ml-admin`` notice for scheduled deletion."""
-    content = (
-        f"🗑️ 削除予定を登録しました: `{user.username}` (<@{user.discord_id}>)\n"
-        f"削除実行予定日時: {_format_dt(delete_at)}\n"
-        f"元に戻すには `/restore {user.username}` を実行してください。"
+    lines = [
+        f"🗑️ 削除予定を登録しました: `{user.username}` (<@{user.discord_id}>)",
+        f"削除実行予定日時: {_format_dt(delete_at)}",
+    ]
+    if stopped_vms:
+        lines.append(f"即時停止 VM: {', '.join(f'`{v}`' for v in stopped_vms)}")
+    if cancelled_queues:
+        lines.append(f"取消予約: {', '.join(f'`{v}`' for v in cancelled_queues)}")
+    lines.append(f"元に戻すには `/restore {user.username}` を実行してください。")
+    return _apply_env_tag(
+        DiscordMessage(content="\n".join(lines), ephemeral=False), env_tag
     )
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
 def render_restore_user_reply(
     result: RestoreUserResult, *, env_tag: str = ""
 ) -> DiscordMessage:
     """Render ephemeral reply for ``/restore``."""
-    lines = [f"利用者 `{result.user.username}` を復元しました。"]
-    for machine, ok, err in result.machine_results:
-        lines.append(f"- `{machine}`: {'有効化完了' if ok else f'失敗 ({err})'}")
-    return _apply_env_tag(
-        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
+    smb_text = "有効化完了" if result.smb_enabled else "失敗"
+    content = (
+        f"利用者 `{result.user.username}` を復元しました（SMB 再有効化: {smb_text}）。\n"
+        "停止されていた VM は `/start <vm>` で再開できます。"
     )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
 
 
 def render_admin_user_restored(user: User, *, env_tag: str = "") -> DiscordMessage:
@@ -550,9 +666,13 @@ def render_admin_user_purged(
 ) -> DiscordMessage:
     """Render ``#ml-admin`` report when due deletion executes."""
     lines = [f"🧹 利用者 `{summary.user.username}` の本削除を実行しました。"]
-    lines.append(f"- NAS 個人フォルダ削除: {'完了' if summary.nas_removed else '失敗'}")
-    for machine, ok, err in summary.machine_results:
-        lines.append(f"- `{machine}`: {'削除完了' if ok else f'再試行待ち ({err})'}")
+    lines.append(f"- SMB 個人領域削除: {'完了' if summary.smb_deleted else '失敗'}")
+    if summary.destroyed_vms:
+        lines.append(
+            f"- 破棄した VM: {', '.join(f'`{v}`' for v in summary.destroyed_vms)}"
+        )
+    for vm_name, err in summary.failed_vms:
+        lines.append(f"- `{vm_name}`: 破棄失敗 ({err})")
     return _apply_env_tag(
         DiscordMessage(content="\n".join(lines), ephemeral=False), env_tag
     )
@@ -571,12 +691,10 @@ def render_add_keys_reply(
             )
         else:
             lines.append(f"- {kr.line_number}行目: 失敗 ({kr.error})")
-    if result.machine_results:
-        lines.append("マシン反映:")
-        for machine, ok, err in result.machine_results:
-            lines.append(
-                f"- `{machine}`: {'反映済み' if ok else f'未反映（後で再試行: {err}）'}"
-            )
+    if result.vm_results:
+        lines.append("VM 反映:")
+        for vm_name, ok, err in result.vm_results:
+            lines.append(f"- `{vm_name}`: {'反映済み' if ok else f'失敗 ({err})'}")
     return _apply_env_tag(
         DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
     )
@@ -588,10 +706,8 @@ def render_remove_key_reply(
     """Render ephemeral reply for ``/key remove``."""
     label = result.removed_key.comment or result.removed_key.fingerprint
     lines = [f"公開鍵 `{label}` (`{result.removed_key.fingerprint}`) を削除しました。"]
-    for machine, ok, err in result.machine_results:
-        lines.append(
-            f"- `{machine}`: {'反映済み' if ok else f'未反映（後で再試行: {err}）'}"
-        )
+    for vm_name, ok, err in result.vm_results:
+        lines.append(f"- `{vm_name}`: {'反映済み' if ok else f'失敗 ({err})'}")
     return _apply_env_tag(
         DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
     )
@@ -623,258 +739,336 @@ def render_list_keys_reply(
 
 
 # ---------------------------------------------------------------------------
-# Occupancy replies & notifications
+# VM lifecycle replies
 # ---------------------------------------------------------------------------
 
 
-def render_request_reply(
-    result: RequestMachinesResult, *, env_tag: str = ""
+def render_request_vm_reply(
+    result: RequestVmResult, *, env_tag: str = ""
 ) -> DiscordMessage:
     """Render ephemeral reply for ``/request``."""
-    lines: list[str] = []
-    for out in result.outcomes:
-        if not out.ok:
-            lines.append(f"- `{out.machine}`: ❌ 失敗 ({out.error})")
-            continue
-        if out.status == "acquired":
-            msg = f"- `{out.machine}`: 🟢 占有を開始しました（期限: {_format_dt(out.expires)}、すぐ使えます）"
-        else:
-            msg = f"- `{out.machine}`: 🟡 予約に入りました（順番: {out.position}番目）"
-        if out.first_time_machine:
-            if out.dm_blocked:
-                msg += " ※初めて使うマシンですが、DM を送信できませんでした（Tailscale の招待はメールにも届きます）"
-            else:
-                msg += " ※初めて使うマシンのため、DM の Tailscale 招待を承認してから接続してください"
-        if out.desktop_error:
-            msg += f" ⚠️ デスクトップ準備失敗: {out.desktop_error}"
-        lines.append(msg)
-    content = "\n".join(lines)
-    if any(out.dm_blocked for out in result.outcomes):
-        content += _DM_BLOCKED_WARNING
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
+    vm = result.vm
+    if result.status == "running":
+        lines = [
+            f"🟢 VM `{vm.name}` を起動しました。",
+            f"- ノード / Flavor: `{vm.node}` / `{vm.flavor}` (`{vm.image}`)",
+            f"- 固定 IP: `{vm.ip}`",
+            f"- SSH 接続: `ssh {result.user.username}@{vm.ip}`",
+            f"- 期限: {_format_dt(vm.expires_at)}",
+        ]
+    else:
+        lines = [
+            f"🟡 空き枠がないため予約キューに入りました（順番: {result.queue_position or 1}番目）。",
+            f"- VM 名: `{vm.name}` / Flavor: `{vm.flavor}` (`{vm.image}`)",
+            f"- 確保済み固定 IP: `{vm.ip}`",
+            "空き次第自動で作成・起動し、DM でお知らせします。",
+        ]
 
+    if result.desktop_error:
+        lines.append(f"⚠️ デスクトップ準備エラー: {result.desktop_error}")
 
-def render_release_reply(
-    result: ReleaseMachinesResult, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render ephemeral reply for ``/release``."""
-    lines: list[str] = []
-    for out in result.outcomes:
-        if not out.ok:
-            lines.append(f"- `{out.machine}`: ❌ 失敗 ({out.error})")
-        elif out.status == "handover":
+    if result.dm_blocked:
+        if result.is_first_request and result.user_guide_url:
+            lines.append(f"📖 利用ガイド: {result.user_guide_url}")
+        if result.desktop_credentials is not None:
             lines.append(
-                f"- `{out.machine}`: 明け渡しました（次の占有者: `@{out.new_holder}`）"
+                "🖥️ リモートデスクトップ接続情報（DM 送信不可のためこちらに表示）:"
             )
-        elif out.status == "released":
-            lines.append(f"- `{out.machine}`: 占有を終了しました")
-        elif out.status == "unbooked":
-            lines.append(f"- `{out.machine}`: 予約を取り消しました")
-        else:
-            lines.append(f"- `{out.machine}`: 占有・予約はありませんでした")
-    content = "\n".join(lines)
-    if any(out.dm_blocked for out in result.outcomes):
-        content += _DM_BLOCKED_WARNING
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
+            lines.append(_format_desktop_creds_block(result.desktop_credentials))
+        lines.append(_DM_BLOCKED_WARNING.strip())
 
-
-def render_wipe_reply(
-    result: WipeMachinesResult, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render ephemeral reply for ``/wipe``."""
-    lines = [f"`{result.user.username}` のデータ削除結果:"]
-    for out in result.outcomes:
-        if not out.ok:
-            lines.append(f"- `{out.machine}`: ❌ 失敗 ({out.error})")
-        else:
-            lines.append(f"- `{out.machine}`: ✅ アカウント・ホームを削除しました")
     return _apply_env_tag(
         DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
     )
+
+
+def render_shutdown_vm_reply(
+    result: ShutdownVmResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ephemeral reply for ``/shutdown``."""
+    if result.previous_state == "start_queued":
+        content = f"⏸️ `{result.vm.name}` の起動予約を取り消しました（`stopped` 維持）。"
+    else:
+        content = (
+            f"⏸️ `{result.vm.name}` を停止し、GPU を解放しました。\n"
+            f"ディスク環境と固定 IP (`{result.vm.ip}`) は保持されています。再開するには `/start {result.vm.name}` を実行してください。"
+        )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
+
+
+def render_start_vm_reply(
+    result: StartVmResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ephemeral reply for ``/start``."""
+    vm = result.vm
+    if result.status == "running":
+        lines = [
+            f"▶️ `{vm.name}` を起動しました。",
+            f"- ノード / Flavor: `{vm.node}` / `{vm.flavor}`",
+            f"- 固定 IP: `{vm.ip}`",
+            f"- 期限: {_format_dt(vm.expires_at)}",
+        ]
+        if result.flavor_changed:
+            lines.append(
+                "※ 指定された Flavor で計算リソース（GPU/vCPU/RAM）を変更して起動しました。"
+            )
+    else:
+        lines = [
+            f"🟡 ノード `{vm.node}` の空き枠待ちのため起動予約に入りました（順番: {result.queue_position or 1}番目）。",
+            f"- VM 名: `{vm.name}` / Flavor: `{vm.flavor}`",
+            "枠が空き次第自動で起動し、DM でお知らせします。",
+        ]
+
+    if result.desktop_error:
+        lines.append(f"⚠️ デスクトップ準備エラー: {result.desktop_error}")
+
+    if result.dm_blocked and result.desktop_credentials is not None:
+        lines.append("🖥️ リモートデスクトップ接続情報（DM 送信不可のためこちらに表示）:")
+        lines.append(_format_desktop_creds_block(result.desktop_credentials))
+        lines.append(_DM_BLOCKED_WARNING.strip())
+
+    return _apply_env_tag(
+        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
+    )
+
+
+def render_extend_vm_reply(
+    result: ExtendVmResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ephemeral reply for ``/extend``."""
+    content = (
+        f"⏰ `{result.vm.name}` の期限を延長しました。\n"
+        f"新しい期限: {_format_dt(result.new_expires_at)}"
+    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
+
+
+def render_clone_vm_reply(
+    result: CloneVmResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ephemeral reply for ``/clone``."""
+    content = (
+        f"📋 `{result.source_vm.name}` から `{result.cloned_vm.name}` を複製しました（状態: `stopped`）。\n"
+        f"- 新しい固定 IP: `{result.cloned_vm.ip}`\n"
+        f"- 起動するには `/start {result.cloned_vm.name}` を実行してください（`~/fast`・`~/hdd` は空の領域として初期化されます）。"
+    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
+
+
+def render_destroy_vm_reply(
+    result: DestroyVmResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ephemeral reply for ``/destroy``."""
+    if result.previous_state == "create_queued":
+        content = f"🗑️ 作成予約中だった `{result.vm.name}` を破棄し、固定 IP `{result.ip_released}` を返却しました。"
+    else:
+        content = (
+            f"🗑️ `{result.vm.name}` と全ローカルディスクを完全に破棄し、"
+            f"固定 IP `{result.ip_released}` をプールへ返却しました（`~/nas` と `~/datasets` のデータは残ります）。"
+        )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
 
 
 def render_desktop_reply(
-    result: DesktopControlResult, *, env_tag: str = ""
+    result: DesktopInfoResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ephemeral reply for ``/desktop on|off``."""
-    action_label = "有効化" if result.state == "on" else "停止"
-    lines: list[str] = []
-    for out in result.outcomes:
-        if not out.ok:
-            lines.append(f"- `{out.machine}`: ❌ {action_label}失敗 ({out.error})")
-        elif result.state == "on":
-            if out.dm_blocked:
-                lines.append(
-                    f"- `{out.machine}`: ✅ リモートデスクトップを有効化しました（接続情報の DM 送信に失敗しました）"
-                )
-            else:
-                lines.append(
-                    f"- `{out.machine}`: ✅ リモートデスクトップを有効化しました（接続情報を DM で送信しました）"
-                )
-        else:
-            lines.append(f"- `{out.machine}`: ✅ リモートデスクトップを停止しました")
-    content = "\n".join(lines)
-    if any(out.dm_blocked for out in result.outcomes):
-        content += _DM_BLOCKED_WARNING
+    """Render ephemeral reply for ``/desktop``."""
+    if result.dm_blocked:
+        content = (
+            f"🖥️ `{result.vm.name}` のリモートデスクトップ接続情報を再発行しました:\n"
+            f"{_format_desktop_creds_block(result.credentials)}"
+            f"{_DM_BLOCKED_WARNING}"
+        )
+    else:
+        content = f"🖥️ `{result.vm.name}` のリモートデスクトップ接続情報を再発行し、DM で送信しました。"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
 
 
-def render_maintenance_reply(
-    result: MaintenanceControlResult, *, env_tag: str = ""
+# ---------------------------------------------------------------------------
+# DMs & #ml-general fallback
+# ---------------------------------------------------------------------------
+
+
+def render_user_guide_dm(
+    user_guide_url: str | None, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ephemeral reply for ``/maintenance``."""
-    state_label = "開始" if result.maintenance else "終了"
-    lines: list[str] = []
-    for out in result.outcomes:
-        if not out.ok:
-            lines.append(f"- `{out.machine}`: ❌ 失敗 ({out.error})")
-        else:
-            lines.append(f"- `{out.machine}`: メンテナンスを{state_label}しました")
-    return _apply_env_tag(
-        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
+    """Render first-request DM containing the user guide URL."""
+    guide = user_guide_url or "#ml-general のピン留め案内"
+    content = (
+        "📖 ML クラスタの初回 VM 利用ありがとうございます！\n"
+        f"使い方・ストレージ構成の案内はこちらです: {guide}"
     )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
-def render_tailscale_invite_dm(
-    machine: str,
-    invite_url: str | None,
-    ts_email: str,
+def render_desktop_credentials_dm(
+    vm_name: str,
+    creds: DesktopCredentials,
     *,
-    user_guide_url: str | None = None,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render DM containing Tailscale device-sharing invite link."""
+    """Render DM with RDP and Sunshine connection credentials."""
+    content = (
+        f"🖥️ `{vm_name}` のリモートデスクトップ接続情報:\n"
+        f"{_format_desktop_creds_block(creds)}"
+    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_queued_started_dm(
+    vm: Vm,
+    username: str,
+    *,
+    desktop_creds: DesktopCredentials | None = None,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render DM sent when a queued VM starts automatically."""
     lines = [
-        f"🔗 マシン `{machine}` の Tailscale 共有招待を送りました（宛先: `{ts_email}`）。"
+        f"🟢 予約していた VM `{vm.name}` が起動しました！",
+        f"- ノード / Flavor: `{vm.node}` / `{vm.flavor}`",
+        f"- 固定 IP: `{vm.ip}`",
+        f"- SSH 接続: `ssh {username}@{vm.ip}`",
+        f"- 期限: {_format_dt(vm.expires_at)}",
     ]
-    if invite_url:
-        lines.append(f"招待リンク: {invite_url}")
-    if user_guide_url:
-        lines.append(f"利用ガイド: {user_guide_url}")
+    if desktop_creds is not None:
+        lines.append("🖥️ リモートデスクトップ接続情報:")
+        lines.append(_format_desktop_creds_block(desktop_creds))
     return _apply_env_tag(
         DiscordMessage(content="\n".join(lines), ephemeral=False), env_tag
     )
 
 
-def render_desktop_credentials_dm(
-    machine: str,
-    creds: DesktopCredentials,
-    *,
-    tailnet: str = "",
-    env_tag: str = "",
+def render_expiring_dm(
+    vm: Vm, *, has_queue: bool = False, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render DM with RDP and Sunshine connection credentials."""
-    host = f"{machine}.{tailnet}" if tailnet else machine
+    """Render DM warning owner that VM lease expires soon."""
+    content = f"⏳ `{vm.name}` の利用期限が近づいています（期限: {_format_dt(vm.expires_at)}）。"
+    if has_queue:
+        content += "\n⚠️ 予約待ちがいるため、期限になると自動で `shutdown` されます。"
+    else:
+        content += f"\n延長するには `/extend {vm.name} <期間>` を実行してください。"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_expired_dm(vm: Vm, *, env_tag: str = "") -> DiscordMessage:
+    """Render DM notifying owner of automatic expiry ``shutdown``."""
     content = (
-        f"🖥️ `{machine}` のリモートデスクトップ接続情報:\n"
-        f"- ユーザー名: `{creds.user}`\n"
-        f"- パスワード: `{creds.password}`\n"
-        f"- RDP: `{host}:{creds.rdp_port}`\n"
-        f"- Sunshine Web UI: `https://{host}:{creds.sunshine_port}`"
+        f"⏰ `{vm.name}` の利用期限が切れたため、自動で `shutdown` して GPU を解放しました。\n"
+        f"ディスク環境と固定 IP (`{vm.ip}`) は保持されています。再開するには `/start {vm.name}` を実行してください。"
     )
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
-def render_desktop_recover_failed_dm(
-    machine: str, error: str, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render DM asking holder to re-run ``/desktop on`` after reboot recovery failure."""
+def render_poweroff_dm(vm: Vm, *, env_tag: str = "") -> DiscordMessage:
+    """Render DM notifying owner after guest ``sudo poweroff`` detection."""
     content = (
-        f"⚠️ `{machine}` の再起動後にリモートデスクトップの自動復旧に失敗しました（{error}）。\n"
-        f"`/desktop {machine} on` をもう一度実行してください。"
+        f"⏸️ `{vm.name}` のゲスト OS 停止（`poweroff`）を検知したため、GPU を解放して `stopped` に更新しました。\n"
+        f"再開するには `/start {vm.name}` を実行してください。"
     )
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
-def render_tailscale_revoke_notice(
-    username: str,
-    ts_email: str,
-    machine: str,
-    user_id: int,
-    *,
-    env_tag: str = "",
-) -> DiscordMessage:
-    """Render ``#ml-admin`` Tailscale manual revoke notice with ``[済み]`` button."""
+def render_retire_notice_dm(node_name: str, *, env_tag: str = "") -> DiscordMessage:
+    """Render DM notifying VM owner that host node is retiring."""
     content = (
-        f"🔐 取り消す Tailscale 共有: 利用者 `{username}` (`{ts_email}`) / マシン `{machine}`\n"
-        "管理コンソールで共有を revoke したら［済み］を押してください。"
+        f"ℹ️ ノード `{node_name}` は取り外し作業に入りました。"
+        "必要なデータは `~/nas` に退避し、不要になった VM は `/destroy` してください。"
     )
-    row = ActionRowSpec(
-        components=(
-            ButtonSpec(
-                label="済み",
-                custom_id=f"ts_revoke:{user_id}:{machine}",
-                style="success",
-            ),
-        )
-    )
-    return _apply_env_tag(
-        DiscordMessage(content=content, components=(row,), ephemeral=False),
-        env_tag,
-    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
-def render_activity_acquired(
-    machine: str, username: str, expires: datetime | None, *, env_tag: str = ""
+def render_dm_blocked_fallback(discord_id: str, *, env_tag: str = "") -> DiscordMessage:
+    """Render ``#ml-general`` fallback reminder without any IP, password, or secrets."""
+    content = (
+        f"<@{discord_id}> DM を受け取れる設定にしてください"
+        "（`/status mine` で現在の VM 状態を確認できます）"
+    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+# ---------------------------------------------------------------------------
+# #ml-activity (always suppress_mentions=True)
+# ---------------------------------------------------------------------------
+
+
+def render_activity_vm_started(
+    vm: Vm, username: str, flavor: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for occupancy acquisition."""
-    content = f"🔴 `{machine}`: @{username} が占有を開始しました（期限: {_format_dt(expires)}）"
-    return _apply_env_tag(
-        DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
-        env_tag,
+    """Render ``#ml-activity`` message for VM start or creation."""
+    content = (
+        f"🔴 `{vm.node}`: @{username} が `{vm.name}` (`{flavor}`) を起動しました"
+        f"（期限: {_format_dt(vm.expires_at)}）"
     )
-
-
-def render_activity_booked(
-    machine: str, username: str, position: int, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render ``#ml-activity`` message for queue booking."""
-    content = f"🟡 `{machine}`: @{username} が予約しました（順番: {position}番目）"
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
         env_tag,
     )
 
 
-def render_activity_released(
-    machine: str, username: str, *, env_tag: str = ""
+def render_activity_vm_queued(
+    vm: Vm, username: str, flavor: str, position: int, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for occupancy release."""
-    content = f"🟢 `{machine}`: @{username} が占有を終了しました"
+    """Render ``#ml-activity`` message for queued VM booking."""
+    target = f"`{vm.node}`" if vm.node else "クラスタ"
+    content = (
+        f"🟡 {target}: @{username} が `{vm.name}` (`{flavor}`) を予約しました"
+        f"（順番: {position}番目）"
+    )
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
         env_tag,
     )
 
 
-def render_activity_handover(
-    machine: str, old_user: str | None, new_user: str, *, env_tag: str = ""
+def render_activity_vm_stopped(
+    vm_name: str, username: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for handover."""
-    old_part = f"@{old_user} から " if old_user else ""
-    content = f"🔄 `{machine}`: {old_part}@{new_user} へ占有が明け渡されました"
+    """Render ``#ml-activity`` message for VM shutdown."""
+    content = f"🟢 @{username} の `{vm_name}` が停止し、GPU が解放されました"
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
         env_tag,
     )
 
 
-def render_activity_expired(
-    machine: str, old_user: str, *, env_tag: str = ""
+def render_activity_vm_extended(
+    vm_name: str, username: str, expires_at: datetime, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for occupancy expiry."""
-    content = f"⏰ `{machine}`: @{old_user} の占有期限が終了しました"
+    """Render ``#ml-activity`` message for VM lease extension."""
+    content = f"⏰ @{username} が `{vm_name}` の期限を延長しました（新期限: {_format_dt(expires_at)}）"
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
         env_tag,
     )
 
 
-def render_activity_user_reboot(
-    machine: str, username: str, *, env_tag: str = ""
+def render_activity_vm_destroyed(
+    vm_name: str, username: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for user ``sudo reboot``."""
-    content = f"🔁 `{machine}`: @{username} が `sudo reboot` を実行して再起動しました"
+    """Render ``#ml-activity`` message for VM destruction releasing GPU/resources."""
+    content = f"🗑️ @{username} の `{vm_name}` が破棄され、枠が解放されました"
+    return _apply_env_tag(
+        DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
+        env_tag,
+    )
+
+
+def render_activity_vm_expired(
+    vm_name: str, username: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-activity`` message for VM expiry auto-shutdown."""
+    content = f"⏰ @{username} の `{vm_name}` が期限切れにより自動停止しました"
+    return _apply_env_tag(
+        DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
+        env_tag,
+    )
+
+
+def render_activity_vm_poweroff(
+    vm_name: str, username: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-activity`` message for guest ``sudo poweroff``."""
+    content = f"⏸️ @{username} の `{vm_name}` がゲスト内 `poweroff` により停止しました"
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
         env_tag,
@@ -882,322 +1076,193 @@ def render_activity_user_reboot(
 
 
 def render_activity_maintenance(
-    machine: str, enabled: bool, actor_name: str, *, env_tag: str = ""
+    node_name: str, enabled: bool, actor_name: str, *, env_tag: str = ""
 ) -> DiscordMessage:
     """Render ``#ml-activity`` message for maintenance mode transition."""
     state = "開始" if enabled else "終了"
-    content = f"🛠️ `{machine}`: @{actor_name} がメンテナンスを{state}しました"
+    content = f"🔧 `{node_name}`: @{actor_name} がメンテナンスを{state}しました"
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
         env_tag,
     )
 
 
-def render_handover_old_dm(
-    machine: str, new_user: str, *, env_tag: str = ""
+def render_activity_node_published(
+    node_name: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render DM sent to previous holder upon handover."""
-    content = (
-        f"🔄 `{machine}` の占有が `{new_user}` へ明け渡されました。"
-        "実行中のプロセスとコンテナは停止されました。"
-    )
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-
-
-def render_handover_new_dm(
-    machine: str,
-    expires: datetime | None,
-    *,
-    tailnet: str = "",
-    env_tag: str = "",
-) -> DiscordMessage:
-    """Render DM sent to new holder upon handover."""
-    host = f"{machine}.{tailnet}" if tailnet else machine
-    content = (
-        f"🟢 `{machine}` の順番が回ってきました！占有を開始します（期限: {_format_dt(expires)}）。\n"
-        f"接続例: `ssh {host}`"
-    )
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-
-
-def render_expired_dm(machine: str, *, env_tag: str = "") -> DiscordMessage:
-    """Render DM sent to previous holder on idle expiry."""
-    content = (
-        f"⏰ `{machine}` の占有期限が切れました（プロセスは動作中のままです）。\n"
-        "再ログインするには `/request` を実行してください。"
-    )
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-
-
-def render_booked_dm(
-    machine: str, queued_user: str, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render DM sent to current holder when another user books the machine."""
-    content = (
-        f"📌 `{machine}` に `{queued_user}` から予約が入りました。"
-        "期限になるとプロセスが停止され、次の予約者へ明け渡されます。"
-    )
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-
-
-def render_expiring_dm(
-    machine: str,
-    expires: datetime | None,
-    *,
-    has_queue: bool = False,
-    env_tag: str = "",
-) -> DiscordMessage:
-    """Render DM warning holder that occupancy expires soon."""
-    content = (
-        f"⏳ `{machine}` の占有期限が近づいています（期限: {_format_dt(expires)}）。"
-    )
-    if has_queue:
-        content += "\n⚠️ 予約者がいるため、期限になるとプロセスが停止されます。"
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-
-
-def render_leftover_killed_dm(
-    machine: str, new_holder: str | None, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render DM informing a user their leftover processes were stopped."""
-    by_text = f"（次の占有者: `{new_holder}`）" if new_holder else ""
-    content = f"🛑 `{machine}` で占有終了後に残っていたあなたのプロセスを停止しました{by_text}。"
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-
-
-def render_admin_unattended_reboot(
-    machine: str, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render ``#ml-admin`` message for unattended-upgrade auto reboot."""
-    content = f"🔄 `{machine}` は OS 更新反映のため空き状態で自動再起動しました。"
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-
-
-def render_state_corrupted_alert(machine: str, *, env_tag: str = "") -> DiscordMessage:
-    """Render alert for corrupted ``state.json`` detected on a machine."""
-    content = (
-        f"🚨 `{machine}` の `/etc/mlgate/state.json` が破損していたため、"
-        "空き状態として復旧しました。状況を確認してください。"
-    )
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-
-
-# ---------------------------------------------------------------------------
-# Packages
-# ---------------------------------------------------------------------------
-
-
-def render_package_request_reply(
-    result: PackageRequestResult, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render ephemeral reply for ``/package request``."""
-    if result.merged_with_existing:
-        content = (
-            f"パッケージ `{result.package.name}` はすでに審査待ちのため、"
-            "あなたを申請者として追加しました。"
-        )
-    else:
-        content = (
-            f"パッケージ `{result.package.name}` の追加申請を受け付けました"
-            f"（対象: `{result.package.target}`、バージョン: `{result.candidate_version or '-'}`）。"
-            "管理者の承認をお待ちください。"
-        )
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
-
-
-def render_package_approval_request(
-    pkg: PackageRecord,
-    requester_name: str,
-    candidate_version: str | None,
-    description: str | None,
-    target_machines: tuple[str, ...],
-    *,
-    admin_role_id: str | None = None,
-    env_tag: str = "",
-) -> DiscordMessage:
-    """Render ``#ml-admin`` approval message with ``[承認]`` / ``[却下]`` buttons."""
-    mention = f"<@&{admin_role_id}> " if admin_role_id else "@ml-admin "
-    embed = EmbedSpec(
-        title=f"📦 パッケージ追加申請: {pkg.name}",
-        color=_COLOR_WARNING,
-        fields=(
-            EmbedFieldSpec(name="申請者", value=requester_name, inline=True),
-            EmbedFieldSpec(
-                name="バージョン", value=candidate_version or "不明", inline=True
-            ),
-            EmbedFieldSpec(
-                name="対象マシン",
-                value=", ".join(target_machines) or pkg.target,
-            ),
-            EmbedFieldSpec(name="説明", value=description or "—"),
-            EmbedFieldSpec(name="理由", value=pkg.reason or "—"),
-        ),
-    )
-    row = ActionRowSpec(
-        components=(
-            ButtonSpec(
-                label="承認",
-                custom_id=f"pkg_approve:{pkg.id}",
-                style="success",
-            ),
-            ButtonSpec(
-                label="却下",
-                custom_id=f"pkg_reject:{pkg.id}",
-                style="danger",
-            ),
-        )
-    )
+    """Render ``#ml-activity`` message when a new node becomes active."""
+    content = f"🚀 新しいノード `{node_name}` が公開され、利用可能になりました"
     return _apply_env_tag(
-        DiscordMessage(
-            content=f"{mention}新しいパッケージ申請があります。",
-            embeds=(embed,),
-            components=(row,),
-            ephemeral=False,
-        ),
+        DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
         env_tag,
     )
 
 
-def render_package_approval_resolved(
-    pkg: PackageRecord,
-    approved: bool,
-    decided_by: str,
-    *,
-    decided_at: datetime,
-    env_tag: str = "",
+def render_activity_vms_stopped_for_delete(
+    username: str, vm_names: Sequence[str], *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render updated ``#ml-admin`` approval message with buttons removed."""
-    status_text = "承認" if approved else "却下"
-    color = _COLOR_SUCCESS if approved else _COLOR_DANGER
-    fields = [
-        EmbedFieldSpec(name="結果", value=f"{status_text}: {decided_by}", inline=True),
-        EmbedFieldSpec(name="日時", value=_format_dt(decided_at), inline=True),
-    ]
-    if not approved and pkg.reject_reason:
-        fields.append(EmbedFieldSpec(name="却下理由", value=pkg.reject_reason))
-    embed = EmbedSpec(
-        title=f"📦 パッケージ申請（{status_text}）: {pkg.name}",
-        color=color,
-        fields=tuple(fields),
-    )
+    """Render ``#ml-activity`` message when user deletion stops running VMs."""
+    vms_text = ", ".join(f"`{v}`" for v in vm_names)
+    content = f"🟢 利用者削除予定に伴い @{username} の VM ({vms_text}) を停止しました"
     return _apply_env_tag(
-        DiscordMessage(embeds=(embed,), components=(), ephemeral=False),
+        DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
         env_tag,
     )
 
 
-def render_package_decision_dm(
-    result: PackageDecisionResult, *, env_tag: str = ""
+# ---------------------------------------------------------------------------
+# #ml-admin, #ml-alerts, Config, Nodes, Confirmation & Errors
+# ---------------------------------------------------------------------------
+
+
+def render_admin_vm_stopped_by_admin(
+    vm_name: str, owner_username: str, admin_name: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render DM informing requesters of package approval or rejection."""
-    if not result.approved:
-        reason = result.package.reject_reason or "理由なし"
-        content = f"❌ パッケージ `{result.package.name}` の申請は却下されました（理由: {reason}）。"
+    """Render ``#ml-admin`` audit message when admin stops another user's VM."""
+    content = f"🛡️ 管理者 `{admin_name}` が `{owner_username}` の VM `{vm_name}` を停止しました。"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_admin_vm_destroyed_by_admin(
+    vm_name: str, owner_username: str, admin_name: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-admin`` audit message when admin destroys another user's VM."""
+    content = f"🛡️ 管理者 `{admin_name}` が `{owner_username}` の VM `{vm_name}` を破棄しました。"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_admin_vm_missing(vm: Vm, *, env_tag: str = "") -> DiscordMessage:
+    """Render ``#ml-admin`` alert when a running VM disappears from Proxmox."""
+    content = (
+        f"🚨 VM `{vm.name}` (`{vm.node}` / VMID `{vm.vmid}`) が Proxmox 上で見つかりません（`missing`）。"
+        "状態を `stopped` に戻し、Tailscale ACL を閉じました。"
+    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_admin_queue_dispatch_failed(
+    vm: Vm, error: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-admin`` alert when dispatching a queued VM fails."""
+    content = f"🚨 予約 VM `{vm.name}` (`{vm.flavor}`) の自動起動に失敗しロールバックしました: {error}"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_admin_pve_install_served(
+    node: Node, mac: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-admin`` notice when ``answer.toml`` is served to a node."""
+    content = (
+        f"💿 Proxmox 自動インストール応答 (`200`) を送信しました: "
+        f"`{node.name}` (`{node.ip}`, MAC: `{mac}`, ディスク: `{node.install_disk}`)"
+    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_admin_pve_install_locked(
+    node: Node, mac: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-admin`` notice when a locked node requests ``/pve-install``."""
+    content = f"🔒 ロック済みノード `{node.name}` (MAC: `{mac}`) からの再インストール要求を `403` で拒否しました。"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_admin_unknown_pve_install(
+    probe: PveInstallProbe, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-admin`` notice with MAC/DMI/disks for unknown installer POST."""
+    macs_str = ", ".join(f"`{m}`" for m in probe.macs) or "(なし)"
+    dmi_str = (
+        " / ".join(p for p in (probe.dmi_manufacturer, probe.dmi_product) if p)
+        or "不明"
+    )
+    disk_lines: list[str] = []
+    for d in probe.disks:
+        size_str = (
+            f"{d.size_bytes / (1024**3):.0f}GB" if d.size_bytes is not None else "不明"
+        )
+        model_str = d.model or "不明"
+        disk_lines.append(f"- `{d.devpath}` ({model_str}, {size_str})")
+    disks_block = "\n".join(disk_lines) if disk_lines else "- (ディスク情報なし)"
+    content = (
+        "⚠️ 未登録マシンから Proxmox 自動インストール `POST` を検出しました（`404` で待機停止）:\n"
+        f"- MAC: {macs_str}\n"
+        f"- DMI: {dmi_str}\n"
+        f"- 接続ディスク:\n{disks_block}"
+    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_node_sync_admin(
+    result: SyncMachinesResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-admin`` summary for ``machines.yaml`` & alerts sync."""
+    if result.error:
+        content = f"🚨 git 同期に失敗しました: {result.error}"
         return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-
-    lines = [f"✅ パッケージ `{result.package.name}` の申請が承認されました。"]
-    for machine, ok, err in result.apply_results:
-        lines.append(f"- `{machine}`: {'インストール済み' if ok else f'失敗 ({err})'}")
+    lines = ["🔄 `machines.yaml` 同期結果:"]
+    if result.added:
+        lines.append(f"- 新規ノード登録: {', '.join(result.added)}")
+    if result.updated:
+        lines.append(f"- 定義更新: {', '.join(result.updated)}")
+    if result.retiring:
+        lines.append(f"- 取り外し開始: {', '.join(result.retiring)}")
+    if result.alerts_synced:
+        lines.append("- Prometheus アラートルールを同期しました")
     return _apply_env_tag(
         DiscordMessage(content="\n".join(lines), ephemeral=False), env_tag
     )
 
 
-def render_package_add_reply(
-    result: PackageAddResult, *, env_tag: str = ""
+def render_onboard_result(
+    result: OnboardNodeResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ephemeral reply for ``/package add``."""
-    verb = "対象を更新して反映" if result.updated_existing else "追加して反映"
-    lines = [f"パッケージ `{result.package.name}` を{verb}しました:"]
-    for machine, ok, err in result.apply_results:
-        lines.append(f"- `{machine}`: {'成功' if ok else f'失敗 ({err})'}")
-    return _apply_env_tag(
-        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
+    """Render ``#ml-admin`` onboarding completion/failure message."""
+    steps_str = (
+        " → ".join(result.completed_steps) if result.completed_steps else "開始前"
     )
-
-
-def render_package_remove_reply(
-    result: PackageRemoveResult, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render ephemeral reply for ``/package remove``."""
-    scope_text = "全対象から削除" if result.full_removal else "指定対象から除外"
-    lines = [f"パッケージ `{result.package.name}` を{scope_text}しました:"]
-    for machine, ok, err in result.apply_results:
-        lines.append(f"- `{machine}`: {'成功' if ok else f'失敗 ({err})'}")
-    return _apply_env_tag(
-        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
-    )
-
-
-def render_package_list_reply(
-    result: PackageListResult, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render ephemeral reply for ``/package list``."""
-    if not result.items:
-        return _apply_env_tag(
-            DiscordMessage(
-                content="追加・申請中のパッケージはありません。", ephemeral=True
-            ),
-            env_tag,
+    if result.error:
+        content = (
+            f"❌ ノード `{result.node.name}` の受け入れが手順 `{result.failed_step}` で失敗しました: "
+            f"{result.error}\n完了済み: {steps_str}"
         )
-    lines = ["追加・審査待ちパッケージ一覧:"]
-    for item in result.items:
-        pkg = item.package
-        req = ", ".join(item.requester_usernames) or "不明"
-        if pkg.state == "pending":
-            lines.append(
-                f"- ⏳ `{pkg.name}` (対象: `{pkg.target}`, 申請者: {req}) — 審査待ち"
-            )
-        else:
-            st_summary = (
-                ", ".join(f"{st.machine}:{st.state}" for st in item.statuses)
-                or "反映待ち"
-            )
-            lines.append(
-                f"- 📦 `{pkg.name}` (対象: `{pkg.target}`, 承認: {item.decider_username or '-'}) — {st_summary}"
-            )
-    return _apply_env_tag(
-        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
-    )
-
-
-def render_package_failed_alert(
-    machine: str, package_name: str, message: str | None, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render ``#ml-alerts`` message when package installation/removal fails."""
-    content = (
-        f"🚨 パッケージ反映失敗: マシン `{machine}` / パッケージ `{package_name}`\n"
-        f"詳細: {message or '不明なエラー'}"
-    )
+    else:
+        content = (
+            f"✅ ノード `{result.node.name}` の受け入れが完了し公開されました。\n"
+            f"完了手順: {steps_str}"
+        )
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
-def render_package_7d_reminder(
-    pkg: PackageRecord, *, admin_role_id: str | None = None, env_tag: str = ""
+def render_retire_completed(
+    result_or_name: RetireNodeResult | str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` 7-day reminder for pending package requests."""
-    mention = f"<@&{admin_role_id}> " if admin_role_id else "@ml-admin "
-    content = (
-        f"{mention}パッケージ `{pkg.name}` (対象: `{pkg.target}`) の申請が "
-        "7日以上審査待ちのままです。承認または却下を行ってください。"
+    """Render ``#ml-admin`` message when node retirement completes."""
+    node_name = (
+        result_or_name.node.name
+        if isinstance(result_or_name, RetireNodeResult)
+        else result_or_name
     )
+    content = f"🏁 ノード `{node_name}` の取り外し処理が完了し `retired` になりました。"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
-def render_activity_package_changed(
-    action: str, package_name: str, target: str, *, env_tag: str = ""
+def render_maintenance_reply(
+    result: MaintenanceResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for package addition/removal."""
-    content = f"📦 パッケージ{action}: `{package_name}`（対象: `{target}`）"
-    return _apply_env_tag(
-        DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
-        env_tag,
-    )
+    """Render ephemeral reply for ``/maintenance``."""
+    state_label = "開始" if result.maintenance else "終了"
+    content = f"🔧 ノード `{result.node.name}` のメンテナンスを{state_label}しました。"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
 
 
-# ---------------------------------------------------------------------------
-# Config & Machines & Confirmation
-# ---------------------------------------------------------------------------
+def render_admin_maintenance(
+    node_name: str, enabled: bool, actor_name: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-admin`` audit message for ``/maintenance``."""
+    state_label = "開始" if enabled else "終了"
+    content = f"🔧 管理者 `{actor_name}` がノード `{node_name}` のメンテナンスを{state_label}しました。"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
 def render_config_list_reply(
@@ -1223,30 +1288,22 @@ def render_config_set_reply(
     result: ConfigSetResult, *, env_tag: str = ""
 ) -> DiscordMessage:
     """Render ephemeral reply for ``/config set``."""
-    lines = [
+    content = (
         f"設定 `{result.key}`（スコープ: `{result.scope}`）を "
         f"`{result.old_value}` → `{result.new_value}` に変更しました。"
-    ]
-    for machine, ok, err in result.machines_pushed:
-        lines.append(f"- `{machine}`: {'反映済み' if ok else f'未反映 ({err})'}")
-    return _apply_env_tag(
-        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
     )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
 
 
 def render_config_reset_reply(
     result: ConfigResetResult, *, env_tag: str = ""
 ) -> DiscordMessage:
     """Render ephemeral reply for ``/config reset``."""
-    lines = [
+    content = (
         f"設定 `{result.key}`（スコープ: `{result.scope}`）の上書きを解除しました"
         f"（有効値: `{result.effective_value}`）。"
-    ]
-    for machine, ok, err in result.machines_pushed:
-        lines.append(f"- `{machine}`: {'反映済み' if ok else f'未反映 ({err})'}")
-    return _apply_env_tag(
-        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
     )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
 
 
 def render_admin_config_changed(
@@ -1265,70 +1322,16 @@ def render_admin_config_changed(
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
-def render_machine_sync_admin(
-    result: MachineSyncResult, *, env_tag: str = ""
+def render_backup_failed_alert(
+    result: BackupResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` summary for git sync."""
-    if result.error:
-        content = f"🚨 git 同期に失敗しました: {result.error}"
-        return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-    lines = ["🔄 git 同期結果:"]
-    if result.added:
-        lines.append(f"- 新規受け入れ対象: {', '.join(result.added)}")
-    if result.updated:
-        lines.append(f"- 定義更新: {', '.join(result.updated)}")
-    if result.retiring:
-        lines.append(f"- 取り外し開始: {', '.join(result.retiring)}")
-    if result.tag_conflicts:
-        lines.append("⚠️ タグ設定競合（全体設定へフォールバック）:")
-        lines.extend(f"  - {c}" for c in result.tag_conflicts)
-    if result.base_packages_synced:
-        lines.append("- 基本パッケージを同期しました")
-    if result.alerts_synced:
-        lines.append("- Prometheus アラートルールを同期しました")
-    return _apply_env_tag(
-        DiscordMessage(content="\n".join(lines), ephemeral=False), env_tag
-    )
-
-
-def render_onboard_progress(
-    result: OnboardMachineResult, *, env_tag: str = ""
-) -> DiscordMessage:
-    """Render ``#ml-admin`` onboarding progress/completion message."""
-    steps_str = (
-        " → ".join(result.completed_steps) if result.completed_steps else "開始前"
-    )
-    if result.error:
-        content = (
-            f"❌ マシン `{result.machine.name}` の受け入れが手順 `{result.failed_step}` で停止しました: "
-            f"{result.error}\n完了済み: {steps_str}"
-        )
-    elif result.ts_login_url and result.machine.state != "active":
-        content = (
-            f"🔗 マシン `{result.machine.name}` の Tailscale ログインが必要です:\n"
-            f"{result.ts_login_url}\n完了済み: {steps_str}"
-        )
-    else:
-        content = (
-            f"✅ マシン `{result.machine.name}` の受け入れが完了し公開されました。\n"
-            f"完了手順: {steps_str}"
-        )
-    if result.inventory_warnings:
-        content += "\n⚠️ ハードウェア差異: " + "; ".join(result.inventory_warnings)
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-
-
-def render_retire_notice_dm(machine: str, *, env_tag: str = "") -> DiscordMessage:
-    """Render DM notifying holder/queued users that a machine is retiring."""
-    content = (
-        f"ℹ️ マシン `{machine}` は取り外し作業に入ったため、新しい占有は受け付けません。"
-    )
-    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
-
-
-def render_retire_completed(machine: str, *, env_tag: str = "") -> DiscordMessage:
-    """Render completion message for machine retirement."""
-    content = f"🏁 マシン `{machine}` の取り外し処理が完了しました。"
+    """Render ``#ml-alerts`` message when restic backup fails."""
+    parts: list[str] = []
+    if not result.local_ok:
+        parts.append(f"ローカル NAS: {result.local_error or '失敗'}")
+    if not result.remote_ok:
+        parts.append(f"遠隔 SFTP: {result.remote_error or '失敗'}")
+    content = f"🚨 `ml-gate` バックアップ失敗: {' / '.join(parts)}"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 

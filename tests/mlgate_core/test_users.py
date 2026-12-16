@@ -1,125 +1,142 @@
-"""Tests for user registration, deletion lifecycle, restore, and due purge."""
+"""Tests for ``mlgate_core.usecases.users``."""
 
 from datetime import timedelta
 
 import pytest
 
-from mlgate_core.errors import ConflictError, PermissionDeniedError, ValidationError
+from mlgate_core.errors import (
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    StateError,
+    ValidationError,
+)
 from mlgate_core.types import Actor, CoreConfig
-from mlgate_core.usecases.periodic import run_1m_tasks
 from mlgate_core.usecases.users import (
     delete_user,
     process_due_deletions,
     register,
     restore_user,
 )
+from mlgate_core.usecases.vms import request_vm
 from tests.mlgate_core.conftest import (
-    FakeBackupRunner,
     FakeClock,
+    FakeHypervisor,
     FakeKeyInspector,
-    FakeMachineAgent,
     FakeMetricsClient,
-    FakeNasManager,
+    FakeNotifier,
+    FakeRegistry,
+    FakeSmbGateway,
     FakeTailscaleClient,
-    InMemoryRegistry,
-    MemoryNotifier,
-    make_machine,
+    make_node,
+    seed_machines_config,
 )
 
 
 class TestUsersUseCases:
-    async def test_first_register_and_reregister_email_update(
+    async def test_register_new_and_update_email_and_pending_deletion_rejection(
         self,
-        registry: InMemoryRegistry,
+        registry: FakeRegistry,
         key_inspector: FakeKeyInspector,
-        nas: FakeNasManager,
+        smb: FakeSmbGateway,
         tailscale: FakeTailscaleClient,
-        machine_agent: FakeMachineAgent,
-        notifier: MemoryNotifier,
+        notifier: FakeNotifier,
         clock: FakeClock,
         core_config: CoreConfig,
     ):
-        registry.upsert_machine(make_machine("gpu-a"))
-        actor = Actor("d-alice", has_user_role=True, has_admin_role=False)
+        admin_actor = Actor("d-alice", has_user_role=True, has_admin_role=True)
         notifier.dm_allowed["d-alice"] = False
 
         res1 = await register(
-            actor,
+            admin_actor,
             "alice",
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIaliceKey laptop",
             "alice@old.example.com",
             registry=registry,
             key_inspector=key_inspector,
-            nas=nas,
+            smb=smb,
             tailscale=tailscale,
-            machine_agent=machine_agent,
             notifier=notifier,
             clock=clock,
             config=core_config,
         )
         assert res1.is_update is False
         assert res1.user.uid == 20000
+        assert res1.user.is_admin is True
         assert res1.dm_ok is False
-        assert nas.dirs["alice"] == 20000
-        assert any(n.destination == "channel:admin" for n in notifier.sent)
-        assert registry.get_bot_state("next_backup_due_at") is not None
-
-        # Simulate existing account with pending invite
-        inv = await tailscale.create_device_invite("dev-1", "alice@old.example.com")
-        registry.upsert_account(
-            user_id=res1.user.id,
-            machine="gpu-a",
-            state="active",
-            keys_synced=True,
-            ts_invite_id=inv.id,
-            created_at=clock.now(),
+        assert res1.ts_invite_sent is True
+        assert smb.users["alice"].uid == 20000
+        assert [i.email for i in tailscale.invites] == ["alice@old.example.com"]
+        assert tailscale.acl_syncs[-1]["admin_emails"] == ["alice@old.example.com"]
+        assert any(
+            n.destination == "channel:admin" and n.kind == "user_registered"
+            for n in notifier.sent
         )
 
-        # Reject username change on re-registration
+        # Username change on 2nd call raises ValidationError
         with pytest.raises(ValidationError):
             await register(
-                actor,
+                admin_actor,
                 "alice2",
                 "",
                 "alice@new.example.com",
                 registry=registry,
                 key_inspector=key_inspector,
-                nas=nas,
+                smb=smb,
                 tailscale=tailscale,
-                machine_agent=machine_agent,
                 notifier=notifier,
                 clock=clock,
                 config=core_config,
             )
 
+        # 2nd call updates ts_email, sends new invite, and resyncs ACL
         res2 = await register(
-            actor,
+            admin_actor,
             "alice",
             "",
             "alice@new.example.com",
             registry=registry,
             key_inspector=key_inspector,
-            nas=nas,
+            smb=smb,
             tailscale=tailscale,
-            machine_agent=machine_agent,
             notifier=notifier,
             clock=clock,
             config=core_config,
         )
         assert res2.is_update is True
         assert res2.ts_email_changed is True
-        assert res2.invites_cleared == 1
-        assert inv.id in tailscale.deleted_invites
-        assert registry.get_account(res1.user.id, "gpu-a").ts_invite_id is None  # type: ignore[union-attr]
+        assert res2.ts_invite_sent is True
+        assert res2.user.ts_email == "alice@new.example.com"
+        assert [i.email for i in tailscale.invites] == [
+            "alice@old.example.com",
+            "alice@new.example.com",
+        ]
+        assert tailscale.acl_syncs[-1]["admin_emails"] == ["alice@new.example.com"]
+
+        # Pending deletion blocks re-registration
+        registry.schedule_user_deletion(res1.user.id, clock.now() + timedelta(days=3))
+        with pytest.raises(PermissionDeniedError):
+            await register(
+                admin_actor,
+                "alice",
+                "",
+                "alice@new2.example.com",
+                registry=registry,
+                key_inspector=key_inspector,
+                smb=smb,
+                tailscale=tailscale,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
 
     async def test_register_requires_role_and_valid_key(
         self,
-        registry: InMemoryRegistry,
+        registry: FakeRegistry,
         key_inspector: FakeKeyInspector,
-        nas: FakeNasManager,
+        smb: FakeSmbGateway,
         tailscale: FakeTailscaleClient,
-        machine_agent: FakeMachineAgent,
-        notifier: MemoryNotifier,
+        notifier: FakeNotifier,
         clock: FakeClock,
     ):
         no_role = Actor("d-norole", has_user_role=False, has_admin_role=False)
@@ -131,9 +148,8 @@ class TestUsersUseCases:
                 "bob@example.com",
                 registry=registry,
                 key_inspector=key_inspector,
-                nas=nas,
+                smb=smb,
                 tailscale=tailscale,
-                machine_agent=machine_agent,
                 notifier=notifier,
                 clock=clock,
             )
@@ -147,115 +163,227 @@ class TestUsersUseCases:
                 "bob@example.com",
                 registry=registry,
                 key_inspector=key_inspector,
-                nas=nas,
+                smb=smb,
                 tailscale=tailscale,
-                machine_agent=machine_agent,
                 notifier=notifier,
                 clock=clock,
             )
 
     async def test_delete_restore_and_due_purge_lifecycle(
         self,
-        registry: InMemoryRegistry,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
-        nas: FakeNasManager,
+        smb: FakeSmbGateway,
         tailscale: FakeTailscaleClient,
-        machine_agent: FakeMachineAgent,
         metrics: FakeMetricsClient,
-        notifier: MemoryNotifier,
-        backup: FakeBackupRunner,
+        notifier: FakeNotifier,
         clock: FakeClock,
         core_config: CoreConfig,
     ):
-        m = make_machine("gpu-a")
-        registry.upsert_machine(m)
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+
         alice = Actor("d-alice", has_user_role=True, has_admin_role=False)
+        bob = Actor("d-bob", has_user_role=True, has_admin_role=False)
         admin = Actor(
             "d-admin", has_user_role=True, has_admin_role=True, username="gopadmin"
         )
 
-        reg = await register(
+        reg_a = await register(
             alice,
             "alice",
             "ssh-ed25519 AAAAC3NzaAliceKey",
             "alice@example.com",
             registry=registry,
             key_inspector=key_inspector,
-            nas=nas,
+            smb=smb,
             tailscale=tailscale,
-            machine_agent=machine_agent,
             notifier=notifier,
             clock=clock,
             config=core_config,
         )
-        inv = await tailscale.create_device_invite("dev-1", "alice@example.com")
-        registry.upsert_account(
-            user_id=reg.user.id,
-            machine="gpu-a",
-            state="active",
-            keys_synced=True,
-            ts_invite_id=inv.id,
+        await register(
+            bob,
+            "bob",
+            "ssh-ed25519 AAAAC3NzaBobKey",
+            "bob@example.com",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        # Alice gets the only 4090 on gpu-01; Bob enters create_queued
+        vm_alice_run = await request_vm(
+            alice,
+            "4090-1",
+            name="run",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert vm_alice_run.status == "running"
+
+        vm_bob_q = await request_vm(
+            bob,
+            "4090-1",
+            name="bobq",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert vm_bob_q.status == "create_queued"
+
+        # Alice also has a start_queued and a create_queued VM
+        vm_alice_cq = registry.create_vm(
+            name="alice-cq",
+            user_id=reg_a.user.id,
+            node=None,
+            vmid=None,
+            ip="192.168.249.50",
+            flavor="4090-1",
+            image="default",
+            state="create_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=clock.now() + timedelta(seconds=10),
+            started_at=None,
+            expires_at=None,
             created_at=clock.now(),
         )
-        await machine_agent.account_create(
-            m, "alice", reg.user.uid, ["ssh-ed25519 AAAAC3NzaAliceKey"]
+        vm_alice_sq = registry.create_vm(
+            name="alice-sq",
+            user_id=reg_a.user.id,
+            node="gpu-01",
+            vmid=101,
+            ip="192.168.249.51",
+            flavor="4090-1",
+            image="default",
+            state="start_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=clock.now() + timedelta(seconds=11),
+            started_at=None,
+            expires_at=None,
+            created_at=clock.now(),
         )
-        await machine_agent.request(m, "alice", 3600)
+
+        # grace_days < 1 rejected
+        with pytest.raises(ValidationError):
+            await delete_user(
+                admin,
+                "alice",
+                grace_days=0,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
 
         notifier.sent.clear()
         del_res = await delete_user(
             admin,
             "alice",
             registry=registry,
-            machine_agent=machine_agent,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
             notifier=notifier,
             clock=clock,
             config=core_config,
         )
         assert del_res.delete_at == clock.now() + timedelta(days=30)
-        # No DM to deleted user
-        assert not any(n.destination == "dm:d-alice" for n in notifier.sent)
+        assert del_res.stopped_vms == ("alice-run",)
+        assert set(del_res.cancelled_queues) == {"alice-cq", "alice-sq"}
+        assert del_res.smb_disabled is True
+        assert "alice" in smb.disabled
+        assert registry.get_vm_by_id(vm_alice_run.vm.id).state == "stopped"  # type: ignore[union-attr]
+        assert registry.get_vm_by_id(vm_alice_cq.id).state == "destroyed"  # type: ignore[union-attr]
+        assert registry.get_vm_by_id(vm_alice_sq.id).state == "stopped"  # type: ignore[union-attr]
+        # Freed GPU dispatches Bob's queued VM!
+        assert registry.get_vm_by_id(vm_bob_q.vm.id).state == "running"  # type: ignore[union-attr]
+        assert any(
+            n.destination == "channel:activity" and n.kind == "vms_stopped_for_delete"
+            for n in notifier.sent
+        )
         assert any(
             n.destination == "channel:admin" and n.kind == "delete_scheduled"
             for n in notifier.sent
         )
-        assert any(
-            n.destination == "channel:activity" and n.kind == "released"
-            for n in notifier.sent
-        )
-        # Key removed from machine
-        assert ("gpu-a", "alice") not in machine_agent.machine_keys
+
         # Duplicate delete raises ConflictError
         with pytest.raises(ConflictError):
             await delete_user(
                 admin,
                 "alice",
                 registry=registry,
-                machine_agent=machine_agent,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
                 notifier=notifier,
                 clock=clock,
+                config=core_config,
             )
 
-        # Restore restores keyfile
+        # Restore re-enables SMB, keeps stopped VMs stopped
         rest_res = await restore_user(
             admin,
             "alice",
             registry=registry,
-            machine_agent=machine_agent,
+            smb=smb,
+            tailscale=tailscale,
             notifier=notifier,
             clock=clock,
             config=core_config,
         )
         assert rest_res.user.delete_at is None
-        assert ("gpu-a", "alice") in machine_agent.machine_keys
+        assert rest_res.smb_enabled is True
+        assert "alice" not in smb.disabled
+        assert registry.get_vm_by_id(vm_alice_run.vm.id).state == "stopped"  # type: ignore[union-attr]
 
-        # Schedule deletion with 2 days grace and advance clock
+        # Non-pending restore raises StateError
+        with pytest.raises(StateError):
+            await restore_user(
+                admin,
+                "alice",
+                registry=registry,
+                smb=smb,
+                tailscale=tailscale,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Schedule with 2 days grace and purge after deadline
         await delete_user(
             admin,
             "alice",
             grace_days=2,
             registry=registry,
-            machine_agent=machine_agent,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
             notifier=notifier,
             clock=clock,
             config=core_config,
@@ -264,21 +392,27 @@ class TestUsersUseCases:
 
         due_res = await process_due_deletions(
             registry=registry,
-            machine_agent=machine_agent,
-            nas=nas,
+            hypervisor=hypervisor,
+            smb=smb,
             tailscale=tailscale,
+            metrics=metrics,
             notifier=notifier,
             clock=clock,
             config=core_config,
         )
         assert len(due_res.processed) == 1
-        assert due_res.processed[0].nas_removed is True
-        assert "alice" not in nas.dirs
-        assert registry.list_ssh_keys(reg.user.id) == []
-        assert inv.id in tailscale.deleted_invites
-        assert any(n.kind == "tailscale_revoke" for n in notifier.sent)
+        summary = due_res.processed[0]
+        assert summary.user.deleted is True
+        assert summary.smb_deleted is True
+        assert "alice" not in smb.users
+        assert set(summary.destroyed_vms) == {"alice-run", "alice-sq"}
+        assert registry.list_ssh_keys(reg_a.user.id) == []
+        assert any(
+            n.destination == "channel:admin" and n.kind == "user_purged"
+            for n in notifier.sent
+        )
 
-        # Re-registering same username after purge allocates new UID
+        # Re-registering same username allocates a new UID (never reused; bob got 20001 -> 20002)
         reg_again = await register(
             alice,
             "alice",
@@ -286,73 +420,24 @@ class TestUsersUseCases:
             "alice@example.com",
             registry=registry,
             key_inspector=key_inspector,
-            nas=nas,
+            smb=smb,
             tailscale=tailscale,
-            machine_agent=machine_agent,
             notifier=notifier,
             clock=clock,
             config=core_config,
         )
-        assert reg_again.user.uid == 20001
+        assert reg_again.user.uid == 20002
 
-        # Verify inline released was posted to #ml-activity on delete_user above
-        # and verify inline handover with expires + desktop_credentials DM on delete_user
-        bob_actor = Actor("d-bob", has_user_role=True, has_admin_role=False)
-        await register(
-            bob_actor,
-            "bob",
-            "ssh-ed25519 AAAAC3NzaBobKey",
-            "bob@example.com",
-            registry=registry,
-            key_inspector=key_inspector,
-            nas=nas,
-            tailscale=tailscale,
-            machine_agent=machine_agent,
-            notifier=notifier,
-            clock=clock,
-            config=core_config,
-        )
-        m_rd = make_machine("gpu-rd", tags=("nvidia", "debian", "remote-desktop"))
-        registry.upsert_machine(m_rd)
-        await machine_agent.request(m_rd, "alice", 3600)
-        await machine_agent.request(m_rd, "bob", 7200, desktop=True)
-        notifier.sent.clear()
-
-        await delete_user(
-            admin,
-            "alice",
-            registry=registry,
-            machine_agent=machine_agent,
-            notifier=notifier,
-            clock=clock,
-            config=core_config,
-        )
-        assert any(
-            n.kind == "handover"
-            and n.destination == "dm:d-bob"
-            and "期限不明" not in n.message.content
-            for n in notifier.sent
-        )
-        assert any(
-            n.kind == "desktop_credentials" and n.destination == "dm:d-bob"
-            for n in notifier.sent
-        )
-        assert any(
-            n.kind == "handover" and n.destination == "channel:activity"
-            for n in notifier.sent
-        )
-
-        # 5m debounced backup runs once due
-        assert backup.runs == 0
-        clock.advance(timedelta(minutes=5))
-        m1 = await run_1m_tasks(
-            registry=registry,
-            machine_agent=machine_agent,
-            metrics=metrics,
-            notifier=notifier,
-            backup=backup,
-            clock=clock,
-            config=core_config,
-        )
-        assert m1.backup_ran is True
-        assert backup.runs == 1
+        with pytest.raises(NotFoundError):
+            await delete_user(
+                admin,
+                "nonexistent",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )

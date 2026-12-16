@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """PostToolUse + PreInvocation hook: warn on architectural boundary violations.
 
-Targets ``.py`` files under:
-- ``src/mlgate_core/``: must stay decoupled from Discord, SSH, HTTP, SQLite,
-  pyinfra, and ``mlgate_adapters``.
-- ``agent/``: must use Python's standard library only (no third-party imports)
-  and avoid ``shell=True`` in subprocess calls.
+Targets ``.py`` files under ``src/mlgate_core/``, which must stay decoupled
+from Discord, SSH, HTTP, SQLite, pyinfra, Pydantic, PyYAML, and
+``mlgate_adapters``.
 
 Also inspects worktrees under ``.agents/worktrees/<name>/`` and
 ``.claude/worktrees/<name>/``.
@@ -30,10 +28,12 @@ _CORE_FORBIDDEN_IMPORTS = {
     "discord",
     "httpx",
     "mlgate_adapters",
+    "pydantic",
+    "pydantic_settings",
     "pyinfra",
     "sqlite3",
+    "yaml",
 }
-_AGENT_ALLOWED_LOCAL = {"agent"}
 
 
 def _classify_target(path: Path, project_dir: Path) -> str | None:
@@ -47,8 +47,6 @@ def _classify_target(path: Path, project_dir: Path) -> str | None:
         return None
     if parts[:2] == ("src", "mlgate_core"):
         return "core"
-    if parts[:1] == ("agent",):
-        return "agent"
     return None
 
 
@@ -82,32 +80,6 @@ def _find_core_hits(text: str) -> list[str]:
             continue
         if root in _CORE_FORBIDDEN_IMPORTS:
             hits.append(f"  L{lineno}: forbidden import `{root}` in `mlgate_core`")
-    return hits
-
-
-def _find_agent_hits(text: str) -> list[str]:
-    lines = text.splitlines()
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return []
-    hits: list[str] = []
-    stdlib = sys.stdlib_module_names
-    for lineno, root in _top_level_imports(tree):
-        if _line_has_marker(lines, lineno):
-            continue
-        if root not in stdlib and root not in _AGENT_ALLOWED_LOCAL:
-            hits.append(f"  L{lineno}: non-stdlib import `{root}` in `agent/`")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            for kw in node.keywords:
-                if (
-                    kw.arg == "shell"
-                    and isinstance(kw.value, ast.Constant)
-                    and kw.value.value is True
-                    and not _line_has_marker(lines, node.lineno)
-                ):
-                    hits.append(f"  L{node.lineno}: `shell=True` in `agent/`")
     return hits
 
 
@@ -153,21 +125,14 @@ def _handle_post_tool_use(data: dict[str, object]) -> dict[str, object]:
         return {}
 
     text = path.read_text(encoding="utf-8")
-    hits = _find_core_hits(text) if target == "core" else _find_agent_hits(text)
+    hits = _find_core_hits(text)
     if not hits:
         return {}
 
-    guidance = (
-        [
-            "- `src/mlgate_core/` は Discord / SSH / HTTP / SQLite / pyinfra / `mlgate_adapters` に依存してはならない（skill `architecture-boundaries`）",
-            "- 外部境界は差し替え口（抽象）を定義し、`src/mlgate_adapters/` から注入せよ",
-        ]
-        if target == "core"
-        else [
-            "- `agent/` は各 ML マシンへ単体配置するため Python 標準ライブラリのみで書く（skill `architecture-boundaries`）",
-            "- 外部コマンド実行は引数リストで渡し、`shell=True` を使わないこと",
-        ]
-    )
+    guidance = [
+        "- `src/mlgate_core/` は Discord / SSH / HTTP / SQLite / pyinfra / Pydantic / PyYAML / `mlgate_adapters` に依存してはならない（skill `architecture-boundaries`）",
+        "- 外部境界は差し替え口（抽象）を定義し、`src/mlgate_adapters/` から注入せよ",
+    ]
     warning = "\n".join(
         [
             f"[BOUNDARY GUARD] {path} に設計境界の違反候補がある。",

@@ -4,15 +4,64 @@ import asyncio
 import os
 import re
 import shlex
+import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Protocol
 
-from mlgate_adapters.git.source import CommandRunner, SubprocessCommandRunner
 from mlgate_adapters.sqlite.registry import SqliteRegistry
 from mlgate_core.ports import Clock
 from mlgate_core.types import BackupResult
+
+
+@dataclass(frozen=True, slots=True)
+class CommandOutput:
+    """Result returned by ``CommandRunner``."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+class CommandRunner(Protocol):
+    """Subprocess execution abstraction using argument lists only."""
+
+    def run(
+        self,
+        args: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> CommandOutput: ...
+
+
+class SubprocessCommandRunner:
+    """Default ``CommandRunner`` invoking ``subprocess.run`` without a shell."""
+
+    def run(
+        self,
+        args: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> CommandOutput:
+        completed = subprocess.run(
+            list(args),
+            cwd=cwd,
+            env=dict(env) if env is not None else None,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        return CommandOutput(
+            returncode=completed.returncode,
+            stdout=completed.stdout,
+            stderr=completed.stderr,
+        )
+
 
 _METRIC_NAME = "mlgate_backup_last_success_timestamp_seconds"
 _METRIC_LINE_RE = re.compile(

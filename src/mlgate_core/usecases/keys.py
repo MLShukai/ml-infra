@@ -1,7 +1,7 @@
 """SSH public key management use cases (``/key add|remove|list``)."""
 
 from mlgate_core.errors import NotFoundError, ValidationError
-from mlgate_core.ports import Clock, KeyInspector, MachineAgent, Registry
+from mlgate_core.ports import Clock, Hypervisor, KeyInspector, Registry
 from mlgate_core.types import (
     Actor,
     AddKeysResult,
@@ -9,41 +9,47 @@ from mlgate_core.types import (
     ListKeysResult,
     RemoveKeyResult,
     SshKey,
+    VmState,
 )
-from mlgate_core.usecases._common import (
-    require_actor_user,
-    schedule_debounced_backup,
-)
-from mlgate_core.validation import CONFIG_SPECS, parse_ssh_keys
+from mlgate_core.usecases._common import require_actor_user
+from mlgate_core.validation import parse_ssh_keys, resolve_setting
 
 
 def _max_keys_per_user(registry: Registry) -> int:
-    for rec in registry.list_settings(key="keys.max_per_user", scope="*"):
-        return int(rec.value)
-    return int(CONFIG_SPECS["keys.max_per_user"].default_value)
+    val, _ = resolve_setting(
+        "keys.max_per_user", registry.list_settings(key="keys.max_per_user")
+    )
+    return int(val)
 
 
-async def _push_keys_to_user_accounts(
+async def _push_keys_to_user_vms(
     user_id: int,
     username: str,
     registry: Registry,
-    machine_agent: MachineAgent,
+    hypervisor: Hypervisor,
 ) -> list[tuple[str, bool, str | None]]:
     keys = [k.key for k in registry.list_ssh_keys(user_id)]
     results: list[tuple[str, bool, str | None]] = []
-    for account in registry.list_accounts_for_user(user_id):
-        if account.state != "active":
+    target_states: frozenset[VmState] = frozenset(
+        {"running", "stopped", "start_queued"}
+    )
+    for vm in registry.list_vms(user_id=user_id, states=target_states):
+        if vm.node is None or vm.vmid is None:
             continue
-        machine = registry.get_machine(account.machine)
-        if machine is None or machine.state not in {"active", "retiring"}:
+        node = registry.get_node(vm.node)
+        if node is None:
             continue
         try:
-            await machine_agent.keys_set(machine, username, keys)
-            registry.set_account_keys_synced(user_id, machine.name, True)
-            results.append((machine.name, True, None))
+            await hypervisor.sync_ssh_keys(
+                node,
+                vmid=vm.vmid,
+                username=username,
+                ssh_keys=keys,
+                is_running=(vm.state == "running"),
+            )
+            results.append((vm.name, True, None))
         except Exception as exc:
-            registry.set_account_keys_synced(user_id, machine.name, False)
-            results.append((machine.name, False, str(exc)))
+            results.append((vm.name, False, str(exc)))
     return results
 
 
@@ -83,11 +89,11 @@ async def add_keys(
     *,
     registry: Registry,
     key_inspector: KeyInspector,
-    machine_agent: MachineAgent,
+    hypervisor: Hypervisor,
     clock: Clock,
 ) -> AddKeysResult:
-    """Validate and add one or more SSH public keys, then push to active accounts."""
-    user = await require_actor_user(actor, registry, machine_agent)
+    """Validate and add SSH public keys, then push to all running/stopped VMs."""
+    user = require_actor_user(actor, registry)
     parsed_lines = parse_ssh_keys(raw_keys, key_inspector)
     if not parsed_lines:
         raise ValidationError("追加する SSH 公開鍵を 1 本以上入力してください")
@@ -149,18 +155,17 @@ async def add_keys(
             )
         )
 
-    machine_results: list[tuple[str, bool, str | None]] = []
+    vm_results: list[tuple[str, bool, str | None]] = []
     if added_count > 0:
-        machine_results = await _push_keys_to_user_accounts(
-            user.id, user.username, registry, machine_agent
+        vm_results = await _push_keys_to_user_vms(
+            user.id, user.username, registry, hypervisor
         )
-        schedule_debounced_backup(registry, clock)
 
     return AddKeysResult(
         user=user,
         key_results=tuple(line_results),
         added_count=added_count,
-        machine_results=tuple(machine_results),
+        vm_results=tuple(vm_results),
     )
 
 
@@ -169,11 +174,12 @@ async def remove_key(
     key_selector: str,
     *,
     registry: Registry,
-    machine_agent: MachineAgent,
+    hypervisor: Hypervisor,
     clock: Clock,
 ) -> RemoveKeyResult:
     """Remove an SSH public key (forbidding removal of the last key)."""
-    user = await require_actor_user(actor, registry, machine_agent)
+    _ = clock
+    user = require_actor_user(actor, registry)
     keys = registry.list_ssh_keys(user.id)
     target = _find_matching_key(keys, key_selector)
     if len(keys) <= 1:
@@ -182,15 +188,14 @@ async def remove_key(
         )
 
     registry.delete_ssh_key(target.id)
-    machine_results = await _push_keys_to_user_accounts(
-        user.id, user.username, registry, machine_agent
+    vm_results = await _push_keys_to_user_vms(
+        user.id, user.username, registry, hypervisor
     )
-    schedule_debounced_backup(registry, clock)
 
     return RemoveKeyResult(
         user=user,
         removed_key=target,
-        machine_results=tuple(machine_results),
+        vm_results=tuple(vm_results),
     )
 
 
@@ -198,8 +203,7 @@ async def list_keys(
     actor: Actor,
     *,
     registry: Registry,
-    machine_agent: MachineAgent,
 ) -> ListKeysResult:
     """Return all SSH public keys registered for the caller."""
-    user = await require_actor_user(actor, registry, machine_agent)
+    user = require_actor_user(actor, registry)
     return ListKeysResult(user=user, keys=tuple(registry.list_ssh_keys(user.id)))

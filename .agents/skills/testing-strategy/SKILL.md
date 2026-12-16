@@ -7,33 +7,33 @@ description: ml-infra のテスト戦略。3 段階テスト（単体・結合�
 
 ## 3 段階の検証
 
-1. **単体・契約テスト（`just test` / PR の CI）**：コアのユースケース・状態遷移・検証・権限、`agent/` の純粋ロジック、`render` のスナップショット、Discord アダプタの契約テスト、hook と import 層の検査。Discord や実マシンなしで数秒で完了する
-2. **結合試験（`@pytest.mark.e2e` / Proxmox VE 上の VM 群）**：`mlgatectl`（CLI アダプタ）経由で `t-gates`・`t-ml-*`・`t-nas` 上の `mlgate`・sshd・systemd cgroup・Docker・NFS・Prometheus/Alertmanager・restic を検証する
-3. **実機確認**：本物の GPU マシン 1 台での NVIDIA/AMD ドライバ・GPU コンテナ・リモートデスクトップ確認
+1. **単体・契約テスト（`just test` / PR の CI）**：コアのユースケース・スケジューラ・状態遷移・検証・権限、`render` のスナップショット、Discord / Proxmox / HTTP / SMB / Tailscale / Prometheus アダプタの契約テスト、hook と import 層の検査。Discord や実マシンなしで数秒で完了する
+2. **結合試験（`@pytest.mark.e2e` / Proxmox VE 上の VM 群）**：`mlgatectl`（CLI アダプタ）経由で `t-gate`・`t-smb`・使い捨て単体 Proxmox VE（`local-zfs` + `fast` + `hdd`）・Ubuntu VM・Prometheus/Alertmanager・restic を検証する
+3. **実機確認**：本物の GPU マシン 1 台での無人 Proxmox 導入・VFIO パススルー着脱・`desktop` VM（RDP / Sunshine）確認
 
 ## 基本原則
 
 - **公開インターフェースと観測可能な振る舞いをテストする**：内部実装の詳細や private 関数（`_` prefix）を直接テストしない
-- **決定性**：壁時計 (`datetime.now()` / `time.time()`) や実ネットワークに依存しない。進められる `Clock`、一時 SQLite、偽の `MachineAgent` / `Tailscale` / `Metrics` / `Notifier` を注入して再現可能にする
+- **決定性**：壁時計 (`datetime.now()` / `time.time()`) や実ネットワークに依存しない。進められる `Clock`、一時 SQLite、偽の `Hypervisor` / `SmbGateway` / `TailscaleClient` / `MetricsClient` / `Notifier` を注入して再現可能にする
 - **本番隔離**：テストコードに本番 IP（`192.168.200.*`）や実トークンを書かない
-- **冪等性の検証**：`mlgate` サブコマンドや受け入れ処理は、同じ入力を 2 回実行しても壊れないこと・同じ結果になることを確かめる
+- **冪等性の検証**：受け入れ処理やプロビジョニング、同期処理は、同じ入力を 2 回実行しても壊れないこと・同じ結果になることを確かめる
 - **クラス集約**：テストは `class TestXxx:` にまとめる。テスト関数に戻り値の型アノテーションは不要
 - **複数パラメータ**：`@pytest.mark.parametrize` を使う
 - **例外検証**：メッセージは substring で検証する（`assert "expected" in str(exc.value)`）
 
 ## テストレイアウト
 
-`tests/` は `src/` と `agent/` の構成に対応する。
+`tests/` は `src/` と `provision/` の構成に対応する。
 
 ```
 src/mlgate_core/<module>.py      ↔ tests/mlgate_core/test_<module>.py
 src/mlgate_adapters/<pkg>/...    ↔ tests/mlgate_adapters/<pkg>/test_...
-agent/<module>.py                ↔ tests/agent/test_<module>.py
+provision/<pkg>/...              ↔ tests/provision/test_...
 ```
 
 横断的な検査ファイル：
 
-- `tests/test_layers.py`：AST 解析で `mlgate_core` の外部 I/O 非依存と `agent/` の標準ライブラリ限定・`shell=True` 禁止を検査する
+- `tests/test_layers.py`：AST 解析で `mlgate_core` の外部 I/O 非依存とトップレベル import を検査する
 - `tests/test_agent_hooks.py`：`.agents/hooks/` の振る舞いを検証する
 
 ## マーカー
@@ -46,14 +46,12 @@ agent/<module>.py                ↔ tests/agent/test_<module>.py
 
 ### 書く
 
-- 状態遷移（空き / 占有中 / 予約 / 明け渡し / 期限切れ / 残りプロセス停止 / メンテナンス / 削除予定 → 復元 → 実行）
-- 入力検証（ユーザー名、SSH 公開鍵、期間パース、パッケージ名、タグ・対象セレクタ展開）
+- 状態遷移（ノード `pending_install`→`installing`→`onboarding`→`active`→`retiring`→`retired`、VM `create_queued`→`running`→`stopped`→`start_queued`→`destroyed`、利用者削除予定→復元→実行）
+- スケジューラ（Best-Fit 配置、`allow_flavors`、厳密 FIFO 予約引き当て、固定 IP 採番・維持・解放）
+- 入力検証（ユーザー名、VM 名、SSH 公開鍵、期間パース、`machines.yaml` スキーマ、スコープ解決）
 - 権限判定（`ml-user` / `ml-admin` / ロールなし / 削除予定・削除済み）
-- スコープ解決（マシン名 → タグ → 全体 → 既定値、タグ競合の拒否）
-- cgroup 文字列からのプロセス・コンテナ持ち主判定
 - `render(result) -> DiscordMessage` のスナップショット
-- Discord アダプタ契約（偽インタラクション → 正しいユースケースと引数）
-- `agent/` の状態ファイル読み書き・破損時フォールバック・旧形式 `state.json` の後方互換
+- Discord / Proxmox / HTTP install / SMB / Tailscale / Prometheus アダプタ契約
 
 ### 書かない
 
@@ -67,7 +65,6 @@ agent/<module>.py                ↔ tests/agent/test_<module>.py
 
 - 外部 I/O は `mlgate_core` が定義する差し替え口に対する**軽量な偽物（Fake）**で置き換える（インメモリ・呼び出し記録付き）
 - 内部の private 関数や `sqlite3` 自体はモックしない（SQLite は一時ファイルまたは `:memory:` の実 SQLite を使う）
-- 外部コマンド実行を伴う `agent/` の純粋ロジックは、コマンド実行口を差し替えて検証する
 
 ## 関連
 

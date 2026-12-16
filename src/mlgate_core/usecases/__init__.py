@@ -2,37 +2,25 @@
 
 from mlgate_core.usecases.config_ops import list_config, reset_config, set_config
 from mlgate_core.usecases.keys import add_keys, list_keys, remove_key
-from mlgate_core.usecases.machines import (
-    onboard_machine,
-    reconcile_accounts,
-    retire_machine,
-    sync_admin_roles,
+from mlgate_core.usecases.nodes import (
+    maintenance_control,
+    onboard_node,
+    retire_node,
     sync_machines_from_yaml,
 )
-from mlgate_core.usecases.occupancy import (
-    desktop_control,
-    maintenance_control,
-    release_machines,
-    request_machines,
-    wipe_machines,
-)
-from mlgate_core.usecases.packages import (
-    add_package,
-    approve_package,
-    list_packages,
-    reject_package,
-    remove_package,
-    request_package,
-    sync_packages,
-)
 from mlgate_core.usecases.periodic import (
-    poll_events_1m,
     run_1h_tasks,
     run_1m_tasks,
     run_5m_tasks,
-    run_7d_reminders,
+)
+from mlgate_core.usecases.pve_install import (
+    handle_pve_firstboot,
+    handle_pve_install,
+    render_pve_answer_toml,
+    unlock_node_install,
 )
 from mlgate_core.usecases.status import (
+    classify_node_visual_status,
     get_status_detail,
     get_status_list,
     sync_status_board,
@@ -43,41 +31,49 @@ from mlgate_core.usecases.users import (
     register,
     restore_user,
 )
+from mlgate_core.usecases.vms import (
+    clone_vm,
+    desktop_control,
+    destroy_vm,
+    dispatch_queue,
+    extend_vm,
+    request_vm,
+    shutdown_vm,
+    start_vm,
+)
 
 __all__ = [
     "add_keys",
-    "add_package",
-    "approve_package",
+    "classify_node_visual_status",
+    "clone_vm",
     "delete_user",
     "desktop_control",
+    "destroy_vm",
+    "dispatch_queue",
+    "extend_vm",
     "get_status_detail",
     "get_status_list",
+    "handle_pve_firstboot",
+    "handle_pve_install",
     "list_config",
     "list_keys",
-    "list_packages",
     "maintenance_control",
-    "onboard_machine",
-    "poll_events_1m",
+    "onboard_node",
     "process_due_deletions",
-    "reconcile_accounts",
     "register",
-    "reject_package",
-    "release_machines",
     "remove_key",
-    "remove_package",
-    "request_machines",
-    "request_package",
+    "render_pve_answer_toml",
+    "request_vm",
     "reset_config",
     "restore_user",
-    "retire_machine",
+    "retire_node",
     "run_1h_tasks",
     "run_1m_tasks",
     "run_5m_tasks",
-    "run_7d_reminders",
     "set_config",
-    "sync_admin_roles",
+    "shutdown_vm",
+    "start_vm",
     "sync_machines_from_yaml",
-    "sync_packages",
     "sync_status_board",
-    "wipe_machines",
+    "unlock_node_install",
 ]
