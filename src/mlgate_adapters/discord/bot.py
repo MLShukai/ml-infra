@@ -1,0 +1,107 @@
+"""Discord bot client wiring slash commands, persistent views, and ``DiscordNotifier``."""
+
+import logging
+from typing import override
+
+import discord
+from discord import app_commands
+
+from mlgate_adapters.discord.commands import register_commands
+from mlgate_adapters.discord.views import (
+    StatusBoardView,
+    build_discord_notifier_callbacks,
+)
+from mlgate_adapters.notify.discord_notifier import DiscordNotifier
+from mlgate_adapters.runtime import RuntimeContainer
+
+__all__ = ["MlgateDiscordBot"]
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class MlgateDiscordBot(discord.Client):
+    """``discord.Client`` hosting ``ml-gate`` slash commands and ``#ml-status`` board."""
+
+    def __init__(
+        self,
+        runtime: RuntimeContainer,
+        *,
+        intents: discord.Intents | None = None,
+    ) -> None:
+        resolved_intents = intents if intents is not None else discord.Intents.default()
+        super().__init__(intents=resolved_intents)
+        self._runtime = runtime
+        self._tree = app_commands.CommandTree(self)
+        register_commands(self._tree, runtime)
+        self._notifier_bound = False
+        self._persistent_views_added = False
+        self._commands_synced = False
+
+    @property
+    def tree(self) -> app_commands.CommandTree:
+        """Return the ``app_commands.CommandTree`` bound to this bot."""
+        return self._tree
+
+    def _bind_notifier(self) -> None:
+        if self._notifier_bound:
+            return
+        notifier = DiscordNotifier(
+            self,
+            self._runtime.settings.discord,
+            view_factory=build_discord_notifier_callbacks(self._runtime),
+            env_tag=self._runtime.settings.env_tag,
+        )
+        self._runtime.set_notifier(notifier)
+        self._notifier_bound = True
+
+    def _register_persistent_views(self) -> None:
+        if self._persistent_views_added:
+            return
+        self.add_view(StatusBoardView(self._runtime))
+        self._persistent_views_added = True
+
+    @override
+    async def setup_hook(self) -> None:
+        """Register persistent views and bind ``DiscordNotifier`` before gateway login."""
+        self._register_persistent_views()
+        self._bind_notifier()
+
+    async def on_ready(self) -> None:
+        """Ensure notifier & persistent views are bound and sync slash commands once."""
+        self._register_persistent_views()
+        self._bind_notifier()
+        if not self._commands_synced:
+            guild_id = self._runtime.settings.discord.guild_id
+            if guild_id is not None:
+                guild = discord.Object(id=guild_id)
+                self._tree.copy_global_to(guild=guild)
+                await self._tree.sync(guild=guild)
+            else:
+                await self._tree.sync()
+            self._commands_synced = True
+        _LOGGER.info("MlgateDiscordBot ready (user=%s)", self.user)
+
+    async def on_message(self, message: discord.Message) -> None:
+        """Delete stray non-bot human text messages posted in ``#ml-status``."""
+        status_channel_id = self._runtime.settings.discord.channel_status
+        if status_channel_id is None:
+            return
+        if message.channel.id != status_channel_id:
+            return
+        if getattr(message.author, "bot", False):
+            return
+        try:
+            await message.delete()
+        except discord.NotFound:
+            return
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            _LOGGER.warning(
+                "Failed to delete stray message in #ml-status (id=%s): %s",
+                getattr(message, "id", "?"),
+                exc,
+            )
+
+    @override
+    async def close(self) -> None:
+        """Close the Discord client cleanly on shutdown."""
+        await super().close()
