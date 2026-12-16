@@ -24,6 +24,7 @@ scrape_configs:
         refresh_interval: 30s
 {% if include_self_node_exporter | default(true) %}
   - job_name: "ml-gate"
+    honor_labels: true
     static_configs:
       - targets:
           - "127.0.0.1:9100"

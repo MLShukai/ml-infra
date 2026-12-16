@@ -4,13 +4,15 @@ import json
 import posixpath
 import re
 import shlex
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import cast
 
 from mlgate_core.errors import ExternalServiceError, StateError
 from mlgate_core.machines import ExtraPoolDef, NodeDef
 from provision.node_onboard.ssh import SshRunner, run_checked
+
+type RealpathFn = Callable[[str], str]
 
 _PART_SUFFIX_RE = re.compile(r"^(?:/dev/(?:nvme\d+n\d+|mmcblk\d+|loop\d+))p\d+$")
 _SCSI_PART_RE = re.compile(r"^(/dev/(?:sd|vd|hd|xvd)[a-z]+)\d+$")
@@ -164,7 +166,11 @@ def _collect_lineage(
     return related
 
 
-def parse_rpool_devices(zpool_status_output: str) -> set[str]:
+def parse_rpool_devices(
+    zpool_status_output: str,
+    *,
+    realpath_fn: RealpathFn | None = None,
+) -> set[str]:
     """Extract backing device paths from ``zpool status [-P] rpool`` output."""
     devices: set[str] = set()
     in_config = False
@@ -194,8 +200,12 @@ def parse_rpool_devices(zpool_status_output: str) -> set[str]:
             continue
         if token.startswith("mirror-") or token.startswith("raidz"):
             continue
-        dev = token if token.startswith("/") else f"/dev/{token}"
-        devices.add(_norm_dev(dev))
+        dev = _norm_dev(token if token.startswith("/") else f"/dev/{token}")
+        if realpath_fn is not None:
+            resolved = _norm_dev(realpath_fn(dev))
+            if resolved.startswith("/dev/"):
+                dev = resolved
+        devices.add(dev)
     return devices
 
 
@@ -222,6 +232,7 @@ def check_safe_extra_disk(
     blkid_output: str = "",
     resolved_target: str | None = None,
     resolved_install: str | None = None,
+    realpath_fn: RealpathFn | None = None,
 ) -> str:
     """Verify ``target_device`` is safe to format for an extra storage pool.
 
@@ -230,8 +241,14 @@ def check_safe_extra_disk(
     or already holds active mounts, filesystems, LVM PVs, or ZFS pools.
     Returns the resolved canonical device path.
     """
-    eff_target = _norm_dev(resolved_target or target_device)
-    eff_install = _norm_dev(resolved_install or install_disk)
+    eff_target = _norm_dev(
+        resolved_target
+        or (realpath_fn(target_device) if realpath_fn is not None else target_device)
+    )
+    eff_install = _norm_dev(
+        resolved_install
+        or (realpath_fn(install_disk) if realpath_fn is not None else install_disk)
+    )
 
     if eff_target == eff_install or _norm_dev(target_device) == _norm_dev(install_disk):
         raise StateError(
@@ -252,7 +269,7 @@ def check_safe_extra_disk(
             f"shares a parent disk or partition with install_disk '{install_disk}'"
         )
 
-    rpool_devs = parse_rpool_devices(rpool_status_text)
+    rpool_devs = parse_rpool_devices(rpool_status_text, realpath_fn=realpath_fn)
     for rdev in rpool_devs:
         rdev_lineage = _collect_lineage(rdev, nodes, children_by_parent)
         if target_lineage & rdev_lineage:
@@ -278,7 +295,15 @@ def check_safe_extra_disk(
 
     blkid_map = parse_blkid_devices(blkid_output)
     for bdev, bmeta in blkid_map.items():
-        if bdev in target_lineage or _disk_stem(bdev) in target_lineage:
+        resolved_bdev = (
+            _norm_dev(realpath_fn(bdev)) if realpath_fn is not None else bdev
+        )
+        if (
+            bdev in target_lineage
+            or resolved_bdev in target_lineage
+            or _disk_stem(bdev) in target_lineage
+            or _disk_stem(resolved_bdev) in target_lineage
+        ):
             raise StateError(
                 f"Safety guard: target device '{target_device}' ({bdev}) "
                 f"has existing blkid signature: {bmeta}"
@@ -301,6 +326,24 @@ async def _resolve_device_path(runner: SshRunner, device: str) -> str:
     return _norm_dev(resolved)
 
 
+async def _build_realpath_map(
+    runner: SshRunner,
+    paths: set[str],
+) -> dict[str, str]:
+    resolved_map: dict[str, str] = {}
+    for raw_path in sorted(paths):
+        norm = _norm_dev(raw_path)
+        if norm in resolved_map:
+            continue
+        res = await runner.run(f"readlink -f {shlex.quote(norm)}")
+        candidate = res.stdout.strip()
+        if res.exit_status == 0 and candidate.startswith("/dev/"):
+            resolved_map[norm] = _norm_dev(candidate)
+        else:
+            resolved_map[norm] = norm
+    return resolved_map
+
+
 async def _pvesm_pool_exists(runner: SshRunner, pool_name: str) -> bool:
     res = await runner.run(f"pvesm status --storage {shlex.quote(pool_name)}")
     return res.exit_status == 0
@@ -316,6 +359,7 @@ async def _ensure_zfs_fast_pool(
     lsblk_data: Mapping[str, object],
     rpool_text: str,
     blkid_text: str,
+    realpath_fn: RealpathFn,
 ) -> None:
     check_res = await runner.run("zpool list -H -o name fast")
     if check_res.exit_status == 0:
@@ -324,7 +368,9 @@ async def _ensure_zfs_fast_pool(
             "zpool status -P fast",
             error_context="Failed to inspect existing ZFS pool 'fast'",
         )
-        existing_devs = parse_rpool_devices(status_res.stdout)
+        raw_existing_devs = parse_rpool_devices(status_res.stdout)
+        extra_map = await _build_realpath_map(runner, raw_existing_devs)
+        existing_devs = {extra_map.get(dev, dev) for dev in raw_existing_devs}
         nodes, children_by_parent = _flatten_lsblk(lsblk_data)
         target_lineage = _collect_lineage(resolved_target, nodes, children_by_parent)
         target_lineage.update(_collect_lineage(pool.device, nodes, children_by_parent))
@@ -342,6 +388,7 @@ async def _ensure_zfs_fast_pool(
             blkid_output=blkid_text,
             resolved_target=resolved_target,
             resolved_install=resolved_install,
+            realpath_fn=realpath_fn,
         )
         await run_checked(
             runner,
@@ -372,6 +419,7 @@ async def _ensure_lvmthin_hdd_pool(
     lsblk_data: Mapping[str, object],
     rpool_text: str,
     blkid_text: str,
+    realpath_fn: RealpathFn,
 ) -> None:
     lvs_res = await runner.run("lvs --noheadings -o lv_name hdd/hdd")
     if lvs_res.exit_status == 0:
@@ -380,11 +428,13 @@ async def _ensure_lvmthin_hdd_pool(
             "pvs --noheadings -o pv_name -S vg_name=hdd",
             error_context="Failed to inspect existing LVM VG 'hdd'",
         )
-        pv_devs = {
+        raw_pv_devs = {
             _norm_dev(line.strip())
             for line in pvs_res.stdout.splitlines()
             if line.strip()
         }
+        pv_map = await _build_realpath_map(runner, raw_pv_devs)
+        pv_devs = {pv_map.get(dev, dev) for dev in raw_pv_devs}
         nodes, children_by_parent = _flatten_lsblk(lsblk_data)
         target_lineage = _collect_lineage(resolved_target, nodes, children_by_parent)
         target_lineage.update(_collect_lineage(pool.device, nodes, children_by_parent))
@@ -402,6 +452,7 @@ async def _ensure_lvmthin_hdd_pool(
             blkid_output=blkid_text,
             resolved_target=resolved_target,
             resolved_install=resolved_install,
+            realpath_fn=realpath_fn,
         )
         q_dev = shlex.quote(safe_dev)
         await run_checked(
@@ -454,11 +505,23 @@ async def ensure_extra_pools(runner: SshRunner, node_def: NodeDef) -> None:
 
     resolved_install = await _resolve_device_path(runner, node_def.install_disk)
 
+    paths_to_resolve = parse_rpool_devices(rpool_text) | set(
+        parse_blkid_devices(blkid_text)
+    )
+    realpath_map = await _build_realpath_map(runner, paths_to_resolve)
+    realpath_map[_norm_dev(node_def.install_disk)] = resolved_install
+
+    def _realpath(path: str) -> str:
+        norm = _norm_dev(path)
+        return realpath_map.get(norm, norm)
+
     for pool_name in ("fast", "hdd"):
         pool = node_def.extra_pools.get(pool_name)
         if pool is None:
             continue
         resolved_target = await _resolve_device_path(runner, pool.device)
+        realpath_map[_norm_dev(pool.device)] = resolved_target
+
         if pool.kind == "zfs":
             await _ensure_zfs_fast_pool(
                 runner,
@@ -469,6 +532,7 @@ async def ensure_extra_pools(runner: SshRunner, node_def: NodeDef) -> None:
                 lsblk_data=lsblk_data,
                 rpool_text=rpool_text,
                 blkid_text=blkid_text,
+                realpath_fn=_realpath,
             )
         else:
             await _ensure_lvmthin_hdd_pool(
@@ -480,4 +544,5 @@ async def ensure_extra_pools(runner: SshRunner, node_def: NodeDef) -> None:
                 lsblk_data=lsblk_data,
                 rpool_text=rpool_text,
                 blkid_text=blkid_text,
+                realpath_fn=_realpath,
             )

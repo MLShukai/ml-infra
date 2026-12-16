@@ -1,7 +1,6 @@
 """Shared internal helpers for ``mlgate_core.usecases``."""
 
 from collections.abc import Set as AbstractSet
-from datetime import datetime
 
 from mlgate_core.errors import PermissionDeniedError
 from mlgate_core.machines import MachinesConfig
@@ -187,20 +186,3 @@ def max_vms_per_user(registry: Registry) -> int:
         "vm.max_per_user", registry.list_settings(key="vm.max_per_user")
     )
     return int(val)
-
-
-def parse_iso_dt(raw: object) -> datetime | None:
-    """Parse an ISO-8601 timestamp string (supporting ``Z`` suffix)."""
-    if not isinstance(raw, str) or not raw:
-        return None
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    """Parse an ISO-8601 timestamp string (supporting ``Z`` suffix)."""
-    if not isinstance(raw, str) or not raw:
-        return None
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None

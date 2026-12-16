@@ -1335,6 +1335,20 @@ def render_backup_failed_alert(
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
+def render_self_update_failed(
+    error: str | None, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-admin`` / ``#ml-alerts`` message when self-update fails or rolls back."""
+    content = f"🚨 `ml-gate` 自動更新エラー/ロールバック: {error or '不明'}"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_self_updated(new_sha: str | None, *, env_tag: str = "") -> DiscordMessage:
+    """Render ``#ml-admin`` message when ``ml-gate`` self-update succeeds."""
+    content = f"🔄 `ml-gate` を `{new_sha or 'unknown'}` に自動更新しました。"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
 def render_confirm_prompt(
     title: str,
     description: str,

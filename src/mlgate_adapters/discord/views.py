@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Self, cast, override
 
@@ -30,6 +31,7 @@ from mlgate_core.usecases.status import get_status_detail, get_status_list
 
 __all__ = [
     "ConfirmView",
+    "StatusBoardDetailSelect",
     "StatusBoardView",
     "StatusRefreshView",
     "build_discord_notifier_callbacks",
@@ -538,6 +540,62 @@ async def _reply_board_detail(
     )
 
 
+class StatusBoardDetailSelect(
+    discord.ui.DynamicItem[discord.ui.Select[discord.ui.View]],
+    template=r"^board:detail:(?P<page>\d+)$",
+):
+    """Persistent dynamic node-detail select menu for ``#ml-status`` board pages."""
+
+    def __init__(
+        self,
+        runtime: RuntimeContainer,
+        *,
+        page: int = 0,
+        placeholder: str = "詳細を見るノードを選択",
+        options: list[discord.SelectOption] | None = None,
+        row: int | None = None,
+    ) -> None:
+        super().__init__(
+            discord.ui.Select(
+                custom_id=f"board:detail:{page}",
+                placeholder=placeholder,
+                options=options or [],
+            ),
+            row=row,
+        )
+        self._runtime = runtime
+
+    @classmethod
+    @override
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item[discord.ui.View],
+        match: re.Match[str],
+    ) -> Self:
+        runtime_obj = cast(object, getattr(interaction.client, "runtime", None))
+        if not isinstance(runtime_obj, RuntimeContainer):
+            raise RuntimeError(
+                "StatusBoardDetailSelect requires interaction.client.runtime"
+            )
+        page = int(match.group("page"))
+        if isinstance(item, discord.ui.Select):
+            return cls(
+                runtime_obj,
+                page=page,
+                placeholder=item.placeholder or "詳細を見るノードを選択",
+                options=list(item.options),
+            )
+        return cls(runtime_obj, page=page)
+
+    @override
+    async def callback(self, interaction: discord.Interaction) -> None:
+        values = _selected_values(self.item, interaction)
+        if not values:
+            return
+        await _reply_board_detail(self._runtime, interaction, values[0])
+
+
 class StatusBoardView(discord.ui.View):
     """Persistent view (``timeout=None``) attached to ``#ml-status`` board messages."""
 
@@ -550,31 +608,83 @@ class StatusBoardView(discord.ui.View):
         self._runtime = runtime
 
         if message is None:
-            mine_btn: discord.ui.Button[discord.ui.View] = discord.ui.Button(
+            mine_btn: discord.ui.Button[discord.ui.View] = _CallbackButton(
                 label="自分の VM",
                 custom_id="board:mine",
                 style=discord.ButtonStyle.secondary,
                 row=0,
+                handler=self._handle_mine,
             )
-            mine_btn.callback = self._handle_mine
             self.add_item(mine_btn)
-
-            detail_sel: discord.ui.Select[discord.ui.View] = _CallbackSelect(
-                custom_id="board:detail:0",
-                placeholder="詳細を見るノードを選択",
-                options=[],
-                row=1,
-                handler=self._handle_detail,
-            )
-            self.add_item(detail_sel)
+            self.add_item(StatusBoardDetailSelect(runtime, page=0, row=1))
             return
 
-        _add_specs_to_view(
-            self,
-            message,
-            button_callback_factory=self._button_callback_for,
-            select_callback_factory=self._select_callback_for,
-        )
+        current_row = 0
+        for row_spec in message.components:
+            row_used = 0
+            for comp in row_spec.components:
+                if isinstance(comp, ButtonSpec):
+                    if row_used >= 5:
+                        current_row += 1
+                        row_used = 0
+                    btn_cb = self._button_callback_for(comp)
+                    btn: discord.ui.Button[discord.ui.View] = (
+                        _CallbackButton(
+                            label=comp.label,
+                            custom_id=comp.custom_id,
+                            style=_BUTTON_STYLE_MAP[comp.style],
+                            disabled=comp.disabled,
+                            row=current_row,
+                            handler=btn_cb,
+                        )
+                        if btn_cb is not None
+                        else discord.ui.Button(
+                            label=comp.label,
+                            custom_id=comp.custom_id,
+                            style=_BUTTON_STYLE_MAP[comp.style],
+                            disabled=comp.disabled,
+                            row=current_row,
+                        )
+                    )
+                    self.add_item(btn)
+                    row_used += 1
+                else:
+                    if row_used > 0:
+                        current_row += 1
+                        row_used = 0
+                    options = [
+                        discord.SelectOption(
+                            label=opt.label,
+                            value=opt.value,
+                            description=opt.description,
+                            default=opt.default,
+                        )
+                        for opt in comp.options
+                    ]
+                    if comp.custom_id.startswith("board:detail:"):
+                        raw_page = comp.custom_id.removeprefix("board:detail:")
+                        page = int(raw_page) if raw_page.isdigit() else 0
+                        self.add_item(
+                            StatusBoardDetailSelect(
+                                runtime,
+                                page=page,
+                                placeholder=comp.placeholder,
+                                options=options,
+                                row=current_row,
+                            )
+                        )
+                    else:
+                        self.add_item(
+                            discord.ui.Select(
+                                custom_id=comp.custom_id,
+                                placeholder=comp.placeholder,
+                                options=options,
+                                row=current_row,
+                            )
+                        )
+                    current_row += 1
+            if row_used > 0:
+                current_row += 1
 
     @classmethod
     def from_discord_message(
@@ -590,30 +700,8 @@ class StatusBoardView(discord.ui.View):
             return self._handle_mine
         return None
 
-    def _select_callback_for(
-        self, spec: SelectMenuSpec
-    ) -> (
-        Callable[
-            [discord.Interaction, discord.ui.Select[discord.ui.View]], Awaitable[None]
-        ]
-        | None
-    ):
-        if spec.custom_id.startswith("board:detail:"):
-            return self._handle_detail
-        return None
-
     async def _handle_mine(self, interaction: discord.Interaction) -> None:
         await _reply_board_mine(self._runtime, interaction)
-
-    async def _handle_detail(
-        self,
-        interaction: discord.Interaction,
-        select: discord.ui.Select[discord.ui.View],
-    ) -> None:
-        values = _selected_values(select, interaction)
-        if not values:
-            return
-        await _reply_board_detail(self._runtime, interaction, values[0])
 
 
 def _has_custom_id_prefix(message: DiscordMessage, prefix: str) -> bool:

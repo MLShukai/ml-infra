@@ -1,5 +1,6 @@
 """Contract tests for ``mlgate_adapters.discord``."""
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -12,6 +13,7 @@ from mlgate_adapters.discord import (
     ConfirmView,
     MlgateDiscordBot,
     RegisterModal,
+    StatusBoardDetailSelect,
     StatusBoardView,
     StatusRefreshView,
     actor_from_interaction,
@@ -130,10 +132,12 @@ class _FakeInteraction:
         self,
         user: _FakeMember,
         *,
+        client: discord.Client | None = None,
         namespace: dict[str, object] | None = None,
         data: dict[str, object] | None = None,
     ) -> None:
         self.user = user
+        self.client = client
         self.response = _FakeInteractionResponse()
         self.followup = _FakeFollowup()
         self.namespace = _FakeNamespace(**(namespace or {}))
@@ -871,7 +875,7 @@ class TestStatusBoardAndBot:
         detail_sel = next(
             s
             for s in board_view.children
-            if isinstance(s, discord.ui.Select)
+            if isinstance(s, StatusBoardDetailSelect)
             and s.custom_id.startswith("board:detail:")
         )
 
@@ -973,3 +977,44 @@ class TestStatusBoardAndBot:
         await bot.on_message(cast(discord.Message, forbidden_msg))
 
         await bot.close()
+
+    async def test_status_board_detail_dynamic_item_works_for_any_page_after_restart(
+        self,
+    ):
+        runtime, *_ = _make_runtime_bundle()
+        bot = MlgateDiscordBot(runtime)
+        alice = _member(11, "alice")
+        await _register_user(bot, runtime, alice, "alice", "alice@example.com")
+
+        # Simulate fresh bot restart: setup_hook registers DynamicItem for any page
+        restarted_bot = MlgateDiscordBot(runtime)
+        await restarted_bot.setup_hook()
+
+        for page_num in (1, 2, 15):
+            custom_id = f"board:detail:{page_num}"
+            match = StatusBoardDetailSelect.__discord_ui_compiled_template__.fullmatch(
+                custom_id
+            )
+            assert isinstance(match, re.Match)
+
+            base_select = discord.ui.Select(
+                custom_id=custom_id,
+                placeholder="詳細を見るノードを選択",
+                options=[discord.SelectOption(label="gpu-01", value="gpu-01")],
+            )
+            ix = _FakeInteraction(alice, client=restarted_bot)
+            rebuilt = await StatusBoardDetailSelect.from_custom_id(
+                _as_interaction(ix),
+                cast(discord.ui.Item[discord.ui.View], base_select),
+                match,
+            )
+            assert rebuilt.custom_id == custom_id
+            rebuilt._refresh_state(_as_interaction(ix), {"values": ["gpu-01"]})  # type: ignore[arg-type]  # simulate Discord select dispatch
+            await rebuilt.callback(_as_interaction(ix))
+
+            payload = ix.last_payload()
+            assert payload["ephemeral"] is True
+            assert "gpu-01" in _payload_text(payload)
+
+        await bot.close()
+        await restarted_bot.close()

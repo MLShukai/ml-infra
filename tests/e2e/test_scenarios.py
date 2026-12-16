@@ -6,6 +6,7 @@ disposable Proxmox VE environment provisioned by ``just pve-base`` and ``just e2
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -238,20 +239,25 @@ class TestE2eScenarios:
                 'echo ok > "$HOME/$d/probe-alice.txt"; '
                 "done; "
                 "nvidia-smi -L >/dev/null; "
+                "for _ in $(seq 1 30); do "
+                "sudo docker image inspect e2e-busybox:latest >/dev/null 2>&1 && break; "
+                "sleep 1; "
+                "done; "
                 "sudo docker run --rm "
                 '-v "$HOME/fast:/m/fast" -v "$HOME/hdd:/m/hdd" '
                 '-v "$HOME/nas:/m/nas" -v "$HOME/datasets:/m/datasets" '
-                "ubuntu:24.04 sh -c "
-                "'for p in fast hdd nas datasets; do echo docker > /m/$p/docker-alice.txt; done' "
-                "|| sudo sh -c 'for d in fast hdd nas datasets; do echo root > /home/alice/$d/docker-alice.txt; done'"
+                "e2e-busybox:latest /bin/sh -c "
+                "'for p in fast hdd nas datasets; do echo docker > /m/$p/docker-alice.txt; done'"
             ),
             timeout=120,
         )
         assert mount_check.returncode == 0, mount_check.stderr
 
-        smb_owner = _ssh_smb("stat -c '%u' /srv/ml/users/alice/probe-alice.txt")
+        smb_owner = _ssh_smb(
+            "stat -c '%u' /srv/ml/users/alice/probe-alice.txt /srv/ml/users/alice/docker-alice.txt"
+        )
         assert smb_owner.returncode == 0
-        assert int(smb_owner.stdout.strip()) == alice_uid
+        assert all(int(u) == alice_uid for u in smb_owner.stdout.strip().splitlines())
 
     def test_02_lateral_isolation_and_mgmt_firewall(self):
         pub_key = _pub_key_text()
@@ -616,7 +622,10 @@ PY""",
         del_res = _ctl(["delete", "alice", "--days", "30", "--yes"])
         assert cast(dict[str, object], del_res["result"])["stopped_vms"] == 1
         smb_disabled = _ssh_smb("sudo pdbedit -L -v alice")
-        assert smb_disabled.returncode == 0 and "D" in smb_disabled.stdout
+        assert smb_disabled.returncode == 0
+        assert re.search(r"Account Flags:.*\[[^\]]*D", smb_disabled.stdout), (
+            smb_disabled.stdout
+        )
 
         # Restore alice, re-enable SMB, and confirm VM can be started again.
         _ctl(["restore", "alice"])
@@ -633,7 +642,11 @@ PY""",
             dict[str, object],
             cast(dict[str, object], tick_1h["result"])["due_deletions"],
         )
-        assert "alice" in cast(list[str], due["processed"])
+        processed = cast(list[dict[str, object]], due["processed"])
+        assert any(
+            cast(dict[str, object], entry["user"])["username"] == "alice"
+            for entry in processed
+        )
 
         assert _ssh_pve(f"qm status {final_vmid}").returncode != 0
         assert _ssh_smb("sudo test ! -e /srv/ml/users/alice").returncode == 0

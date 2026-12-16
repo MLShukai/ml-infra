@@ -17,7 +17,12 @@ from provision.node_onboard.scripts import (
     render_sshd_dropin,
 )
 from provision.node_onboard.ssh import AsyncSshRunner, SshResult, SshRunner
-from provision.node_onboard.storage import check_safe_extra_disk, ensure_extra_pools
+from provision.node_onboard.storage import (
+    RealpathFn,
+    check_safe_extra_disk,
+    ensure_extra_pools,
+    parse_rpool_devices,
+)
 from provision.node_onboard.templates import (
     TemplateSpec,
     ensure_templates,
@@ -37,6 +42,7 @@ from provision.node_onboard.vfio import (
 __all__ = [
     "AsyncSshRunner",
     "ProxmoxNodeProvisioner",
+    "RealpathFn",
     "SleepFn",
     "SshResult",
     "SshRunner",
@@ -53,6 +59,7 @@ __all__ = [
     "merge_etc_modules",
     "merge_grub_cmdline",
     "merge_kernel_cmdline",
+    "parse_rpool_devices",
     "render_blacklist_conf",
     "render_cloud_init_disable_ubuntu_user",
     "render_gpu_metrics_service",

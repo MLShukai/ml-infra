@@ -21,11 +21,12 @@ from mlgate_core.render import (
     render_expiring_dm,
     render_node_sync_admin,
     render_poweroff_dm,
+    render_self_update_failed,
+    render_self_updated,
 )
 from mlgate_core.scheduler import compute_blocked_gpu_pairs
 from mlgate_core.types import (
     CoreConfig,
-    DiscordMessage,
     NodeStorageMetric,
     Notification,
     Periodic1hResult,
@@ -395,14 +396,7 @@ async def run_5m_tasks(
         if not update_res.skipped:
             registry.set_bot_state(LAST_UPDATED_COMMIT_KEY, git_state.commit_sha)
             if update_res.rolled_back or update_res.error:
-                msg = DiscordMessage(
-                    content=(
-                        f"🚨 `ml-gate` 自動更新エラー/ロールバック: "
-                        f"{update_res.error or '不明'}"
-                        + (f" {cfg.env_tag}" if cfg.env_tag else "")
-                    ),
-                    ephemeral=False,
-                )
+                msg = render_self_update_failed(update_res.error, env_tag=cfg.env_tag)
                 await notifier.send(
                     Notification(
                         destination="channel:admin",
@@ -418,13 +412,7 @@ async def run_5m_tasks(
                     )
                 )
             elif update_res.updated:
-                msg = DiscordMessage(
-                    content=(
-                        f"🔄 `ml-gate` を `{update_res.new_sha}` に自動更新しました。"
-                        + (f" {cfg.env_tag}" if cfg.env_tag else "")
-                    ),
-                    ephemeral=False,
-                )
+                msg = render_self_updated(update_res.new_sha, env_tag=cfg.env_tag)
                 await notifier.send(
                     Notification(
                         destination="channel:admin",

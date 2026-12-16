@@ -322,6 +322,7 @@ scrape_configs:
           - "${PROMETHEUS_ETC_DIR}/targets/ml_vms.json"
         refresh_interval: 30s
   - job_name: "ml-gate"
+    honor_labels: true
     static_configs:
       - targets:
           - "127.0.0.1:9100"

@@ -20,19 +20,19 @@ just setup   # uv venv --clear, uv sync, pre-commit install
 
 ## Commands
 
-| Recipe           | What it does                                                                   |
-| ---------------- | ------------------------------------------------------------------------------ |
-| `just setup`     | Recreate `.venv/`, install dependencies and pre-commit                         |
-| `just format`    | Run every pre-commit hook on all files                                         |
-| `just test`      | Run pytest with coverage                                                       |
-| `just test-fast` | Run pytest excluding `slow` and `e2e` tests                                    |
-| `just type`      | Run pyright (strict on `src/`, standard elsewhere)                             |
-| `just run`       | Run `format`, `test`, and `type` in order                                      |
-| `just clean`     | Remove build, coverage, and cache artifacts                                    |
-| `just pve-base`  | Build the disposable Proxmox VE base image inside `compose.e2e.yaml`           |
-| `just e2e-up`    | Start `compose.e2e.yaml`, boot disposable PVE, create 5 VMs, and provision     |
-| `just e2e-test`  | Run `@pytest.mark.e2e` scenarios inside the `e2e` container                    |
-| `just e2e-down`  | Collect E2E logs, stop the disposable PVE VM, and tear down `compose.e2e.yaml` |
+| Recipe           | What it does                                                                                           |
+| ---------------- | ------------------------------------------------------------------------------------------------------ |
+| `just setup`     | Recreate `.venv/`, install dependencies and pre-commit                                                 |
+| `just format`    | Run every pre-commit hook on all files                                                                 |
+| `just test`      | Run pytest with coverage                                                                               |
+| `just test-fast` | Run pytest excluding `slow` and `e2e` tests                                                            |
+| `just type`      | Run pyright (strict on `src/`, standard elsewhere)                                                     |
+| `just run`       | Run `format`, `test`, and `type` in order                                                              |
+| `just clean`     | Remove build, coverage, and cache artifacts                                                            |
+| `just pve-base`  | Build the disposable Proxmox VE base image inside `compose.e2e.yaml`                                   |
+| `just e2e-up`    | Start `compose.e2e.yaml`, boot disposable PVE, create E2E infra VMs (`t-gate`, `t-smb`), and provision |
+| `just e2e-test`  | Run `@pytest.mark.e2e` scenarios inside the `e2e` container                                            |
+| `just e2e-down`  | Collect E2E logs, stop the disposable PVE VM, and tear down `compose.e2e.yaml`                         |
 
 Run a single test file with `uv run pytest tests/test_agent_hooks.py -v`, or filter with `uv run pytest -k "<expr>"`.
 

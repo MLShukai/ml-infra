@@ -232,7 +232,7 @@ class FakeRegistry:
         updated = replace(
             n,
             state=state,
-            onboard_step=onboard_step if onboard_step is not None else n.onboard_step,
+            onboard_step=onboard_step,
         )
         self._nodes[name] = updated
         return updated

@@ -473,6 +473,9 @@ def validate_duration_ranges(
         check_targets.append((None, fname, f"flavor:{fname}"))
     for nname in sorted(node_names):
         check_targets.append((nname, None, f"node:{nname}"))
+    for nname in sorted(node_names):
+        for fname in sorted(flavor_names):
+            check_targets.append((nname, fname, f"node:{nname} / flavor:{fname}"))
 
     for node_name, flavor_name, label in check_targets:
         min_raw, _ = resolve_setting(

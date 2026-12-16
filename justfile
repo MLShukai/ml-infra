@@ -182,7 +182,7 @@ pve-base:
         E2E_SSH_KEY="{{ e2e_ssh_key }}" \
         bash e2e/pve-base.sh
 
-# Boot PVE overlay, create 5-VM cluster via OpenTofu, and provision/onboard it
+# Boot PVE overlay, create E2E infra VMs (t-gate, t-smb) via OpenTofu, and provision/onboard it
 e2e-up:
     #!/usr/bin/env bash
     set -euo pipefail

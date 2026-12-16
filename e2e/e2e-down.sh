@@ -29,7 +29,7 @@ if [ -f "${E2E_SSH_KEY}" ]; then
     "${SSH_PVE[@]}" "journalctl -n 500 --no-pager" > "${ARTIFACTS_DIR}/logs/pve-journal.log" 2>/dev/null || true
     ssh -n -i "${E2E_SSH_KEY}" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 \
         -o "ProxyCommand=ssh -i ${E2E_SSH_KEY} -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p ${PVE_SSH_PORT} -W %h:%p root@127.0.0.1" \
-        gop@192.168.250.10 "sudo journalctl -u ml-gate -u prometheus -u prometheus-alertmanager -u mlgate-alert-webhook -u pve-e2e-api-shim -n 500 --no-pager" \
+        gop@192.168.250.10 "sudo journalctl -u ml-gate -u prometheus -u prometheus-alertmanager -u mlgate-alert-webhook -u pve-e2e-api-shim -u tailscale-e2e-stub -n 500 --no-pager" \
         > "${ARTIFACTS_DIR}/logs/t-gate-journal.log" 2>/dev/null || true
 fi
 

@@ -52,7 +52,11 @@ class TestAsyncSshSmbGateway:
 
         commands = [cmd for cmd, _ in runner.calls]
         assert any("groupadd -g 20001" in cmd for cmd in commands)
-        assert any("useradd -M -u 20001 -g 20001" in cmd for cmd in commands)
+        assert any(
+            "useradd -M -u 20001 -g 20001 -G mlusers" in cmd
+            and "usermod -aG mlusers alice" in cmd
+            for cmd in commands
+        )
         smbpasswd_calls = [
             (cmd, stdin) for cmd, stdin in runner.calls if "smbpasswd -s -a" in cmd
         ]
@@ -65,6 +69,15 @@ class TestAsyncSshSmbGateway:
             and "chmod 0700" in cmd
             for cmd in commands
         )
+        sync_calls = [
+            (cmd, stdin)
+            for cmd, stdin in runner.calls
+            if "/var/lib/ml-smb/users.json" in cmd
+        ]
+        assert len(sync_calls) == 1
+        assert "0o600" in sync_calls[0][0]
+        assert "os.replace" in sync_calls[0][0]
+        assert json.loads(sync_calls[0][1] or "{}") == persisted
 
     async def test_ensure_user_reuses_persisted_secret_idempotently(
         self, tmp_path: Path
@@ -99,6 +112,11 @@ class TestAsyncSshSmbGateway:
         persisted_disabled = json.loads(users_file.read_text(encoding="utf-8"))
         assert persisted_disabled["carol"]["enabled"] is False
         assert persisted_disabled["carol"]["secret"] == creds.secret
+        disable_sync = [
+            stdin for cmd, stdin in runner.calls if "/var/lib/ml-smb/users.json" in cmd
+        ]
+        assert len(disable_sync) == 1
+        assert json.loads(disable_sync[0] or "{}") == persisted_disabled
 
         runner.calls.clear()
         await gateway.enable_user("carol")
@@ -108,6 +126,11 @@ class TestAsyncSshSmbGateway:
 
         persisted_enabled = json.loads(users_file.read_text(encoding="utf-8"))
         assert persisted_enabled["carol"]["enabled"] is True
+        enable_sync = [
+            stdin for cmd, stdin in runner.calls if "/var/lib/ml-smb/users.json" in cmd
+        ]
+        assert len(enable_sync) == 1
+        assert json.loads(enable_sync[0] or "{}") == persisted_enabled
 
     async def test_delete_user_removes_only_user_dir_and_preserves_datasets(
         self, tmp_path: Path
@@ -130,6 +153,14 @@ class TestAsyncSshSmbGateway:
 
         assert await gateway.get_user_secret("alice") is None
         assert await gateway.get_user_secret("bob") == bob_creds.secret
+
+        delete_sync = [
+            stdin for cmd, stdin in runner.calls if "/var/lib/ml-smb/users.json" in cmd
+        ]
+        assert len(delete_sync) == 1
+        assert json.loads(delete_sync[0] or "{}") == {
+            "bob": {"uid": 20002, "secret": bob_creds.secret, "enabled": True}
+        }
 
         # Deleting again remains idempotent.
         await gateway.delete_user("alice")

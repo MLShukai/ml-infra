@@ -245,9 +245,28 @@ EOF
             echo \"systemctl enable qemu-guest-agent\"
             echo \"systemctl enable ssh || systemctl enable sshd || true\"
             if [ \"\${kind}\" != \"raw\" ]; then
-                echo \"apt-get install -y --no-install-recommends ca-certificates curl git jq cifs-utils prometheus-node-exporter python3 docker.io\"
+                echo \"apt-get install -y --no-install-recommends ca-certificates curl git jq cifs-utils prometheus-node-exporter python3 docker.io busybox-static\"
                 echo \"install -d -m 0755 /var/lib/prometheus/node-exporter\"
-                echo \"systemctl enable docker prometheus-node-exporter mlgate-gpu-metrics.timer\"
+                echo \"mkdir -p /tmp/bb-rootfs/bin\"
+                echo \"cp /bin/busybox /tmp/bb-rootfs/bin/busybox\"
+                echo \"for applet in sh echo cat touch ls test stat rm mkdir; do ln -s busybox /tmp/bb-rootfs/bin/\\\${applet}; done\"
+                echo \"tar -C /tmp/bb-rootfs -cf /opt/mlgate-e2e-sh.tar .\"
+                echo \"rm -rf /tmp/bb-rootfs\"
+                echo \"cat > /etc/systemd/system/mlgate-e2e-docker-preload.service <<'DOCKERPRELOAD'\"
+                echo \"[Unit]\"
+                echo \"Description=Preload local e2e-busybox image into Docker\"
+                echo \"After=docker.service\"
+                echo \"Requires=docker.service\"
+                echo \"\"
+                echo \"[Service]\"
+                echo \"Type=oneshot\"
+                echo \"RemainAfterExit=yes\"
+                echo \"ExecStart=/bin/sh -c 'docker image inspect e2e-busybox:latest >/dev/null 2>&1 || docker import /opt/mlgate-e2e-sh.tar e2e-busybox:latest'\"
+                echo \"\"
+                echo \"[Install]\"
+                echo \"WantedBy=multi-user.target\"
+                echo \"DOCKERPRELOAD\"
+                echo \"systemctl enable docker prometheus-node-exporter mlgate-gpu-metrics.timer mlgate-e2e-docker-preload.service\"
             fi
             if [ \"\${kind}\" = \"desktop-nvidia\" ]; then
                 echo \"apt-get install -y --no-install-recommends openssl\"
@@ -619,6 +638,7 @@ scrape_configs:
           - \"/etc/prometheus/targets/ml_vms.json\"
         refresh_interval: 5s
   - job_name: \"ml-gate\"
+    honor_labels: true
     static_configs:
       - targets:
           - \"127.0.0.1:9100\"
@@ -725,6 +745,164 @@ AM
     sudo systemctl enable --now mlgate-alert-webhook.service prometheus-alertmanager
     sudo systemctl restart prometheus-alertmanager
 
+    # Local Tailscale API v2 stub for isolated E2E (OAuth token, user-invites, ACL ETag CAS)
+    sudo tee /usr/local/bin/tailscale-e2e-stub.py >/dev/null <<\"TSSTUB\"
+#!/usr/bin/env python3
+import http.server
+import json
+import re
+import threading
+import urllib.parse
+
+LOCK = threading.Lock()
+EXPECTED_TOKEN = \"e2e-ts-token\"
+EXPECTED_CLIENT_ID = \"e2e-client\"
+EXPECTED_CLIENT_SECRET = \"e2e-secret\"
+STATE: dict[str, object] = {
+    \"etag_seq\": 1,
+    \"policy\": {
+        \"groups\": {},
+        \"acls\": [],
+    },
+    \"invites\": [],
+}
+
+INVITE_RE = re.compile(r\"^/api/v2/tailnet/([^/]+)/user-invites$\")
+ACL_RE = re.compile(r\"^/api/v2/tailnet/([^/]+)/acl$\")
+
+
+class TailscaleHandler(http.server.BaseHTTPRequestHandler):
+    def _send_json(
+        self,
+        status: int,
+        payload: object,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        raw = json.dumps(payload).encode(\"utf-8\")
+        self.send_response(status)
+        self.send_header(\"Content-Type\", \"application/json\")
+        self.send_header(\"Content-Length\", str(len(raw)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _check_auth(self) -> bool:
+        auth = self.headers.get(\"Authorization\", \"\")
+        if auth != f\"Bearer {EXPECTED_TOKEN}\":
+            self._send_json(401, {\"message\": \"invalid bearer token\"})
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        path = self.path.split(\"?\", 1)[0]
+        if ACL_RE.match(path):
+            if not self._check_auth():
+                return
+            with LOCK:
+                etag = f'\"e2e-{STATE[\"etag_seq\"]}\"'
+                policy = json.loads(json.dumps(STATE[\"policy\"]))
+            self._send_json(200, policy, extra_headers={\"ETag\": etag})
+            return
+        self._send_json(404, {\"message\": \"not found\"})
+
+    def do_POST(self) -> None:
+        path = self.path.split(\"?\", 1)[0]
+        length = int(self.headers.get(\"Content-Length\", \"0\") or \"0\")
+        raw_body = self.rfile.read(length) if length > 0 else b\"\"
+
+        if path == \"/api/v2/oauth/token\":
+            form = urllib.parse.parse_qs(raw_body.decode(\"utf-8\"))
+            cid = (form.get(\"client_id\") or [\"\"])[0]
+            csec = (form.get(\"client_secret\") or [\"\"])[0]
+            if cid != EXPECTED_CLIENT_ID or csec != EXPECTED_CLIENT_SECRET:
+                self._send_json(401, {\"message\": \"invalid client credentials\"})
+                return
+            self._send_json(
+                200,
+                {
+                    \"access_token\": EXPECTED_TOKEN,
+                    \"token_type\": \"Bearer\",
+                    \"expires_in\": 3600,
+                    \"scope\": \"all\",
+                },
+            )
+            return
+
+        if INVITE_RE.match(path):
+            if not self._check_auth():
+                return
+            items = json.loads(raw_body.decode(\"utf-8\") or \"[]\")
+            out = []
+            with LOCK:
+                invites = STATE[\"invites\"]
+                assert isinstance(invites, list)
+                for idx, entry in enumerate(items if isinstance(items, list) else []):
+                    email = entry.get(\"email\", \"\") if isinstance(entry, dict) else \"\"
+                    rec = {
+                        \"id\": f\"inv-{len(invites) + idx + 1}\",
+                        \"email\": email,
+                        \"inviteUrl\": f\"https://login.tailscale.com/invite/e2e-{len(invites) + idx + 1}\",
+                        \"accepted\": False,
+                    }
+                    invites.append(rec)
+                    out.append(rec)
+            self._send_json(200, out)
+            return
+
+        if ACL_RE.match(path):
+            if not self._check_auth():
+                return
+            new_policy = json.loads(raw_body.decode(\"utf-8\") or \"{}\")
+            if not isinstance(new_policy, dict):
+                self._send_json(400, {\"message\": \"ACL body must be object\"})
+                return
+            if_match = self.headers.get(\"If-Match\")
+            with LOCK:
+                cur_etag = f'\"e2e-{STATE[\"etag_seq\"]}\"'
+                if if_match and if_match != cur_etag:
+                    self._send_json(412, {\"message\": \"Precondition Failed\"})
+                    return
+                STATE[\"policy\"] = new_policy
+                STATE[\"etag_seq\"] = int(STATE[\"etag_seq\"]) + 1  # type: ignore[arg-type]
+                next_etag = f'\"e2e-{STATE[\"etag_seq\"]}\"'
+            self._send_json(200, new_policy, extra_headers={\"ETag\": next_etag})
+            return
+
+        self._send_json(404, {\"message\": \"not found\"})
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+class ReusableServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+if __name__ == \"__main__\":
+    ReusableServer((\"127.0.0.1\", 8890), TailscaleHandler).serve_forever()
+TSSTUB
+    sudo chmod 0755 /usr/local/bin/tailscale-e2e-stub.py
+
+    sudo tee /etc/systemd/system/tailscale-e2e-stub.service >/dev/null <<\"TSUNIT\"
+[Unit]
+Description=ml-gate E2E Tailscale API v2 stub
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/tailscale-e2e-stub.py
+Restart=always
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
+TSUNIT
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now tailscale-e2e-stub.service
+
     sudo tee /etc/ml-gate/test.env >/dev/null <<\"ENVFILE\"
 ML_GATE_ENV=test
 MLGATE_PATHS__REGISTRY_DB=/var/lib/ml-gate/registry.db
@@ -742,6 +920,7 @@ MLGATE_PATHS__SMB_USERS_FILE=/etc/ml-gate/smb-users.json
 MLGATE_SMB__HOST=192.168.250.11
 MLGATE_PROMETHEUS__URL=http://127.0.0.1:9090
 MLGATE_PROMETHEUS__RELOAD_URL=http://127.0.0.1:9090/-/reload
+MLGATE_TAILSCALE__API_BASE_URL=http://127.0.0.1:8890
 MLGATE_SSH__PRIVATE_KEY_PATH=/etc/ml-gate/ssh/id_ed25519
 MLGATE_SSH__KNOWN_HOSTS_PATH=/etc/ml-gate/ssh/known_hosts
 MLGATE_SSH__BACKUP_SFTP_KEY_PATH=/etc/ml-gate/ssh/backup_sftp_ed25519
@@ -753,6 +932,8 @@ MLGATE_NETWORK__GATEWAY_IP=192.168.248.1
 MLGATE_NETWORK__VM_SUBNET_CIDR=192.168.248.0/22
 MLGATE_NETWORK__VM_IP_RANGE_START=192.168.249.1
 MLGATE_NETWORK__VM_IP_RANGE_END=192.168.249.254
+TS_OAUTH_CLIENT_ID=e2e-client
+TS_OAUTH_CLIENT_SECRET=e2e-secret
 RESTIC_PASSWORD=e2e-restic-password
 ENVFILE
     sudo chmod 0600 /etc/ml-gate/test.env
@@ -760,7 +941,7 @@ ENVFILE
     sudo tee /etc/systemd/system/ml-gate.service >/dev/null <<\"SVC\"
 [Unit]
 Description=ml-gate control plane (E2E test mode)
-After=network-online.target prometheus.service pve-e2e-api-shim.service
+After=network-online.target prometheus.service pve-e2e-api-shim.service tailscale-e2e-stub.service
 Wants=network-online.target
 
 [Service]

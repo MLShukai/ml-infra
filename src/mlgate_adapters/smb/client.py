@@ -17,6 +17,18 @@ from mlgate_core.types import SmbAccountCredentials
 from mlgate_core.validation import USERNAME_RE
 
 _SMB_USERS_ROOT = "/srv/ml/users"
+_REMOTE_USERS_FILE = "/var/lib/ml-smb/users.json"
+_REMOTE_SYNC_SCRIPT = (
+    "import os, pathlib, sys, tempfile; "
+    f"p = pathlib.Path({_REMOTE_USERS_FILE!r}); "
+    "p.parent.mkdir(parents=True, exist_ok=True); "
+    "data = sys.stdin.read(); "
+    "fd, tmp = tempfile.mkstemp(dir=p.parent, prefix='.users.', suffix='.tmp'); "
+    "os.fchmod(fd, 0o600); "
+    "f = os.fdopen(fd, 'w', encoding='utf-8'); "
+    "f.write(data); f.flush(); os.fsync(f.fileno()); f.close(); "
+    "os.replace(tmp, p)"
+)
 
 
 class _PersistedSmbUser(TypedDict):
@@ -163,9 +175,12 @@ class AsyncSshSmbGateway:
                 f"|| groupadd -g {validated_uid} {q_user}"
             )
             await self._run_checked(
-                f"id -u {q_user} >/dev/null 2>&1 "
-                f"|| useradd -M -u {validated_uid} -g {validated_uid} "
-                f"-s /usr/sbin/nologin {q_user}"
+                f"if id -u {q_user} >/dev/null 2>&1; then "
+                f"usermod -aG mlusers {q_user}; "
+                f"else "
+                f"useradd -M -u {validated_uid} -g {validated_uid} "
+                f"-G mlusers -s /usr/sbin/nologin {q_user}; "
+                f"fi"
             )
             await self._run_checked(
                 f"smbpasswd -s -a {q_user}",
@@ -183,6 +198,7 @@ class AsyncSshSmbGateway:
                 "secret": secret,
                 "enabled": True,
             }
+            await self._sync_remote_users(users)
             self._save_users(users)
             return SmbAccountCredentials(
                 username=validated_user,
@@ -208,6 +224,7 @@ class AsyncSshSmbGateway:
             users = self._load_users()
             if validated_user in users:
                 users[validated_user]["enabled"] = False
+                await self._sync_remote_users(users)
                 self._save_users(users)
 
     async def enable_user(self, username: str) -> None:
@@ -220,6 +237,7 @@ class AsyncSshSmbGateway:
             users = self._load_users()
             if validated_user in users:
                 users[validated_user]["enabled"] = True
+                await self._sync_remote_users(users)
                 self._save_users(users)
 
     async def delete_user(self, username: str) -> None:
@@ -237,7 +255,15 @@ class AsyncSshSmbGateway:
             await self._run_checked(f"rm -rf {q_dir}")
             users = self._load_users()
             if users.pop(validated_user, None) is not None:
+                await self._sync_remote_users(users)
                 self._save_users(users)
+
+    async def _sync_remote_users(self, users: dict[str, _PersistedSmbUser]) -> None:
+        payload = json.dumps(users, indent=2, sort_keys=True) + "\n"
+        await self._run_checked(
+            f"python3 -c {shlex.quote(_REMOTE_SYNC_SCRIPT)}",
+            input_data=payload,
+        )
 
     async def _run_checked(
         self, command: str, *, input_data: str | None = None

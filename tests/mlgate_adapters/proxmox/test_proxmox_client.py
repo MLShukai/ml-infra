@@ -442,6 +442,16 @@ class TestHttpxProxmoxHypervisor:
                 return httpx.Response(
                     200, json={"data": {"status": "stopped", "exitstatus": "OK"}}
                 )
+            if request.method == "GET" and path.endswith("/106/firewall/rules"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {"pos": 0, "type": "out", "action": "DROP"},
+                            {"pos": 1, "type": "in", "action": "ACCEPT"},
+                        ]
+                    },
+                )
             return httpx.Response(200, json={"data": None})
 
         hv = HttpxProxmoxHypervisor(
@@ -460,7 +470,7 @@ class TestHttpxProxmoxHypervisor:
             username="alice",
             ssh_keys=["ssh-ed25519 AAAA"],
             extra_pools=node.extra_pools,
-            firewall_rules=[],
+            firewall_rules=[{"type": "out", "action": "ACCEPT", "enable": 1}],
         )
 
         put_105 = [b for m, p, b in calls if m == "PUT" and p.endswith("/105/config")]
@@ -498,6 +508,19 @@ class TestHttpxProxmoxHypervisor:
         assert put_106["ipconfig0"] == "ip=192.168.249.11/22,gw=192.168.250.1"
         assert str(put_106["scsi1"]).startswith("fast:500")
         assert str(put_106["scsi2"]).startswith("hdd:2000")
+
+        fw_ops_106 = [
+            (m, p, b)
+            for m, p, b in calls
+            if p.startswith("/nodes/pve-test-a/qemu/106/firewall/")
+        ]
+        assert [(m, p) for m, p, _ in fw_ops_106] == [
+            ("GET", "/nodes/pve-test-a/qemu/106/firewall/rules"),
+            ("DELETE", "/nodes/pve-test-a/qemu/106/firewall/rules/1"),
+            ("DELETE", "/nodes/pve-test-a/qemu/106/firewall/rules/0"),
+            ("PUT", "/nodes/pve-test-a/qemu/106/firewall/options"),
+            ("POST", "/nodes/pve-test-a/qemu/106/firewall/rules"),
+        ]
 
     async def test_clone_vm_reattaches_source_disks_even_when_clone_fails(
         self, tmp_path: Path
@@ -819,10 +842,10 @@ class TestHttpxProxmoxHypervisor:
         assert all(g.gpu_type == "rtx-4090" for g in inv.gpus)
         assert inv.iommu_isolated is expected_isolated
 
-    async def test_probe_node_inventory_detects_shared_gpu_iommu_group(
+    async def test_probe_node_inventory_allows_shared_gpu_group_unless_unrelated_device_present(
         self, tmp_path: Path
     ):
-        def handler(request: httpx.Request) -> httpx.Response:
+        def shared_gpu_only_handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path.removeprefix("/api2/json")
             if path.endswith("/status"):
                 return httpx.Response(
@@ -842,14 +865,35 @@ class TestHttpxProxmoxHypervisor:
                             "id": "0000:01:00.0",
                             "class": "0x030000",
                             "vendor": "0x10de",
-                            "device_name": "RTX 4090",
+                            "device_name": "RTX 4060",
+                            "iommugroup": 14,
+                        },
+                        {
+                            "id": "0000:01:00.1",
+                            "class": "0x040300",
+                            "vendor": "0x10de",
+                            "device_name": "Audio",
                             "iommugroup": 14,
                         },
                         {
                             "id": "0000:02:00.0",
                             "class": "0x030000",
                             "vendor": "0x10de",
-                            "device_name": "RTX 4090",
+                            "device_name": "RTX 4060",
+                            "iommugroup": 14,
+                        },
+                        {
+                            "id": "0000:02:00.1",
+                            "class": "0x040300",
+                            "vendor": "0x10de",
+                            "device_name": "Audio",
+                            "iommugroup": 14,
+                        },
+                        {
+                            "id": "0000:00:01.0",
+                            "class": "0x060400",
+                            "vendor": "0x8086",
+                            "device_name": "PCIe Bridge",
                             "iommugroup": 14,
                         },
                     ]
@@ -858,9 +902,59 @@ class TestHttpxProxmoxHypervisor:
 
         hv = HttpxProxmoxHypervisor(
             _token_store(tmp_path),
-            transport=httpx.MockTransport(handler),
+            transport=httpx.MockTransport(shared_gpu_only_handler),
             sleep_fn=_instant_sleep,
         )
-        inv = await hv.probe_node_inventory(_sample_node())
+        inv = await hv.probe_node_inventory(_sample_node(gpus={"rtx-4060": 2}))
         assert len(inv.gpus) == 2
-        assert inv.iommu_isolated is False
+        assert inv.iommu_isolated is True
+
+        def contaminated_group_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/status"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "cpuinfo": {"cpus": 16},
+                            "memory": {"total": 64 * (1024**3)},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "0000:01:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x10de",
+                            "device_name": "RTX 4060",
+                            "iommugroup": 14,
+                        },
+                        {
+                            "id": "0000:02:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x10de",
+                            "device_name": "RTX 4060",
+                            "iommugroup": 14,
+                        },
+                        {
+                            "id": "0000:07:00.0",
+                            "class": "0x010802",
+                            "vendor": "0x144d",
+                            "device_name": "NVMe SSD Controller",
+                            "iommugroup": 14,
+                        },
+                    ]
+                },
+            )
+
+        hv_bad = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(contaminated_group_handler),
+            sleep_fn=_instant_sleep,
+        )
+        inv_bad = await hv_bad.probe_node_inventory(_sample_node(gpus={"rtx-4060": 2}))
+        assert len(inv_bad.gpus) == 2
+        assert inv_bad.iommu_isolated is False

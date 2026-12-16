@@ -241,13 +241,42 @@ class TestConfigScopeAndPrecedence:
 
     def test_validate_duration_ranges_detects_inconsistency(self, clock: FakeClock):
         now = clock.now()
-        bad_settings = [
+        bad_flavor_settings = [
             SettingRecord("request.min_duration", "flavor:4090-1", "2d", None, now),
             SettingRecord("request.default_duration", "*", "1d", None, now),
         ]
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as exc_flavor:
             validate_duration_ranges(
-                bad_settings,
+                bad_flavor_settings,
                 flavor_names=frozenset({"4090-1"}),
                 node_names=frozenset({"gpu-01"}),
             )
+        assert "flavor:4090-1" in str(exc_flavor.value)
+
+        bad_node_settings = [
+            SettingRecord("request.default_duration", "*", "1d", None, now),
+            SettingRecord("request.max_duration", "node:gpu-01", "12h", None, now),
+        ]
+        with pytest.raises(ValidationError) as exc_node:
+            validate_duration_ranges(
+                bad_node_settings,
+                flavor_names=frozenset({"4090-1"}),
+                node_names=frozenset({"gpu-01"}),
+            )
+        assert "node:gpu-01" in str(exc_node.value)
+
+        valid_combined_settings = [
+            SettingRecord("request.min_duration", "flavor:4090-1", "2h", None, now),
+            SettingRecord(
+                "request.default_duration", "flavor:4090-1", "12h", None, now
+            ),
+            SettingRecord("request.max_duration", "flavor:4090-1", "7d", None, now),
+            SettingRecord("request.min_duration", "node:gpu-01", "4h", None, now),
+            SettingRecord("request.default_duration", "node:gpu-01", "1d", None, now),
+            SettingRecord("request.max_duration", "node:gpu-01", "3d", None, now),
+        ]
+        validate_duration_ranges(
+            valid_combined_settings,
+            flavor_names=frozenset({"4090-1"}),
+            node_names=frozenset({"gpu-01"}),
+        )

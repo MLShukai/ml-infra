@@ -41,6 +41,7 @@ from provision.node_onboard import (
     load_guest_init_script,
     merge_etc_modules,
     merge_kernel_cmdline,
+    parse_rpool_devices,
     render_blacklist_conf,
     render_vfio_conf,
     select_required_templates,
@@ -626,6 +627,52 @@ class TestStorageSafetyGuard:
             )
         assert "rpool" in str(exc_rpool.value)
 
+    def test_rejects_rpool_by_id_symlink_resolved_to_canonical_disk(self):
+        lsblk = _sample_lsblk()
+        by_id_rpool = (
+            "  pool: rpool\n"
+            " config:\n"
+            "    NAME                                       STATE\n"
+            "    rpool                                      ONLINE\n"
+            "      /dev/disk/by-id/nvme-mirror-disk-part3   ONLINE\n"
+        )
+        symlinks = {
+            "/dev/disk/by-id/nvme-mirror-disk-part3": "/dev/nvme1n1p3",
+            "/dev/disk/by-id/nvme-fast-2tb": "/dev/nvme1n1",
+            "/dev/disk/by-id/nvme-os-1tb": "/dev/nvme0n1",
+        }
+
+        def _realpath(path: str) -> str:
+            return symlinks.get(path, path)
+
+        resolved_devs = parse_rpool_devices(by_id_rpool, realpath_fn=_realpath)
+        assert resolved_devs == {"/dev/nvme1n1p3"}
+
+        with pytest.raises(StateError) as exc_rpool_symlink:
+            check_safe_extra_disk(
+                "/dev/disk/by-id/nvme-fast-2tb",
+                "/dev/disk/by-id/nvme-os-1tb",
+                lsblk,
+                rpool_status_text=by_id_rpool,
+                realpath_fn=_realpath,
+            )
+        assert "rpool" in str(exc_rpool_symlink.value)
+
+    async def test_ensure_extra_pools_resolves_rpool_by_id_symlinks(self):
+        runner = FakeSshRunner()
+        runner.rpool_status = (
+            "  pool: rpool\n"
+            " config:\n"
+            "    NAME                                   STATE\n"
+            "    rpool                                  ONLINE\n"
+            "      /dev/disk/by-id/nvme-fast-2tb-part3  ONLINE\n"
+        )
+        runner.symlinks["/dev/disk/by-id/nvme-fast-2tb-part3"] = "/dev/nvme1n1p3"
+        _, node_def = _sample_node()
+        with pytest.raises(StateError) as exc_rpool:
+            await ensure_extra_pools(runner, node_def)
+        assert "rpool" in str(exc_rpool.value)
+
     def test_rejects_mounted_or_formatted_disk(self):
         lsblk = _sample_lsblk()
         with pytest.raises(StateError) as exc_mount:
@@ -1001,6 +1048,9 @@ class TestShellHelpers:
         assert "AutomaticLoginEnable=true" in content
         assert "grdctl" in content
         assert "sunshine" in content
+        assert "docker0" in content
+        assert "virbr" in content
+        assert "ip -4 route show default" in content
 
     def test_gpu_metrics_script_writes_prom_atomically(self):
         content = load_gpu_metrics_script()

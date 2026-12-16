@@ -130,5 +130,12 @@ if command -v sunshine >/dev/null 2>&1; then
         systemctl --user enable --now sunshine.service >/dev/null 2>&1 || true
 fi
 
-VM_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)"
+VM_IP=""
+DEFAULT_IF="$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true)"
+if [[ -n "$DEFAULT_IF" && ! "$DEFAULT_IF" =~ ^(lo|docker0|br-.*|veth.*|virbr.*)$ ]]; then
+    VM_IP="$(ip -4 -o addr show dev "$DEFAULT_IF" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)"
+fi
+if [[ -z "$VM_IP" ]]; then
+    VM_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(lo|docker0|br-|veth|virbr)/ {print $4; exit}' | cut -d/ -f1 || true)"
+fi
 printf '{"ip": "%s"}\n' "$VM_IP"

@@ -156,6 +156,19 @@ class TestE2eStructure:
         ):
             assert helper in prov
 
+    def test_provision_configures_prometheus_tailscale_stub_and_docker_image(self):
+        prov = (E2E_DIR / "provision-cluster.sh").read_text(encoding="utf-8")
+        assert "honor_labels: true" in prov
+        assert "tailscale-e2e-stub" in prov
+        assert "127.0.0.1:8890" in prov
+        assert "TS_OAUTH_CLIENT_ID=e2e-client" in prov
+        assert "TS_OAUTH_CLIENT_SECRET=e2e-secret" in prov
+        assert "MLGATE_TAILSCALE__API_BASE_URL=http://127.0.0.1:8890" in prov
+        assert "e2e-busybox:latest" in prov
+
+        scenarios = SCENARIOS_PY.read_text(encoding="utf-8")
+        assert "|| sudo sh" not in scenarios
+
     def test_scenarios_file_defines_all_ten_e2e_tests(self):
         tree = ast.parse(SCENARIOS_PY.read_text(encoding="utf-8"), str(SCENARIOS_PY))
         found_tests: list[str] = []

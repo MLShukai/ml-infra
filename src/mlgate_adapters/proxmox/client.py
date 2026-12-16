@@ -402,6 +402,29 @@ class HttpxProxmoxHypervisor:
         vmid: int,
         firewall_rules: Sequence[dict[str, object]],
     ) -> None:
+        existing_rules = await self._request_data(
+            client,
+            "GET",
+            f"/nodes/{node_name}/qemu/{vmid}/firewall/rules",
+        )
+        if isinstance(existing_rules, list):
+            positions: list[int] = []
+            for idx, entry in enumerate(cast(list[object], existing_rules)):
+                if isinstance(entry, Mapping):
+                    raw_pos = cast(Mapping[str, object], entry).get("pos")
+                    pos = (
+                        raw_pos
+                        if isinstance(raw_pos, int) and not isinstance(raw_pos, bool)
+                        else idx
+                    )
+                    positions.append(pos)
+            for pos in sorted(positions, reverse=True):
+                await self._request_data(
+                    client,
+                    "DELETE",
+                    f"/nodes/{node_name}/qemu/{vmid}/firewall/rules/{pos}",
+                )
+
         await self._request_data(
             client,
             "PUT",
@@ -979,11 +1002,9 @@ class HttpxProxmoxHypervisor:
             )
             gpu_slots_by_group.setdefault(iommu_group, set()).add(_pci_slot(pci_addr))
 
-        # Verify each GPU slot is in its own IOMMU group and shares the group
-        # only with sibling functions of the same physical slot or PCI bridges.
-        if any(len(slots) > 1 for slots in gpu_slots_by_group.values()):
-            iommu_isolated = False
-
+        # Verify GPU IOMMU groups are valid and contain no unrelated non-bridge
+        # devices; multiple GPUs sharing a group is valid for full-set nodes
+        # (validated against allow_flavors during onboarding).
         if iommu_isolated and gpu_slots_by_group:
             for entry in all_pci:
                 raw_iommu = entry.get("iommugroup")

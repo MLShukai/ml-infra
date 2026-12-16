@@ -947,3 +947,214 @@ class TestDispatchQueueRollback:
         assert registry.get_vm_by_id(q_amd.id).state == "running"  # type: ignore[union-attr]
         assert sum(1 for n in notifier.sent if n.kind == "queue_dispatch_failed") == 2
         assert alice.discord_id == "d-alice"
+
+
+class TestPartialFailureRollbackRegressions:
+    async def test_start_vm_configure_guest_failure_shuts_down_vm_and_detaches_gpus(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        node = make_node("gpu-01", gpus={"rtx4090": 1})
+        registry.upsert_node(node)
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        req = await request_vm(
+            alice,
+            "4090-1",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        await shutdown_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req.vm.vmid is not None
+
+        hypervisor.fail_methods.add(("configure_guest", "gpu-01"))
+        with pytest.raises(RuntimeError, match="configure_guest"):
+            await start_vm(
+                alice,
+                req.vm.name,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        assert hypervisor.vm_statuses[("gpu-01", req.vm.vmid)] == "stopped"
+        assert hypervisor.vms[("gpu-01", req.vm.vmid)]["gpus"] == []
+        stored = registry.get_vm_by_id(req.vm.id)
+        assert stored is not None and stored.state == "stopped"
+        assert stored.assigned_gpus is None
+
+    async def test_dispatch_queue_start_queued_configure_guest_failure_shuts_down_vm(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        user_a = registry.get_user_by_discord_id("d-alice")
+        assert user_a is not None
+        now = clock.now()
+        q_sq = registry.create_vm(
+            name="alice-sq",
+            user_id=user_a.id,
+            node="gpu-01",
+            vmid=101,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="start_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=now,
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+        )
+        hypervisor.vms[("gpu-01", 101)] = {"name": "alice-sq", "gpus": []}
+        hypervisor.vm_statuses[("gpu-01", 101)] = "stopped"
+        hypervisor.fail_methods.add(("configure_guest", "gpu-01"))
+
+        dispatched = await dispatch_queue(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert dispatched == []
+        assert hypervisor.vm_statuses[("gpu-01", 101)] == "stopped"
+        assert hypervisor.vms[("gpu-01", 101)]["gpus"] == []
+        stored = registry.get_vm_by_id(q_sq.id)
+        assert stored is not None and stored.state == "stopped"
+
+    async def test_clone_vm_partial_failure_cleans_up_orphaned_proxmox_vm(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        req = await request_vm(
+            alice,
+            "4090-1",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        await shutdown_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        # Simulate Proxmox clone creating VMID 101 before failing on config/firewall.
+        orig_clone_vm = hypervisor.clone_vm
+
+        async def _partial_fail_clone(*args, **kwargs):
+            await orig_clone_vm(*args, **kwargs)
+            raise RuntimeError("simulated post-clone firewall failure")
+
+        hypervisor.clone_vm = _partial_fail_clone  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="firewall failure"):
+            await clone_vm(
+                alice,
+                req.vm.name,
+                new_name="broken",
+                registry=registry,
+                hypervisor=hypervisor,
+                clock=clock,
+                config=core_config,
+            )
+
+        assert ("gpu-01", 101) not in hypervisor.vms
+        assert registry.get_vm_by_name("alice-broken") is None

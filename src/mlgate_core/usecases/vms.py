@@ -83,6 +83,13 @@ from mlgate_core.validation import (
 )
 
 
+def _resolve_shutdown_timeout_s(registry: Registry, node_name: str) -> int:
+    timeout_raw, _ = resolve_setting(
+        "shutdown.timeout", registry.list_settings(), node=node_name
+    )
+    return parse_setting_seconds("shutdown.timeout", timeout_raw)
+
+
 def _ip_prefix_len(vm_subnet_cidr: str) -> int:
     return ipaddress.IPv4Network(vm_subnet_cidr, strict=False).prefixlen
 
@@ -279,6 +286,7 @@ async def dispatch_queue(
             )
         else:
             assert vm.vmid is not None
+            started_on_hypervisor = False
             try:
                 smb_secret = await _ensure_smb_secret(smb, owner, vm.image)
                 await hypervisor.start_vm(
@@ -287,6 +295,7 @@ async def dispatch_queue(
                     flavor=flavor,
                     assigned_gpus=action.assigned_gpus,
                 )
+                started_on_hypervisor = True
                 await hypervisor.configure_guest(
                     action.node,
                     vmid=vm.vmid,
@@ -302,6 +311,16 @@ async def dispatch_queue(
                         action.node, vmid=vm.vmid, username=owner.username
                     )
             except Exception as exc:
+                if started_on_hypervisor:
+                    try:
+                        timeout_s = _resolve_shutdown_timeout_s(
+                            registry, action.node.name
+                        )
+                        await hypervisor.shutdown_vm(
+                            action.node, vmid=vm.vmid, timeout_s=timeout_s
+                        )
+                    except Exception:
+                        pass
                 registry.update_vm(
                     vm.id,
                     state="stopped",
@@ -857,42 +876,55 @@ async def start_vm(
     now = clock.now()
 
     if gpu_slice is not None:
-        smb_secret = await _ensure_smb_secret(smb, user, vm.image)
-        await hypervisor.start_vm(
-            node,
-            vmid=vm.vmid,
-            flavor=flavor,
-            assigned_gpus=gpu_slice,
-        )
-        await hypervisor.configure_guest(
-            node,
-            vmid=vm.vmid,
-            username=user.username,
-            uid=user.uid,
-            image=vm.image,
-            smb_ip=cfg.smb_ip,
-            smb_secret=smb_secret,
-            regenerate_identity=vm.needs_identity_regen,
-        )
+        started_on_hypervisor = False
         desktop_creds: DesktopCredentials | None = None
-        if vm.image == "desktop":
-            desktop_creds = await hypervisor.setup_desktop(
-                node, vmid=vm.vmid, username=user.username
+        try:
+            smb_secret = await _ensure_smb_secret(smb, user, vm.image)
+            await hypervisor.start_vm(
+                node,
+                vmid=vm.vmid,
+                flavor=flavor,
+                assigned_gpus=gpu_slice,
             )
+            started_on_hypervisor = True
+            await hypervisor.configure_guest(
+                node,
+                vmid=vm.vmid,
+                username=user.username,
+                uid=user.uid,
+                image=vm.image,
+                smb_ip=cfg.smb_ip,
+                smb_secret=smb_secret,
+                regenerate_identity=vm.needs_identity_regen,
+            )
+            if vm.image == "desktop":
+                desktop_creds = await hypervisor.setup_desktop(
+                    node, vmid=vm.vmid, username=user.username
+                )
 
-        expires_at = now + timedelta(seconds=duration_s)
-        updated = registry.update_vm(
-            vm.id,
-            flavor=flavor.name,
-            state="running",
-            assigned_gpus=tuple(g.gpu_id for g in gpu_slice),
-            requested_duration_s=duration_s,
-            queued_at=None,
-            started_at=now,
-            expires_at=expires_at,
-            expiring_notified=False,
-            needs_identity_regen=False,
-        )
+            expires_at = now + timedelta(seconds=duration_s)
+            updated = registry.update_vm(
+                vm.id,
+                flavor=flavor.name,
+                state="running",
+                assigned_gpus=tuple(g.gpu_id for g in gpu_slice),
+                requested_duration_s=duration_s,
+                queued_at=None,
+                started_at=now,
+                expires_at=expires_at,
+                expiring_notified=False,
+                needs_identity_regen=False,
+            )
+        except Exception:
+            if started_on_hypervisor:
+                try:
+                    timeout_s = _resolve_shutdown_timeout_s(registry, node.name)
+                    await hypervisor.shutdown_vm(
+                        node, vmid=vm.vmid, timeout_s=timeout_s
+                    )
+                except Exception:
+                    pass
+            raise
         await rebuild_tailscale_acl(registry, tailscale, cfg)
         await sync_prometheus_targets(registry, metrics)
 
@@ -1100,37 +1132,44 @@ async def clone_vm(
     firewall_rules = build_vm_firewall_rules(cfg)
     ip_cidr = f"{new_ip}/{_ip_prefix_len(cfg.vm_subnet_cidr)}"
 
-    await hypervisor.clone_vm(
-        node,
-        source_vmid=source.vmid,
-        new_vmid=new_vmid,
-        new_name=cloned_name,
-        ip_cidr=ip_cidr,
-        gateway=cfg.gateway_ip,
-        username=user.username,
-        ssh_keys=ssh_keys,
-        extra_pools=node.extra_pools,
-        firewall_rules=firewall_rules,
-    )
+    try:
+        await hypervisor.clone_vm(
+            node,
+            source_vmid=source.vmid,
+            new_vmid=new_vmid,
+            new_name=cloned_name,
+            ip_cidr=ip_cidr,
+            gateway=cfg.gateway_ip,
+            username=user.username,
+            ssh_keys=ssh_keys,
+            extra_pools=node.extra_pools,
+            firewall_rules=firewall_rules,
+        )
 
-    now = clock.now()
-    cloned_vm = registry.create_vm(
-        name=cloned_name,
-        user_id=user.id,
-        node=node.name,
-        vmid=new_vmid,
-        ip=new_ip,
-        flavor=source.flavor,
-        image=source.image,
-        state="stopped",
-        assigned_gpus=None,
-        requested_duration_s=source.requested_duration_s,
-        queued_at=None,
-        started_at=None,
-        expires_at=None,
-        created_at=now,
-        needs_identity_regen=True,
-    )
+        now = clock.now()
+        cloned_vm = registry.create_vm(
+            name=cloned_name,
+            user_id=user.id,
+            node=node.name,
+            vmid=new_vmid,
+            ip=new_ip,
+            flavor=source.flavor,
+            image=source.image,
+            state="stopped",
+            assigned_gpus=None,
+            requested_duration_s=source.requested_duration_s,
+            queued_at=None,
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+            needs_identity_regen=True,
+        )
+    except Exception:
+        try:
+            await hypervisor.destroy_vm(node, vmid=new_vmid)
+        except Exception:
+            pass
+        raise
     registry.record_event(
         at=now,
         kind="vm_cloned",

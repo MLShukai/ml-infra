@@ -799,3 +799,22 @@ class TestProvisionTemplates:
                 assert legacy not in content, (
                     f"Legacy v1 string {legacy!r} found in {path}"
                 )
+
+    def test_prometheus_ml_gate_job_honors_textfile_node_labels(self, tmp_path: Path):
+        env = _base_env(tmp_path)
+        res = _run_install(["render", "prometheus"], env=env)
+        assert res.returncode == 0
+        rendered_cfg = yaml.safe_load(res.stdout)
+        rendered_jobs = {j["job_name"]: j for j in rendered_cfg["scrape_configs"]}
+        assert rendered_jobs["ml-gate"].get("honor_labels") is True
+
+        raw_tpl = (TEMPLATES_DIR / "prometheus.yml.j2").read_text(encoding="utf-8")
+        tpl_yaml = re.sub(
+            r"\{\{\s*[a-zA-Z0-9_]+\s*\|\s*default\('([^']*)'\)\s*\}\}",
+            r"\1",
+            raw_tpl,
+        )
+        tpl_yaml = re.sub(r"\{%.*?%\}", "", tpl_yaml)
+        tpl_cfg = yaml.safe_load(tpl_yaml)
+        tpl_jobs = {j["job_name"]: j for j in tpl_cfg["scrape_configs"]}
+        assert tpl_jobs["ml-gate"].get("honor_labels") is True

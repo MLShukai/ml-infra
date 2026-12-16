@@ -8,6 +8,7 @@ from discord import app_commands
 
 from mlgate_adapters.discord.commands import register_commands
 from mlgate_adapters.discord.views import (
+    StatusBoardDetailSelect,
     StatusBoardView,
     build_discord_notifier_callbacks,
 )
@@ -42,6 +43,11 @@ class MlgateDiscordBot(discord.Client):
         """Return the ``app_commands.CommandTree`` bound to this bot."""
         return self._tree
 
+    @property
+    def runtime(self) -> RuntimeContainer:
+        """Return the ``RuntimeContainer`` bound to this bot."""
+        return self._runtime
+
     def _bind_notifier(self) -> None:
         if self._notifier_bound:
             return
@@ -58,6 +64,7 @@ class MlgateDiscordBot(discord.Client):
         if self._persistent_views_added:
             return
         self.add_view(StatusBoardView(self._runtime))
+        self.add_dynamic_items(StatusBoardDetailSelect)
         self._persistent_views_added = True
 
     @override
