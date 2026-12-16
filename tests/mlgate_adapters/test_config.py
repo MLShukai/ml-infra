@@ -307,10 +307,8 @@ class TestRepoDeclarativeFiles:
             if "alert" in rule
         ]
         assert set(rules) == {
-            "MachineDown",
-            "MlgateTickStale",
-            "DiskUsageHigh",
+            "NodeDown",
+            "NodeStorageHigh",
             "GpuTemperatureHigh",
-            "NasNotMounted",
             "BackupStale",
         }

@@ -1,0 +1,866 @@
+"""Contract tests for ``mlgate_adapters.proxmox`` using ``httpx.MockTransport``."""
+
+import json
+import stat
+import urllib.parse
+from pathlib import Path
+from typing import cast
+
+import httpx
+import pytest
+
+from mlgate_adapters.proxmox import (
+    HttpxProxmoxHypervisor,
+    PveNodeToken,
+    PveTokenStore,
+)
+from mlgate_core.errors import ExternalServiceError
+from mlgate_core.machines import ExtraPoolDef, FlavorDef
+from mlgate_core.ports import Hypervisor
+from mlgate_core.scheduler import build_vm_firewall_rules
+from mlgate_core.types import CoreConfig, Node, NodeGpuInfo
+
+
+async def _instant_sleep(_seconds: float) -> None:
+    return None
+
+
+def _sample_node(
+    name: str = "pve-test-a",
+    ip: str = "192.168.250.21",
+    *,
+    gpus: dict[str, int] | None = None,
+) -> Node:
+    return Node(
+        name=name,
+        ip=ip,
+        mac="aa:bb:cc:dd:ee:01",
+        state="active",
+        install_locked=True,
+        maintenance=False,
+        onboard_step="completed",
+        inventory=None,
+        templates_rev=None,
+        install_disk="/dev/nvme0n1",
+        gpus=gpus or {"rtx-4090": 2},
+        extra_pools={
+            "fast": ExtraPoolDef(
+                name="fast",
+                device="/dev/nvme1n1",
+                kind="zfs",
+                vm_quota_gb=500,
+            ),
+            "hdd": ExtraPoolDef(
+                name="hdd",
+                device="/dev/sda",
+                kind="lvmthin",
+                vm_quota_gb=2000,
+            ),
+        },
+    )
+
+
+def _sample_flavor() -> FlavorDef:
+    return FlavorDef(
+        name="4090-1",
+        gpus={"rtx-4090": 1},
+        vcpus=8,
+        ram_gb=64,
+        disk_gb=150,
+    )
+
+
+def _sample_gpu(idx: int = 0) -> NodeGpuInfo:
+    return NodeGpuInfo(
+        gpu_id=f"gpu-{idx}",
+        gpu_type="rtx-4090",
+        pci_address=f"0000:0{idx + 1}:00.0",
+        iommu_group=14 + idx,
+        vram_gb=24,
+    )
+
+
+def _token_store(tmp_path: Path, node_name: str = "pve-test-a") -> PveTokenStore:
+    store = PveTokenStore(tmp_path / "pve-tokens.json")
+    store.set(
+        node_name,
+        PveNodeToken(token_id="mlgate@pve!api", secret="test-secret-token"),
+    )
+    return store
+
+
+def _json_body(request: httpx.Request) -> dict[str, object]:
+    if not request.content:
+        return {}
+    return cast(dict[str, object], json.loads(request.content.decode("utf-8")))
+
+
+class TestPveTokenStore:
+    def test_atomic_write_sets_0600_and_roundtrips(self, tmp_path: Path):
+        token_file = tmp_path / "nested" / "pve-tokens.json"
+        store = PveTokenStore(token_file)
+        assert store.load_all() == {}
+        assert store.get("pve-a") is None
+
+        store.set("pve-a", PveNodeToken(token_id="root@pam!mlgate", secret="sec-1"))
+        store.set("pve-b", PveNodeToken(token_id="root@pam!mlgate", secret="sec-2"))
+
+        mode = stat.S_IMODE(token_file.stat().st_mode)
+        assert mode == 0o600
+
+        reloaded = PveTokenStore(token_file).load_all()
+        assert reloaded == {
+            "pve-a": PveNodeToken(token_id="root@pam!mlgate", secret="sec-1"),
+            "pve-b": PveNodeToken(token_id="root@pam!mlgate", secret="sec-2"),
+        }
+
+        assert store.remove("pve-a") is True
+        assert store.remove("pve-a") is False
+        assert store.get("pve-a") is None
+        assert store.get("pve-b") is not None
+
+    async def test_missing_node_token_raises(self, tmp_path: Path):
+        store = PveTokenStore(tmp_path / "pve-tokens.json")
+        hv = HttpxProxmoxHypervisor(store, sleep_fn=_instant_sleep)
+        with pytest.raises(ExternalServiceError) as exc_info:
+            await hv.get_vm_status(_sample_node(), vmid=100)
+        assert "token" in str(exc_info.value).lower()
+
+
+class TestHttpxProxmoxHypervisor:
+    def test_implements_hypervisor_protocol(self, tmp_path: Path):
+        hv: Hypervisor = HttpxProxmoxHypervisor(_token_store(tmp_path))
+        assert hv is not None
+
+    async def test_create_vm_full_flow_with_upid_and_qga_polling(self, tmp_path: Path):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+        task_polls = 0
+        qga_pings = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal task_polls, qga_pings
+            assert (
+                request.headers.get("Authorization")
+                == "PVEAPIToken=mlgate@pve!api=test-secret-token"
+            )
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+
+            if path == "/nodes/pve-test-a/qemu/9001/clone":
+                return httpx.Response(200, json={"data": "UPID:pve-test-a:0001:clone"})
+            if path.startswith("/nodes/pve-test-a/tasks/") and path.endswith("/status"):
+                task_polls += 1
+                if task_polls == 1:
+                    return httpx.Response(200, json={"data": {"status": "running"}})
+                return httpx.Response(
+                    200, json={"data": {"status": "stopped", "exitstatus": "OK"}}
+                )
+            if path == "/nodes/pve-test-a/qemu/105/agent/ping":
+                qga_pings += 1
+                if qga_pings < 3:
+                    return httpx.Response(
+                        500,
+                        json={"data": None, "errors": "QEMU guest agent not running"},
+                    )
+                return httpx.Response(200, json={"data": {}})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+            task_poll_interval_s=0.01,
+            qga_poll_interval_s=0.01,
+            qga_poll_timeout_s=1.0,
+        )
+        node = _sample_node()
+        cfg = CoreConfig(
+            ml_gate_ip="192.168.250.2",
+            smb_ip="192.168.250.3",
+            gateway_ip="192.168.250.1",
+            vm_subnet_cidr="192.168.248.0/22",
+            corp_subnet_cidr="192.168.100.0/23",
+        )
+        fw_rules = build_vm_firewall_rules(cfg)
+
+        await hv.create_vm(
+            node,
+            vmid=105,
+            name="alice-1",
+            template_vmid=9001,
+            flavor=_sample_flavor(),
+            image="default",
+            ip_cidr="192.168.249.10/22",
+            gateway="192.168.250.1",
+            username="alice",
+            ssh_keys=["ssh-ed25519 AAAAkey1", "ssh-ed25519 AAAAkey2"],
+            assigned_gpus=[_sample_gpu(0)],
+            extra_pools=node.extra_pools,
+            firewall_rules=fw_rules,
+        )
+
+        methods_paths = [(m, p) for m, p, _ in calls]
+        assert ("POST", "/nodes/pve-test-a/qemu/9001/clone") in methods_paths
+        assert ("PUT", "/nodes/pve-test-a/qemu/105/resize") in methods_paths
+        assert ("PUT", "/nodes/pve-test-a/qemu/105/config") in methods_paths
+        assert ("PUT", "/nodes/pve-test-a/qemu/105/firewall/options") in methods_paths
+        assert ("POST", "/nodes/pve-test-a/qemu/105/status/start") in methods_paths
+        assert task_polls == 2
+        assert qga_pings == 3
+
+        clone_body = next(b for m, p, b in calls if p.endswith("/clone"))
+        assert clone_body == {"newid": 105, "name": "alice-1", "full": 0}
+
+        resize_body = next(b for m, p, b in calls if p.endswith("/resize"))
+        assert resize_body == {"disk": "scsi0", "size": "150G"}
+
+        cfg_body = next(b for m, p, b in calls if p.endswith("/105/config"))
+        assert cfg_body["cores"] == 8
+        assert cfg_body["memory"] == 64 * 1024
+        assert cfg_body["ciuser"] == "alice"
+        assert cfg_body["ipconfig0"] == "ip=192.168.249.10/22,gw=192.168.250.1"
+        assert cfg_body["nameserver"] == "192.168.250.1"
+        assert urllib.parse.unquote(str(cfg_body["sshkeys"])) == (
+            "ssh-ed25519 AAAAkey1\nssh-ed25519 AAAAkey2"
+        )
+        assert str(cfg_body["scsi1"]).startswith("fast:500")
+        assert str(cfg_body["scsi2"]).startswith("hdd:2000")
+        assert cfg_body["hostpci0"] == "0000:01:00.0,pcie=1"
+
+        fw_posted = [
+            b for m, p, b in calls if m == "POST" and p.endswith("/firewall/rules")
+        ]
+        assert len(fw_posted) == len(fw_rules)
+        assert [r["pos"] for r in fw_posted] == list(range(len(fw_rules)))
+
+    async def test_create_vm_upid_failure_and_qga_timeout(self, tmp_path: Path):
+        def failed_task_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/clone"):
+                return httpx.Response(200, json={"data": "UPID:pve-test-a:fail"})
+            if "/tasks/" in path:
+                return httpx.Response(
+                    200,
+                    json={"data": {"status": "stopped", "exitstatus": "clone failed"}},
+                )
+            return httpx.Response(200, json={"data": None})
+
+        hv_fail = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(failed_task_handler),
+            sleep_fn=_instant_sleep,
+        )
+        with pytest.raises(ExternalServiceError) as exc_info:
+            await hv_fail.create_vm(
+                _sample_node(),
+                vmid=105,
+                name="alice-1",
+                template_vmid=9001,
+                flavor=_sample_flavor(),
+                image="default",
+                ip_cidr="192.168.249.10/22",
+                gateway="192.168.250.1",
+                username="alice",
+                ssh_keys=["ssh-ed25519 AAAA"],
+                assigned_gpus=[_sample_gpu(0)],
+                extra_pools={},
+                firewall_rules=[],
+            )
+        assert "clone failed" in str(exc_info.value)
+
+        def qga_timeout_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/agent/ping"):
+                return httpx.Response(500, json={"data": None})
+            return httpx.Response(200, json={"data": None})
+
+        hv_timeout = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(qga_timeout_handler),
+            sleep_fn=_instant_sleep,
+            qga_poll_timeout_s=0.05,
+            qga_poll_interval_s=0.02,
+        )
+        with pytest.raises(ExternalServiceError) as exc_info2:
+            await hv_timeout.create_vm(
+                _sample_node(),
+                vmid=105,
+                name="alice-1",
+                template_vmid=9001,
+                flavor=_sample_flavor(),
+                image="default",
+                ip_cidr="192.168.249.10/22",
+                gateway="192.168.250.1",
+                username="alice",
+                ssh_keys=["ssh-ed25519 AAAA"],
+                assigned_gpus=[_sample_gpu(0)],
+                extra_pools={},
+                firewall_rules=[],
+            )
+        assert "timed out" in str(exc_info2.value).lower()
+
+    async def test_start_vm_reconfigures_gpus_and_deletes_stale_hostpci(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if request.method == "GET" and path.endswith("/105/config"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "cores": 16,
+                            "memory": 131072,
+                            "hostpci0": "0000:01:00.0,pcie=1",
+                            "hostpci1": "0000:02:00.0,pcie=1",
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        await hv.start_vm(
+            _sample_node(),
+            vmid=105,
+            flavor=_sample_flavor(),
+            assigned_gpus=[_sample_gpu(0)],
+        )
+
+        put_body = next(
+            b for m, p, b in calls if m == "PUT" and p.endswith("/105/config")
+        )
+        assert put_body["cores"] == 8
+        assert put_body["memory"] == 64 * 1024
+        assert put_body["hostpci0"] == "0000:01:00.0,pcie=1"
+        assert put_body["delete"] == "hostpci1"
+        assert ("POST", "/nodes/pve-test-a/qemu/105/status/start", {}) in calls
+        assert ("POST", "/nodes/pve-test-a/qemu/105/agent/ping", {}) in calls
+
+    async def test_shutdown_vm_graceful_and_forced_fallback_detach_gpus(
+        self, tmp_path: Path
+    ):
+        # Graceful path
+        graceful_calls: list[tuple[str, str, dict[str, object]]] = []
+        status_checks = 0
+
+        def graceful_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal status_checks
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            graceful_calls.append((request.method, path, body))
+            if path.endswith("/status/current"):
+                status_checks += 1
+                state = "running" if status_checks == 1 else "stopped"
+                return httpx.Response(200, json={"data": {"status": state}})
+            if request.method == "GET" and path.endswith("/config"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "hostpci0": "0000:01:00.0,pcie=1",
+                            "hostpci1": "0000:02:00.0,pcie=1",
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(graceful_handler),
+            sleep_fn=_instant_sleep,
+        )
+        await hv.shutdown_vm(_sample_node(), vmid=105, timeout_s=30)
+
+        assert not any(p.endswith("/status/stop") for _, p, _ in graceful_calls)
+        detach = next(
+            b for m, p, b in graceful_calls if m == "PUT" and p.endswith("/config")
+        )
+        assert detach == {"delete": "hostpci0,hostpci1"}
+
+        # Forced fallback path when ACPI shutdown does not stop VM within timeout
+        forced_calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def forced_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            forced_calls.append((request.method, path, body))
+            if path.endswith("/status/current"):
+                return httpx.Response(200, json={"data": {"status": "running"}})
+            if request.method == "GET" and path.endswith("/config"):
+                return httpx.Response(
+                    200, json={"data": {"hostpci0": "0000:01:00.0,pcie=1"}}
+                )
+            return httpx.Response(200, json={"data": None})
+
+        hv_forced = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(forced_handler),
+            sleep_fn=_instant_sleep,
+            task_poll_interval_s=0.5,
+        )
+        await hv_forced.shutdown_vm(_sample_node(), vmid=105, timeout_s=1)
+
+        assert any(p.endswith("/status/shutdown") for _, p, _ in forced_calls)
+        assert any(p.endswith("/status/stop") for _, p, _ in forced_calls)
+        detach2 = next(
+            b for m, p, b in forced_calls if m == "PUT" and p.endswith("/config")
+        )
+        assert detach2 == {"delete": "hostpci0"}
+
+    async def test_clone_vm_detaches_extra_disks_around_full_clone_and_reattaches(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if request.method == "GET" and path.endswith("/105/config"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "scsi0": "local-zfs:vm-105-disk-0,size=150G",
+                            "scsi1": "fast:vm-105-disk-0,size=500G",
+                            "scsi2": "hdd:vm-105-disk-0,size=2000G",
+                        }
+                    },
+                )
+            if path == "/nodes/pve-test-a/qemu/105/clone":
+                return httpx.Response(200, json={"data": "UPID:pve-test-a:clone"})
+            if "/tasks/" in path:
+                return httpx.Response(
+                    200, json={"data": {"status": "stopped", "exitstatus": "OK"}}
+                )
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        node = _sample_node()
+        await hv.clone_vm(
+            node,
+            source_vmid=105,
+            new_vmid=106,
+            new_name="alice-copy",
+            ip_cidr="192.168.249.11/22",
+            gateway="192.168.250.1",
+            username="alice",
+            ssh_keys=["ssh-ed25519 AAAA"],
+            extra_pools=node.extra_pools,
+            firewall_rules=[],
+        )
+
+        put_105 = [b for m, p, b in calls if m == "PUT" and p.endswith("/105/config")]
+        assert put_105[0] == {"delete": "scsi1,scsi2"}
+        assert put_105[1] == {
+            "scsi1": "fast:vm-105-disk-0,size=500G",
+            "scsi2": "hdd:vm-105-disk-0,size=2000G",
+        }
+        idx_detach = next(
+            i
+            for i, (m, p, _) in enumerate(calls)
+            if m == "PUT" and p.endswith("/105/config")
+        )
+        idx_clone = next(
+            i for i, (_, p, _) in enumerate(calls) if p.endswith("/105/clone")
+        )
+        idx_reattach = next(
+            i
+            for i, (m, p, b) in enumerate(calls)
+            if m == "PUT" and p.endswith("/105/config") and "scsi1" in b
+        )
+        assert idx_detach < idx_clone < idx_reattach
+
+        clone_body = calls[idx_clone][2]
+        assert clone_body == {
+            "newid": 106,
+            "name": "alice-copy",
+            "full": 1,
+            "storage": "local-zfs",
+        }
+
+        put_106 = next(
+            b for m, p, b in calls if m == "PUT" and p.endswith("/106/config")
+        )
+        assert put_106["ipconfig0"] == "ip=192.168.249.11/22,gw=192.168.250.1"
+        assert str(put_106["scsi1"]).startswith("fast:500")
+        assert str(put_106["scsi2"]).startswith("hdd:2000")
+
+    async def test_clone_vm_reattaches_source_disks_even_when_clone_fails(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if request.method == "GET" and path.endswith("/105/config"):
+                return httpx.Response(
+                    200,
+                    json={"data": {"scsi1": "fast:vm-105-disk-0,size=500G"}},
+                )
+            if path.endswith("/105/clone"):
+                return httpx.Response(500, text="clone disk full")
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        with pytest.raises(ExternalServiceError):
+            await hv.clone_vm(
+                _sample_node(),
+                source_vmid=105,
+                new_vmid=106,
+                new_name="alice-copy",
+                ip_cidr="192.168.249.11/22",
+                gateway="192.168.250.1",
+                username="alice",
+                ssh_keys=["ssh-ed25519 AAAA"],
+                extra_pools={},
+                firewall_rules=[],
+            )
+
+        put_105 = [b for m, p, b in calls if m == "PUT" and p.endswith("/105/config")]
+        assert put_105 == [
+            {"delete": "scsi1"},
+            {"scsi1": "fast:vm-105-disk-0,size=500G"},
+        ]
+
+    async def test_destroy_vm_and_get_vm_status(self, tmp_path: Path):
+        calls: list[tuple[str, str, dict[str, str]]] = []
+        vm_states: dict[int, str | None] = {105: "running", 106: "stopped", 107: None}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            calls.append((request.method, path, dict(request.url.params)))
+            if path.endswith("/105/status/current"):
+                return httpx.Response(200, json={"data": {"status": vm_states[105]}})
+            if path.endswith("/106/status/current"):
+                return httpx.Response(200, json={"data": {"status": vm_states[106]}})
+            if path.endswith("/107/status/current"):
+                return httpx.Response(
+                    500,
+                    text="Configuration file 'nodes/pve-test-a/qemu-server/107.conf' does not exist",
+                )
+            if path.endswith("/108/status/current"):
+                return httpx.Response(404, json={"data": None})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        node = _sample_node()
+        assert await hv.get_vm_status(node, vmid=105) == "running"
+        assert await hv.get_vm_status(node, vmid=106) == "stopped"
+        assert await hv.get_vm_status(node, vmid=107) == "missing"
+        assert await hv.get_vm_status(node, vmid=108) == "missing"
+
+        await hv.destroy_vm(node, vmid=105)
+        assert ("POST", "/nodes/pve-test-a/qemu/105/status/stop", {}) in calls
+        assert (
+            "DELETE",
+            "/nodes/pve-test-a/qemu/105",
+            {"purge": "1", "destroy-unreferenced-disks": "1"},
+        ) in calls
+
+        calls.clear()
+        await hv.destroy_vm(node, vmid=107)
+        assert not any(m == "DELETE" for m, _, _ in calls)
+
+    async def test_sync_ssh_keys_configure_guest_and_setup_desktop(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if path.endswith("/agent/exec"):
+                return httpx.Response(200, json={"data": {"pid": 4242}})
+            if path.endswith("/agent/exec-status"):
+                return httpx.Response(
+                    200,
+                    json={"data": {"exited": 1, "exitcode": 0, "out-data": ""}},
+                )
+            if request.method == "GET" and path.endswith("/105/config"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {"ipconfig0": "ip=192.168.249.15/22,gw=192.168.250.1"}
+                    },
+                )
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        node = _sample_node()
+
+        await hv.sync_ssh_keys(
+            node,
+            vmid=105,
+            username="alice",
+            ssh_keys=["ssh-ed25519 AAAA1"],
+            is_running=False,
+        )
+        put_body = next(
+            b for m, p, b in calls if m == "PUT" and p.endswith("/105/config")
+        )
+        assert urllib.parse.unquote(str(put_body["sshkeys"])) == "ssh-ed25519 AAAA1"
+
+        calls.clear()
+        await hv.sync_ssh_keys(
+            node,
+            vmid=105,
+            username="alice",
+            ssh_keys=["ssh-ed25519 AAAA1", "ssh-ed25519 AAAA2"],
+            is_running=True,
+        )
+        exec_body = next(b for m, p, b in calls if p.endswith("/agent/exec"))
+        assert exec_body["command"] == "/bin/sh"
+        assert "ssh-ed25519 AAAA2" in str(exec_body["input-data"])
+
+        calls.clear()
+        await hv.configure_guest(
+            node,
+            vmid=105,
+            username="alice",
+            uid=20001,
+            image="default",
+            smb_ip="192.168.250.3",
+            smb_secret="s3cr3t",
+            regenerate_identity=True,
+        )
+        guest_exec = next(b for m, p, b in calls if p.endswith("/agent/exec"))
+        assert guest_exec["command"] == "/usr/local/sbin/mlgate-guest-init"
+        parsed_stdin = cast(
+            dict[str, object], json.loads(str(guest_exec["input-data"]))
+        )
+        assert parsed_stdin == {
+            "username": "alice",
+            "uid": 20001,
+            "image": "default",
+            "smb_ip": "192.168.250.3",
+            "smb_secret": "s3cr3t",
+            "regenerate_identity": True,
+        }
+
+        calls.clear()
+        creds = await hv.setup_desktop(node, vmid=105, username="alice")
+        desk_exec = next(b for m, p, b in calls if p.endswith("/agent/exec"))
+        assert desk_exec["command"] == "/usr/local/sbin/mlgate-desktop-init"
+        desk_stdin = cast(dict[str, object], json.loads(str(desk_exec["input-data"])))
+        assert desk_stdin["username"] == "alice"
+        assert (
+            isinstance(desk_stdin["password"], str)
+            and len(desk_stdin["password"]) >= 16
+        )
+        assert creds.username == "alice"
+        assert creds.ip == "192.168.249.15"
+        assert creds.password == desk_stdin["password"]
+        assert creds.rdp_port == 3389
+        assert creds.sunshine_port == 47989
+        assert creds.sunshine_web_port == 47990
+
+    async def test_get_node_storage_filters_tracked_pools(self, tmp_path: Path):
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"storage": "local", "used": 100, "total": 1000},
+                        {"storage": "hdd", "used": 500, "total": 5000},
+                        {"storage": "local-zfs", "used": 200, "total": 2000},
+                        {"storage": "fast", "used": 300, "total": 3000},
+                    ]
+                },
+            )
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        metrics = await hv.get_node_storage(_sample_node())
+        assert [(m.pool, m.used_bytes, m.total_bytes) for m in metrics] == [
+            ("local-zfs", 200, 2000),
+            ("fast", 300, 3000),
+            ("hdd", 500, 5000),
+        ]
+
+    @pytest.mark.parametrize(
+        ("pci_devices", "extra_pci", "expected_ids", "expected_isolated"),
+        [
+            (
+                (),
+                [
+                    {
+                        "id": "0000:05:00.0",
+                        "class": "0x030000",
+                        "vendor": "0x1a03",
+                        "vendor_name": "ASPEED Technology, Inc.",
+                        "device_name": "ASPEED Graphics Family",
+                        "iommugroup": 5,
+                    },
+                    {
+                        "id": "0000:01:00.1",
+                        "class": "0x040300",
+                        "vendor": "0x10de",
+                        "device_name": "Audio",
+                        "iommugroup": 14,
+                    },
+                    {
+                        "id": "0000:00:01.0",
+                        "class": "0x060400",
+                        "vendor": "0x8086",
+                        "device_name": "PCIe Root Port",
+                        "iommugroup": 14,
+                    },
+                ],
+                ("0000:01:00.0", "0000:02:00.0"),
+                True,
+            ),
+            (
+                ("01:00.0",),
+                [],
+                ("0000:01:00.0",),
+                True,
+            ),
+            (
+                (),
+                [
+                    {
+                        "id": "0000:08:00.0",
+                        "class": "0x020000",
+                        "vendor": "0x8086",
+                        "device_name": "Ethernet Controller",
+                        "iommugroup": 14,
+                    }
+                ],
+                ("0000:01:00.0", "0000:02:00.0"),
+                False,
+            ),
+        ],
+    )
+    async def test_probe_node_inventory_filters_and_checks_iommu(
+        self,
+        tmp_path: Path,
+        pci_devices: tuple[str, ...],
+        extra_pci: list[dict[str, object]],
+        expected_ids: tuple[str, ...],
+        expected_isolated: bool,
+    ):
+        base_pci: list[dict[str, object]] = [
+            {
+                "id": "0000:01:00.0",
+                "class": "0x030000",
+                "vendor": "0x10de",
+                "vendor_name": "NVIDIA Corporation",
+                "device_name": "AD102 [GeForce RTX 4090]",
+                "iommugroup": 14,
+            },
+            {
+                "id": "0000:02:00.0",
+                "class": "0x030200",
+                "vendor": "0x10de",
+                "vendor_name": "NVIDIA Corporation",
+                "device_name": "AD102 [GeForce RTX 4090]",
+                "iommugroup": 15,
+            },
+            *extra_pci,
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/status"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "cpuinfo": {"cpus": 32},
+                            "memory": {"total": 128 * (1024**3)},
+                        }
+                    },
+                )
+            if path.endswith("/hardware/pci"):
+                return httpx.Response(200, json={"data": base_pci})
+            return httpx.Response(404, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        inv = await hv.probe_node_inventory(_sample_node(), pci_devices=pci_devices)
+        assert inv.cpu_cores == 32
+        assert inv.ram_gb == 128
+        assert tuple(g.pci_address for g in inv.gpus) == expected_ids
+        assert all(g.gpu_type == "rtx-4090" for g in inv.gpus)
+        assert inv.iommu_isolated is expected_isolated
+
+    async def test_probe_node_inventory_detects_shared_gpu_iommu_group(
+        self, tmp_path: Path
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/status"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "cpuinfo": {"cpus": 16},
+                            "memory": {"total": 64 * (1024**3)},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "0000:01:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x10de",
+                            "device_name": "RTX 4090",
+                            "iommugroup": 14,
+                        },
+                        {
+                            "id": "0000:02:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x10de",
+                            "device_name": "RTX 4090",
+                            "iommugroup": 14,
+                        },
+                    ]
+                },
+            )
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        inv = await hv.probe_node_inventory(_sample_node())
+        assert len(inv.gpus) == 2
+        assert inv.iommu_isolated is False

@@ -1,0 +1,334 @@
+"""Contract tests for ``mlgate_adapters.http_install.HttpInstallServer``."""
+
+import asyncio
+import json
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+
+from mlgate_adapters.http_install import HttpInstallServer
+from mlgate_adapters.sqlite import SqliteRegistry
+from mlgate_core.machines import FlavorDef, GpuTypeDef, NodeDef, parse_machines_data
+from mlgate_core.types import (
+    AlertRuleFile,
+    ClusterMetricsSnapshot,
+    CoreConfig,
+    DiscordMessage,
+    Node,
+    NodeGpuInfo,
+    NodeInventory,
+    NodeStorageMetric,
+    Notification,
+    Vm,
+)
+
+
+class _FixedClock:
+    def __init__(self, now: datetime) -> None:
+        self._now = now
+
+    def now(self) -> datetime:
+        return self._now
+
+
+class _FakeNotifier:
+    def __init__(self) -> None:
+        self.sent: list[Notification] = []
+
+    async def send(self, notification: Notification) -> str | None:
+        self.sent.append(notification)
+        return f"msg-{len(self.sent)}"
+
+    async def edit(
+        self, channel: str, message_id: str, message: DiscordMessage
+    ) -> bool:
+        _ = (channel, message_id, message)
+        return True
+
+    async def test_dm(self, discord_id: str) -> bool:
+        _ = discord_id
+        return True
+
+
+class _FakeMetrics:
+    def __init__(self) -> None:
+        self.synced_targets = 0
+
+    async def query_cluster_metrics(
+        self, nodes: Sequence[Node], running_vms: Sequence[Vm]
+    ) -> ClusterMetricsSnapshot:
+        _ = (nodes, running_vms)
+        raise NotImplementedError
+
+    async def sync_targets(
+        self, nodes: Sequence[Node], running_vms: Sequence[Vm]
+    ) -> None:
+        _ = (nodes, running_vms)
+        self.synced_targets += 1
+
+    async def sync_alerts(self, alerts: Sequence[AlertRuleFile]) -> None:
+        _ = alerts
+
+    async def publish_node_storage(self, metrics: Sequence[NodeStorageMetric]) -> None:
+        _ = metrics
+
+
+class _FakeProvisioner:
+    def __init__(self, lock: asyncio.Lock | None = None) -> None:
+        self.calls: list[str] = []
+        self._lock = lock
+        self.observed_lock_held = False
+
+    async def onboard_node(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        gpu_types: Mapping[str, GpuTypeDef],
+        flavors: Mapping[str, FlavorDef],
+        *,
+        on_step: Callable[[str], None] | None = None,
+    ) -> NodeInventory:
+        _ = (node_def, gpu_types, flavors)
+        if self._lock is not None:
+            self.observed_lock_held = self._lock.locked()
+        self.calls.append(node.name)
+        if on_step is not None:
+            on_step("tokens")
+            on_step("templates")
+        return NodeInventory(
+            cpu_cores=32,
+            ram_gb=128,
+            gpus=(
+                NodeGpuInfo(
+                    gpu_id="gpu-0",
+                    gpu_type="rtx-4090",
+                    pci_address="0000:01:00.0",
+                    iommu_group=14,
+                    vram_gb=24,
+                ),
+            ),
+            iommu_isolated=True,
+        )
+
+
+def _setup_registry(tmp_path: Path) -> SqliteRegistry:
+    reg = SqliteRegistry(tmp_path / "registry.db")
+    machines = parse_machines_data(
+        {
+            "gpu_types": {"rtx-4090": {"vendor": "nvidia", "vram_gb": 24}},
+            "flavors": {
+                "4090-1": {
+                    "gpus": {"rtx-4090": 1},
+                    "vcpus": 8,
+                    "ram_gb": 64,
+                    "disk_gb": 150,
+                }
+            },
+            "nodes": {
+                "pve-test-a": {
+                    "ip": "192.168.250.21",
+                    "mac": "aa:bb:cc:dd:ee:01",
+                    "install_disk": "/dev/disk/by-id/nvme-test",
+                    "gpus": {"rtx-4090": 1},
+                }
+            },
+        }
+    )
+    reg.set_bot_state("machines_config_json", machines.to_json())
+    reg.upsert_node(
+        Node(
+            name="pve-test-a",
+            ip="192.168.250.21",
+            mac="aa:bb:cc:dd:ee:01",
+            state="pending_install",
+            install_locked=False,
+            maintenance=False,
+            onboard_step=None,
+            inventory=None,
+            templates_rev=None,
+            install_disk="/dev/disk/by-id/nvme-test",
+            gpus={"rtx-4090": 1},
+        )
+    )
+    return reg
+
+
+def _test_core_config() -> CoreConfig:
+    return CoreConfig(
+        env_tag="[test]",
+        onboard_ssh_public_key="ssh-ed25519 AAAAonboard",
+        ml_gate_ip="192.168.250.2",
+        http_install_port=8880,
+        smb_ip="192.168.250.3",
+        gateway_ip="192.168.250.1",
+        vm_subnet_cidr="192.168.248.0/22",
+        corp_subnet_cidr="192.168.100.0/23",
+        vm_ip_range_start="192.168.249.1",
+        vm_ip_range_end="192.168.249.254",
+    )
+
+
+class TestHttpInstallServer:
+    async def test_healthz_and_pve_install_lifecycle(self, tmp_path: Path):
+        reg = _setup_registry(tmp_path)
+        notifier = _FakeNotifier()
+        metrics = _FakeMetrics()
+        lock = asyncio.Lock()
+        provisioner = _FakeProvisioner(lock=lock)
+        clock = _FixedClock(datetime(2026, 12, 16, 12, 0, tzinfo=UTC))
+
+        server = HttpInstallServer(
+            host="127.0.0.1",
+            port=0,
+            registry=reg,
+            provisioner=provisioner,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            core_config=_test_core_config(),
+            mutation_lock=lock,
+        )
+        async with server:
+            base = f"http://127.0.0.1:{server.bound_port}"
+            async with httpx.AsyncClient(base_url=base) as client:
+                health = await client.get("/healthz")
+                assert health.status_code == 200
+                assert health.json() == {"ok": True}
+
+                # Unknown MAC -> 404 + #ml-admin notice
+                unknown_resp = await client.post(
+                    "/pve-install",
+                    json={
+                        "macs": ["ff:ee:dd:cc:bb:aa"],
+                        "dmi_manufacturer": "ASRock",
+                        "dmi_product": "X670E",
+                        "disks": [
+                            {
+                                "devpath": "/dev/nvme0n1",
+                                "model": "WD Black",
+                                "size_bytes": 1024**4,
+                            }
+                        ],
+                    },
+                )
+                assert unknown_resp.status_code == 404
+                assert notifier.sent[-1].kind == "pve_install_unknown"
+                assert "ff:ee:dd:cc:bb:aa" in notifier.sent[-1].message.content
+
+                # Known unlocked MAC -> 200 answer.toml + locks node
+                ok_resp = await client.post(
+                    "/pve-install",
+                    json={"macs": ["AA-BB-CC-DD-EE-01"]},
+                )
+                assert ok_resp.status_code == 200
+                assert ok_resp.headers["content-type"].startswith("application/toml")
+                assert 'cidr = "192.168.250.21/22"' in ok_resp.text
+                assert 'disk-list = ["/dev/disk/by-id/nvme-test"]' in ok_resp.text
+                assert "http://192.168.250.2:8880/pve-firstboot" in ok_resp.text
+
+                node_after = reg.get_node("pve-test-a")
+                assert node_after is not None
+                assert node_after.install_locked is True
+                assert node_after.state == "installing"
+
+                # Second POST -> 403 locked
+                locked_resp = await client.post(
+                    "/pve-install",
+                    json={"macs": ["aa:bb:cc:dd:ee:01"]},
+                )
+                assert locked_resp.status_code == 403
+                assert locked_resp.json()["node"] == "pve-test-a"
+
+                # Firstboot while installing -> 202 + onboard runs under mutation_lock
+                fb_resp = await client.post(
+                    "/pve-firstboot",
+                    json={"node": "pve-test-a", "ip": "192.168.250.21"},
+                )
+                assert fb_resp.status_code == 202
+                fb_json = fb_resp.json()
+                assert fb_json["triggered"] is True
+                assert fb_json["state"] == "active"
+                assert provisioner.calls == ["pve-test-a"]
+                assert provisioner.observed_lock_held is True
+
+                # Idempotent second firstboot -> 200 no-op
+                fb_again = await client.post(
+                    "/pve-firstboot",
+                    json={"node": "pve-test-a", "ip": "192.168.250.21"},
+                )
+                assert fb_again.status_code == 200
+                assert fb_again.json()["triggered"] is False
+                assert provisioner.calls == ["pve-test-a"]
+
+                # Unknown firstboot node -> 404
+                fb_missing = await client.post(
+                    "/pve-firstboot",
+                    json={"node": "no-such-node", "ip": "192.168.250.99"},
+                )
+                assert fb_missing.status_code == 404
+
+    async def test_bad_json_and_oversized_413(self, tmp_path: Path):
+        reg = _setup_registry(tmp_path)
+        server = HttpInstallServer(
+            host="127.0.0.1",
+            port=0,
+            registry=reg,
+            provisioner=_FakeProvisioner(),
+            metrics=_FakeMetrics(),
+            notifier=_FakeNotifier(),
+            clock=_FixedClock(datetime(2026, 12, 16, 12, 0, tzinfo=UTC)),
+            core_config=_test_core_config(),
+        )
+        async with server:
+            base = f"http://127.0.0.1:{server.bound_port}"
+            async with httpx.AsyncClient(base_url=base) as client:
+                bad_json = await client.post(
+                    "/pve-install",
+                    content=b"{not-valid-json",
+                    headers={"Content-Type": "application/json"},
+                )
+                assert bad_json.status_code == 400
+
+                oversized = await client.post(
+                    "/pve-install",
+                    content=b"x" * 1_048_577,
+                    headers={"Content-Type": "application/json"},
+                )
+                assert oversized.status_code == 413
+
+    async def test_slowloris_read_timeout_returns_408(self, tmp_path: Path):
+        reg = _setup_registry(tmp_path)
+        server = HttpInstallServer(
+            host="127.0.0.1",
+            port=0,
+            registry=reg,
+            provisioner=_FakeProvisioner(),
+            metrics=_FakeMetrics(),
+            notifier=_FakeNotifier(),
+            clock=_FixedClock(datetime(2026, 12, 16, 12, 0, tzinfo=UTC)),
+            core_config=_test_core_config(),
+            read_timeout_s=0.1,
+        )
+        async with server:
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", server.bound_port
+            )
+            try:
+                writer.write(
+                    b"POST /pve-install HTTP/1.1\r\n"
+                    b"Host: localhost\r\n"
+                    b"Content-Length: 50\r\n"
+                    b"\r\n"
+                    b'{"macs":'
+                )
+                await writer.drain()
+                raw_response = await asyncio.wait_for(reader.read(), timeout=2.0)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+            assert raw_response.startswith(b"HTTP/1.1 408 Request Timeout")
+            body = json.loads(raw_response.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
+            assert body["error"] == "request_timeout"

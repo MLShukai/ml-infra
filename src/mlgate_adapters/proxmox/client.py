@@ -1,0 +1,1009 @@
+"""Proxmox VE REST API v2 and QEMU Guest Agent implementation of ``Hypervisor``."""
+
+import asyncio
+import json
+import re
+import secrets
+import urllib.parse
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from typing import Literal, cast
+
+import httpx
+
+from mlgate_adapters.proxmox.tokens import PveNodeToken, PveTokenStore
+from mlgate_core.errors import ExternalServiceError
+from mlgate_core.machines import ExtraPoolDef, ExtraPoolName, FlavorDef
+from mlgate_core.types import (
+    DesktopCredentials,
+    Node,
+    NodeGpuInfo,
+    NodeInventory,
+    NodeStorageMetric,
+    VmImage,
+)
+
+type ClientFactory = Callable[[Node, PveNodeToken], httpx.AsyncClient]
+type SleepFn = Callable[[float], Awaitable[None]]
+
+_HOSTPCI_KEY_RE = re.compile(r"^hostpci\d+$")
+_TRACKED_STORAGE_POOLS: frozenset[str] = frozenset({"local-zfs", "fast", "hdd"})
+_PCI_BRIDGE_CLASS_PREFIX = "0x0604"
+_PCI_DISPLAY_CLASS_PREFIX = "0x03"
+_EXCLUDED_VGA_VENDORS: frozenset[str] = frozenset({"0x1a03", "0x102b"})
+_GPU_VENDORS: frozenset[str] = frozenset({"0x10de", "0x1002"})
+_CLOUD_INIT_SSH_SCRIPT = (
+    'u="$1"\n'
+    'home=$(getent passwd "$u" | cut -d: -f6)\n'
+    '[ -n "$home" ] || exit 1\n'
+    'uid=$(id -u "$u")\n'
+    'gid=$(id -g "$u")\n'
+    'install -d -m 0700 -o "$uid" -g "$gid" "$home/.ssh"\n'
+    'tmp=$(mktemp "$home/.ssh/.authorized_keys.XXXXXX")\n'
+    'cat > "$tmp"\n'
+    'chown "$uid:$gid" "$tmp"\n'
+    'chmod 0600 "$tmp"\n'
+    'mv -f "$tmp" "$home/.ssh/authorized_keys"\n'
+)
+
+
+def _encode_sshkeys(ssh_keys: Sequence[str]) -> str:
+    joined = "\n".join(k.strip() for k in ssh_keys if k.strip())
+    return urllib.parse.quote(joined, safe="")
+
+
+def _normalize_pci_addr(addr: str) -> str:
+    cleaned = addr.strip().lower()
+    if len(cleaned) >= 7 and cleaned[2] == ":":
+        return f"0000:{cleaned}"
+    return cleaned
+
+
+def _pci_slot(addr: str) -> str:
+    norm = _normalize_pci_addr(addr)
+    return norm.rsplit(".", 1)[0] if "." in norm else norm
+
+
+def _is_missing_vm_response(response: httpx.Response) -> bool:
+    if response.status_code == 404:
+        return True
+    if response.status_code >= 500 and "does not exist" in response.text.lower():
+        return True
+    return False
+
+
+def _extract_ip_from_ipconfig(ipconfig: object) -> str | None:
+    if not isinstance(ipconfig, str):
+        return None
+    for part in ipconfig.split(","):
+        stripped = part.strip()
+        if stripped.startswith("ip="):
+            raw_ip = stripped.removeprefix("ip=").split("/", 1)[0].strip()
+            if raw_ip and raw_ip != "dhcp":
+                return raw_ip
+    return None
+
+
+def _match_gpu_type(
+    device_name: str,
+    vendor_hex: str,
+    expected_gpus: Mapping[str, int],
+    assigned_counts: dict[str, int],
+) -> str:
+    if not expected_gpus:
+        return "amd-gpu" if vendor_hex == "0x1002" else "nvidia-gpu"
+    if len(expected_gpus) == 1:
+        return next(iter(expected_gpus))
+
+    lowered = device_name.lower()
+    best_match: str | None = None
+    best_score = -1
+    for gpu_type in expected_gpus:
+        tokens = [tok for tok in re.split(r"[^a-z0-9]+", gpu_type.lower()) if tok]
+        score = sum(len(tok) for tok in tokens if tok in lowered)
+        if score > best_score:
+            best_score = score
+            best_match = gpu_type
+
+    if best_match is not None and best_score > 0:
+        return best_match
+
+    for gpu_type, quota in expected_gpus.items():
+        if assigned_counts.get(gpu_type, 0) < quota:
+            return gpu_type
+    return next(iter(expected_gpus))
+
+
+class HttpxProxmoxHypervisor:
+    """``Hypervisor`` adapter backed by Proxmox VE REST API v2 via ``httpx``."""
+
+    def __init__(
+        self,
+        token_store: PveTokenStore,
+        *,
+        verify_ssl: bool = False,
+        timeout_s: float = 30.0,
+        task_poll_interval_s: float = 1.0,
+        task_timeout_s: float = 600.0,
+        qga_poll_timeout_s: float = 120.0,
+        qga_poll_interval_s: float = 1.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        client_factory: ClientFactory | None = None,
+        sleep_fn: SleepFn = asyncio.sleep,
+    ) -> None:
+        self._token_store = token_store
+        self._verify_ssl = verify_ssl
+        self._timeout_s = timeout_s
+        self._task_poll_interval_s = task_poll_interval_s
+        self._task_timeout_s = task_timeout_s
+        self._qga_poll_timeout_s = qga_poll_timeout_s
+        self._qga_poll_interval_s = qga_poll_interval_s
+        self._transport = transport
+        self._client_factory = client_factory
+        self._sleep = sleep_fn
+
+    @asynccontextmanager
+    async def _open_client(self, node: Node):
+        token = self._token_store.get(node.name)
+        if token is None:
+            raise ExternalServiceError(
+                f"Proxmox API token is not configured for node '{node.name}'"
+            )
+
+        if self._client_factory is not None:
+            client = self._client_factory(node, token)
+        else:
+            headers = {"Authorization": f"PVEAPIToken={token.token_id}={token.secret}"}
+            base_url = f"https://{node.ip}:8006/api2/json"
+            if self._transport is not None:
+                client = httpx.AsyncClient(
+                    base_url=base_url,
+                    headers=headers,
+                    timeout=self._timeout_s,
+                    transport=self._transport,
+                )
+            else:
+                client = httpx.AsyncClient(
+                    base_url=base_url,
+                    headers=headers,
+                    verify=self._verify_ssl,
+                    timeout=self._timeout_s,
+                )
+
+        async with client:
+            yield client
+
+    async def _request_raw(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        path: str,
+        *,
+        json_body: Mapping[str, object] | None = None,
+        params: Mapping[str, object] | None = None,
+    ) -> httpx.Response:
+        query_params: dict[str, str | int | float] | None = None
+        if params is not None:
+            query_params = {
+                k: v
+                for k, v in params.items()
+                if isinstance(v, str | int | float) and not isinstance(v, bool)
+            }
+        try:
+            return await client.request(
+                method,
+                path,
+                json=dict(json_body) if json_body is not None else None,
+                params=query_params,
+            )
+        except httpx.HTTPError as exc:
+            raise ExternalServiceError(
+                f"Proxmox API {method} {path} failed: {exc}"
+            ) from exc
+
+    def _unwrap_data(self, response: httpx.Response, context: str) -> object:
+        if response.status_code >= 400:
+            raise ExternalServiceError(
+                f"Proxmox API {context} failed ({response.status_code}): {response.text}"
+            )
+        try:
+            payload = cast(object, response.json())
+        except ValueError as exc:
+            raise ExternalServiceError(
+                f"Proxmox API {context} returned invalid JSON: {exc}"
+            ) from exc
+        if not isinstance(payload, Mapping) or "data" not in payload:
+            raise ExternalServiceError(
+                f"Proxmox API {context} response missing 'data' field"
+            )
+        return cast(Mapping[str, object], payload)["data"]
+
+    async def _request_data(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        path: str,
+        *,
+        json_body: Mapping[str, object] | None = None,
+        params: Mapping[str, object] | None = None,
+    ) -> object:
+        response = await self._request_raw(
+            client, method, path, json_body=json_body, params=params
+        )
+        return self._unwrap_data(response, f"{method} {path}")
+
+    async def _wait_for_task(
+        self, client: httpx.AsyncClient, node_name: str, upid: str
+    ) -> None:
+        encoded_upid = urllib.parse.quote(upid, safe="")
+        path = f"/nodes/{node_name}/tasks/{encoded_upid}/status"
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        slept = 0.0
+
+        while True:
+            data = await self._request_data(client, "GET", path)
+            if not isinstance(data, Mapping):
+                raise ExternalServiceError(
+                    f"Proxmox task status for {upid} returned unexpected payload"
+                )
+            task_map = cast(Mapping[str, object], data)
+            if task_map.get("status") == "stopped":
+                exitstatus = task_map.get("exitstatus")
+                if exitstatus == "OK":
+                    return
+                raise ExternalServiceError(
+                    f"Proxmox task {upid} failed with exitstatus={exitstatus!r}"
+                )
+
+            elapsed = max(loop.time() - start, slept)
+            if elapsed >= self._task_timeout_s:
+                raise ExternalServiceError(
+                    f"Proxmox task {upid} timed out after {self._task_timeout_s}s"
+                )
+            await self._sleep(self._task_poll_interval_s)
+            slept += self._task_poll_interval_s
+
+    async def _wait_if_upid(
+        self, client: httpx.AsyncClient, node_name: str, data: object
+    ) -> None:
+        if isinstance(data, str) and data.startswith("UPID:"):
+            await self._wait_for_task(client, node_name, data)
+
+    async def _wait_for_qga(
+        self, client: httpx.AsyncClient, node_name: str, vmid: int
+    ) -> None:
+        path = f"/nodes/{node_name}/qemu/{vmid}/agent/ping"
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        slept = 0.0
+
+        while True:
+            try:
+                response = await client.request("POST", path)
+            except httpx.HTTPError as exc:
+                last_err = str(exc)
+            else:
+                if 200 <= response.status_code < 300:
+                    return
+                if response.status_code in {401, 403, 404}:
+                    raise ExternalServiceError(
+                        f"QGA ping rejected ({response.status_code}) for VM {vmid}: "
+                        f"{response.text}"
+                    )
+                last_err = f"HTTP {response.status_code}: {response.text}"
+
+            elapsed = max(loop.time() - start, slept)
+            if elapsed >= self._qga_poll_timeout_s:
+                raise ExternalServiceError(
+                    f"QEMU Guest Agent ping timed out for VM {vmid} on {node_name}: "
+                    f"{last_err}"
+                )
+            await self._sleep(self._qga_poll_interval_s)
+            slept += self._qga_poll_interval_s
+
+    async def _qga_exec(
+        self,
+        client: httpx.AsyncClient,
+        node_name: str,
+        vmid: int,
+        command: str,
+        *,
+        extra_args: Sequence[str] = (),
+        input_data: str | None = None,
+    ) -> tuple[str, str]:
+        body: dict[str, object] = {"command": command}
+        if extra_args:
+            body["extra-args"] = list(extra_args)
+        if input_data is not None:
+            body["input-data"] = input_data
+
+        exec_data = await self._request_data(
+            client,
+            "POST",
+            f"/nodes/{node_name}/qemu/{vmid}/agent/exec",
+            json_body=body,
+        )
+        if not isinstance(exec_data, Mapping):
+            raise ExternalServiceError("QGA agent/exec returned unexpected payload")
+        pid = cast(Mapping[str, object], exec_data).get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            raise ExternalServiceError("QGA agent/exec response missing integer 'pid'")
+
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        slept = 0.0
+        status_path = f"/nodes/{node_name}/qemu/{vmid}/agent/exec-status"
+
+        while True:
+            status_data = await self._request_data(
+                client, "GET", status_path, params={"pid": pid}
+            )
+            if not isinstance(status_data, Mapping):
+                raise ExternalServiceError(
+                    "QGA exec-status returned unexpected payload"
+                )
+            status_map = cast(Mapping[str, object], status_data)
+            if status_map.get("exited"):
+                exitcode = status_map.get("exitcode")
+                signal_num = status_map.get("signal")
+                out_raw = status_map.get("out-data")
+                err_raw = status_map.get("err-data")
+                out_str = out_raw if isinstance(out_raw, str) else ""
+                err_str = err_raw if isinstance(err_raw, str) else ""
+                if signal_num is not None or exitcode != 0:
+                    raise ExternalServiceError(
+                        f"QGA command '{command}' failed on VM {vmid} "
+                        f"(exitcode={exitcode!r}, signal={signal_num!r}): "
+                        f"{err_str or out_str}"
+                    )
+                return out_str, err_str
+
+            elapsed = max(loop.time() - start, slept)
+            if elapsed >= self._qga_poll_timeout_s:
+                raise ExternalServiceError(
+                    f"QGA command '{command}' timed out on VM {vmid}"
+                )
+            await self._sleep(self._qga_poll_interval_s)
+            slept += self._qga_poll_interval_s
+
+    async def _get_vm_config(
+        self, client: httpx.AsyncClient, node_name: str, vmid: int
+    ) -> dict[str, object]:
+        data = await self._request_data(
+            client, "GET", f"/nodes/{node_name}/qemu/{vmid}/config"
+        )
+        if not isinstance(data, Mapping):
+            raise ExternalServiceError(
+                f"Proxmox VM {vmid} config returned unexpected payload"
+            )
+        return dict(cast(Mapping[str, object], data))
+
+    async def _get_vm_status_with_client(
+        self, client: httpx.AsyncClient, node_name: str, vmid: int
+    ) -> Literal["running", "stopped", "missing"]:
+        response = await self._request_raw(
+            client, "GET", f"/nodes/{node_name}/qemu/{vmid}/status/current"
+        )
+        if _is_missing_vm_response(response):
+            return "missing"
+        data = self._unwrap_data(response, f"GET /nodes/{node_name}/qemu/{vmid}/status")
+        if not isinstance(data, Mapping):
+            raise ExternalServiceError(
+                f"Proxmox VM {vmid} status returned unexpected payload"
+            )
+        raw_status = cast(Mapping[str, object], data).get("status")
+        return "running" if raw_status == "running" else "stopped"
+
+    async def _apply_firewall(
+        self,
+        client: httpx.AsyncClient,
+        node_name: str,
+        vmid: int,
+        firewall_rules: Sequence[dict[str, object]],
+    ) -> None:
+        await self._request_data(
+            client,
+            "PUT",
+            f"/nodes/{node_name}/qemu/{vmid}/firewall/options",
+            json_body={"enable": 1},
+        )
+        for idx, rule in enumerate(firewall_rules):
+            rule_payload = dict(rule)
+            rule_payload["pos"] = idx
+            await self._request_data(
+                client,
+                "POST",
+                f"/nodes/{node_name}/qemu/{vmid}/firewall/rules",
+                json_body=rule_payload,
+            )
+
+    def _build_extra_pool_disks(
+        self, extra_pools: Mapping[ExtraPoolName, ExtraPoolDef]
+    ) -> dict[str, object]:
+        disks: dict[str, object] = {}
+        if "fast" in extra_pools:
+            quota = extra_pools["fast"].vm_quota_gb
+            disks["scsi1"] = f"fast:{quota},discard=on,iothread=1"
+        if "hdd" in extra_pools:
+            quota = extra_pools["hdd"].vm_quota_gb
+            disks["scsi2"] = f"hdd:{quota},discard=on,iothread=1"
+        return disks
+
+    async def create_vm(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        name: str,
+        template_vmid: int,
+        flavor: FlavorDef,
+        image: VmImage,
+        ip_cidr: str,
+        gateway: str,
+        username: str,
+        ssh_keys: Sequence[str],
+        assigned_gpus: Sequence[NodeGpuInfo],
+        extra_pools: Mapping[ExtraPoolName, ExtraPoolDef],
+        firewall_rules: Sequence[dict[str, object]],
+    ) -> None:
+        """Create a Linked Clone VM, resize ``scsi0``, attach disks/GPUs/FW, and boot."""
+        _ = image
+        async with self._open_client(node) as client:
+            clone_res = await self._request_data(
+                client,
+                "POST",
+                f"/nodes/{node.name}/qemu/{template_vmid}/clone",
+                json_body={"newid": vmid, "name": name, "full": 0},
+            )
+            await self._wait_if_upid(client, node.name, clone_res)
+
+            resize_res = await self._request_data(
+                client,
+                "PUT",
+                f"/nodes/{node.name}/qemu/{vmid}/resize",
+                json_body={"disk": "scsi0", "size": f"{flavor.disk_gb}G"},
+            )
+            await self._wait_if_upid(client, node.name, resize_res)
+
+            cfg_body: dict[str, object] = {
+                "cores": flavor.vcpus,
+                "memory": flavor.ram_gb * 1024,
+                "ciuser": username,
+                "sshkeys": _encode_sshkeys(ssh_keys),
+                "ipconfig0": f"ip={ip_cidr},gw={gateway}",
+                "nameserver": gateway,
+            }
+            cfg_body.update(self._build_extra_pool_disks(extra_pools))
+            for idx, gpu in enumerate(assigned_gpus):
+                cfg_body[f"hostpci{idx}"] = f"{gpu.pci_address},pcie=1"
+
+            cfg_res = await self._request_data(
+                client,
+                "PUT",
+                f"/nodes/{node.name}/qemu/{vmid}/config",
+                json_body=cfg_body,
+            )
+            await self._wait_if_upid(client, node.name, cfg_res)
+
+            await self._apply_firewall(client, node.name, vmid, firewall_rules)
+
+            start_res = await self._request_data(
+                client,
+                "POST",
+                f"/nodes/{node.name}/qemu/{vmid}/status/start",
+            )
+            await self._wait_if_upid(client, node.name, start_res)
+            await self._wait_for_qga(client, node.name, vmid)
+
+    async def start_vm(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        flavor: FlavorDef,
+        assigned_gpus: Sequence[NodeGpuInfo],
+    ) -> None:
+        """Update compute/GPU config on a stopped VM, start it, and poll QGA."""
+        async with self._open_client(node) as client:
+            current_cfg = await self._get_vm_config(client, node.name, vmid)
+            stale_hostpci = sorted(
+                k
+                for k in current_cfg
+                if _HOSTPCI_KEY_RE.match(k)
+                and int(k.removeprefix("hostpci")) >= len(assigned_gpus)
+            )
+            cfg_body: dict[str, object] = {
+                "cores": flavor.vcpus,
+                "memory": flavor.ram_gb * 1024,
+            }
+            for idx, gpu in enumerate(assigned_gpus):
+                cfg_body[f"hostpci{idx}"] = f"{gpu.pci_address},pcie=1"
+            if stale_hostpci:
+                cfg_body["delete"] = ",".join(stale_hostpci)
+
+            cfg_res = await self._request_data(
+                client,
+                "PUT",
+                f"/nodes/{node.name}/qemu/{vmid}/config",
+                json_body=cfg_body,
+            )
+            await self._wait_if_upid(client, node.name, cfg_res)
+
+            start_res = await self._request_data(
+                client,
+                "POST",
+                f"/nodes/{node.name}/qemu/{vmid}/status/start",
+            )
+            await self._wait_if_upid(client, node.name, start_res)
+            await self._wait_for_qga(client, node.name, vmid)
+
+    async def shutdown_vm(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        timeout_s: int,
+    ) -> None:
+        """Gracefully shut down VM (with forced stop fallback) and detach GPUs."""
+        async with self._open_client(node) as client:
+            status = await self._get_vm_status_with_client(client, node.name, vmid)
+            if status == "missing":
+                return
+
+            if status == "running":
+                loop = asyncio.get_running_loop()
+                start = loop.time()
+                slept = 0.0
+                forced_needed = False
+
+                try:
+                    shut_res = await self._request_data(
+                        client,
+                        "POST",
+                        f"/nodes/{node.name}/qemu/{vmid}/status/shutdown",
+                        json_body={"timeout": timeout_s},
+                    )
+                    await self._wait_if_upid(client, node.name, shut_res)
+                except ExternalServiceError:
+                    forced_needed = True
+
+                if not forced_needed:
+                    while True:
+                        cur = await self._get_vm_status_with_client(
+                            client, node.name, vmid
+                        )
+                        if cur != "running":
+                            break
+                        elapsed = max(loop.time() - start, slept)
+                        if elapsed >= timeout_s:
+                            forced_needed = True
+                            break
+                        await self._sleep(self._task_poll_interval_s)
+                        slept += self._task_poll_interval_s
+
+                if forced_needed:
+                    stop_res = await self._request_data(
+                        client,
+                        "POST",
+                        f"/nodes/{node.name}/qemu/{vmid}/status/stop",
+                    )
+                    await self._wait_if_upid(client, node.name, stop_res)
+
+            cfg = await self._get_vm_config(client, node.name, vmid)
+            hostpci_keys = sorted(k for k in cfg if _HOSTPCI_KEY_RE.match(k))
+            if hostpci_keys:
+                detach_res = await self._request_data(
+                    client,
+                    "PUT",
+                    f"/nodes/{node.name}/qemu/{vmid}/config",
+                    json_body={"delete": ",".join(hostpci_keys)},
+                )
+                await self._wait_if_upid(client, node.name, detach_res)
+
+    async def clone_vm(
+        self,
+        node: Node,
+        *,
+        source_vmid: int,
+        new_vmid: int,
+        new_name: str,
+        ip_cidr: str,
+        gateway: str,
+        username: str,
+        ssh_keys: Sequence[str],
+        extra_pools: Mapping[ExtraPoolName, ExtraPoolDef],
+        firewall_rules: Sequence[dict[str, object]],
+    ) -> None:
+        """Full-clone ``scsi0`` only on ``local-zfs`` and allocate fresh extra disks.
+
+        In Proxmox VE, ``PUT .../config`` with ``delete=scsi1,scsi2`` detaches
+        secondary disks without deleting their backing volumes (leaving them as
+        ``unused*`` entries, which ``QemuServer::clone_vm`` skips). We temporarily
+        detach ``scsi1``/``scsi2`` around the ``full=1`` clone and re-attach them
+        in a ``finally`` block so multi-terabyte ``fast``/``hdd`` data is never copied.
+        """
+        async with self._open_client(node) as client:
+            src_cfg = await self._get_vm_config(client, node.name, source_vmid)
+            detached: dict[str, object] = {}
+            for key in ("scsi1", "scsi2"):
+                if key in src_cfg and src_cfg[key] is not None:
+                    detached[key] = src_cfg[key]
+
+            if detached:
+                detach_res = await self._request_data(
+                    client,
+                    "PUT",
+                    f"/nodes/{node.name}/qemu/{source_vmid}/config",
+                    json_body={"delete": ",".join(sorted(detached))},
+                )
+                await self._wait_if_upid(client, node.name, detach_res)
+
+            try:
+                clone_res = await self._request_data(
+                    client,
+                    "POST",
+                    f"/nodes/{node.name}/qemu/{source_vmid}/clone",
+                    json_body={
+                        "newid": new_vmid,
+                        "name": new_name,
+                        "full": 1,
+                        "storage": "local-zfs",
+                    },
+                )
+                await self._wait_if_upid(client, node.name, clone_res)
+            finally:
+                if detached:
+                    reattach_res = await self._request_data(
+                        client,
+                        "PUT",
+                        f"/nodes/{node.name}/qemu/{source_vmid}/config",
+                        json_body=detached,
+                    )
+                    await self._wait_if_upid(client, node.name, reattach_res)
+
+            cfg_body: dict[str, object] = {
+                "ciuser": username,
+                "sshkeys": _encode_sshkeys(ssh_keys),
+                "ipconfig0": f"ip={ip_cidr},gw={gateway}",
+                "nameserver": gateway,
+            }
+            cfg_body.update(self._build_extra_pool_disks(extra_pools))
+            cfg_res = await self._request_data(
+                client,
+                "PUT",
+                f"/nodes/{node.name}/qemu/{new_vmid}/config",
+                json_body=cfg_body,
+            )
+            await self._wait_if_upid(client, node.name, cfg_res)
+            await self._apply_firewall(client, node.name, new_vmid, firewall_rules)
+
+    async def destroy_vm(self, node: Node, *, vmid: int) -> None:
+        """Stop VM if running and purge the VM plus all owned local disks."""
+        async with self._open_client(node) as client:
+            status = await self._get_vm_status_with_client(client, node.name, vmid)
+            if status == "missing":
+                return
+            if status == "running":
+                stop_res = await self._request_data(
+                    client,
+                    "POST",
+                    f"/nodes/{node.name}/qemu/{vmid}/status/stop",
+                )
+                await self._wait_if_upid(client, node.name, stop_res)
+
+            response = await self._request_raw(
+                client,
+                "DELETE",
+                f"/nodes/{node.name}/qemu/{vmid}",
+                params={"purge": 1, "destroy-unreferenced-disks": 1},
+            )
+            if _is_missing_vm_response(response):
+                return
+            data = self._unwrap_data(response, f"DELETE /nodes/{node.name}/qemu/{vmid}")
+            await self._wait_if_upid(client, node.name, data)
+
+    async def get_vm_status(
+        self, node: Node, *, vmid: int
+    ) -> Literal["running", "stopped", "missing"]:
+        """Return current Proxmox VM runtime state or ``missing``."""
+        async with self._open_client(node) as client:
+            return await self._get_vm_status_with_client(client, node.name, vmid)
+
+    async def sync_ssh_keys(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        username: str,
+        ssh_keys: Sequence[str],
+        is_running: bool,
+    ) -> None:
+        """Push SSH public keys via QGA when running or Cloud-Init when stopped."""
+        async with self._open_client(node) as client:
+            if is_running:
+                await self._wait_for_qga(client, node.name, vmid)
+                keys_payload = "\n".join(k.strip() for k in ssh_keys if k.strip())
+                if keys_payload:
+                    keys_payload += "\n"
+                await self._qga_exec(
+                    client,
+                    node.name,
+                    vmid,
+                    "/bin/sh",
+                    extra_args=["-c", _CLOUD_INIT_SSH_SCRIPT, "_", username],
+                    input_data=keys_payload,
+                )
+            else:
+                cfg_res = await self._request_data(
+                    client,
+                    "PUT",
+                    f"/nodes/{node.name}/qemu/{vmid}/config",
+                    json_body={"sshkeys": _encode_sshkeys(ssh_keys)},
+                )
+                await self._wait_if_upid(client, node.name, cfg_res)
+
+    async def configure_guest(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        username: str,
+        uid: int,
+        image: VmImage,
+        smb_ip: str,
+        smb_secret: str | None,
+        regenerate_identity: bool = False,
+    ) -> None:
+        """Run ``mlgate-guest-init`` via QGA with secrets passed over stdin."""
+        payload = json.dumps(
+            {
+                "username": username,
+                "uid": uid,
+                "image": image,
+                "smb_ip": smb_ip,
+                "smb_secret": smb_secret,
+                "regenerate_identity": regenerate_identity,
+            },
+            sort_keys=True,
+        )
+        async with self._open_client(node) as client:
+            await self._wait_for_qga(client, node.name, vmid)
+            await self._qga_exec(
+                client,
+                node.name,
+                vmid,
+                "/usr/local/sbin/mlgate-guest-init",
+                extra_args=["--json-stdin"],
+                input_data=payload,
+            )
+
+    async def setup_desktop(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        username: str,
+    ) -> DesktopCredentials:
+        """Issue a fresh temporary desktop password via QGA ``mlgate-desktop-init``."""
+        password = secrets.token_urlsafe(16)
+        payload = json.dumps({"username": username, "password": password})
+
+        async with self._open_client(node) as client:
+            await self._wait_for_qga(client, node.name, vmid)
+            out_data, _ = await self._qga_exec(
+                client,
+                node.name,
+                vmid,
+                "/usr/local/sbin/mlgate-desktop-init",
+                extra_args=["--json-stdin"],
+                input_data=payload,
+            )
+            vm_ip = ""
+            if out_data.strip():
+                try:
+                    parsed_out = cast(object, json.loads(out_data))
+                    if isinstance(parsed_out, Mapping):
+                        raw_ip = cast(Mapping[str, object], parsed_out).get("ip")
+                        if isinstance(raw_ip, str):
+                            vm_ip = raw_ip.strip()
+                except ValueError:
+                    pass
+            if not vm_ip:
+                try:
+                    cfg = await self._get_vm_config(client, node.name, vmid)
+                    vm_ip = _extract_ip_from_ipconfig(cfg.get("ipconfig0")) or ""
+                except ExternalServiceError:
+                    vm_ip = ""
+
+        return DesktopCredentials(
+            username=username,
+            ip=vm_ip,
+            password=password,
+        )
+
+    async def get_node_storage(self, node: Node) -> tuple[NodeStorageMetric, ...]:
+        """Query Proxmox node storage usage for ``local-zfs``, ``fast``, and ``hdd``."""
+        async with self._open_client(node) as client:
+            data = await self._request_data(
+                client, "GET", f"/nodes/{node.name}/storage"
+            )
+        if not isinstance(data, list):
+            raise ExternalServiceError(
+                f"Proxmox /nodes/{node.name}/storage returned non-list payload"
+            )
+
+        metrics: list[NodeStorageMetric] = []
+        for item in cast(list[object], data):
+            if not isinstance(item, Mapping):
+                continue
+            entry = cast(Mapping[str, object], item)
+            pool = entry.get("storage")
+            if not isinstance(pool, str) or pool not in _TRACKED_STORAGE_POOLS:
+                continue
+            used = entry.get("used")
+            total = entry.get("total")
+            if (
+                isinstance(used, int)
+                and not isinstance(used, bool)
+                and isinstance(total, int)
+                and not isinstance(total, bool)
+            ):
+                metrics.append(
+                    NodeStorageMetric(
+                        node=node.name,
+                        pool=pool,
+                        used_bytes=max(0, used),
+                        total_bytes=max(0, total),
+                    )
+                )
+        order = {"local-zfs": 0, "fast": 1, "hdd": 2}
+        metrics.sort(key=lambda m: order.get(m.pool, 99))
+        return tuple(metrics)
+
+    async def probe_node_inventory(
+        self,
+        node: Node,
+        *,
+        pci_devices: tuple[str, ...] = (),
+    ) -> NodeInventory:
+        """Probe CPU cores, RAM, PCI GPUs, and IOMMU group isolation."""
+        async with self._open_client(node) as client:
+            status_data = await self._request_data(
+                client, "GET", f"/nodes/{node.name}/status"
+            )
+            pci_data = await self._request_data(
+                client, "GET", f"/nodes/{node.name}/hardware/pci"
+            )
+
+        if not isinstance(status_data, Mapping):
+            raise ExternalServiceError(
+                f"Proxmox /nodes/{node.name}/status returned unexpected payload"
+            )
+        if not isinstance(pci_data, list):
+            raise ExternalServiceError(
+                f"Proxmox /nodes/{node.name}/hardware/pci returned unexpected payload"
+            )
+
+        status_map = cast(Mapping[str, object], status_data)
+        cpuinfo = status_map.get("cpuinfo")
+        meminfo = status_map.get("memory")
+        cpu_cores = 0
+        if isinstance(cpuinfo, Mapping):
+            raw_cpus = cast(Mapping[str, object], cpuinfo).get("cpus")
+            if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool):
+                cpu_cores = raw_cpus
+        ram_gb = 0
+        if isinstance(meminfo, Mapping):
+            raw_total = cast(Mapping[str, object], meminfo).get("total")
+            if isinstance(raw_total, int) and not isinstance(raw_total, bool):
+                ram_gb = int(raw_total // (1024**3))
+
+        all_pci = [
+            cast(Mapping[str, object], entry)
+            for entry in cast(list[object], pci_data)
+            if isinstance(entry, Mapping)
+        ]
+
+        allowed_pci = {_normalize_pci_addr(p) for p in pci_devices}
+        gpu_entries: list[Mapping[str, object]] = []
+        for entry in all_pci:
+            raw_id = entry.get("id")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                continue
+            norm_id = _normalize_pci_addr(raw_id)
+            pci_class = str(entry.get("class") or "").lower()
+            vendor = str(entry.get("vendor") or "").lower()
+            vendor_name = str(entry.get("vendor_name") or "").lower()
+            device_name = str(entry.get("device_name") or "").lower()
+
+            if (
+                vendor in _EXCLUDED_VGA_VENDORS
+                or "aspeed" in vendor_name
+                or "aspeed" in device_name
+                or "bmc" in device_name
+                or "matrox" in vendor_name
+            ):
+                continue
+
+            if allowed_pci:
+                if norm_id not in allowed_pci:
+                    continue
+                if not pci_class.startswith(_PCI_DISPLAY_CLASS_PREFIX):
+                    continue
+            else:
+                if not pci_class.startswith(_PCI_DISPLAY_CLASS_PREFIX):
+                    continue
+                if vendor and vendor not in _GPU_VENDORS:
+                    continue
+
+            gpu_entries.append(entry)
+
+        gpu_entries.sort(key=lambda e: _normalize_pci_addr(str(e.get("id") or "")))
+
+        assigned_counts: dict[str, int] = {}
+        gpus: list[NodeGpuInfo] = []
+        gpu_slots_by_group: dict[int, set[str]] = {}
+        iommu_isolated = True
+
+        for idx, entry in enumerate(gpu_entries):
+            pci_addr = str(entry.get("id") or "").strip()
+            vendor = str(entry.get("vendor") or "").lower()
+            device_name = str(entry.get("device_name") or "")
+            raw_iommu = entry.get("iommugroup")
+            iommu_group = (
+                raw_iommu
+                if isinstance(raw_iommu, int) and not isinstance(raw_iommu, bool)
+                else -1
+            )
+            if iommu_group < 0:
+                iommu_isolated = False
+
+            gpu_type = _match_gpu_type(device_name, vendor, node.gpus, assigned_counts)
+            assigned_counts[gpu_type] = assigned_counts.get(gpu_type, 0) + 1
+
+            raw_vram = entry.get("vram_gb")
+            vram_gb = (
+                raw_vram
+                if isinstance(raw_vram, int) and not isinstance(raw_vram, bool)
+                else 0
+            )
+            gpus.append(
+                NodeGpuInfo(
+                    gpu_id=f"gpu-{idx}",
+                    gpu_type=gpu_type,
+                    pci_address=pci_addr,
+                    iommu_group=iommu_group,
+                    vram_gb=vram_gb,
+                )
+            )
+            gpu_slots_by_group.setdefault(iommu_group, set()).add(_pci_slot(pci_addr))
+
+        # Verify each GPU slot is in its own IOMMU group and shares the group
+        # only with sibling functions of the same physical slot or PCI bridges.
+        if any(len(slots) > 1 for slots in gpu_slots_by_group.values()):
+            iommu_isolated = False
+
+        if iommu_isolated and gpu_slots_by_group:
+            for entry in all_pci:
+                raw_iommu = entry.get("iommugroup")
+                if not isinstance(raw_iommu, int) or isinstance(raw_iommu, bool):
+                    continue
+                if raw_iommu not in gpu_slots_by_group:
+                    continue
+                pci_class = str(entry.get("class") or "").lower()
+                if pci_class.startswith(_PCI_BRIDGE_CLASS_PREFIX):
+                    continue
+                raw_id = entry.get("id")
+                if not isinstance(raw_id, str):
+                    continue
+                if _pci_slot(raw_id) not in gpu_slots_by_group[raw_iommu]:
+                    iommu_isolated = False
+                    break
+
+        return NodeInventory(
+            cpu_cores=cpu_cores,
+            ram_gb=ram_gb,
+            gpus=tuple(gpus),
+            iommu_isolated=iommu_isolated,
+        )
