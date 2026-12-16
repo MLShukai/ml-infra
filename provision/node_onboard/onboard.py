@@ -1,0 +1,514 @@
+"""``ProxmoxNodeProvisioner`` implementing ``mlgate_core.ports.NodeProvisioner``."""
+
+import asyncio
+import json
+import re
+import shlex
+from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable, Mapping
+from pathlib import Path
+from typing import cast
+
+from mlgate_adapters.proxmox.tokens import PveNodeToken, PveTokenStore
+from mlgate_core.errors import ExternalServiceError, StateError
+from mlgate_core.machines import FlavorDef, GpuTypeDef, NodeDef
+from mlgate_core.ports import Hypervisor
+from mlgate_core.types import CoreConfig, Node, NodeGpuInfo, NodeInventory
+from provision.node_onboard.ssh import (
+    AsyncSshRunner,
+    SshRunner,
+    run_checked,
+    write_remote_file,
+)
+from provision.node_onboard.storage import ensure_extra_pools
+from provision.node_onboard.templates import ensure_templates
+from provision.node_onboard.vfio import configure_vfio
+
+type SshRunnerFactory = Callable[[Node], SshRunner]
+type SleepFn = Callable[[float], Awaitable[None]]
+
+_PVE_TOKEN_USER = "ml-gate@pam"
+_PVE_TOKEN_NAME = "ml-gate"
+_PVE_FULL_TOKEN_ID = f"{_PVE_TOKEN_USER}!{_PVE_TOKEN_NAME}"
+_CODENAME_RE = re.compile(r"^VERSION_CODENAME=([a-z0-9_-]+)$", re.MULTILINE)
+_TOKEN_VALUE_RE = re.compile(r"(?:value|token)\s*[:=]\s*([0-9a-fA-F-]{16,})")
+
+
+def validate_node_inventory(
+    inventory: NodeInventory,
+    node_def: NodeDef,
+    flavors: Mapping[str, FlavorDef],
+) -> None:
+    """Validate discovered GPU counts and IOMMU group isolation against ``node_def``."""
+    if not inventory.iommu_isolated:
+        raise StateError(
+            f"Node '{node_def.name}' IOMMU groups are not isolated from unrelated PCI devices"
+        )
+
+    detected_counts = Counter(gpu.gpu_type for gpu in inventory.gpus)
+    expected_counts = Counter(node_def.gpus)
+    if detected_counts != expected_counts:
+        raise StateError(
+            f"Node '{node_def.name}' GPU count mismatch: "
+            f"expected {dict(expected_counts)}, detected {dict(detected_counts)}"
+        )
+
+    gpus_by_group: dict[int, list[NodeGpuInfo]] = defaultdict(list)
+    for gpu in inventory.gpus:
+        if gpu.iommu_group < 0:
+            raise StateError(
+                f"Node '{node_def.name}' GPU '{gpu.pci_address}' has invalid IOMMU group {gpu.iommu_group}"
+            )
+        gpus_by_group[gpu.iommu_group].append(gpu)
+
+    candidate_flavors: list[FlavorDef]
+    if node_def.allow_flavors:
+        candidate_flavors = [
+            flavors[name] for name in node_def.allow_flavors if name in flavors
+        ]
+    else:
+        candidate_flavors = [
+            fl
+            for fl in flavors.values()
+            if all(node_def.gpus.get(gt, 0) >= cnt for gt, cnt in fl.gpus.items())
+        ]
+
+    for group_id, group_gpus in gpus_by_group.items():
+        if len(group_gpus) <= 1:
+            continue
+        group_type_counts = Counter(g.gpu_type for g in group_gpus)
+        for flavor in candidate_flavors:
+            # A flavor slice cannot safely split GPUs that share the same IOMMU group.
+            if any(
+                flavor.gpus.get(gt, 0) < count
+                for gt, count in group_type_counts.items()
+            ):
+                raise StateError(
+                    f"Node '{node_def.name}' IOMMU group {group_id} shares {len(group_gpus)} "
+                    f"GPUs, incompatible with flavor '{flavor.name}'"
+                )
+
+
+def _extract_codename(os_release_text: str) -> str:
+    match = _CODENAME_RE.search(os_release_text)
+    if match:
+        return match.group(1)
+    return "bookworm"
+
+
+def _parse_pveum_token_secret(raw_output: str) -> str:
+    stripped = raw_output.strip()
+    if stripped.startswith("{"):
+        try:
+            loaded = cast(object, json.loads(stripped))
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, Mapping):
+            val = cast(Mapping[object, object], loaded).get("value")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    match = _TOKEN_VALUE_RE.search(stripped)
+    if match:
+        return match.group(1)
+    raise ExternalServiceError(
+        "Unable to parse API token secret from `pveum user token add` output"
+    )
+
+
+def _merge_cluster_fw(existing: str) -> str:
+    lines = existing.splitlines()
+    if not lines:
+        return "[OPTIONS]\nenable: 1\n"
+
+    out: list[str] = []
+    in_options = False
+    saw_options = False
+    wrote_enable = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_options and not wrote_enable:
+                out.append("enable: 1")
+                wrote_enable = True
+            in_options = stripped.lower() == "[options]"
+            if in_options:
+                saw_options = True
+            out.append(line)
+            continue
+        if in_options and stripped.startswith("enable:"):
+            out.append("enable: 1")
+            wrote_enable = True
+            continue
+        out.append(line)
+
+    if in_options and not wrote_enable:
+        out.append("enable: 1")
+        wrote_enable = True
+    if not saw_options:
+        out = ["[OPTIONS]", "enable: 1", "", *out]
+    return "\n".join(out) + "\n"
+
+
+def _render_host_fw(config: CoreConfig) -> str:
+    rules = [
+        "[OPTIONS]",
+        "enable: 1",
+        "",
+        "[RULES]",
+        (
+            f"IN ACCEPT -source {config.ml_gate_ip} -p tcp -dport 9100 "
+            "-log nolog # ml-gate Prometheus node_exporter"
+        ),
+        (
+            f"IN ACCEPT -source {config.ml_gate_ip} -p tcp -dport 8006 "
+            "-log nolog # ml-gate Proxmox API"
+        ),
+        (
+            f"IN ACCEPT -source {config.ml_gate_ip} -p tcp -dport 22 "
+            "-log nolog # ml-gate SSH"
+        ),
+    ]
+    if config.corp_subnet_cidr.strip():
+        rules.extend(
+            [
+                (
+                    f"IN ACCEPT -source {config.corp_subnet_cidr} -p tcp -dport 8006 "
+                    "-log nolog # Admin corporate Proxmox UI/API"
+                ),
+                (
+                    f"IN ACCEPT -source {config.corp_subnet_cidr} -p tcp -dport 22 "
+                    "-log nolog # Admin corporate SSH"
+                ),
+            ]
+        )
+    return "\n".join(rules) + "\n"
+
+
+def _pick_smoke_vmid(qm_list_stdout: str) -> int:
+    used: set[int] = set()
+    for line in qm_list_stdout.splitlines():
+        parts = line.strip().split()
+        if parts and parts[0].isdigit():
+            used.add(int(parts[0]))
+    for candidate in range(8999, 8899, -1):
+        if candidate not in used:
+            return candidate
+    raise StateError("No free temporary VMID available in 8900..8999 for smoke test")
+
+
+class ProxmoxNodeProvisioner:
+    """Automated standalone Proxmox VE node onboarding runner."""
+
+    def __init__(
+        self,
+        *,
+        hypervisor: Hypervisor,
+        token_store: PveTokenStore,
+        core_config: CoreConfig | None = None,
+        ssh_runner_factory: SshRunnerFactory | None = None,
+        ssh_user: str = "root",
+        ssh_port: int = 22,
+        private_key_path: Path | None = None,
+        known_hosts_path: Path | None = None,
+        sleep_fn: SleepFn = asyncio.sleep,
+        reboot_timeout_s: float = 300.0,
+        reboot_poll_interval_s: float = 5.0,
+        smoke_qga_timeout_s: float = 120.0,
+        smoke_poll_interval_s: float = 2.0,
+    ) -> None:
+        self._hypervisor = hypervisor
+        self._token_store = token_store
+        self._core_config = core_config if core_config is not None else CoreConfig()
+        self._ssh_runner_factory = ssh_runner_factory
+        self._ssh_user = ssh_user
+        self._ssh_port = ssh_port
+        self._private_key_path = private_key_path
+        self._known_hosts_path = known_hosts_path
+        self._sleep = sleep_fn
+        self._reboot_timeout_s = reboot_timeout_s
+        self._reboot_poll_interval_s = reboot_poll_interval_s
+        self._smoke_qga_timeout_s = smoke_qga_timeout_s
+        self._smoke_poll_interval_s = smoke_poll_interval_s
+
+    def _runner_for(self, node: Node) -> SshRunner:
+        if self._ssh_runner_factory is not None:
+            return self._ssh_runner_factory(node)
+        return AsyncSshRunner(
+            host=node.ip,
+            username=self._ssh_user,
+            port=self._ssh_port,
+            private_key_path=self._private_key_path,
+            known_hosts_path=self._known_hosts_path,
+        )
+
+    async def _ensure_api_token_and_base(self, runner: SshRunner, node: Node) -> None:
+        existing_token = self._token_store.get(node.name)
+        token_exists_remotely = False
+        tok_list_res = await runner.run(
+            f"pveum user token list {shlex.quote(_PVE_TOKEN_USER)} --output-format json"
+        )
+        if tok_list_res.exit_status == 0 and _PVE_TOKEN_NAME in tok_list_res.stdout:
+            token_exists_remotely = True
+
+        if existing_token is None or not token_exists_remotely:
+            await runner.run(
+                f"pveum user add {shlex.quote(_PVE_TOKEN_USER)} "
+                "--comment 'ml-gate automation' >/dev/null 2>&1 || true"
+            )
+            await run_checked(
+                runner,
+                f"pveum aclmod / -user {shlex.quote(_PVE_TOKEN_USER)} -role Administrator",
+                error_context="Failed to grant Administrator ACL to ml-gate@pam",
+            )
+            await runner.run(
+                f"pveum user token remove {shlex.quote(_PVE_TOKEN_USER)} "
+                f"{shlex.quote(_PVE_TOKEN_NAME)} >/dev/null 2>&1 || true"
+            )
+            add_res = await run_checked(
+                runner,
+                f"pveum user token add {shlex.quote(_PVE_TOKEN_USER)} "
+                f"{shlex.quote(_PVE_TOKEN_NAME)} --privsep 0 --output-format json",
+                error_context="Failed to issue Proxmox API token for ml-gate",
+            )
+            secret = _parse_pveum_token_secret(add_res.stdout)
+            self._token_store.set(
+                node.name,
+                PveNodeToken(token_id=_PVE_FULL_TOKEN_ID, secret=secret),
+            )
+
+        # Repositories & subscription nag suppression
+        os_rel_res = await runner.run("cat /etc/os-release")
+        codename = (
+            _extract_codename(os_rel_res.stdout)
+            if os_rel_res.exit_status == 0
+            else "bookworm"
+        )
+
+        await runner.run(
+            "for f in /etc/apt/sources.list.d/pve-enterprise.list "
+            "/etc/apt/sources.list.d/pve-enterprise.sources "
+            "/etc/apt/sources.list.d/ceph.list "
+            "/etc/apt/sources.list.d/ceph.sources; do "
+            'if [ -f "$f" ]; then mv -f "$f" "${f}.disabled"; fi; done'
+        )
+        no_sub_line = f"deb http://download.proxmox.com/debian/pve {codename} pve-no-subscription\n"
+        await write_remote_file(
+            runner,
+            "/etc/apt/sources.list.d/pve-no-subscription.list",
+            no_sub_line,
+            mode="0644",
+        )
+        no_nag_apt = (
+            'DPkg::Post-Invoke { "dpkg -V proxmox-widget-toolkit 2>/dev/null '
+            "| grep -q '/proxmoxlib\\.js' || sed -i -E "
+            "'s/(Ext\\.Msg\\.show\\(\\{[^}]*No valid subscription)/void({/g' "
+            '/usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.js || true"; };\n'
+        )
+        await write_remote_file(
+            runner,
+            "/etc/apt/apt.conf.d/99-mlgate-no-nag",
+            no_nag_apt,
+            mode="0644",
+        )
+        await runner.run(
+            "test -f /usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.js && "
+            "sed -i -E 's/Ext\\.Msg\\.show\\(\\{/void({/g' "
+            "/usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.js || true"
+        )
+
+        # NTP via chrony
+        await run_checked(
+            runner,
+            "command -v chronyd >/dev/null 2>&1 "
+            "|| (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y chrony)",
+            error_context="Failed to install chrony NTP service",
+        )
+        await run_checked(
+            runner,
+            "systemctl enable --now chrony || systemctl enable --now chronyd",
+            error_context="Failed to enable chrony NTP service",
+        )
+
+    async def _wait_for_node_recovery(self, runner: SshRunner, node: Node) -> None:
+        slept = 0.0
+        # Give the remote host a brief moment to initiate reboot before polling
+        await self._sleep(min(self._reboot_poll_interval_s, 1.0))
+        while True:
+            try:
+                ssh_res = await runner.run("true")
+                if ssh_res.exit_status == 0:
+                    api_res = await runner.run(
+                        f"pvesh get /nodes/{shlex.quote(node.name)}/status"
+                    )
+                    if api_res.exit_status == 0:
+                        return
+            except ExternalServiceError:
+                pass
+            if slept >= self._reboot_timeout_s:
+                raise ExternalServiceError(
+                    f"Timed out waiting for node '{node.name}' to recover after reboot"
+                )
+            await self._sleep(self._reboot_poll_interval_s)
+            slept += self._reboot_poll_interval_s
+
+    async def _configure_firewall_and_monitoring(
+        self, runner: SshRunner, node: Node
+    ) -> None:
+        cluster_fw_res = await runner.run(
+            "test -f /etc/pve/firewall/cluster.fw && cat /etc/pve/firewall/cluster.fw"
+        )
+        existing_cluster_fw = (
+            cluster_fw_res.stdout if cluster_fw_res.exit_status == 0 else ""
+        )
+        await write_remote_file(
+            runner,
+            "/etc/pve/firewall/cluster.fw",
+            _merge_cluster_fw(existing_cluster_fw),
+            mode="0644",
+        )
+        await write_remote_file(
+            runner,
+            f"/etc/pve/nodes/{node.name}/host.fw",
+            _render_host_fw(self._core_config),
+            mode="0644",
+        )
+        await run_checked(
+            runner,
+            "systemctl enable --now pve-firewall",
+            error_context="Failed to enable pve-firewall",
+        )
+        await run_checked(
+            runner,
+            "command -v prometheus-node-exporter >/dev/null 2>&1 "
+            "|| (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y prometheus-node-exporter)",
+            error_context="Failed to install prometheus-node-exporter",
+        )
+        await run_checked(
+            runner,
+            "systemctl enable --now prometheus-node-exporter",
+            error_context="Failed to enable prometheus-node-exporter",
+        )
+
+    async def _run_smoke_test(
+        self,
+        runner: SshRunner,
+        node: Node,
+        node_def: NodeDef,
+        inventory: NodeInventory,
+        template_vmids: tuple[int, ...],
+    ) -> None:
+        source_vmid = next(
+            (v for v in template_vmids if v in {9001, 9011}),
+            template_vmids[0] if template_vmids else 9000,
+        )
+        qm_list = await run_checked(
+            runner,
+            "qm list",
+            error_context="Failed to list Proxmox VMs before smoke test",
+        )
+        smoke_vmid = _pick_smoke_vmid(qm_list.stdout)
+        smoke_name = f"mlgate-smoke-{node.name}"
+
+        await run_checked(
+            runner,
+            (
+                f"qm clone {source_vmid} {smoke_vmid} "
+                f"--name {shlex.quote(smoke_name)} --full 0"
+            ),
+            error_context=f"Smoke test clone from template {source_vmid} failed",
+        )
+        try:
+            set_args: list[str] = ["--memory 2048", "--cores 2"]
+            if "fast" in node_def.extra_pools:
+                set_args.append("--scsi1 fast:1,discard=on,iothread=1")
+            if "hdd" in node_def.extra_pools:
+                set_args.append("--scsi2 hdd:1,discard=on,iothread=1")
+            if inventory.gpus:
+                set_args.append(f"--hostpci0 {inventory.gpus[0].pci_address},pcie=1")
+            await run_checked(
+                runner,
+                f"qm set {smoke_vmid} {' '.join(set_args)}",
+                error_context="Smoke test disk/GPU attachment failed",
+            )
+            await run_checked(
+                runner,
+                f"qm start {smoke_vmid}",
+                error_context="Smoke test VM failed to start",
+            )
+
+            slept = 0.0
+            while True:
+                ping_res = await runner.run(f"qm guest cmd {smoke_vmid} ping")
+                if ping_res.exit_status == 0:
+                    break
+                if slept >= self._smoke_qga_timeout_s:
+                    raise ExternalServiceError(
+                        f"Smoke test VM {smoke_vmid} QGA ping timed out on {node.name}"
+                    )
+                await self._sleep(self._smoke_poll_interval_s)
+                slept += self._smoke_poll_interval_s
+
+            shut_res = await runner.run(f"qm shutdown {smoke_vmid} --timeout 60")
+            if shut_res.exit_status != 0:
+                await run_checked(
+                    runner,
+                    f"qm stop {smoke_vmid}",
+                    error_context="Smoke test VM failed to stop",
+                )
+        finally:
+            await runner.run(f"qm stop {smoke_vmid} >/dev/null 2>&1 || true")
+            await runner.run(
+                f"qm destroy {smoke_vmid} --purge 1 --destroy-unreferenced-disks 1 >/dev/null 2>&1 || true"
+            )
+
+    async def onboard_node(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        gpu_types: Mapping[str, GpuTypeDef],
+        flavors: Mapping[str, FlavorDef],
+        *,
+        on_step: Callable[[str], None] | None = None,
+    ) -> NodeInventory:
+        """Execute all 7 idempotent onboarding steps for a standalone Proxmox node."""
+        runner = self._runner_for(node)
+
+        def _emit(step: str) -> None:
+            if on_step is not None:
+                on_step(step)
+
+        _emit("api_token")
+        await self._ensure_api_token_and_base(runner, node)
+
+        _emit("storage")
+        await ensure_extra_pools(runner, node_def)
+
+        _emit("vfio")
+        await configure_vfio(
+            runner,
+            node_def,
+            wait_for_recovery=lambda: self._wait_for_node_recovery(runner, node),
+        )
+
+        _emit("inventory")
+        inventory = await self._hypervisor.probe_node_inventory(
+            node, pci_devices=node_def.pci_devices
+        )
+        validate_node_inventory(inventory, node_def, flavors)
+
+        _emit("firewall")
+        await self._configure_firewall_and_monitoring(runner, node)
+
+        _emit("templates")
+        built_templates = await ensure_templates(runner, node_def, gpu_types)
+
+        _emit("smoke_test")
+        await self._run_smoke_test(
+            runner,
+            node,
+            node_def,
+            inventory,
+            tuple(spec.vmid for spec in built_templates),
+        )
+
+        return inventory

@@ -1,6 +1,7 @@
 """Tests for environment configuration loading and repository declarative files."""
 
 from pathlib import Path
+from typing import cast
 
 import pytest
 import yaml
@@ -8,6 +9,7 @@ from pydantic import ValidationError
 
 from mlgate_adapters.cli import main as cli_main
 from mlgate_adapters.config import load_settings
+from mlgate_core.machines import parse_machines_data
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = REPO_ROOT / "config"
@@ -288,12 +290,18 @@ class TestAppSettings:
 
 
 class TestRepoDeclarativeFiles:
-    def test_machines_yaml_has_top_level_machines_mapping(self):
+    def test_machines_yaml_matches_v2_schema(self):
         raw = yaml.safe_load((REPO_ROOT / "machines.yaml").read_text(encoding="utf-8"))
 
         assert isinstance(raw, dict)
-        assert "machines" in raw
-        assert isinstance(raw["machines"], dict)
+        assert {"gpu_types", "nodes", "flavors"} <= set(raw)
+        assert isinstance(raw["gpu_types"], dict)
+        assert isinstance(raw["nodes"], dict)
+        assert isinstance(raw["flavors"], dict)
+
+        parsed = parse_machines_data(cast(dict[str, object], raw))
+        assert len(parsed.gpu_types) >= 1
+        assert len(parsed.flavors) >= 1
 
     def test_prometheus_alert_rules_cover_all_spec_alerts(self):
         raw = yaml.safe_load(

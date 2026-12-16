@@ -1,1 +1,5 @@
-"""Provisioning modules, templates, and inventory tooling for ml-infra."""
+"""Provisioning modules, templates, and onboarding tooling for ml-infra."""
+
+from provision.node_onboard import ProxmoxNodeProvisioner
+
+__all__ = ["ProxmoxNodeProvisioner"]

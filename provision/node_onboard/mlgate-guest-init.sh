@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Idempotent guest initializer invoked via QEMU Guest Agent:
+#   /usr/local/sbin/mlgate-guest-init --json-stdin
+
+if [[ "${1:-}" != "--json-stdin" ]]; then
+    echo "Usage: $0 --json-stdin" >&2
+    exit 2
+fi
+
+TMP_ENV="$(mktemp /run/mlgate-guest-init.XXXXXX)"
+chmod 0600 "$TMP_ENV"
+cleanup() {
+    rm -f "$TMP_ENV"
+}
+trap cleanup EXIT
+
+python3 - "$TMP_ENV" <<'PYEOF'
+import ipaddress
+import json
+import os
+import re
+import shlex
+import sys
+import tempfile
+from pathlib import Path
+
+env_out = Path(sys.argv[1])
+raw = sys.stdin.read()
+data = json.loads(raw)
+
+username = str(data.get("username", "")).strip()
+if not re.fullmatch(r"[a-z][a-z0-9_-]{1,20}", username):
+    raise SystemExit(f"Invalid username: {username!r}")
+
+uid = data.get("uid")
+if not isinstance(uid, int) or isinstance(uid, bool) or not (20000 <= uid <= 59999):
+    raise SystemExit(f"Invalid uid (must be 20000..59999): {uid!r}")
+
+image = str(data.get("image", "default")).strip()
+if image not in {"default", "desktop", "raw"}:
+    raise SystemExit(f"Invalid image: {image!r}")
+
+smb_ip = str(data.get("smb_ip", "")).strip()
+if smb_ip:
+    ipaddress.IPv4Address(smb_ip)
+
+smb_secret = data.get("smb_secret")
+if smb_secret is not None and not isinstance(smb_secret, str):
+    raise SystemExit("smb_secret must be a string or null")
+
+regenerate_identity = bool(data.get("regenerate_identity", False))
+
+has_smb_secret = False
+if image != "raw" and isinstance(smb_secret, str) and smb_secret != "":
+    cred_path = Path("/root/.nas-credentials")
+    cred_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".nas-cred-", dir=str(cred_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"username={username}\npassword={smb_secret}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, cred_path)
+        has_smb_secret = True
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+lines = [
+    f"USERNAME={shlex.quote(username)}",
+    f"TARGET_UID={uid}",
+    f"IMAGE={shlex.quote(image)}",
+    f"SMB_IP={shlex.quote(smb_ip)}",
+    f"HAS_SMB_SECRET={'1' if has_smb_secret else '0'}",
+    f"REGENERATE_IDENTITY={'1' if regenerate_identity else '0'}",
+]
+env_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PYEOF
+
+# shellcheck disable=SC1090
+source "$TMP_ENV"
+rm -f "$TMP_ENV"
+
+# 1. Align user/group UID & GID (20000..59999)
+if ! getent group "$USERNAME" >/dev/null 2>&1; then
+    groupadd -g "$TARGET_UID" "$USERNAME"
+else
+    cur_gid="$(getent group "$USERNAME" | cut -d: -f3)"
+    if [[ "$cur_gid" != "$TARGET_UID" ]]; then
+        groupmod -o -g "$TARGET_UID" "$USERNAME"
+    fi
+fi
+
+if ! id -u "$USERNAME" >/dev/null 2>&1; then
+    useradd -m -u "$TARGET_UID" -g "$TARGET_UID" -s /bin/bash "$USERNAME"
+else
+    cur_uid="$(id -u "$USERNAME")"
+    cur_ugid="$(id -g "$USERNAME")"
+    if [[ "$cur_uid" != "$TARGET_UID" || "$cur_ugid" != "$TARGET_UID" ]]; then
+        usermod -o -u "$TARGET_UID" -g "$TARGET_UID" "$USERNAME"
+    fi
+fi
+
+HOME_DIR="/home/${USERNAME}"
+mkdir -p "$HOME_DIR"
+chown "${TARGET_UID}:${TARGET_UID}" "$HOME_DIR"
+find "$HOME_DIR" -xdev -not -uid "$TARGET_UID" -exec chown -h "${TARGET_UID}:${TARGET_UID}" {} + 2>/dev/null || true
+
+# 2. Configure passwordless sudo
+SUDOERS_TMP="$(mktemp /etc/sudoers.d/.90-mlgate-user.XXXXXX)"
+printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$USERNAME" > "$SUDOERS_TMP"
+chmod 0440 "$SUDOERS_TMP"
+if command -v visudo >/dev/null 2>&1; then
+    visudo -cf "$SUDOERS_TMP" >/dev/null
+fi
+mv -f "$SUDOERS_TMP" /etc/sudoers.d/90-mlgate-user
+
+# 3. Supplementary groups for GPU/Docker workloads
+if [[ "$IMAGE" != "raw" ]]; then
+    for grp in docker render video; do
+        if getent group "$grp" >/dev/null 2>&1; then
+            usermod -aG "$grp" "$USERNAME"
+        fi
+    done
+fi
+
+# 4. Regenerate machine-id and SSH host keys after /clone -> first /start
+if [[ "$REGENERATE_IDENTITY" == "1" ]]; then
+    rm -f /etc/machine-id /var/lib/dbus/machine-id
+    systemd-machine-id-setup
+    if [[ -d /var/lib/dbus ]]; then
+        ln -sf /etc/machine-id /var/lib/dbus/machine-id
+    fi
+    rm -f /etc/ssh/ssh_host_*
+    ssh-keygen -A
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+fi
+
+# 5. Raw image stops here (no ~/fast, ~/hdd, ~/nas, ~/datasets, or .nas-credentials)
+if [[ "$IMAGE" == "raw" ]]; then
+    exit 0
+fi
+
+upsert_fstab() {
+    local mountpoint="$1"
+    local entry="$2"
+    local tmp_fstab
+    tmp_fstab="$(mktemp /etc/.fstab.XXXXXX)"
+    python3 - "$mountpoint" "$entry" /etc/fstab "$tmp_fstab" <<'PYEOF'
+import sys
+from pathlib import Path
+
+mountpoint, entry, src_path, dst_path = sys.argv[1:5]
+lines = Path(src_path).read_text(encoding="utf-8").splitlines()
+kept = []
+for line in lines:
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#"):
+        parts = stripped.split()
+        if len(parts) >= 2 and parts[1] == mountpoint:
+            continue
+    kept.append(line)
+kept.append(entry)
+Path(dst_path).write_text("\n".join(kept) + "\n", encoding="utf-8")
+PYEOF
+    chmod 0644 "$tmp_fstab"
+    mv -f "$tmp_fstab" /etc/fstab
+}
+
+find_scsi_disk() {
+    local scsi_idx="$1"
+    local by_id="/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi${scsi_idx}"
+    if [[ -b "$by_id" ]]; then
+        readlink -f "$by_id"
+        return 0
+    fi
+    local dev_path
+    dev_path="$(lsblk -ndo PATH,HCTL 2>/dev/null | awk -v idx="$scsi_idx" '$2 ~ (":0:0:" idx "$") {print $1; exit}')"
+    if [[ -n "$dev_path" && -b "$dev_path" ]]; then
+        echo "$dev_path"
+        return 0
+    fi
+    return 1
+}
+
+mount_extra_ext4() {
+    local scsi_idx="$1"
+    local dir_name="$2"
+    local dev=""
+    if ! dev="$(find_scsi_disk "$scsi_idx")"; then
+        return 0
+    fi
+    if ! blkid -o value -s TYPE "$dev" >/dev/null 2>&1; then
+        mkfs.ext4 -F -m 1 "$dev"
+    fi
+    local uuid
+    uuid="$(blkid -o value -s UUID "$dev")"
+    local mnt="${HOME_DIR}/${dir_name}"
+    if ! mountpoint -q "$mnt"; then
+        mkdir -p "$mnt"
+        chown root:root "$mnt"
+        chmod 0555 "$mnt"
+    fi
+    upsert_fstab "$mnt" "UUID=${uuid} ${mnt} ext4 defaults,nofail,discard 0 2"
+    if ! mountpoint -q "$mnt"; then
+        mount "$mnt"
+    fi
+    chown "${TARGET_UID}:${TARGET_UID}" "$mnt"
+    chmod 0755 "$mnt"
+}
+
+mount_extra_ext4 1 "fast"
+mount_extra_ext4 2 "hdd"
+
+if [[ "$HAS_SMB_SECRET" == "1" && -n "$SMB_IP" ]]; then
+    for share in nas datasets; do
+        mnt="${HOME_DIR}/${share}"
+        if ! mountpoint -q "$mnt"; then
+            mkdir -p "$mnt"
+            chown root:root "$mnt"
+            chmod 0555 "$mnt"
+        fi
+        upsert_fstab "$mnt" "//${SMB_IP}/${share} ${mnt} cifs credentials=/root/.nas-credentials,uid=${TARGET_UID},gid=${TARGET_UID},iocharset=utf8,_netdev,nofail,x-systemd.automount 0 0"
+    done
+    systemctl daemon-reload || true
+    for share in nas datasets; do
+        mnt="${HOME_DIR}/${share}"
+        mount "$mnt" || true
+    done
+fi

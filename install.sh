@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -u patsub_replacement 2>/dev/null || true
 
-# Append sbin dirs so Debian non-root operators find showmount/groupadd while
+# Append sbin dirs so Debian non-root operators find showmount while
 # keeping caller PATH (including test fake-bin shims) ahead of system paths.
 PATH="${PATH}:/usr/local/sbin:/usr/sbin:/sbin"
 export PATH
@@ -12,9 +12,9 @@ PROJECT_ROOT="${PROJECT_ROOT:-${SCRIPT_DIR}}"
 
 SUDO="${SUDO-sudo}"
 ALLOW_ROOT="${ALLOW_ROOT:-0}"
-MLGATES_ETC_DIR="${MLGATES_ETC_DIR:-/etc/ml-gates}"
-MLGATES_OPT_DIR="${MLGATES_OPT_DIR:-/opt/ml-gates}"
-MLGATES_VAR_DIR="${MLGATES_VAR_DIR:-/var/lib/ml-gates}"
+MLGATE_ETC_DIR="${MLGATE_ETC_DIR:-/etc/ml-gate}"
+MLGATE_OPT_DIR="${MLGATE_OPT_DIR:-/opt/ml-gate}"
+MLGATE_VAR_DIR="${MLGATE_VAR_DIR:-/var/lib/ml-gate}"
 NAS_ADMIN_DIR="${NAS_ADMIN_DIR:-/nas-admin}"
 FSTAB_PATH="${FSTAB_PATH:-/etc/fstab}"
 PROMETHEUS_ETC_DIR="${PROMETHEUS_ETC_DIR:-/etc/prometheus}"
@@ -57,14 +57,14 @@ Stages (omitting <stage> runs 'bootstrap'):
   bootstrap                   Run preflight -> packages -> python -> keys -> env
   preflight                   Verify non-root user, Debian trixie, and Tailscale status
   packages                    Install system apt packages (prometheus, restic, nfs, ...)
-  python                      Install uv, create /opt/ml-gates/.venv, link repo
-  keys                        Generate /etc/ml-gates/ssh Ed25519 control & backup keys
-  env                         Create /etc/ml-gates/env template (0600, never overwrites)
-  nas                         Configure /nas-admin NFS mount, verify no_root_squash, dirs
+  python                      Install uv, create /opt/ml-gate/.venv, link repo
+  keys                        Generate /etc/ml-gate/ssh Ed25519 control & backup keys
+  env                         Create /etc/ml-gate/env template (0600, never overwrites)
+  nas                         Configure /nas-admin NFS mount, verify no_root_squash, backup dir
   backup-init                 Verify SFTP backup SSH, init local & remote restic repos
   monitoring                  Configure and restart Prometheus, Node Exporter, Alertmanager
   check                       Validate config, Tailscale, NAS mount, backup, Discord state
-  services                    Enable and start ml-gates.service (requires DISCORD_TOKEN)
+  services                    Enable and start ml-gate.service (requires DISCORD_TOKEN)
   render <target>             Print rendered config to stdout without modifying system
                               Targets: env | unit | prometheus | alertmanager
 EOF
@@ -112,7 +112,7 @@ load_env_from_content() {
 }
 
 read_env_priv() {
-    local env_file="${MLGATES_ETC_DIR}/env"
+    local env_file="${MLGATE_ETC_DIR}/env"
     if [[ -r "${env_file}" ]]; then
         cat "${env_file}"
         return 0
@@ -134,7 +134,7 @@ load_env_file() {
 }
 
 run_with_env_priv() {
-    local env_file="${MLGATES_ETC_DIR}/env"
+    local env_file="${MLGATE_ETC_DIR}/env"
     if run_priv test -f "${env_file}"; then
         run_priv bash -c '
             set -euo pipefail
@@ -159,21 +159,21 @@ run_with_env_priv() {
                     export "${key}=${val}"
                 fi
             done < "${env_file}"
-            unset MLGATES_ETC_DIR MLGATES_OPT_DIR MLGATES_VAR_DIR
+            unset MLGATE_ETC_DIR MLGATE_OPT_DIR MLGATE_VAR_DIR
             exec "$@"
         ' _ "${env_file}" "$@"
     else
-        run_priv env -u MLGATES_ETC_DIR -u MLGATES_OPT_DIR -u MLGATES_VAR_DIR "$@"
+        run_priv env -u MLGATE_ETC_DIR -u MLGATE_OPT_DIR -u MLGATE_VAR_DIR "$@"
     fi
 }
 
 python_bin() {
-    if [[ -x "${MLGATES_OPT_DIR}/.venv/bin/python" ]] || run_priv test -x "${MLGATES_OPT_DIR}/.venv/bin/python"; then
-        printf '%s\n' "${MLGATES_OPT_DIR}/.venv/bin/python"
+    if [[ -x "${MLGATE_OPT_DIR}/.venv/bin/python" ]] || run_priv test -x "${MLGATE_OPT_DIR}/.venv/bin/python"; then
+        printf '%s\n' "${MLGATE_OPT_DIR}/.venv/bin/python"
     elif command -v python3 >/dev/null 2>&1; then
         command -v python3
     else
-        die "Neither ${MLGATES_OPT_DIR}/.venv/bin/python nor python3 is available"
+        die "Neither ${MLGATE_OPT_DIR}/.venv/bin/python nor python3 is available"
     fi
 }
 
@@ -228,14 +228,14 @@ ensure_git_safe_directory() {
 
 render_env() {
     cat <<'EOF'
-# Environment configuration for ml-gates (/etc/ml-gates/env, mode 0600)
+# Environment configuration for ml-gate (/etc/ml-gate/env, mode 0600)
 # Secrets live ONLY in this file (never in git or config/*.toml).
 # Parsed literally as KEY=VALUE (like systemd EnvironmentFile=; no shell expansion).
 # Avoid leading/trailing whitespace; wrap values in matching quotes only if desired.
-ML_GATES_ENV=prod
+ML_GATE_ENV=prod
 
 # Discord Bot token. Keep 'pending-discord-setup' until Discord is ready;
-# mlgatectl, NAS, backup-init, monitoring, and machine onboarding work before Discord setup.
+# mlgatectl, NAS, backup-init, monitoring, and node onboarding work before Discord setup.
 DISCORD_TOKEN=pending-discord-setup
 
 # Tailscale OAuth client credentials (devices:core write + device_invites)
@@ -245,16 +245,19 @@ TS_OAUTH_CLIENT_SECRET=
 # Restic repository encryption password (back up externally alongside backup_sftp_ed25519!)
 RESTIC_PASSWORD=
 
+# Proxmox VE root@pam password used once during node onboarding to issue API tokens
+PVE_ADMIN_PASSWORD=
+
 # Optional Discord IDs (or configure under [discord] in config/prod.toml)
-# MLGATES_DISCORD__GUILD_ID=
-# MLGATES_DISCORD__ROLE_USER=
-# MLGATES_DISCORD__ROLE_ADMIN=
-# MLGATES_DISCORD__CHANNEL_STATUS=
-# MLGATES_DISCORD__CHANNEL_ACTIVITY=
-# MLGATES_DISCORD__CHANNEL_GENERAL=
-# MLGATES_DISCORD__CHANNEL_ADMIN=
-# MLGATES_DISCORD__CHANNEL_ALERTS=
-# MLGATES_DOCS__USER_GUIDE_URL=
+# MLGATE_DISCORD__GUILD_ID=
+# MLGATE_DISCORD__ROLE_USER=
+# MLGATE_DISCORD__ROLE_ADMIN=
+# MLGATE_DISCORD__CHANNEL_STATUS=
+# MLGATE_DISCORD__CHANNEL_ACTIVITY=
+# MLGATE_DISCORD__CHANNEL_GENERAL=
+# MLGATE_DISCORD__CHANNEL_ADMIN=
+# MLGATE_DISCORD__CHANNEL_ALERTS=
+# MLGATE_DOCS__USER_GUIDE_URL=
 
 # Optional Alertmanager Discord webhook URL (leave unset/commented until Discord is configured)
 # DISCORD_ALERT_WEBHOOK_URL=
@@ -268,20 +271,20 @@ render_unit() {
     fi
     cat <<EOF
 [Unit]
-Description=ml-gates control plane (Discord bot and periodic scheduler)
+Description=ml-gate control plane (Discord bot, HTTP install server, and periodic scheduler)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
-WorkingDirectory=${MLGATES_ETC_DIR}/ml-infra
+WorkingDirectory=${MLGATE_ETC_DIR}/ml-infra
 Environment=PATH=${unit_path}:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
-Environment=ML_GATES_ENV=prod
-Environment=UV_PROJECT_ENVIRONMENT=${MLGATES_OPT_DIR}/.venv
-Environment=UV_PYTHON_INSTALL_DIR=${MLGATES_OPT_DIR}/python
-EnvironmentFile=${MLGATES_ETC_DIR}/env
-ExecStart=${MLGATES_OPT_DIR}/.venv/bin/ml-gates
+Environment=ML_GATE_ENV=prod
+Environment=UV_PROJECT_ENVIRONMENT=${MLGATE_OPT_DIR}/.venv
+Environment=UV_PYTHON_INSTALL_DIR=${MLGATE_OPT_DIR}/python
+EnvironmentFile=${MLGATE_ETC_DIR}/env
+ExecStart=${MLGATE_OPT_DIR}/.venv/bin/ml-gate
 Restart=on-failure
 RestartSec=5s
 StandardOutput=journal
@@ -308,29 +311,32 @@ alerting:
             - "127.0.0.1:9093"
 
 scrape_configs:
-  - job_name: "node"
+  - job_name: "pve_node"
     file_sd_configs:
       - files:
-          - "${PROMETHEUS_ETC_DIR}/targets/mlgate.json"
+          - "${PROMETHEUS_ETC_DIR}/targets/pve_nodes.json"
         refresh_interval: 30s
-  - job_name: "ml-gates"
+  - job_name: "ml_vm"
+    file_sd_configs:
+      - files:
+          - "${PROMETHEUS_ETC_DIR}/targets/ml_vms.json"
+        refresh_interval: 30s
+  - job_name: "ml-gate"
     static_configs:
       - targets:
           - "127.0.0.1:9100"
         labels:
-          machine: "ml-gates"
+          node: "ml-gate"
 EOF
 }
 
 render_alertmanager() {
     local webhook_set="${DISCORD_ALERT_WEBHOOK_URL+set}"
     local webhook_val="${DISCORD_ALERT_WEBHOOK_URL:-}"
-    local role_set="${MLGATES_DISCORD__ROLE_ADMIN+set}"
-    local role_val="${MLGATES_DISCORD__ROLE_ADMIN:-}"
-    local legacy_role_set="${DISCORD_ROLE_ADMIN_ID+set}"
-    local legacy_role_val="${DISCORD_ROLE_ADMIN_ID:-}"
+    local role_set="${MLGATE_DISCORD__ROLE_ADMIN+set}"
+    local role_val="${MLGATE_DISCORD__ROLE_ADMIN:-}"
 
-    local env_file="${MLGATES_ETC_DIR}/env"
+    local env_file="${MLGATE_ETC_DIR}/env"
     local env_content=""
     if [[ -r "${env_file}" ]]; then
         env_content="$(cat "${env_file}")"
@@ -347,14 +353,11 @@ render_alertmanager() {
         DISCORD_ALERT_WEBHOOK_URL="${webhook_val}"
     fi
     if [[ -n "${role_set}" ]]; then
-        MLGATES_DISCORD__ROLE_ADMIN="${role_val}"
-    fi
-    if [[ -n "${legacy_role_set}" ]]; then
-        DISCORD_ROLE_ADMIN_ID="${legacy_role_val}"
+        MLGATE_DISCORD__ROLE_ADMIN="${role_val}"
     fi
 
     local webhook="${DISCORD_ALERT_WEBHOOK_URL:-}"
-    local role_admin="${MLGATES_DISCORD__ROLE_ADMIN:-${DISCORD_ROLE_ADMIN_ID:-}}"
+    local role_admin="${MLGATE_DISCORD__ROLE_ADMIN:-}"
 
     if [[ -n "${webhook}" ]]; then
         cat <<EOF
@@ -369,7 +372,7 @@ route:
   receiver: "discord-alerts"
   routes:
     - matchers:
-        - alertname="MachineDown"
+        - alertname="NodeDown"
       receiver: "discord-alerts-admin"
 
 receivers:
@@ -386,7 +389,7 @@ receivers:
     discord_configs:
       - webhook_url: "${webhook}"
         send_resolved: true
-        title: '{{ if eq .Status "firing" }}[CRITICAL]{{ else }}[RESOLVED]{{ end }} MachineDown'
+        title: '{{ if eq .Status "firing" }}[CRITICAL]{{ else }}[RESOLVED]{{ end }} NodeDown'
         message: |
 EOF
         if [[ -n "${role_admin}" ]]; then
@@ -409,7 +412,7 @@ route:
   receiver: "discord-alerts"
   routes:
     - matchers:
-        - alertname="MachineDown"
+        - alertname="NodeDown"
       receiver: "discord-alerts-admin"
 
 receivers:
@@ -433,6 +436,71 @@ stage_render() {
     esac
 }
 
+_check_tailscale_subnet_routes() {
+    local ts_status_json=""
+    local ts_prefs_json=""
+    ts_status_json="$(tailscale status --json 2>/dev/null || true)"
+    ts_prefs_json="$(tailscale debug prefs 2>/dev/null || true)"
+
+    local missing_routes=""
+    local py_exe=""
+    if [[ -x "${MLGATE_OPT_DIR}/.venv/bin/python" ]]; then
+        py_exe="${MLGATE_OPT_DIR}/.venv/bin/python"
+    elif command -v python3 >/dev/null 2>&1; then
+        py_exe="$(command -v python3)"
+    fi
+
+    if [[ -n "${py_exe}" && ( -n "${ts_status_json}" || -n "${ts_prefs_json}" ) ]]; then
+        missing_routes="$("${py_exe}" -c '
+import json, sys
+
+expected = ("192.168.201.0/24", "192.168.202.0/24", "192.168.203.0/24")
+found = set()
+
+for raw in (sys.argv[1], sys.argv[2]):
+    if not raw.strip():
+        continue
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        continue
+    if not isinstance(data, dict):
+        continue
+    for key in ("AdvertiseRoutes", "PrimaryRoutes", "AllowedIPs"):
+        vals = data.get(key)
+        if isinstance(vals, list):
+            found.update(str(v) for v in vals)
+    self_node = data.get("Self")
+    if isinstance(self_node, dict):
+        for key in ("PrimaryRoutes", "AllowedIPs"):
+            vals = self_node.get(key)
+            if isinstance(vals, list):
+                found.update(str(v) for v in vals)
+
+missing = [r for r in expected if r not in found]
+print(",".join(missing))
+' "${ts_status_json}" "${ts_prefs_json}" 2>/dev/null || true)"
+    fi
+
+    if [[ -z "${ts_status_json}" && -z "${ts_prefs_json}" ]]; then
+        missing_routes="192.168.201.0/24,192.168.202.0/24,192.168.203.0/24"
+    elif [[ -z "${py_exe}" ]]; then
+        local combined="${ts_status_json}"$'\n'"${ts_prefs_json}"
+        local route
+        for route in 192.168.201.0/24 192.168.202.0/24 192.168.203.0/24; do
+            if ! grep -Fq -- "${route}" <<<"${combined}"; then
+                missing_routes="${missing_routes:+${missing_routes},}${route}"
+            fi
+        done
+    fi
+
+    if [[ -n "${missing_routes}" ]]; then
+        warn "Tailscale Subnet Router routes (192.168.201.0/24, 192.168.202.0/24, 192.168.203.0/24) are not yet advertised (missing: ${missing_routes}). Run 'sudo tailscale up --advertise-routes=192.168.201.0/24,192.168.202.0/24,192.168.203.0/24'."
+    else
+        log "Tailscale Subnet Router routes OK (192.168.201.0/24, 192.168.202.0/24, 192.168.203.0/24)."
+    fi
+}
+
 stage_preflight() {
     require_non_root
     if [[ ! -r "${OS_RELEASE_PATH}" ]]; then
@@ -450,9 +518,10 @@ stage_preflight() {
             warn "Tailscale is installed but not logged in/ready ('tailscale status' failed). Continuing."
         else
             log "Tailscale status OK."
+            _check_tailscale_subnet_routes
         fi
     else
-        warn "'tailscale' command not found. Install/authenticate Tailscale before onboarding machines."
+        warn "'tailscale' command not found. Install/authenticate Tailscale before onboarding nodes."
     fi
 }
 
@@ -489,14 +558,14 @@ stage_python() {
     fi
 
     run_priv install -d -m 0755 \
-        "${MLGATES_OPT_DIR}" \
-        "${MLGATES_OPT_DIR}/python" \
-        "${MLGATES_ETC_DIR}" \
-        "${MLGATES_VAR_DIR}" \
-        "${MLGATES_VAR_DIR}/snapshot" \
+        "${MLGATE_OPT_DIR}" \
+        "${MLGATE_OPT_DIR}/python" \
+        "${MLGATE_ETC_DIR}" \
+        "${MLGATE_VAR_DIR}" \
+        "${MLGATE_VAR_DIR}/snapshot" \
         "${NODE_EXPORTER_TEXTFILE_DIR}"
 
-    local repo_link="${MLGATES_ETC_DIR}/ml-infra"
+    local repo_link="${MLGATE_ETC_DIR}/ml-infra"
     if [[ "${PROJECT_ROOT}" != "${repo_link}" ]]; then
         if run_priv test -d "${repo_link}" && ! run_priv test -L "${repo_link}"; then
             local existing_git_root=""
@@ -517,24 +586,24 @@ stage_python() {
         ensure_git_safe_directory "${repo_link}"
     fi
 
-    if ! run_priv test -x "${MLGATES_OPT_DIR}/.venv/bin/python"; then
-        log "Creating virtualenv at ${MLGATES_OPT_DIR}/.venv (Python 3.12 under ${MLGATES_OPT_DIR}/python)..."
-        run_priv env UV_PYTHON_INSTALL_DIR="${MLGATES_OPT_DIR}/python" \
-            "${uv_bin}" venv "${MLGATES_OPT_DIR}/.venv" --python 3.12
+    if ! run_priv test -x "${MLGATE_OPT_DIR}/.venv/bin/python"; then
+        log "Creating virtualenv at ${MLGATE_OPT_DIR}/.venv (Python 3.12 under ${MLGATE_OPT_DIR}/python)..."
+        run_priv env UV_PYTHON_INSTALL_DIR="${MLGATE_OPT_DIR}/python" \
+            "${uv_bin}" venv "${MLGATE_OPT_DIR}/.venv" --python 3.12
     fi
 
-    log "Syncing dependencies into ${MLGATES_OPT_DIR}/.venv..."
+    log "Syncing dependencies into ${MLGATE_OPT_DIR}/.venv..."
     run_priv env \
-        UV_PROJECT_ENVIRONMENT="${MLGATES_OPT_DIR}/.venv" \
-        UV_PYTHON_INSTALL_DIR="${MLGATES_OPT_DIR}/python" \
+        UV_PROJECT_ENVIRONMENT="${MLGATE_OPT_DIR}/.venv" \
+        UV_PYTHON_INSTALL_DIR="${MLGATE_OPT_DIR}/python" \
         "${uv_bin}" sync --locked --no-dev --project "${PROJECT_ROOT}"
 
-    run_priv chmod -R a+rX "${MLGATES_OPT_DIR}/python"
+    run_priv chmod -R a+rX "${MLGATE_OPT_DIR}/python"
 }
 
 stage_keys() {
     require_non_root
-    local ssh_dir="${MLGATES_ETC_DIR}/ssh"
+    local ssh_dir="${MLGATE_ETC_DIR}/ssh"
     run_priv install -d -m 0700 "${ssh_dir}"
 
     local control_key="${ssh_dir}/id_ed25519"
@@ -542,7 +611,7 @@ stage_keys() {
 
     if ! run_priv test -f "${control_key}"; then
         log "Generating control SSH key at ${control_key}..."
-        run_priv ssh-keygen -t ed25519 -N "" -f "${control_key}" -C "ml-gates-control"
+        run_priv ssh-keygen -t ed25519 -N "" -f "${control_key}" -C "ml-gate-control"
         run_priv chmod 0600 "${control_key}"
         if run_priv test -f "${control_key}.pub"; then
             run_priv chmod 0644 "${control_key}.pub"
@@ -553,7 +622,7 @@ stage_keys() {
 
     if ! run_priv test -f "${backup_key}"; then
         log "Generating backup SFTP SSH key at ${backup_key}..."
-        run_priv ssh-keygen -t ed25519 -N "" -f "${backup_key}" -C "ml-gates-backup"
+        run_priv ssh-keygen -t ed25519 -N "" -f "${backup_key}" -C "ml-gate-backup"
         run_priv chmod 0600 "${backup_key}"
         if run_priv test -f "${backup_key}.pub"; then
             run_priv chmod 0644 "${backup_key}.pub"
@@ -572,8 +641,8 @@ stage_keys() {
 
 stage_env() {
     require_non_root
-    local env_file="${MLGATES_ETC_DIR}/env"
-    run_priv install -d -m 0755 "${MLGATES_ETC_DIR}"
+    local env_file="${MLGATE_ETC_DIR}/env"
+    run_priv install -d -m 0755 "${MLGATE_ETC_DIR}"
 
     if run_priv test -e "${env_file}"; then
         log "${env_file} already exists; leaving untouched."
@@ -597,41 +666,38 @@ stage_bootstrap() {
 
 Bootstrap complete. Next steps:
   1. Edit secrets and IDs (keep DISCORD_TOKEN=pending-discord-setup until Discord is ready):
-       sudo vim ${MLGATES_ETC_DIR}/env
+       sudo vim ${MLGATE_ETC_DIR}/env
   2. Configure UGREEN NAS mount (${NAS_ADMIN_DIR}) and verify no_root_squash:
-       just gates-nas
-  3. Register ${MLGATES_ETC_DIR}/ssh/backup_sftp_ed25519.pub on the remote SFTP host, then init restic:
-       just gates-backup-init
+       just gate-nas
+  3. Register ${MLGATE_ETC_DIR}/ssh/backup_sftp_ed25519.pub on the remote SFTP host, then init restic:
+       just gate-backup-init
   4. Configure and start Prometheus / Node Exporter / Alertmanager:
-       just gates-monitoring
+       just gate-monitoring
   5. Verify config, Tailscale OAuth, NAS, and backups:
-       just gates-check
-  6. Add machines to machines.yaml and onboard them:
+       just gate-check
+  6. Add Proxmox nodes to machines.yaml and onboard them:
        vim ${PROJECT_ROOT}/machines.yaml
-       just ctl machine sync
-       just ctl machine onboard <machine-name>
-  7. Once Discord Bot/channels/webhook are configured in ${MLGATES_ETC_DIR}/env:
-       just gates-monitoring
-       just gates-enable
+       just ctl node sync
+       just ctl node onboard <node-name>
+  7. Once Discord Bot/channels/webhook are configured in ${MLGATE_ETC_DIR}/env:
+       just gate-monitoring
+       just gate-enable
 EOF
 }
 
 stage_nas() {
     require_non_root
+    local caller_nas_export_set="${MLGATE_NAS_EXPORT+set}"
+    local caller_nas_export="${MLGATE_NAS_EXPORT:-}"
     load_env_file || true
+    if [[ -n "${caller_nas_export_set}" ]]; then
+        MLGATE_NAS_EXPORT="${caller_nas_export}"
+    fi
 
     local py_exe
     py_exe="$(python_bin)"
-    local env_name="${ML_GATES_ENV:-prod}"
-    local config_path="${PROJECT_ROOT}/config/${env_name}.toml"
 
-    local nas_export="${MLGATES_PATHS__NAS_EXPORT:-}"
-    if [[ -z "${nas_export}" ]]; then
-        if [[ ! -f "${config_path}" ]]; then
-            die "Cannot resolve nas_export: ${config_path} not found and MLGATES_PATHS__NAS_EXPORT is unset."
-        fi
-        nas_export="$("${py_exe}" -c 'import sys, tomllib; data = tomllib.loads(open(sys.argv[1], encoding="utf-8").read()); print(data.get("paths", {}).get("nas_export") or "")' "${config_path}")"
-    fi
+    local nas_export="${MLGATE_NAS_EXPORT:-192.168.200.11:/volume1/public}"
     if [[ -z "${nas_export}" || "${nas_export}" != *:* ]]; then
         die "Invalid or empty nas_export: '${nas_export}'"
     fi
@@ -681,51 +747,35 @@ print("\n".join(kept))
     run_priv rm -f "${probe_file}"
     if [[ "${owner_uid}" != "0" ]]; then
         printf 'ERROR: %s is root-squashed (probe owner uid=%s, expected 0).\n' "${NAS_ADMIN_DIR}" "${owner_uid}" >&2
-        printf 'Configure UGREEN NAS NFS permissions for %s with 2 rules:\n' "${nas_export}" >&2
-        printf '  1. 192.168.200.0/24     -> Read/Write, Squash: root_squash\n' >&2
-        printf '  2. 192.168.200.2 (this) -> Read/Write, Squash: no_root_squash\n' >&2
+        printf 'Configure UGREEN NAS NFS permissions for %s with no_root_squash for ml-gate:\n' "${nas_export}" >&2
+        printf '  192.168.200.2 (ml-gate) -> Read/Write, Squash: no_root_squash\n' >&2
         exit 1
     fi
     log "Verified no_root_squash on ${NAS_ADMIN_DIR}."
 
-    if getent group mlusers >/dev/null 2>&1; then
-        local existing_gid
-        existing_gid="$(getent group mlusers | cut -d: -f3)"
-        if [[ "${existing_gid}" != "19999" ]]; then
-            die "Group 'mlusers' already exists with gid=${existing_gid}, expected 19999."
-        fi
-    else
-        run_priv groupadd -f -g 19999 mlusers
-    fi
-
-    run_priv install -d -m 0755 "${NAS_ADMIN_DIR}/users"
-    run_priv install -d -m 3775 "${NAS_ADMIN_DIR}/datasets"
-    run_priv install -d -m 0700 "${NAS_ADMIN_DIR}/backup" "${NAS_ADMIN_DIR}/backup/ml-gates"
+    run_priv install -d -m 0700 "${NAS_ADMIN_DIR}/backup" "${NAS_ADMIN_DIR}/backup/ml-gate"
     if can_set_owner; then
-        run_priv chown root:root "${NAS_ADMIN_DIR}/users" "${NAS_ADMIN_DIR}/backup" "${NAS_ADMIN_DIR}/backup/ml-gates"
-        run_priv chown root:19999 "${NAS_ADMIN_DIR}/datasets"
+        run_priv chown root:root "${NAS_ADMIN_DIR}/backup" "${NAS_ADMIN_DIR}/backup/ml-gate"
     fi
-    run_priv chmod 0755 "${NAS_ADMIN_DIR}/users"
-    run_priv chmod 3775 "${NAS_ADMIN_DIR}/datasets"
-    run_priv chmod 0700 "${NAS_ADMIN_DIR}/backup/ml-gates"
-    log "NAS directories ready under ${NAS_ADMIN_DIR}."
+    run_priv chmod 0700 "${NAS_ADMIN_DIR}/backup" "${NAS_ADMIN_DIR}/backup/ml-gate"
+    log "NAS backup directory ready at ${NAS_ADMIN_DIR}/backup/ml-gate."
 }
 
 stage_backup_init() {
     require_non_root
-    load_env_file || die "Missing ${MLGATES_ETC_DIR}/env. Run './install.sh env' first."
+    load_env_file || die "Missing ${MLGATE_ETC_DIR}/env. Run './install.sh env' first."
 
     if [[ -z "${RESTIC_PASSWORD:-}" ]]; then
-        die "RESTIC_PASSWORD is empty in ${MLGATES_ETC_DIR}/env. Set it before running backup-init."
+        die "RESTIC_PASSWORD is empty in ${MLGATE_ETC_DIR}/env. Set it before running backup-init."
     fi
 
-    local py_exe="${MLGATES_OPT_DIR}/.venv/bin/python"
-    local mlgatectl_bin="${MLGATES_OPT_DIR}/.venv/bin/mlgatectl"
+    local py_exe="${MLGATE_OPT_DIR}/.venv/bin/python"
+    local mlgatectl_bin="${MLGATE_OPT_DIR}/.venv/bin/mlgatectl"
     if ! run_priv test -x "${py_exe}" || ! run_priv test -x "${mlgatectl_bin}"; then
-        die "Control-plane virtualenv missing under ${MLGATES_OPT_DIR}/.venv. Run './install.sh python' first."
+        die "Control-plane virtualenv missing under ${MLGATE_OPT_DIR}/.venv. Run './install.sh python' first."
     fi
 
-    local env_name="${ML_GATES_ENV:-prod}"
+    local env_name="${ML_GATE_ENV:-prod}"
 
     local resolved_lines
     resolved_lines="$(run_with_env_priv "${py_exe}" -c '
@@ -794,7 +844,7 @@ print(sftp_port)
         log "Testing SFTP access to ${sftp_target}${sftp_port:+:${sftp_port}}..."
         if ! printf 'pwd\n' | run_priv sftp "${sftp_test_opts[@]}" "${sftp_target}" >/dev/null; then
             local pub_hint="${backup_sftp_key_path:+${backup_sftp_key_path}.pub}"
-            pub_hint="${pub_hint:-${MLGATES_ETC_DIR}/ssh/backup_sftp_ed25519.pub}"
+            pub_hint="${pub_hint:-${MLGATE_ETC_DIR}/ssh/backup_sftp_ed25519.pub}"
             printf 'ERROR: Cannot authenticate to %s over SFTP.\n' "${sftp_target}" >&2
             printf 'Authorize the backup public key and re-run:\n' >&2
             printf '  sudo ssh-copy-id%s -i %s %s\n' "${sftp_port:+ -p ${sftp_port}}" "${pub_hint}" "${sftp_target}" >&2
@@ -855,15 +905,23 @@ if not payload.get("ok") or not res.get("local_ok") or not res.get("remote_ok"):
 
 stage_monitoring() {
     require_non_root
+    local caller_tsdb_set="${PROMETHEUS_TSDB_PATH+set}"
+    local caller_tsdb="${PROMETHEUS_TSDB_PATH:-}"
     load_env_file || true
+    if [[ -n "${caller_tsdb_set}" ]]; then
+        PROMETHEUS_TSDB_PATH="${caller_tsdb}"
+    fi
 
     run_priv install -d -m 0755 \
         "${PROMETHEUS_ETC_DIR}/targets" \
         "${PROMETHEUS_ETC_DIR}/rules" \
         "${NODE_EXPORTER_TEXTFILE_DIR}"
 
-    if ! run_priv test -f "${PROMETHEUS_ETC_DIR}/targets/mlgate.json"; then
-        write_file_priv "${PROMETHEUS_ETC_DIR}/targets/mlgate.json" "0644" $'[]\n' "root:root"
+    if ! run_priv test -f "${PROMETHEUS_ETC_DIR}/targets/pve_nodes.json"; then
+        write_file_priv "${PROMETHEUS_ETC_DIR}/targets/pve_nodes.json" "0644" $'[]\n' "root:root"
+    fi
+    if ! run_priv test -f "${PROMETHEUS_ETC_DIR}/targets/ml_vms.json"; then
+        write_file_priv "${PROMETHEUS_ETC_DIR}/targets/ml_vms.json" "0644" $'[]\n' "root:root"
     fi
 
     local rules_src="${PROJECT_ROOT}/alerts/mlgate.rules.yml"
@@ -873,7 +931,16 @@ stage_monitoring() {
     write_file_priv "${PROMETHEUS_ETC_DIR}/rules/mlgate.rules.yml" "0644" "$(cat "${rules_src}")"$'\n' "root:root"
 
     write_file_priv "${PROMETHEUS_ETC_DIR}/prometheus.yml" "0644" "$(render_prometheus)"$'\n' "root:root"
-    write_file_priv "${DEFAULT_ETC_DIR}/prometheus" "0644" $'ARGS="--storage.tsdb.retention.time=2d --web.enable-lifecycle"\n' "root:root"
+
+    local prom_args="--storage.tsdb.retention.time=2d --web.enable-lifecycle"
+    if [[ -n "${PROMETHEUS_TSDB_PATH:-}" ]]; then
+        run_priv install -d -m 0755 "${PROMETHEUS_TSDB_PATH}"
+        if id prometheus >/dev/null 2>&1 && can_set_owner; then
+            run_priv chown prometheus:prometheus "${PROMETHEUS_TSDB_PATH}"
+        fi
+        prom_args="--storage.tsdb.path=${PROMETHEUS_TSDB_PATH} ${prom_args}"
+    fi
+    write_file_priv "${DEFAULT_ETC_DIR}/prometheus" "0644" "ARGS=\"${prom_args}\""$'\n' "root:root"
     write_file_priv "${DEFAULT_ETC_DIR}/prometheus-node-exporter" "0644" "ARGS=\"--collector.textfile.directory=${NODE_EXPORTER_TEXTFILE_DIR}\""$'\n' "root:root"
 
     local am_owner="root:root"
@@ -892,10 +959,10 @@ stage_monitoring() {
 
 stage_check() {
     require_non_root
-    load_env_file || die "Missing ${MLGATES_ETC_DIR}/env. Run './install.sh env' first."
+    load_env_file || die "Missing ${MLGATE_ETC_DIR}/env. Run './install.sh env' first."
 
-    local env_name="${ML_GATES_ENV:-prod}"
-    local mlgatectl_bin="${MLGATES_OPT_DIR}/.venv/bin/mlgatectl"
+    local env_name="${ML_GATE_ENV:-prod}"
+    local mlgatectl_bin="${MLGATE_OPT_DIR}/.venv/bin/mlgatectl"
     if ! run_priv test -x "${mlgatectl_bin}"; then
         die "mlgatectl not found at ${mlgatectl_bin}. Run './install.sh python' first."
     fi
@@ -910,11 +977,9 @@ stage_check() {
     if ! run_priv test -d "${NAS_ADMIN_DIR}" || ! mountpoint -q "${NAS_ADMIN_DIR}" >/dev/null 2>&1; then
         die "${NAS_ADMIN_DIR} is not mounted. Run './install.sh nas' first."
     fi
-    for subdir in users datasets backup/ml-gates; do
-        if ! run_priv test -d "${NAS_ADMIN_DIR}/${subdir}"; then
-            die "Missing expected NAS directory: ${NAS_ADMIN_DIR}/${subdir}"
-        fi
-    done
+    if ! run_priv test -d "${NAS_ADMIN_DIR}/backup/ml-gate"; then
+        die "Missing expected NAS directory: ${NAS_ADMIN_DIR}/backup/ml-gate"
+    fi
     log "NAS mount OK (${NAS_ADMIN_DIR})."
 
     log "4/4 Running restic backup check..."
@@ -933,32 +998,32 @@ if not payload.get("ok") or not res.get("local_ok") or not res.get("remote_ok"):
 ' "${backup_json}"
 
     if [[ -z "${DISCORD_TOKEN:-}" || "${DISCORD_TOKEN}" == "pending-discord-setup" ]]; then
-        printf '\nDiscord status: PENDING (DISCORD_TOKEN=%s). Configure Discord in %s, then run:\n  just gates-monitoring\n  just gates-enable\n' \
-            "${DISCORD_TOKEN:-<empty>}" "${MLGATES_ETC_DIR}/env"
+        printf '\nDiscord status: PENDING (DISCORD_TOKEN=%s). Configure Discord in %s, then run:\n  just gate-monitoring\n  just gate-enable\n' \
+            "${DISCORD_TOKEN:-<empty>}" "${MLGATE_ETC_DIR}/env"
     else
-        printf '\nDiscord status: READY. Run "just gates-enable" to enable and start ml-gates.service.\n'
+        printf '\nDiscord status: READY. Run "just gate-enable" to enable and start ml-gate.service.\n'
     fi
 }
 
 stage_services() {
     require_non_root
-    load_env_file || die "Missing ${MLGATES_ETC_DIR}/env. Run './install.sh env' first."
+    load_env_file || die "Missing ${MLGATE_ETC_DIR}/env. Run './install.sh env' first."
 
     if [[ -z "${DISCORD_TOKEN:-}" || "${DISCORD_TOKEN}" == "pending-discord-setup" ]]; then
-        die "Refusing to enable ml-gates.service: DISCORD_TOKEN in ${MLGATES_ETC_DIR}/env is '${DISCORD_TOKEN:-<empty>}'. Set a real Discord Bot token first."
+        die "Refusing to enable ml-gate.service: DISCORD_TOKEN in ${MLGATE_ETC_DIR}/env is '${DISCORD_TOKEN:-<empty>}'. Set a real Discord Bot token first."
     fi
 
-    local unit_path="${SYSTEMD_UNIT_DIR}/ml-gates.service"
+    local unit_path="${SYSTEMD_UNIT_DIR}/ml-gate.service"
     write_file_priv "${unit_path}" "0644" "$(render_unit)"$'\n' "root:root"
     local unit_changed="${_LAST_WRITE_CHANGED}"
 
     run_priv systemctl daemon-reload
-    run_priv systemctl enable --now ml-gates.service
+    run_priv systemctl enable --now ml-gate.service
     if [[ "${unit_changed}" -eq 1 ]]; then
-        run_priv systemctl restart ml-gates.service
+        run_priv systemctl restart ml-gate.service
     fi
-    run_priv systemctl is-active --quiet ml-gates.service
-    log "ml-gates.service is enabled and active."
+    run_priv systemctl is-active --quiet ml-gate.service
+    log "ml-gate.service is enabled and active."
 }
 
 main() {

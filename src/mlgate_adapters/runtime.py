@@ -1,7 +1,7 @@
 """Runtime dependency container and composition root for ``mlgate_adapters``."""
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,7 +17,6 @@ from mlgate_adapters.sqlite import SqliteRegistry
 from mlgate_adapters.ssh import OpenSshKeyInspector
 from mlgate_adapters.tailscale import HttpxTailscaleClient
 from mlgate_core.errors import ExternalServiceError
-from mlgate_core.machines import FlavorDef, GpuTypeDef, NodeDef
 from mlgate_core.ports import (
     BackupRunner,
     Clock,
@@ -37,10 +36,10 @@ from mlgate_core.types import (
     CoreConfig,
     DiscordMessage,
     Node,
-    NodeInventory,
     Notification,
     UpdateResult,
 )
+from provision.node_onboard import ProxmoxNodeProvisioner
 
 __all__ = [
     "RuntimeContainer",
@@ -56,24 +55,6 @@ class SystemClock:
     def now(self) -> datetime:
         """Return the current UTC timestamp."""
         return datetime.now(UTC)
-
-
-class _UnconfiguredNodeProvisioner:
-    """Fallback ``NodeProvisioner`` used until automated onboarding is wired."""
-
-    async def onboard_node(
-        self,
-        node: Node,
-        node_def: NodeDef,
-        gpu_types: Mapping[str, GpuTypeDef],
-        flavors: Mapping[str, FlavorDef],
-        *,
-        on_step: Callable[[str], None] | None = None,
-    ) -> NodeInventory:
-        _ = (node, node_def, gpu_types, flavors, on_step)
-        raise ExternalServiceError(
-            "NodeProvisioner is not configured; inject a provisioner to onboard nodes"
-        )
 
 
 class _UnconfiguredBackupRunner:
@@ -358,7 +339,16 @@ def build_runtime(
     )
 
     resolved_provisioner: NodeProvisioner = (
-        _UnconfiguredNodeProvisioner() if provisioner is None else provisioner
+        ProxmoxNodeProvisioner(
+            hypervisor=resolved_hypervisor,
+            token_store=resolved_token_store,
+            core_config=resolved_core_config,
+            ssh_port=settings.ssh.port,
+            private_key_path=settings.ssh.private_key_path,
+            known_hosts_path=settings.ssh.known_hosts_path,
+        )
+        if provisioner is None
+        else provisioner
     )
 
     resolved_notifier = (

@@ -1,0 +1,77 @@
+"""Loaders and renderers for guest VM scripts and systemd unit files."""
+
+from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def load_guest_init_script() -> str:
+    """Return contents of ``mlgate-guest-init.sh``."""
+    return (_SCRIPT_DIR / "mlgate-guest-init.sh").read_text(encoding="utf-8")
+
+
+def load_desktop_init_script() -> str:
+    """Return contents of ``mlgate-desktop-init.sh``."""
+    return (_SCRIPT_DIR / "mlgate-desktop-init.sh").read_text(encoding="utf-8")
+
+
+def load_gpu_metrics_script() -> str:
+    """Return contents of ``mlgate-gpu-metrics.sh``."""
+    return (_SCRIPT_DIR / "mlgate-gpu-metrics.sh").read_text(encoding="utf-8")
+
+
+def render_gpu_metrics_service() -> str:
+    """Return systemd oneshot service unit for GPU metrics collection."""
+    return (
+        "[Unit]\n"
+        "Description=ml-gate VM GPU metrics exporter\n"
+        "After=network.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "ExecStart=/usr/local/sbin/mlgate-gpu-metrics\n"
+    )
+
+
+def render_gpu_metrics_timer() -> str:
+    """Return systemd 1-minute timer unit for GPU metrics collection."""
+    return (
+        "[Unit]\n"
+        "Description=Run ml-gate VM GPU metrics exporter every minute\n"
+        "\n"
+        "[Timer]\n"
+        "OnBootSec=30s\n"
+        "OnUnitActiveSec=60s\n"
+        "AccuracySec=5s\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+
+
+def render_sshd_dropin() -> str:
+    """Return SSH daemon drop-in enforcing public-key-only authentication."""
+    return (
+        "# Managed by ml-gate node onboarding\n"
+        "PasswordAuthentication no\n"
+        "KbdInteractiveAuthentication no\n"
+        "ChallengeResponseAuthentication no\n"
+    )
+
+
+def render_cloud_init_disable_ubuntu_user() -> str:
+    """Return cloud-init drop-in disabling the default ``ubuntu`` user."""
+    return (
+        "#cloud-config\n"
+        "# Managed by ml-gate: cloud-init uses ciuser from Proxmox API instead\n"
+        "users: []\n"
+        "disable_root: true\n"
+    )
+
+
+def render_nvidia_modprobe_conf() -> str:
+    """Return NVIDIA modprobe options allowing non-root GPU profiling."""
+    return (
+        "# Managed by ml-gate: allow non-admin GPU profiling inside tenant VMs\n"
+        "options nvidia NVreg_RestrictProfilingToAdminUsers=0\n"
+    )
