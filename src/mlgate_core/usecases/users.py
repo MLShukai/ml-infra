@@ -1,6 +1,6 @@
 """User registration, scheduled deletion, restoration, and purge use cases."""
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from mlgate_core.errors import (
     ConflictError,
@@ -11,24 +11,20 @@ from mlgate_core.errors import (
 )
 from mlgate_core.ports import (
     Clock,
+    Hypervisor,
     KeyInspector,
-    MachineAgent,
-    NasManager,
+    MetricsClient,
     Notifier,
     Registry,
+    SmbGateway,
     TailscaleClient,
 )
 from mlgate_core.render import (
-    render_activity_handover,
-    render_activity_released,
+    render_activity_vms_stopped_for_delete,
     render_admin_delete_scheduled,
     render_admin_user_purged,
     render_admin_user_registered,
     render_admin_user_restored,
-    render_desktop_credentials_dm,
-    render_handover_new_dm,
-    render_handover_old_dm,
-    render_tailscale_revoke_notice,
 )
 from mlgate_core.types import (
     Actor,
@@ -40,32 +36,27 @@ from mlgate_core.types import (
     PurgedUserSummary,
     RegisterResult,
     RestoreUserResult,
-    User,
 )
 from mlgate_core.usecases._common import (
     effective_config,
-    extract_desktop_creds,
-    parse_iso_dt,
-    payload_str,
-    push_admins_to_active_machines,
-    record_inline_seqs,
+    rebuild_tailscale_acl,
     require_admin_actor,
-    schedule_debounced_backup,
-    send_dm_by_username,
     sync_actor_admin_flag,
+    sync_prometheus_targets,
 )
+from mlgate_core.usecases.vms import dispatch_queue
 from mlgate_core.validation import (
-    CONFIG_SPECS,
+    parse_setting_seconds,
     parse_ssh_keys,
+    resolve_setting,
     validate_ts_email,
     validate_username,
 )
 
 
 def _resolve_global_int(registry: Registry, key: str) -> int:
-    for rec in registry.list_settings(key=key, scope="*"):
-        return int(rec.value)
-    return int(CONFIG_SPECS[key].default_value)
+    val, _ = resolve_setting(key, registry.list_settings(key=key))
+    return int(val)
 
 
 async def register(
@@ -76,9 +67,8 @@ async def register(
     *,
     registry: Registry,
     key_inspector: KeyInspector,
-    nas: NasManager,
+    smb: SmbGateway,
     tailscale: TailscaleClient,
-    machine_agent: MachineAgent,
     notifier: Notifier,
     clock: Clock,
     config: CoreConfig | None = None,
@@ -95,41 +85,29 @@ async def register(
     if existing is not None and not existing.deleted:
         if existing.delete_at is not None:
             raise PermissionDeniedError("現在アカウント削除予定のため操作できません")
-        existing = await sync_actor_admin_flag(actor, existing, registry, machine_agent)
-        assert existing is not None
+        synced, admin_changed = sync_actor_admin_flag(actor, existing, registry)
+        assert synced is not None
         cleaned_name = username.strip()
-        if cleaned_name and cleaned_name != existing.username:
+        if cleaned_name and cleaned_name != synced.username:
             raise ValidationError(
-                f"ユーザー名は変更できません（登録済み: '{existing.username}'）"
+                f"ユーザー名は変更できません（登録済み: '{synced.username}'）"
             )
-        ts_email_changed = normalized_email != existing.ts_email
-        invites_cleared = 0
-        updated_user = existing
+        ts_email_changed = normalized_email != synced.ts_email
+        ts_invite_sent = False
+        updated_user = synced
         if ts_email_changed:
-            updated_user = registry.update_user_ts_email(existing.id, normalized_email)
-            for account in registry.list_accounts_for_user(existing.id):
-                if account.ts_invite_id:
-                    try:
-                        await tailscale.delete_device_invite(account.ts_invite_id)
-                    except Exception:
-                        pass
-                    registry.set_account_ts_invite_id(
-                        existing.id, account.machine, None
-                    )
-                    invites_cleared += 1
+            updated_user = registry.update_user_ts_email(synced.id, normalized_email)
+            await tailscale.invite_user(normalized_email)
+            ts_invite_sent = True
+            await rebuild_tailscale_acl(registry, tailscale, cfg)
             registry.record_event(
                 at=now,
-                machine=None,
-                seq=None,
                 kind="user_email_updated",
-                user_id=existing.id,
-                payload={
-                    "ts_email": normalized_email,
-                    "invites_cleared": invites_cleared,
-                },
-                notified=True,
+                user_id=synced.id,
+                payload={"ts_email": normalized_email},
             )
-            schedule_debounced_backup(registry, clock)
+        elif admin_changed:
+            await rebuild_tailscale_acl(registry, tailscale, cfg)
 
         dm_ok = await notifier.test_dm(actor.discord_id)
         return RegisterResult(
@@ -138,7 +116,7 @@ async def register(
             key_results=(),
             dm_ok=dm_ok,
             ts_email_changed=ts_email_changed,
-            invites_cleared=invites_cleared,
+            ts_invite_sent=ts_invite_sent,
         )
 
     validated_username = validate_username(username, admin_user=cfg.admin_user)
@@ -205,6 +183,8 @@ async def register(
     if uid > 59999:
         raise StateError("割り当て可能な UID の上限（59999）に達しました")
 
+    await smb.ensure_user(validated_username, uid)
+
     user = registry.create_user(
         discord_id=actor.discord_id,
         username=validated_username,
@@ -222,21 +202,17 @@ async def register(
             added_at=now,
         )
 
-    nas.ensure_user_dir(user.username, user.uid)
-
+    await tailscale.invite_user(normalized_email)
     if user.is_admin:
-        await push_admins_to_active_machines(registry, machine_agent)
+        await rebuild_tailscale_acl(registry, tailscale, cfg)
 
     dm_ok = await notifier.test_dm(actor.discord_id)
 
     registry.record_event(
         at=now,
-        machine=None,
-        seq=None,
         kind="user_registered",
         user_id=user.id,
         payload={"username": user.username, "uid": user.uid},
-        notified=True,
     )
     await notifier.send(
         Notification(
@@ -245,13 +221,13 @@ async def register(
             message=render_admin_user_registered(user, env_tag=cfg.env_tag),
         )
     )
-    schedule_debounced_backup(registry, clock)
 
     return RegisterResult(
         is_update=False,
         user=user,
         key_results=tuple(line_results),
         dm_ok=dm_ok,
+        ts_invite_sent=True,
     )
 
 
@@ -261,14 +237,17 @@ async def delete_user(
     grace_days: int | None = None,
     *,
     registry: Registry,
-    machine_agent: MachineAgent,
+    hypervisor: Hypervisor,
+    smb: SmbGateway,
+    tailscale: TailscaleClient,
+    metrics: MetricsClient,
     notifier: Notifier,
     clock: Clock,
     config: CoreConfig | None = None,
 ) -> DeleteUserResult:
-    """Schedule user deletion, disable machine accounts immediately, notify admin."""
+    """Schedule user deletion, stop running VMs, cancel queues, disable SMB, sync ACL."""
     cfg = effective_config(config)
-    admin_user = await require_admin_actor(actor, registry, machine_agent)
+    admin_user = require_admin_actor(actor, registry)
     target = registry.get_user_by_username(target_username.strip())
     if target is None or target.deleted:
         raise NotFoundError(f"利用者 '{target_username}' が見つかりません")
@@ -287,136 +266,101 @@ async def delete_user(
     delete_at = now + timedelta(days=days)
     updated_target = registry.schedule_user_deletion(target.id, delete_at)
 
-    machines = registry.list_machines(states=frozenset({"active", "retiring"}))
-    machine_results: list[tuple[str, bool, str | None]] = []
+    settings = registry.list_settings()
+    stopped_vms: list[str] = []
+    cancelled_queues: list[str] = []
 
-    for machine in machines:
-        try:
-            prev_seq = machine.events_seq
-            res = await machine_agent.account_disable(machine, target.username)
-            if res.emitted_seqs:
-                try:
-                    ev_batch = await machine_agent.events(machine, since=prev_seq)
-                    for ev in ev_batch.events:
-                        if ev.seq not in res.emitted_seqs:
-                            continue
-                        if ev.kind == "released":
-                            released_u = (
-                                payload_str(ev.payload, "user")
-                                or ev.user
-                                or target.username
-                            )
-                            await notifier.send(
-                                Notification(
-                                    destination="channel:activity",
-                                    kind="released",
-                                    message=render_activity_released(
-                                        machine.name, released_u, env_tag=cfg.env_tag
-                                    ),
-                                )
-                            )
-                        elif ev.kind == "handover":
-                            new_u = (
-                                payload_str(ev.payload, "new_user")
-                                or payload_str(ev.payload, "to_user")
-                                or ev.user
-                                or ""
-                            )
-                            expires_dt = parse_iso_dt(ev.payload.get("expires"))
-                            if new_u:
-                                await send_dm_by_username(
-                                    registry,
-                                    notifier,
-                                    new_u,
-                                    "handover",
-                                    render_handover_new_dm(
-                                        machine.name,
-                                        expires_dt,
-                                        tailnet=cfg.tailnet,
-                                        env_tag=cfg.env_tag,
-                                    ),
-                                )
-                                creds = extract_desktop_creds(
-                                    ev.payload.get("desktop_credentials")
-                                )
-                                if creds is not None:
-                                    await send_dm_by_username(
-                                        registry,
-                                        notifier,
-                                        new_u,
-                                        "desktop_credentials",
-                                        render_desktop_credentials_dm(
-                                            machine.name,
-                                            creds,
-                                            tailnet=cfg.tailnet,
-                                            env_tag=cfg.env_tag,
-                                        ),
-                                    )
-                                await send_dm_by_username(
-                                    registry,
-                                    notifier,
-                                    target.username,
-                                    "handover",
-                                    render_handover_old_dm(
-                                        machine.name, new_u, env_tag=cfg.env_tag
-                                    ),
-                                )
-                                await notifier.send(
-                                    Notification(
-                                        destination="channel:activity",
-                                        kind="handover",
-                                        message=render_activity_handover(
-                                            machine.name,
-                                            target.username,
-                                            new_u,
-                                            env_tag=cfg.env_tag,
-                                        ),
-                                    )
-                                )
-                except Exception:
-                    pass
-                record_inline_seqs(
-                    registry,
-                    machine,
-                    res.emitted_seqs,
-                    now,
-                    kind="account_disable",
-                    user_id=target.id,
+    for vm in registry.list_vms(user_id=target.id):
+        if vm.state == "create_queued":
+            registry.update_vm(
+                vm.id,
+                state="destroyed",
+                destroyed_at=now,
+                queued_at=None,
+            )
+            cancelled_queues.append(vm.name)
+        elif vm.state == "start_queued":
+            registry.update_vm(vm.id, state="stopped", queued_at=None)
+            cancelled_queues.append(vm.name)
+        elif vm.state == "running":
+            node = registry.get_node(vm.node) if vm.node else None
+            if node is not None and vm.vmid is not None:
+                timeout_raw, _ = resolve_setting(
+                    "shutdown.timeout", settings, node=node.name
                 )
-            machine_results.append((machine.name, True, None))
-        except Exception as exc:
-            machine_results.append((machine.name, False, str(exc)))
+                timeout_s = parse_setting_seconds("shutdown.timeout", timeout_raw)
+                await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
+            registry.update_vm(
+                vm.id,
+                state="stopped",
+                assigned_gpus=None,
+                started_at=None,
+                expires_at=None,
+                expiring_notified=False,
+            )
+            stopped_vms.append(vm.name)
 
-    if target.is_admin:
-        await push_admins_to_active_machines(registry, machine_agent)
+    smb_disabled = True
+    try:
+        await smb.disable_user(target.username)
+    except Exception:
+        smb_disabled = False
+
+    await rebuild_tailscale_acl(registry, tailscale, cfg)
+    await sync_prometheus_targets(registry, metrics)
+
+    if stopped_vms:
+        await notifier.send(
+            Notification(
+                destination="channel:activity",
+                kind="vms_stopped_for_delete",
+                message=render_activity_vms_stopped_for_delete(
+                    target.username, stopped_vms, env_tag=cfg.env_tag
+                ),
+            )
+        )
+        await dispatch_queue(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=cfg,
+        )
 
     registry.record_event(
         at=now,
-        machine=None,
-        seq=None,
         kind="delete_scheduled",
         user_id=admin_user.id if admin_user else None,
         payload={
             "target_user": target.username,
             "delete_at": delete_at.isoformat(),
+            "stopped_vms": stopped_vms,
+            "cancelled_queues": cancelled_queues,
         },
-        notified=True,
     )
     await notifier.send(
         Notification(
             destination="channel:admin",
             kind="delete_scheduled",
             message=render_admin_delete_scheduled(
-                updated_target, delete_at, env_tag=cfg.env_tag
+                updated_target,
+                delete_at,
+                stopped_vms=stopped_vms,
+                cancelled_queues=cancelled_queues,
+                env_tag=cfg.env_tag,
             ),
         )
     )
-    schedule_debounced_backup(registry, clock)
 
     return DeleteUserResult(
         user=updated_target,
         delete_at=delete_at,
-        machine_results=tuple(machine_results),
+        stopped_vms=tuple(stopped_vms),
+        cancelled_queues=tuple(cancelled_queues),
+        smb_disabled=smb_disabled,
     )
 
 
@@ -425,14 +369,15 @@ async def restore_user(
     target_username: str,
     *,
     registry: Registry,
-    machine_agent: MachineAgent,
+    smb: SmbGateway,
+    tailscale: TailscaleClient,
     notifier: Notifier,
     clock: Clock,
     config: CoreConfig | None = None,
 ) -> RestoreUserResult:
-    """Cancel scheduled deletion and re-enable machine keyfiles."""
+    """Cancel scheduled deletion, re-enable SMB account, and resync Tailscale ACL."""
     cfg = effective_config(config)
-    admin_user = await require_admin_actor(actor, registry, machine_agent)
+    admin_user = require_admin_actor(actor, registry)
     target = registry.get_user_by_username(target_username.strip())
     if target is None or target.deleted:
         raise NotFoundError(f"利用者 '{target_username}' が見つかりません")
@@ -440,35 +385,21 @@ async def restore_user(
         raise StateError(f"利用者 '{target.username}' は削除予定ではありません")
 
     restored = registry.restore_user(target.id)
-    keys = [k.key for k in registry.list_ssh_keys(restored.id)]
     now = clock.now()
 
-    machine_results: list[tuple[str, bool, str | None]] = []
-    for account in registry.list_accounts_for_user(restored.id):
-        if account.state != "active":
-            continue
-        machine = registry.get_machine(account.machine)
-        if machine is None or machine.state not in {"active", "retiring"}:
-            continue
-        try:
-            await machine_agent.account_enable(machine, restored.username, keys)
-            registry.set_account_keys_synced(restored.id, machine.name, True)
-            machine_results.append((machine.name, True, None))
-        except Exception as exc:
-            registry.set_account_keys_synced(restored.id, machine.name, False)
-            machine_results.append((machine.name, False, str(exc)))
+    smb_enabled = True
+    try:
+        await smb.enable_user(restored.username)
+    except Exception:
+        smb_enabled = False
 
-    if restored.is_admin:
-        await push_admins_to_active_machines(registry, machine_agent)
+    await rebuild_tailscale_acl(registry, tailscale, cfg)
 
     registry.record_event(
         at=now,
-        machine=None,
-        seq=None,
         kind="user_restored",
         user_id=admin_user.id if admin_user else None,
         payload={"target_user": restored.username},
-        notified=True,
     )
     await notifier.send(
         Notification(
@@ -477,142 +408,82 @@ async def restore_user(
             message=render_admin_user_restored(restored, env_tag=cfg.env_tag),
         )
     )
-    schedule_debounced_backup(registry, clock)
 
-    return RestoreUserResult(
-        user=restored,
-        machine_results=tuple(machine_results),
-    )
-
-
-async def purge_user_accounts_on_machines(
-    user: User,
-    *,
-    registry: Registry,
-    machine_agent: MachineAgent,
-    tailscale: TailscaleClient,
-    notifier: Notifier,
-    now: datetime,
-    config: CoreConfig,
-) -> tuple[list[tuple[str, bool, str | None]], list[str]]:
-    """Purge remaining active accounts for a deleted user; safe for 1h retries."""
-    machine_results: list[tuple[str, bool, str | None]] = []
-    manual_revoke_machines: list[str] = []
-
-    for account in registry.list_accounts_for_user(user.id):
-        if account.state == "purged":
-            continue
-        machine = registry.get_machine(account.machine)
-        if machine is None or machine.state == "retired":
-            registry.upsert_account(
-                user_id=user.id,
-                machine=account.machine,
-                state="purged",
-                keys_synced=True,
-                ts_invite_id=None,
-                created_at=account.created_at,
-            )
-            continue
-
-        if account.ts_invite_id:
-            try:
-                await tailscale.delete_device_invite(account.ts_invite_id)
-            except Exception:
-                pass
-            registry.set_account_ts_invite_id(user.id, machine.name, None)
-
-        try:
-            res = await machine_agent.account_purge(machine, user.username)
-            if res.emitted_seqs:
-                record_inline_seqs(
-                    registry,
-                    machine,
-                    res.emitted_seqs,
-                    now,
-                    kind="account_purge",
-                    user_id=user.id,
-                )
-            registry.upsert_account(
-                user_id=user.id,
-                machine=machine.name,
-                state="purged",
-                keys_synced=True,
-                ts_invite_id=None,
-                created_at=account.created_at,
-            )
-            machine_results.append((machine.name, True, None))
-            manual_revoke_machines.append(machine.name)
-            await notifier.send(
-                Notification(
-                    destination="channel:admin",
-                    kind="tailscale_revoke",
-                    message=render_tailscale_revoke_notice(
-                        user.username,
-                        user.ts_email,
-                        machine.name,
-                        user.id,
-                        env_tag=config.env_tag,
-                    ),
-                )
-            )
-        except Exception as exc:
-            machine_results.append((machine.name, False, str(exc)))
-
-    return machine_results, manual_revoke_machines
+    return RestoreUserResult(user=restored, smb_enabled=smb_enabled)
 
 
 async def process_due_deletions(
     *,
     registry: Registry,
-    machine_agent: MachineAgent,
-    nas: NasManager,
+    hypervisor: Hypervisor,
+    smb: SmbGateway,
     tailscale: TailscaleClient,
+    metrics: MetricsClient,
     notifier: Notifier,
     clock: Clock,
     config: CoreConfig | None = None,
 ) -> DueDeletionsResult:
-    """Execute permanent deletion for all users whose ``delete_at`` has arrived."""
+    """Permanently purge users whose ``delete_at`` has arrived."""
     cfg = effective_config(config)
     now = clock.now()
     due_users = registry.list_due_deletions(now)
     summaries: list[PurgedUserSummary] = []
 
     for user in due_users:
-        marked = registry.mark_user_deleted(user.id, now)
-        machine_results, manual_revokes = await purge_user_accounts_on_machines(
-            marked,
-            registry=registry,
-            machine_agent=machine_agent,
-            tailscale=tailscale,
-            notifier=notifier,
-            now=now,
-            config=cfg,
-        )
+        destroyed_vms: list[str] = []
+        failed_vms: list[tuple[str, str]] = []
 
-        nas_removed = True
+        for vm in registry.list_vms(user_id=user.id):
+            if vm.state == "create_queued":
+                registry.update_vm(
+                    vm.id,
+                    state="destroyed",
+                    destroyed_at=now,
+                    queued_at=None,
+                )
+                destroyed_vms.append(vm.name)
+                continue
+
+            node = registry.get_node(vm.node) if vm.node else None
+            try:
+                if node is not None and vm.vmid is not None:
+                    await hypervisor.destroy_vm(node, vmid=vm.vmid)
+                registry.update_vm(
+                    vm.id,
+                    state="destroyed",
+                    destroyed_at=now,
+                    assigned_gpus=None,
+                    queued_at=None,
+                    started_at=None,
+                    expires_at=None,
+                )
+                destroyed_vms.append(vm.name)
+            except Exception as exc:
+                failed_vms.append((vm.name, str(exc)))
+
+        smb_deleted = True
         try:
-            nas.remove_user_dir(marked.username)
+            await smb.delete_user(user.username)
         except Exception:
-            nas_removed = False
+            smb_deleted = False
 
-        registry.delete_user_ssh_keys(marked.id)
+        registry.delete_user_ssh_keys(user.id)
+        marked = registry.mark_user_deleted(user.id, now)
         registry.record_event(
             at=now,
-            machine=None,
-            seq=None,
             kind="user_purged",
             user_id=marked.id,
             payload={
                 "username": marked.username,
-                "nas_removed": nas_removed,
+                "destroyed_vms": destroyed_vms,
+                "smb_deleted": smb_deleted,
             },
-            notified=True,
         )
         summary = PurgedUserSummary(
             user=marked,
-            machine_results=tuple(machine_results),
-            nas_removed=nas_removed,
-            manual_revoke_machines=tuple(manual_revokes),
+            destroyed_vms=tuple(destroyed_vms),
+            failed_vms=tuple(failed_vms),
+            smb_deleted=smb_deleted,
         )
         await notifier.send(
             Notification(
@@ -622,5 +493,9 @@ async def process_due_deletions(
             )
         )
         summaries.append(summary)
+
+    if summaries:
+        await rebuild_tailscale_acl(registry, tailscale, cfg)
+        await sync_prometheus_targets(registry, metrics)
 
     return DueDeletionsResult(processed=tuple(summaries))

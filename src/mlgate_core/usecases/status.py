@@ -1,54 +1,172 @@
-"""Status query and persistent ``#ml-status`` board synchronization."""
+"""Cluster status query and persistent ``#ml-status`` board synchronization."""
 
 import hashlib
 import json
-from collections.abc import Sequence
-from datetime import datetime, timedelta
+from collections import Counter
+from collections.abc import Mapping, Sequence
 
-from mlgate_core.errors import NotFoundError, PermissionDeniedError
-from mlgate_core.ports import Clock, MachineAgent, MetricsClient, Notifier, Registry
+from mlgate_core.errors import NotFoundError
+from mlgate_core.ports import Clock, MetricsClient, Notifier, Registry
 from mlgate_core.render import STATUS_PAGE_SIZE, render_status_board_page
+from mlgate_core.scheduler import compute_blocked_gpu_pairs, select_best_fit_node
 from mlgate_core.types import (
     Actor,
     ButtonSpec,
     CoreConfig,
     DiscordMessage,
-    Machine,
-    MachineMetrics,
-    MachineStatusEntry,
-    MachineVisualStatus,
+    Node,
+    NodeHostMetrics,
+    NodeStatusEntry,
+    NodeVisualStatus,
     Notification,
-    PackageStatusRecord,
+    QueueSummaryEntry,
     StatusBoardSyncResult,
     StatusDetailResult,
     StatusListResult,
     StatusMessageRecord,
+    Vm,
+    VmMetrics,
+    VmStatusEntry,
 )
 from mlgate_core.usecases._common import (
     effective_config,
+    get_machines_config,
+    max_vms_per_user,
     require_actor_user,
-    sync_actor_admin_flag,
+    require_admin_actor,
 )
-from mlgate_core.validation import expand_target_selector
-
-_TICK_STALE_THRESHOLD = timedelta(minutes=3)
 
 
-def classify_visual_status(
-    metrics: MachineMetrics | None, now: datetime
-) -> MachineVisualStatus:
-    """Classify machine visual state according to ``specs/04_status_spec.md`` §4."""
-    if metrics is None or not metrics.up or metrics.tick_timestamp is None:
+def classify_node_visual_status(
+    node: Node,
+    metrics: NodeHostMetrics | None,
+    free_gpus: Mapping[str, int],
+    total_gpus: Mapping[str, int],
+) -> NodeVisualStatus:
+    """Classify node visual icon state according to ``specs/04_status_spec.md`` §4."""
+    if metrics is None or not metrics.up:
         return "down"
-    if (now - metrics.tick_timestamp) >= _TICK_STALE_THRESHOLD:
-        return "down"
-    if metrics.maintenance:
+    if node.maintenance:
         return "maintenance"
-    if metrics.holder is not None:
-        return "occupied"
-    if metrics.leftovers:
-        return "idle_leftover"
-    return "idle"
+    total_count = sum(total_gpus.values())
+    free_count = sum(free_gpus.values())
+    if total_count > 0 and free_count == 0:
+        return "full"
+    if free_count < total_count:
+        return "partial"
+    return "free"
+
+
+def _node_gpu_totals_and_free(
+    node: Node, running_vms: Sequence[Vm]
+) -> tuple[dict[str, int], dict[str, int]]:
+    if node.inventory is not None and node.inventory.gpus:
+        totals = dict(Counter(g.gpu_type for g in node.inventory.gpus))
+        used_ids = {
+            gid
+            for vm in running_vms
+            if vm.node == node.name and vm.state == "running" and vm.assigned_gpus
+            for gid in vm.assigned_gpus
+        }
+        free_counts = Counter(
+            g.gpu_type for g in node.inventory.gpus if g.gpu_id not in used_ids
+        )
+        free = {gt: free_counts.get(gt, 0) for gt in totals}
+        return totals, free
+
+    totals = dict(node.gpus)
+    free = dict(node.gpus)
+    return totals, free
+
+
+def _build_queue_and_available(
+    registry: Registry,
+    nodes: Sequence[Node],
+    all_live_vms: Sequence[Vm],
+    *,
+    host_reserved_ram_gb: int,
+) -> tuple[tuple[QueueSummaryEntry, ...], tuple[str, ...]]:
+    machines_cfg = get_machines_config(registry)
+    running_vms = [v for v in all_live_vms if v.state == "running"]
+    queued_vms = sorted(
+        (v for v in all_live_vms if v.state in {"create_queued", "start_queued"}),
+        key=lambda v: (v.queued_at or v.created_at, v.id),
+    )
+
+    users_by_id = {u.id: u.username for u in registry.list_users(include_deleted=True)}
+    queue_entries: list[QueueSummaryEntry] = []
+    for qvm in queued_vms:
+        flavor = machines_cfg.flavors.get(qvm.flavor)
+        gpu_label = (
+            "+".join(sorted(flavor.gpus.keys())) if flavor is not None else qvm.flavor
+        )
+        uname = users_by_id.get(qvm.user_id, str(qvm.user_id))
+        queue_entries.append(
+            QueueSummaryEntry(gpu_label=gpu_label, username=uname, flavor=qvm.flavor)
+        )
+
+    blocked = compute_blocked_gpu_pairs(
+        queued_vms,
+        nodes,
+        running_vms,
+        machines_cfg.flavors,
+        host_reserved_ram_gb=host_reserved_ram_gb,
+    )
+    available_flavors: list[str] = []
+    for fname, flavor in machines_cfg.flavors.items():
+        if (
+            select_best_fit_node(
+                nodes,
+                flavor,
+                running_vms,
+                machines_cfg.flavors,
+                host_reserved_ram_gb=host_reserved_ram_gb,
+                blocked_pairs=blocked,
+            )
+            is not None
+        ):
+            available_flavors.append(fname)
+
+    return tuple(queue_entries), tuple(available_flavors)
+
+
+def _build_node_entries(
+    nodes: Sequence[Node],
+    all_live_vms: Sequence[Vm],
+    node_metrics: Mapping[str, NodeHostMetrics],
+    vm_metrics: Mapping[str, VmMetrics],
+    users_by_id: Mapping[int, str],
+) -> list[NodeStatusEntry]:
+    entries: list[NodeStatusEntry] = []
+    for node in nodes:
+        node_vms = [v for v in all_live_vms if v.node == node.name]
+        running = [v for v in node_vms if v.state == "running"]
+        stopped_count = sum(1 for v in node_vms if v.state == "stopped")
+        queued_start_count = sum(1 for v in node_vms if v.state == "start_queued")
+        totals, free = _node_gpu_totals_and_free(node, running)
+        metrics = node_metrics.get(node.name)
+        visual = classify_node_visual_status(node, metrics, free, totals)
+        running_entries = tuple(
+            VmStatusEntry(
+                vm=v,
+                owner_username=users_by_id.get(v.user_id),
+                metrics=vm_metrics.get(v.name),
+            )
+            for v in running
+        )
+        entries.append(
+            NodeStatusEntry(
+                node=node,
+                metrics=metrics,
+                visual_status=visual,
+                running_vms=running_entries,
+                stopped_count=stopped_count,
+                queued_start_count=queued_start_count,
+                free_gpus=free,
+                total_gpus=totals,
+            )
+        )
+    return entries
 
 
 def _board_message_hash(msg: DiscordMessage) -> str:
@@ -95,86 +213,82 @@ def _board_message_hash(msg: DiscordMessage) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-async def _require_status_actor(
-    actor: Actor,
-    registry: Registry,
-    machine_agent: MachineAgent,
-    *,
-    require_username: bool = False,
-) -> str | None:
-    if require_username:
-        user = await require_actor_user(actor, registry, machine_agent)
-        return user.username
-    if actor.has_admin_role:
-        user = registry.get_user_by_discord_id(actor.discord_id)
-        if user is not None and not user.deleted:
-            if user.delete_at is not None:
-                raise PermissionDeniedError(
-                    "現在アカウント削除予定のため操作できません"
-                )
-            user = await sync_actor_admin_flag(actor, user, registry, machine_agent)
-            return user.username if user else None
-        return actor.username
-    user = await require_actor_user(actor, registry, machine_agent)
-    return user.username
-
-
 async def get_status_list(
     actor: Actor,
     selector: str = "all",
     *,
     page: int = 0,
     registry: Registry,
-    machine_agent: MachineAgent,
     metrics: MetricsClient,
     clock: Clock,
     config: CoreConfig | None = None,
 ) -> StatusListResult:
-    """Return paginated cluster status list for ``/status``."""
+    """Return cluster status overview or caller's own VM list (``selector='mine'``)."""
     cfg = effective_config(config)
     cleaned = selector.strip() or "all"
     is_mine = cleaned.lower() == "mine"
-    username = await _require_status_actor(
-        actor, registry, machine_agent, require_username=is_mine
-    )
-
-    all_machines = sorted(
-        registry.list_machines(states=frozenset({"active", "retiring"})),
-        key=lambda m: (m.sort_order, m.name),
-    )
 
     if is_mine:
-        target_machines = all_machines
+        user = require_actor_user(actor, registry)
+    elif actor.has_admin_role:
+        require_admin_actor(actor, registry)
+        user = None
     else:
-        target_machines = expand_target_selector(
-            cleaned,
-            all_machines,
-            require_shared=False,
-            shared_only_for_all=False,
-            allowed_states=frozenset({"active", "retiring"}),
-        )
+        user = require_actor_user(actor, registry)
 
-    snapshot = await metrics.query_cluster_status(target_machines)
-    now = clock.now()
+    nodes = sorted(
+        registry.list_nodes(states=frozenset({"active", "retiring"})),
+        key=lambda n: n.name,
+    )
+    all_live_vms = registry.list_vms()
+    running_vms = [v for v in all_live_vms if v.state == "running"]
+    snapshot = await metrics.query_cluster_metrics(nodes, running_vms)
 
-    entries: list[MachineStatusEntry] = []
-    for machine in target_machines:
-        m_metrics = snapshot.machines.get(machine.name)
-        if is_mine and username is not None:
-            if m_metrics is None:
-                continue
-            in_holder = m_metrics.holder == username
-            in_queue = any(u == username for u, _ in m_metrics.queue)
-            in_leftover = any(u == username for u, _ in m_metrics.leftovers)
-            if not (in_holder or in_queue or in_leftover):
-                continue
-        entries.append(
-            MachineStatusEntry(
-                machine=machine,
-                metrics=m_metrics,
-                visual_status=classify_visual_status(m_metrics, now),
+    if is_mine:
+        assert user is not None
+        queued_order = {
+            v.id: idx
+            for idx, v in enumerate(
+                sorted(
+                    (
+                        v
+                        for v in all_live_vms
+                        if v.state in {"create_queued", "start_queued"}
+                    ),
+                    key=lambda v: (v.queued_at or v.created_at, v.id),
+                ),
+                start=1,
             )
+        }
+        my_vms = tuple(
+            VmStatusEntry(
+                vm=v,
+                owner_username=user.username,
+                metrics=snapshot.vms.get(v.name),
+                queue_position=queued_order.get(v.id),
+            )
+            for v in all_live_vms
+            if v.user_id == user.id
         )
+        return StatusListResult(
+            mode="mine",
+            entries=(),
+            collected_at=snapshot.collected_at,
+            tailnet=cfg.tailnet,
+            my_vms=my_vms,
+            vm_limit=max_vms_per_user(registry),
+        )
+
+    users_by_id = {u.id: u.username for u in registry.list_users(include_deleted=True)}
+    entries = _build_node_entries(
+        nodes, all_live_vms, snapshot.nodes, snapshot.vms, users_by_id
+    )
+    queue_items, available_flavors = _build_queue_and_available(
+        registry,
+        nodes,
+        all_live_vms,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+    )
 
     total_pages = max(1, (len(entries) + STATUS_PAGE_SIZE - 1) // STATUS_PAGE_SIZE)
     clamped_page = max(0, min(page, total_pages - 1))
@@ -182,50 +296,83 @@ async def get_status_list(
     page_entries = tuple(entries[start : start + STATUS_PAGE_SIZE])
 
     return StatusListResult(
+        mode="cluster",
         entries=page_entries,
         collected_at=snapshot.collected_at,
         tailnet=cfg.tailnet,
+        queue_items=queue_items,
+        available_flavors=available_flavors,
         page=clamped_page,
         total_pages=total_pages,
-        selector=cleaned,
     )
 
 
 async def get_status_detail(
     actor: Actor,
-    machine_name: str,
+    node_name: str,
     *,
     registry: Registry,
-    machine_agent: MachineAgent,
     metrics: MetricsClient,
     clock: Clock,
     config: CoreConfig | None = None,
 ) -> StatusDetailResult:
-    """Return detailed status for a single machine."""
-    cfg = effective_config(config)
-    await _require_status_actor(actor, registry, machine_agent)
+    """Return detailed status for a single Proxmox node."""
+    _ = effective_config(config), clock
+    if actor.has_admin_role:
+        require_admin_actor(actor, registry)
+    else:
+        require_actor_user(actor, registry)
 
-    machine = registry.get_machine(machine_name.strip())
-    if machine is None:
-        raise NotFoundError(f"マシン '{machine_name}' が見つかりません")
+    node = registry.get_node(node_name.strip())
+    if node is None:
+        raise NotFoundError(f"ノード '{node_name}' が見つかりません")
 
-    snapshot = await metrics.query_cluster_status([machine])
-    m_metrics = snapshot.machines.get(machine.name)
-    visual = classify_visual_status(m_metrics, clock.now())
+    machines_cfg = get_machines_config(registry)
+    node_vms = registry.list_vms(node=node.name)
+    running = [v for v in node_vms if v.state == "running"]
+    stopped = tuple(v for v in node_vms if v.state == "stopped")
+    start_queued = tuple(v for v in node_vms if v.state == "start_queued")
 
-    pkg_by_id = {p.id: p.name for p in registry.list_packages()}
-    pkg_statuses: list[tuple[str, PackageStatusRecord]] = []
-    for st in registry.list_package_statuses(machine=machine.name):
-        pkg_name = pkg_by_id.get(st.package_id, f"#{st.package_id}")
-        pkg_statuses.append((pkg_name, st))
+    snapshot = await metrics.query_cluster_metrics([node], running)
+    host_metrics = snapshot.nodes.get(node.name)
+    totals, free = _node_gpu_totals_and_free(node, running)
+    visual = classify_node_visual_status(node, host_metrics, free, totals)
+
+    users_by_id = {u.id: u.username for u in registry.list_users(include_deleted=True)}
+    running_entries = tuple(
+        VmStatusEntry(
+            vm=v,
+            owner_username=users_by_id.get(v.user_id),
+            metrics=snapshot.vms.get(v.name),
+        )
+        for v in running
+    )
+
+    used_vcpus = 0
+    used_ram_gb = 0
+    for v in running:
+        fl = machines_cfg.flavors.get(v.flavor)
+        if fl is not None:
+            used_vcpus += fl.vcpus
+            used_ram_gb += fl.ram_gb
+
+    total_vcpus = node.inventory.cpu_cores if node.inventory else 0
+    total_ram_gb = node.inventory.ram_gb if node.inventory else 0
 
     return StatusDetailResult(
-        machine=machine,
-        metrics=m_metrics,
+        node=node,
+        metrics=host_metrics,
         visual_status=visual,
+        running_vms=running_entries,
+        stopped_vms=stopped,
+        start_queued_vms=start_queued,
+        free_gpus=free,
+        total_gpus=totals,
+        used_vcpus=used_vcpus,
+        total_vcpus=total_vcpus,
+        used_ram_gb=used_ram_gb,
+        total_ram_gb=total_ram_gb,
         collected_at=snapshot.collected_at,
-        tailnet=cfg.tailnet,
-        package_statuses=tuple(pkg_statuses),
     )
 
 
@@ -238,23 +385,27 @@ async def sync_status_board(
     channel_id: str = "channel:status",
     config: CoreConfig | None = None,
 ) -> StatusBoardSyncResult:
-    """Synchronize persistent 20-machine ``#ml-status`` board messages."""
+    """Synchronize persistent ``#ml-status`` board messages."""
     cfg = effective_config(config)
-    machines: Sequence[Machine] = sorted(
-        registry.list_machines(states=frozenset({"active", "retiring"})),
-        key=lambda m: (m.sort_order, m.name),
+    nodes = sorted(
+        registry.list_nodes(states=frozenset({"active", "retiring"})),
+        key=lambda n: n.name,
     )
-    snapshot = await metrics.query_cluster_status(machines)
+    all_live_vms = registry.list_vms()
+    running_vms = [v for v in all_live_vms if v.state == "running"]
+    snapshot = await metrics.query_cluster_metrics(nodes, running_vms)
     now = clock.now()
 
-    entries = [
-        MachineStatusEntry(
-            machine=m,
-            metrics=snapshot.machines.get(m.name),
-            visual_status=classify_visual_status(snapshot.machines.get(m.name), now),
-        )
-        for m in machines
-    ]
+    users_by_id = {u.id: u.username for u in registry.list_users(include_deleted=True)}
+    entries = _build_node_entries(
+        nodes, all_live_vms, snapshot.nodes, snapshot.vms, users_by_id
+    )
+    queue_items, available_flavors = _build_queue_and_available(
+        registry,
+        nodes,
+        all_live_vms,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+    )
 
     total_pages = max(1, (len(entries) + STATUS_PAGE_SIZE - 1) // STATUS_PAGE_SIZE)
     reposted = 0
@@ -267,6 +418,8 @@ async def sync_status_board(
         rendered = render_status_board_page(
             chunk,
             snapshot.collected_at,
+            queue_items=queue_items,
+            available_flavors=available_flavors,
             page=page_idx,
             total_pages=total_pages,
             env_tag=cfg.env_tag,

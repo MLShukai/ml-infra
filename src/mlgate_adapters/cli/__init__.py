@@ -1,5 +1,5 @@
 """CLI package for ``mlgatectl``."""
 
-from mlgate_adapters.cli.app import ContainerFactory, main
+from mlgate_adapters.cli.app import RuntimeFactory, main
 
-__all__ = ["ContainerFactory", "main"]
+__all__ = ["RuntimeFactory", "main"]

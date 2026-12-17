@@ -1,7 +1,7 @@
-"""Deterministic unit tests for ./install.sh control-plane setup script."""
+"""Deterministic unit tests for ./install.sh and provision/templates/**."""
 
-import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -11,6 +11,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = REPO_ROOT / "install.sh"
+TEMPLATES_DIR = REPO_ROOT / "provision" / "templates"
 
 ALL_STAGES = (
     "bootstrap",
@@ -27,6 +28,15 @@ ALL_STAGES = (
     "render",
 )
 
+LEGACY_PATTERNS = (
+    "ml-gates",
+    "MLGATES_",
+    "ML_GATES_",
+    "MachineDown",
+    "DISCORD_ROLE_ADMIN_ID",
+    "mlusers",
+)
+
 
 def _base_env(tmp_path: Path, *, extra: dict[str, str] | None = None) -> dict[str, str]:
     fake_bin = tmp_path / "fake-bin"
@@ -39,9 +49,9 @@ def _base_env(tmp_path: Path, *, extra: dict[str, str] | None = None) -> dict[st
         "HOME": str(tmp_path / "home"),
         "ALLOW_ROOT": "1",
         "SUDO": "",
-        "MLGATES_ETC_DIR": str(tmp_path / "etc" / "ml-gates"),
-        "MLGATES_OPT_DIR": str(tmp_path / "opt" / "ml-gates"),
-        "MLGATES_VAR_DIR": str(tmp_path / "var" / "lib" / "ml-gates"),
+        "MLGATE_ETC_DIR": str(tmp_path / "etc" / "ml-gate"),
+        "MLGATE_OPT_DIR": str(tmp_path / "opt" / "ml-gate"),
+        "MLGATE_VAR_DIR": str(tmp_path / "var" / "lib" / "ml-gate"),
         "NAS_ADMIN_DIR": str(tmp_path / "nas-admin"),
         "FSTAB_PATH": str(tmp_path / "etc" / "fstab"),
         "PROMETHEUS_ETC_DIR": str(tmp_path / "etc" / "prometheus"),
@@ -86,7 +96,8 @@ def _write_sudo_shim(tmp_path: Path) -> Path:
     shim = tmp_path / "fake-sudo"
     shim.write_text(
         "#!/usr/bin/env bash\n"
-        "unset RESTIC_PASSWORD DISCORD_TOKEN TS_OAUTH_CLIENT_ID TS_OAUTH_CLIENT_SECRET\n"
+        "unset RESTIC_PASSWORD DISCORD_TOKEN TS_OAUTH_CLIENT_ID "
+        "TS_OAUTH_CLIENT_SECRET PVE_ADMIN_PASSWORD\n"
         'exec "$@"\n',
         encoding="utf-8",
     )
@@ -108,7 +119,16 @@ def _setup_fake_venv_python(opt_dir: Path) -> Path:
 
 
 class TestInstallScript:
-    def test_executable_and_help_lists_all_stages(self, tmp_path: Path):
+    def test_bash_syntax_executable_and_help(self, tmp_path: Path):
+        syntax = subprocess.run(
+            ["bash", "-n", str(INSTALL_SH)],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert syntax.returncode == 0, syntax.stderr
+
         mode = stat.S_IMODE(INSTALL_SH.stat().st_mode)
         assert mode & stat.S_IXUSR
 
@@ -126,38 +146,40 @@ class TestInstallScript:
         res = _run_install(["render", "env"], env=_base_env(tmp_path))
         assert res.returncode == 0
         out = res.stdout
-        assert "ML_GATES_ENV=prod" in out
+        assert "ML_GATE_ENV=prod" in out
         assert "DISCORD_TOKEN=pending-discord-setup" in out
         assert "TS_OAUTH_CLIENT_ID=" in out
         assert "TS_OAUTH_CLIENT_SECRET=" in out
         assert "RESTIC_PASSWORD=" in out
-        assert "# MLGATES_DISCORD__GUILD_ID=" in out
-        assert "# MLGATES_DISCORD__ROLE_USER=" in out
-        assert "# MLGATES_DISCORD__ROLE_ADMIN=" in out
-        assert "# MLGATES_DISCORD__CHANNEL_STATUS=" in out
-        assert "# MLGATES_DISCORD__CHANNEL_ACTIVITY=" in out
-        assert "# MLGATES_DISCORD__CHANNEL_GENERAL=" in out
-        assert "# MLGATES_DISCORD__CHANNEL_ADMIN=" in out
-        assert "# MLGATES_DISCORD__CHANNEL_ALERTS=" in out
-        assert "CHANNEL_COMMANDS" not in out
-        assert "# MLGATES_DOCS__USER_GUIDE_URL=" in out
+        assert "PVE_ADMIN_PASSWORD=" in out
+        assert "# MLGATE_DISCORD__GUILD_ID=" in out
+        assert "# MLGATE_DISCORD__ROLE_USER=" in out
+        assert "# MLGATE_DISCORD__ROLE_ADMIN=" in out
+        assert "# MLGATE_DISCORD__CHANNEL_STATUS=" in out
+        assert "# MLGATE_DISCORD__CHANNEL_ACTIVITY=" in out
+        assert "# MLGATE_DISCORD__CHANNEL_GENERAL=" in out
+        assert "# MLGATE_DISCORD__CHANNEL_ADMIN=" in out
+        assert "# MLGATE_DISCORD__CHANNEL_ALERTS=" in out
+        assert "# MLGATE_DOCS__USER_GUIDE_URL=" in out
         assert "# DISCORD_ALERT_WEBHOOK_URL=" in out
+        assert "CHANNEL_COMMANDS" not in out
 
     def test_render_unit_uses_seams(self, tmp_path: Path):
         env = _base_env(tmp_path)
         res = _run_install(["render", "unit"], env=env)
         assert res.returncode == 0
         out = res.stdout
-        assert f"WorkingDirectory={env['MLGATES_ETC_DIR']}/ml-infra" in out
+        assert f"WorkingDirectory={env['MLGATE_ETC_DIR']}/ml-infra" in out
+        assert "Environment=ML_GATE_ENV=prod" in out
         assert (
-            f"Environment=UV_PROJECT_ENVIRONMENT={env['MLGATES_OPT_DIR']}/.venv" in out
+            f"Environment=UV_PROJECT_ENVIRONMENT={env['MLGATE_OPT_DIR']}/.venv" in out
         )
         assert (
-            f"Environment=UV_PYTHON_INSTALL_DIR={env['MLGATES_OPT_DIR']}/python" in out
+            f"Environment=UV_PYTHON_INSTALL_DIR={env['MLGATE_OPT_DIR']}/python" in out
         )
         assert f"Environment=PATH={env['UV_INSTALL_DIR']}:" in out
-        assert f"EnvironmentFile={env['MLGATES_ETC_DIR']}/env" in out
-        assert f"ExecStart={env['MLGATES_OPT_DIR']}/.venv/bin/ml-gates\n" in out
+        assert f"EnvironmentFile={env['MLGATE_ETC_DIR']}/env" in out
+        assert f"ExecStart={env['MLGATE_OPT_DIR']}/.venv/bin/ml-gate\n" in out
 
     def test_render_prometheus_valid_yaml(self, tmp_path: Path):
         env = _base_env(tmp_path)
@@ -166,20 +188,31 @@ class TestInstallScript:
         parsed = yaml.safe_load(res.stdout)
         assert parsed["rule_files"] == [f"{env['PROMETHEUS_ETC_DIR']}/rules/*.yml"]
         scrape_jobs = {j["job_name"]: j for j in parsed["scrape_configs"]}
-        assert scrape_jobs["node"]["file_sd_configs"][0]["files"] == [
-            f"{env['PROMETHEUS_ETC_DIR']}/targets/mlgate.json"
+        assert set(scrape_jobs) == {"pve_node", "ml_vm", "ml-gate"}
+        assert scrape_jobs["pve_node"]["file_sd_configs"][0]["files"] == [
+            f"{env['PROMETHEUS_ETC_DIR']}/targets/pve_nodes.json"
         ]
-        assert scrape_jobs["ml-gates"]["static_configs"][0]["targets"] == [
+        assert scrape_jobs["ml_vm"]["file_sd_configs"][0]["files"] == [
+            f"{env['PROMETHEUS_ETC_DIR']}/targets/ml_vms.json"
+        ]
+        assert scrape_jobs["ml-gate"]["static_configs"][0]["targets"] == [
             "127.0.0.1:9100"
         ]
+        assert scrape_jobs["ml-gate"]["static_configs"][0]["labels"] == {
+            "node": "ml-gate"
+        }
 
-    def test_render_alertmanager_without_webhook_has_no_discord_configs(
-        self, tmp_path: Path
-    ):
+    def test_render_alertmanager_without_webhook(self, tmp_path: Path):
         res = _run_install(["render", "alertmanager"], env=_base_env(tmp_path))
         assert res.returncode == 0
         assert "discord_configs" not in res.stdout
         parsed = yaml.safe_load(res.stdout)
+        assert parsed["route"]["routes"] == [
+            {
+                "matchers": ['alertname="NodeDown"'],
+                "receiver": "discord-alerts-admin",
+            }
+        ]
         names = [r["name"] for r in parsed["receivers"]]
         assert names == ["discord-alerts", "discord-alerts-admin"]
         assert all("discord_configs" not in r for r in parsed["receivers"])
@@ -191,24 +224,31 @@ class TestInstallScript:
             tmp_path,
             extra={
                 "DISCORD_ALERT_WEBHOOK_URL": webhook,
-                "MLGATES_DISCORD__ROLE_ADMIN": role_id,
+                "MLGATE_DISCORD__ROLE_ADMIN": role_id,
             },
         )
         res = _run_install(["render", "alertmanager"], env=env)
         assert res.returncode == 0
         parsed = yaml.safe_load(res.stdout)
+        assert parsed["route"]["routes"] == [
+            {
+                "matchers": ['alertname="NodeDown"'],
+                "receiver": "discord-alerts-admin",
+            }
+        ]
         receivers = {r["name"]: r for r in parsed["receivers"]}
         assert (
             receivers["discord-alerts"]["discord_configs"][0]["webhook_url"] == webhook
         )
         admin_cfg = receivers["discord-alerts-admin"]["discord_configs"][0]
         assert admin_cfg["webhook_url"] == webhook
+        assert "NodeDown" in admin_cfg["title"]
         assert f"<@&{role_id}>" in admin_cfg["message"]
 
     def test_render_alertmanager_reads_unreadable_env_via_sudo(self, tmp_path: Path):
         webhook = "https://discord.invalid/api/webhooks/999/xyz"
         role_id = "112233445566778899"
-        etc_dir = tmp_path / "etc" / "ml-gates"
+        etc_dir = tmp_path / "etc" / "ml-gate"
         etc_dir.mkdir(parents=True, exist_ok=True)
         env_file = etc_dir / "env"
         env_file.write_text("placeholder\n", encoding="utf-8")
@@ -217,16 +257,14 @@ class TestInstallScript:
         shadow_env = tmp_path / "shadow.env"
         shadow_env.write_text(
             f"DISCORD_ALERT_WEBHOOK_URL={webhook}\n"
-            f"MLGATES_DISCORD__ROLE_ADMIN={role_id}\n",
+            f"MLGATE_DISCORD__ROLE_ADMIN={role_id}\n",
             encoding="utf-8",
         )
         sudo_shim = tmp_path / "fake-sudo-read"
         sudo_shim.write_text(
             "#!/usr/bin/env bash\n"
-            f'if [[ "$1" == "cat" && "$2" == {str(env_file)!r} ]]; then\n'
-            f"    cat {str(shadow_env)!r}\n"
-            "    exit 0\n"
-            "fi\n"
+            f'if [[ "$1" == "test" && "$2" == "-f" && "$3" == {str(env_file)!r} ]]; then exit 0; fi\n'
+            f'if [[ "$1" == "cat" && "$2" == {str(env_file)!r} ]]; then cat {str(shadow_env)!r}; exit 0; fi\n'
             'exec "$@"\n',
             encoding="utf-8",
         )
@@ -238,28 +276,116 @@ class TestInstallScript:
             assert res.returncode == 0
             parsed = yaml.safe_load(res.stdout)
             receivers = {r["name"]: r for r in parsed["receivers"]}
-            assert (
-                receivers["discord-alerts"]["discord_configs"][0]["webhook_url"]
-                == webhook
-            )
-            assert (
-                f"<@&{role_id}>"
-                in receivers["discord-alerts-admin"]["discord_configs"][0]["message"]
-            )
+            admin_cfg = receivers["discord-alerts-admin"]["discord_configs"][0]
+            assert admin_cfg["webhook_url"] == webhook
+            assert f"<@&{role_id}>" in admin_cfg["message"]
         finally:
             env_file.chmod(0o600)
 
-    def test_python_stage_creates_symlink_and_safe_directory_idempotently(
-        self, tmp_path: Path
-    ):
+    def test_preflight_os_and_tailscale_subnet_router_checks(self, tmp_path: Path):
+        env = _base_env(tmp_path)
+        Path(env["OS_RELEASE_PATH"]).write_text(
+            "VERSION_CODENAME=bookworm\n", encoding="utf-8"
+        )
+        bad_os = _run_install(["preflight"], env=env)
+        assert bad_os.returncode != 0
+        assert "trixie" in bad_os.stderr
+
+        Path(env["OS_RELEASE_PATH"]).write_text(
+            "VERSION_CODENAME=trixie\nID=debian\n", encoding="utf-8"
+        )
+        fake_bin = tmp_path / "fake-bin"
+        _write_fake_bin(
+            fake_bin,
+            "tailscale",
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "status" && "${2:-}" == "--json" ]]; then\n'
+            '    echo \'{"Self": {"PrimaryRoutes": ["192.168.201.0/24"]}}\'\n'
+            "    exit 0\n"
+            "fi\n"
+            'if [[ "$1" == "status" ]]; then exit 0; fi\n'
+            "exit 0\n",
+        )
+        warn_res = _run_install(["preflight"], env=env)
+        assert warn_res.returncode == 0
+        assert "Subnet Router" in warn_res.stderr
+        assert "192.168.202.0/24" in warn_res.stderr
+        assert "192.168.203.0/24" in warn_res.stderr
+
+        _write_fake_bin(
+            fake_bin,
+            "tailscale",
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "status" && "${2:-}" == "--json" ]]; then\n'
+            '    echo \'{"Self": {"PrimaryRoutes": ["192.168.201.0/24", "192.168.202.0/24", "192.168.203.0/24"]}}\'\n'
+            "    exit 0\n"
+            "fi\n"
+            'if [[ "$1" == "status" ]]; then exit 0; fi\n'
+            "exit 0\n",
+        )
+        ok_res = _run_install(["preflight"], env=env)
+        assert ok_res.returncode == 0
+        assert "WARNING" not in ok_res.stderr
+        assert "Subnet Router routes OK" in ok_res.stdout
+
+    def test_bootstrap_runs_all_initial_stages(self, tmp_path: Path):
+        env = _base_env(tmp_path)
+        fake_bin = tmp_path / "fake-bin"
+        apt_log = tmp_path / "apt.log"
+        _write_fake_bin(
+            fake_bin,
+            "apt-get",
+            f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {str(apt_log)!r}\nexit 0\n",
+        )
+        _write_fake_bin(
+            fake_bin,
+            "tailscale",
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "status" && "${2:-}" == "--json" ]]; then\n'
+            '    echo \'{"Self": {"PrimaryRoutes": ["192.168.201.0/24", "192.168.202.0/24", "192.168.203.0/24"]}}\'\n'
+            "fi\n"
+            "exit 0\n",
+        )
+        uv_dir = Path(env["UV_INSTALL_DIR"])
+        _write_fake_bin(
+            uv_dir,
+            "uv",
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "venv" ]]; then\n'
+            '    mkdir -p "$2/bin"\n'
+            '    printf "#!/usr/bin/env bash\\nexit 0\\n" > "$2/bin/python"\n'
+            '    chmod 0755 "$2/bin/python"\n'
+            "fi\n"
+            "exit 0\n",
+        )
+
+        res = _run_install(["bootstrap"], env=env)
+        assert res.returncode == 0
+        assert "just gate-nas" in res.stdout
+        assert "just gate-backup-init" in res.stdout
+        assert "just gate-monitoring" in res.stdout
+        assert "just gate-check" in res.stdout
+        assert "just ctl node sync" in res.stdout
+        assert "just ctl node onboard" in res.stdout
+        assert "just gate-enable" in res.stdout
+        assert "gates-" not in res.stdout
+
+        apt_calls = apt_log.read_text(encoding="utf-8").splitlines()
+        assert any(c == "update" for c in apt_calls)
+        assert any("prometheus" in c and "restic" in c for c in apt_calls)
+        assert (Path(env["MLGATE_ETC_DIR"]) / "env").is_file()
+        assert (Path(env["MLGATE_ETC_DIR"]) / "ssh" / "id_ed25519").is_file()
+        assert (Path(env["MLGATE_OPT_DIR"]) / ".venv" / "bin" / "python").is_file()
+
+    def test_python_stage_creates_symlink_and_is_idempotent(self, tmp_path: Path):
         env = _base_env(tmp_path)
         uv_dir = Path(env["UV_INSTALL_DIR"])
         uv_log = tmp_path / "uv.log"
         _write_fake_bin(
             uv_dir,
             "uv",
-            f"#!/usr/bin/env bash\n"
-            f'printf \'CMD=%s|PY=%s|ENV=%s\\n\' "$*" "${{UV_PYTHON_INSTALL_DIR:-}}" "${{UV_PROJECT_ENVIRONMENT:-}}" >> {str(uv_log)!r}\n'
+            "#!/usr/bin/env bash\n"
+            f'printf "PY=%s|ENV=%s|ARGS=%s\\n" "${{UV_PYTHON_INSTALL_DIR:-}}" "${{UV_PROJECT_ENVIRONMENT:-}}" "$*" >> {str(uv_log)!r}\n'
             'if [[ "$1" == "venv" ]]; then\n'
             '    mkdir -p "$2/bin"\n'
             '    printf "#!/usr/bin/env bash\\nexit 0\\n" > "$2/bin/python"\n'
@@ -269,14 +395,14 @@ class TestInstallScript:
 
         first = _run_install(["python"], env=env)
         assert first.returncode == 0
-        repo_link = Path(env["MLGATES_ETC_DIR"]) / "ml-infra"
+        repo_link = Path(env["MLGATE_ETC_DIR"]) / "ml-infra"
         assert repo_link.is_symlink()
         assert repo_link.resolve() == REPO_ROOT.resolve()
-        assert (Path(env["MLGATES_OPT_DIR"]) / "python").is_dir()
+        assert (Path(env["MLGATE_OPT_DIR"]) / "python").is_dir()
 
         uv_calls = uv_log.read_text(encoding="utf-8").splitlines()
-        assert any(f"PY={env['MLGATES_OPT_DIR']}/python" in c for c in uv_calls)
-        assert any(f"ENV={env['MLGATES_OPT_DIR']}/.venv" in c for c in uv_calls)
+        assert any(f"PY={env['MLGATE_OPT_DIR']}/python" in c for c in uv_calls)
+        assert any(f"ENV={env['MLGATE_OPT_DIR']}/.venv" in c for c in uv_calls)
 
         second = _run_install(["python"], env=env)
         assert second.returncode == 0
@@ -291,89 +417,114 @@ class TestInstallScript:
         assert safe_dirs.count(str(REPO_ROOT)) == 1
         assert safe_dirs.count(str(repo_link)) == 1
 
-    def test_python_stage_preserves_existing_real_directory(self, tmp_path: Path):
+    def test_keys_and_env_stages_are_idempotent(self, tmp_path: Path):
         env = _base_env(tmp_path)
-        uv_dir = Path(env["UV_INSTALL_DIR"])
-        _write_fake_bin(
-            uv_dir,
-            "uv",
-            "#!/usr/bin/env bash\n"
-            'if [[ "$1" == "venv" ]]; then\n'
-            '    mkdir -p "$2/bin"\n'
-            '    printf "#!/usr/bin/env bash\\nexit 0\\n" > "$2/bin/python"\n'
-            '    chmod 0755 "$2/bin/python"\n'
-            "fi\n",
-        )
-        real_repo = Path(env["MLGATES_ETC_DIR"]) / "ml-infra"
-        real_repo.mkdir(parents=True, exist_ok=True)
-        marker = real_repo / "keep.txt"
-        marker.write_text("keep", encoding="utf-8")
+        ssh_dir = Path(env["MLGATE_ETC_DIR"]) / "ssh"
 
-        res = _run_install(["python"], env=env)
-        assert res.returncode == 0
-        assert real_repo.is_dir() and not real_repo.is_symlink()
-        assert marker.read_text(encoding="utf-8") == "keep"
-        assert "existing directory" in res.stderr
-
-    def test_keys_stage_is_idempotent(self, tmp_path: Path):
-        env = _base_env(tmp_path)
-        ssh_dir = Path(env["MLGATES_ETC_DIR"]) / "ssh"
-
-        first = _run_install(["keys"], env=env)
-        assert first.returncode == 0
+        first_keys = _run_install(["keys"], env=env)
+        assert first_keys.returncode == 0
         assert stat.S_IMODE(ssh_dir.stat().st_mode) == 0o700
-
         control_key = ssh_dir / "id_ed25519"
         backup_key = ssh_dir / "backup_sftp_ed25519"
         assert control_key.is_file()
-        assert (ssh_dir / "id_ed25519.pub").is_file()
         assert backup_key.is_file()
-        assert (ssh_dir / "backup_sftp_ed25519.pub").is_file()
         assert stat.S_IMODE(control_key.stat().st_mode) == 0o600
         assert stat.S_IMODE(backup_key.stat().st_mode) == 0o600
-        assert "RESTIC_PASSWORD" in first.stdout
-
-        original_control = control_key.read_bytes()
-        original_backup = backup_key.read_bytes()
-
-        second = _run_install(["keys"], env=env)
-        assert second.returncode == 0
-        assert control_key.read_bytes() == original_control
-        assert backup_key.read_bytes() == original_backup
-
-    def test_env_stage_is_idempotent_and_preserves_edits(self, tmp_path: Path):
-        env = _base_env(tmp_path)
-        env_file = Path(env["MLGATES_ETC_DIR"]) / "env"
-
-        first = _run_install(["env"], env=env)
-        assert first.returncode == 0
-        assert env_file.is_file()
-        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
-        assert "DISCORD_TOKEN=pending-discord-setup" in env_file.read_text(
-            encoding="utf-8"
+        assert "ml-gate-control" in (ssh_dir / "id_ed25519.pub").read_text("utf-8")
+        assert "ml-gate-backup" in (ssh_dir / "backup_sftp_ed25519.pub").read_text(
+            "utf-8"
         )
 
-        custom_content = "ML_GATES_ENV=prod\nDISCORD_TOKEN=custom-edited-token\n"
-        env_file.write_text(custom_content, encoding="utf-8")
+        orig_control = control_key.read_bytes()
+        orig_backup = backup_key.read_bytes()
+        second_keys = _run_install(["keys"], env=env)
+        assert second_keys.returncode == 0
+        assert control_key.read_bytes() == orig_control
+        assert backup_key.read_bytes() == orig_backup
 
-        second = _run_install(["env"], env=env)
-        assert second.returncode == 0
-        assert env_file.read_text(encoding="utf-8") == custom_content
+        env_file = Path(env["MLGATE_ETC_DIR"]) / "env"
+        assert _run_install(["env"], env=env).returncode == 0
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+        assert "DISCORD_TOKEN=pending-discord-setup" in env_file.read_text("utf-8")
 
-    def test_backup_init_with_sftp_only_and_special_chars(self, tmp_path: Path):
+        custom = "ML_GATE_ENV=prod\nDISCORD_TOKEN=custom-token\n"
+        env_file.write_text(custom, encoding="utf-8")
+        assert _run_install(["env"], env=env).returncode == 0
+        assert env_file.read_text("utf-8") == custom
+
+    def test_nas_stage_v2_cleanup_idempotent_fstab_and_squash_check(
+        self, tmp_path: Path
+    ):
+        nas_export = "192.0.2.11:/volume1/public"
+        env = _base_env(tmp_path, extra={"MLGATE_NAS_EXPORT": nas_export})
+        fake_bin = tmp_path / "fake-bin"
+        fstab = Path(env["FSTAB_PATH"])
+        fstab.parent.mkdir(parents=True, exist_ok=True)
+        fstab.write_text(
+            "# comment\n"
+            f"192.0.2.99:/old {env['NAS_ADMIN_DIR']} nfs defaults 0 0\n"
+            "UUID=1111 / ext4 defaults 0 1\n",
+            encoding="utf-8",
+        )
+
+        groupadd_log = tmp_path / "groupadd.log"
+        _write_fake_bin(
+            fake_bin,
+            "groupadd",
+            f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {str(groupadd_log)!r}\nexit 0\n",
+        )
+        _write_fake_bin(fake_bin, "showmount", "#!/usr/bin/env bash\nexit 0\n")
+        _write_fake_bin(fake_bin, "systemctl", "#!/usr/bin/env bash\nexit 0\n")
+        _write_fake_bin(fake_bin, "mountpoint", "#!/usr/bin/env bash\nexit 0\n")
+        _write_fake_bin(
+            fake_bin,
+            "stat",
+            "#!/usr/bin/env bash\necho 0\n",
+        )
+
+        res = _run_install(["nas"], env=env)
+        assert res.returncode == 0
+
+        fstab_lines = fstab.read_text(encoding="utf-8").splitlines()
+        nas_entries = [ln for ln in fstab_lines if env["NAS_ADMIN_DIR"] in ln]
+        assert len(nas_entries) == 1
+        assert nas_entries[0].startswith(f"{nas_export} {env['NAS_ADMIN_DIR']} nfs ")
+        assert "UUID=1111 / ext4 defaults 0 1" in fstab_lines
+
+        # Re-run remains idempotent
+        assert _run_install(["nas"], env=env).returncode == 0
+        fstab_lines_2 = fstab.read_text(encoding="utf-8").splitlines()
+        assert len([ln for ln in fstab_lines_2 if env["NAS_ADMIN_DIR"] in ln]) == 1
+
+        # v2 creates ONLY backup/ml-gate (0700), never users/, datasets/, or mlusers
+        nas_dir = Path(env["NAS_ADMIN_DIR"])
+        backup_dir = nas_dir / "backup" / "ml-gate"
+        assert backup_dir.is_dir()
+        assert stat.S_IMODE(backup_dir.stat().st_mode) == 0o700
+        assert not (nas_dir / "users").exists()
+        assert not (nas_dir / "datasets").exists()
+        assert not groupadd_log.exists()
+
+        # Root-squashed NFS fails loudly
+        _write_fake_bin(fake_bin, "stat", "#!/usr/bin/env bash\necho 65534\n")
+        squashed = _run_install(["nas"], env=env)
+        assert squashed.returncode != 0
+        assert "root-squashed" in squashed.stderr
+
+    def test_backup_init_with_sftp_and_special_chars(self, tmp_path: Path):
         sudo_shim = _write_sudo_shim(tmp_path)
         special_pw = "p@ss$word&semi;cmd$(id)`tick` (a b)"
-        local_repo = tmp_path / "nas-admin" / "backup" / "ml-gates"
+        local_repo = tmp_path / "nas-admin" / "backup" / "ml-gate"
         remote_repo = "sftp://backup@192.0.2.50:2222/srv/restic-remote"
         env = _base_env(
             tmp_path,
             extra={
                 "SUDO": str(sudo_shim),
-                "MLGATES_BACKUP__LOCAL_REPO": str(local_repo),
-                "MLGATES_BACKUP__REMOTE_REPO": remote_repo,
+                "MLGATE_BACKUP__LOCAL_REPO": str(local_repo),
+                "MLGATE_BACKUP__REMOTE_REPO": remote_repo,
             },
         )
-        etc_dir = Path(env["MLGATES_ETC_DIR"])
+        etc_dir = Path(env["MLGATE_ETC_DIR"])
         ssh_dir = etc_dir / "ssh"
         ssh_dir.mkdir(parents=True, exist_ok=True)
         backup_key = ssh_dir / "backup_sftp_ed25519"
@@ -382,20 +533,19 @@ class TestInstallScript:
             "ssh-ed25519 AAAA fake\n", encoding="utf-8"
         )
         (etc_dir / "env").write_text(
-            "ML_GATES_ENV=prod\n"
+            "ML_GATE_ENV=prod\n"
             "DISCORD_TOKEN=pending-discord-setup\n"
             f"RESTIC_PASSWORD={special_pw}\n"
-            f"MLGATES_BACKUP__LOCAL_REPO={local_repo}\n"
-            f"MLGATES_BACKUP__REMOTE_REPO={remote_repo}\n"
-            f"MLGATES_SSH__BACKUP_SFTP_KEY_PATH={backup_key}\n",
+            f"MLGATE_BACKUP__LOCAL_REPO={local_repo}\n"
+            f"MLGATE_BACKUP__REMOTE_REPO={remote_repo}\n"
+            f"MLGATE_SSH__BACKUP_SFTP_KEY_PATH={backup_key}\n",
             encoding="utf-8",
         )
 
-        opt_dir = Path(env["MLGATES_OPT_DIR"])
+        opt_dir = Path(env["MLGATE_OPT_DIR"])
         _setup_fake_venv_python(opt_dir)
         fake_bin = tmp_path / "fake-bin"
 
-        # Fail loudly if shell ssh is invoked instead of sftp batch mode.
         _write_fake_bin(
             fake_bin,
             "ssh",
@@ -458,30 +608,96 @@ class TestInstallScript:
         ctl_calls = ctl_log.read_text(encoding="utf-8").splitlines()
         assert ctl_calls == [f"PW={special_pw}|ARGS=--env prod backup --json"]
 
-        # Re-run must be idempotent and not call restic init again.
         restic_log.write_text("", encoding="utf-8")
         second = _run_install(["backup-init"], env=env)
         assert second.returncode == 0
         assert " init" not in restic_log.read_text(encoding="utf-8")
 
-    def test_check_stage_runs_all_checks_with_env(self, tmp_path: Path):
-        sudo_shim = _write_sudo_shim(tmp_path)
-        env = _base_env(tmp_path, extra={"SUDO": str(sudo_shim)})
-        etc_dir = Path(env["MLGATES_ETC_DIR"])
+    def test_monitoring_stage_separated_targets_and_tsdb_path(self, tmp_path: Path):
+        tsdb_dir = tmp_path / "mnt" / "ssd" / "prometheus-tsdb"
+        env = _base_env(
+            tmp_path,
+            extra={"PROMETHEUS_TSDB_PATH": str(tsdb_dir)},
+        )
+        etc_dir = Path(env["MLGATE_ETC_DIR"])
         etc_dir.mkdir(parents=True, exist_ok=True)
         (etc_dir / "env").write_text(
-            "ML_GATES_ENV=prod\nDISCORD_TOKEN=pending-discord-setup\n",
+            "ML_GATE_ENV=prod\nDISCORD_TOKEN=pending-discord-setup\n",
+            encoding="utf-8",
+        )
+        systemctl_log = tmp_path / "systemctl.log"
+        _write_fake_bin(
+            tmp_path / "fake-bin",
+            "systemctl",
+            f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {str(systemctl_log)!r}\nexit 0\n",
+        )
+
+        res = _run_install(["monitoring"], env=env)
+        assert res.returncode == 0
+
+        prom_dir = Path(env["PROMETHEUS_ETC_DIR"])
+        default_dir = Path(env["DEFAULT_ETC_DIR"])
+        assert (prom_dir / "targets" / "pve_nodes.json").read_text(
+            encoding="utf-8"
+        ).strip() == "[]"
+        assert (prom_dir / "targets" / "ml_vms.json").read_text(
+            encoding="utf-8"
+        ).strip() == "[]"
+        assert (prom_dir / "rules" / "mlgate.rules.yml").is_file()
+        assert (prom_dir / "prometheus.yml").is_file()
+
+        am_cfg = yaml.safe_load((prom_dir / "alertmanager.yml").read_text("utf-8"))
+        assert am_cfg["route"]["routes"][0]["matchers"] == ['alertname="NodeDown"']
+        assert "discord_configs" not in str(am_cfg)
+
+        prom_default = (default_dir / "prometheus").read_text(encoding="utf-8")
+        assert f"--storage.tsdb.path={tsdb_dir}" in prom_default
+        assert "--storage.tsdb.retention.time=2d" in prom_default
+        assert "--web.enable-lifecycle" in prom_default
+        assert tsdb_dir.is_dir()
+
+        assert (
+            f"--collector.textfile.directory={env['NODE_EXPORTER_TEXTFILE_DIR']}"
+            in (default_dir / "prometheus-node-exporter").read_text(encoding="utf-8")
+        )
+        calls = systemctl_log.read_text(encoding="utf-8").splitlines()
+        assert (
+            "enable prometheus-node-exporter prometheus prometheus-alertmanager"
+            in calls
+        )
+        assert (
+            "restart prometheus-node-exporter prometheus prometheus-alertmanager"
+            in calls
+        )
+
+        # Existing non-empty target files must NOT be clobbered on re-run.
+        (prom_dir / "targets" / "pve_nodes.json").write_text(
+            '[{"targets": ["192.0.2.21:9100"]}]\n', encoding="utf-8"
+        )
+        assert _run_install(["monitoring"], env=env).returncode == 0
+        assert "192.0.2.21:9100" in (prom_dir / "targets" / "pve_nodes.json").read_text(
+            encoding="utf-8"
+        )
+
+    def test_check_stage_verifies_backup_dir_only_and_discord_state(
+        self, tmp_path: Path
+    ):
+        sudo_shim = _write_sudo_shim(tmp_path)
+        env = _base_env(tmp_path, extra={"SUDO": str(sudo_shim)})
+        etc_dir = Path(env["MLGATE_ETC_DIR"])
+        etc_dir.mkdir(parents=True, exist_ok=True)
+        (etc_dir / "env").write_text(
+            "ML_GATE_ENV=prod\nDISCORD_TOKEN=pending-discord-setup\n",
             encoding="utf-8",
         )
 
         nas_dir = Path(env["NAS_ADMIN_DIR"])
-        for sub in ("users", "datasets", "backup/ml-gates"):
-            (nas_dir / sub).mkdir(parents=True, exist_ok=True)
+        (nas_dir / "backup" / "ml-gate").mkdir(parents=True, exist_ok=True)
         _write_fake_bin(
             tmp_path / "fake-bin", "mountpoint", "#!/usr/bin/env bash\nexit 0\n"
         )
 
-        opt_dir = Path(env["MLGATES_OPT_DIR"])
+        opt_dir = Path(env["MLGATE_OPT_DIR"])
         _setup_fake_venv_python(opt_dir)
         ctl_log = tmp_path / "check-ctl.log"
         fake_ctl = opt_dir / ".venv" / "bin" / "mlgatectl"
@@ -498,6 +714,8 @@ class TestInstallScript:
         res = _run_install(["check"], env=env)
         assert res.returncode == 0
         assert "Discord status: PENDING" in res.stdout
+        assert "just gate-monitoring" in res.stdout
+        assert "just gate-enable" in res.stdout
         calls = ctl_log.read_text(encoding="utf-8").splitlines()
         assert calls == [
             "TOK=pending-discord-setup|ARGS=--env prod check-config",
@@ -505,22 +723,19 @@ class TestInstallScript:
             "TOK=pending-discord-setup|ARGS=--env prod backup --json",
         ]
 
-    def test_services_refuses_pending_discord_token(self, tmp_path: Path):
+    def test_services_refuses_pending_and_enables_with_real_token(self, tmp_path: Path):
         env = _base_env(tmp_path)
         assert _run_install(["env"], env=env).returncode == 0
 
-        res = _run_install(["services"], env=env)
-        assert res.returncode != 0
-        assert "pending-discord-setup" in res.stderr
-        unit_file = Path(env["SYSTEMD_UNIT_DIR"]) / "ml-gates.service"
+        refused = _run_install(["services"], env=env)
+        assert refused.returncode != 0
+        assert "pending-discord-setup" in refused.stderr
+        unit_file = Path(env["SYSTEMD_UNIT_DIR"]) / "ml-gate.service"
         assert not unit_file.exists()
 
-    def test_services_writes_unit_and_enables_when_token_set(self, tmp_path: Path):
-        env = _base_env(tmp_path)
-        etc_dir = Path(env["MLGATES_ETC_DIR"])
-        etc_dir.mkdir(parents=True, exist_ok=True)
+        etc_dir = Path(env["MLGATE_ETC_DIR"])
         (etc_dir / "env").write_text(
-            "ML_GATES_ENV=prod\nDISCORD_TOKEN=real-test-token-value\n",
+            "ML_GATE_ENV=prod\nDISCORD_TOKEN=real-test-token-value\n",
             encoding="utf-8",
         )
         systemctl_log = tmp_path / "systemctl.log"
@@ -532,180 +747,74 @@ class TestInstallScript:
 
         res = _run_install(["services"], env=env)
         assert res.returncode == 0
-        unit_file = Path(env["SYSTEMD_UNIT_DIR"]) / "ml-gates.service"
         assert unit_file.is_file()
+        unit_text = unit_file.read_text(encoding="utf-8")
+        assert f"ExecStart={env['MLGATE_OPT_DIR']}/.venv/bin/ml-gate" in unit_text
+        assert "Environment=ML_GATE_ENV=prod" in unit_text
+
         calls = systemctl_log.read_text(encoding="utf-8").splitlines()
         assert "daemon-reload" in calls
-        assert "enable --now ml-gates.service" in calls
-        assert "is-active --quiet ml-gates.service" in calls
+        assert "enable --now ml-gate.service" in calls
+        assert "restart ml-gate.service" in calls
+        assert "is-active --quiet ml-gate.service" in calls
 
-    def test_monitoring_stage_writes_configs_and_restarts_services(
-        self, tmp_path: Path
-    ):
+
+class TestProvisionTemplates:
+    def test_prometheus_template_matches_v2_jobs_and_targets(self):
+        raw = (TEMPLATES_DIR / "prometheus.yml.j2").read_text(encoding="utf-8")
+        rendered = re.sub(
+            r"\{\{\s*[a-zA-Z0-9_]+\s*\|\s*default\('([^']*)'\)\s*\}\}",
+            r"\1",
+            raw,
+        )
+        rendered = re.sub(r"\{%.*?%\}", "", rendered)
+        parsed = yaml.safe_load(rendered)
+
+        jobs = {j["job_name"]: j for j in parsed["scrape_configs"]}
+        assert set(jobs) == {"pve_node", "ml_vm", "ml-gate"}
+        assert jobs["pve_node"]["file_sd_configs"][0]["files"] == [
+            "/etc/prometheus/targets/pve_nodes.json"
+        ]
+        assert jobs["ml_vm"]["file_sd_configs"][0]["files"] == [
+            "/etc/prometheus/targets/ml_vms.json"
+        ]
+        assert jobs["ml-gate"]["static_configs"][0]["targets"] == ["127.0.0.1:9100"]
+        assert jobs["ml-gate"]["static_configs"][0]["labels"] == {"node": "ml-gate"}
+
+    def test_alertmanager_template_routes_nodedown_with_v2_role_var(self):
+        raw = (TEMPLATES_DIR / "alertmanager.yml.j2").read_text(encoding="utf-8")
+        assert 'alertname="NodeDown"' in raw
+        assert "[CRITICAL]" in raw
+        assert "[RESOLVED]" in raw
+        assert "NodeDown" in raw
+        assert "MLGATE_DISCORD__ROLE_ADMIN" in raw
+
+    def test_zero_legacy_v1_strings_in_install_sh_and_templates(self):
+        files = [INSTALL_SH, *sorted(TEMPLATES_DIR.rglob("*"))]
+        for path in files:
+            if not path.is_file():
+                continue
+            content = path.read_text(encoding="utf-8")
+            for legacy in LEGACY_PATTERNS:
+                assert legacy not in content, (
+                    f"Legacy v1 string {legacy!r} found in {path}"
+                )
+
+    def test_prometheus_ml_gate_job_honors_textfile_node_labels(self, tmp_path: Path):
         env = _base_env(tmp_path)
-        etc_dir = Path(env["MLGATES_ETC_DIR"])
-        etc_dir.mkdir(parents=True, exist_ok=True)
-        (etc_dir / "env").write_text(
-            "ML_GATES_ENV=prod\nDISCORD_TOKEN=pending-discord-setup\n",
-            encoding="utf-8",
-        )
-        systemctl_log = tmp_path / "systemctl.log"
-        _write_fake_bin(
-            tmp_path / "fake-bin",
-            "systemctl",
-            f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {str(systemctl_log)!r}\nexit 0\n",
-        )
-
-        res = _run_install(["monitoring"], env=env)
+        res = _run_install(["render", "prometheus"], env=env)
         assert res.returncode == 0
+        rendered_cfg = yaml.safe_load(res.stdout)
+        rendered_jobs = {j["job_name"]: j for j in rendered_cfg["scrape_configs"]}
+        assert rendered_jobs["ml-gate"].get("honor_labels") is True
 
-        prom_dir = Path(env["PROMETHEUS_ETC_DIR"])
-        default_dir = Path(env["DEFAULT_ETC_DIR"])
-        assert (prom_dir / "targets" / "mlgate.json").read_text(
-            encoding="utf-8"
-        ).strip() == "[]"
-        assert (prom_dir / "rules" / "mlgate.rules.yml").is_file()
-        assert (prom_dir / "prometheus.yml").is_file()
-        am_cfg = yaml.safe_load((prom_dir / "alertmanager.yml").read_text("utf-8"))
-        assert "discord_configs" not in str(am_cfg)
-        assert "--web.enable-lifecycle" in (default_dir / "prometheus").read_text(
-            encoding="utf-8"
+        raw_tpl = (TEMPLATES_DIR / "prometheus.yml.j2").read_text(encoding="utf-8")
+        tpl_yaml = re.sub(
+            r"\{\{\s*[a-zA-Z0-9_]+\s*\|\s*default\('([^']*)'\)\s*\}\}",
+            r"\1",
+            raw_tpl,
         )
-        assert (
-            f"--collector.textfile.directory={env['NODE_EXPORTER_TEXTFILE_DIR']}"
-            in (default_dir / "prometheus-node-exporter").read_text(encoding="utf-8")
-        )
-        calls = systemctl_log.read_text(encoding="utf-8").splitlines()
-        assert (
-            "enable prometheus-node-exporter prometheus prometheus-alertmanager"
-            in calls
-        )
-        assert (
-            "restart prometheus-node-exporter prometheus prometheus-alertmanager"
-            in calls
-        )
-
-    def test_preflight_rejects_non_trixie(self, tmp_path: Path):
-        env = _base_env(tmp_path)
-        Path(env["OS_RELEASE_PATH"]).write_text(
-            "VERSION_CODENAME=bookworm\n", encoding="utf-8"
-        )
-        res = _run_install(["preflight"], env=env)
-        assert res.returncode != 0
-        assert "trixie" in res.stderr
-
-    def test_nas_updates_fstab_idempotently_and_verifies_no_root_squash(
-        self, tmp_path: Path
-    ):
-        env = _base_env(
-            tmp_path,
-            extra={"MLGATES_PATHS__NAS_EXPORT": "192.0.2.10:/exports/nas"},
-        )
-        fstab = Path(env["FSTAB_PATH"])
-        fstab.parent.mkdir(parents=True, exist_ok=True)
-        fstab.write_text(
-            f"10.0.0.1:/old {env['NAS_ADMIN_DIR']} nfs vers=3 0 0\n"
-            "UUID=1111 / ext4 defaults 0 1\n",
-            encoding="utf-8",
-        )
-        fake_bin = tmp_path / "fake-bin"
-        for tool in ("showmount", "systemctl", "mountpoint", "mount", "groupadd"):
-            _write_fake_bin(fake_bin, tool, "#!/usr/bin/env bash\nexit 0\n")
-        _write_fake_bin(fake_bin, "stat", "#!/usr/bin/env bash\necho 0\n")
-
-        first = _run_install(["nas"], env=env)
-        assert first.returncode == 0
-        lines = fstab.read_text(encoding="utf-8").splitlines()
-        nas_lines = [line for line in lines if env["NAS_ADMIN_DIR"] in line]
-        assert len(nas_lines) == 1
-        assert (
-            nas_lines[0]
-            == f"192.0.2.10:/exports/nas {env['NAS_ADMIN_DIR']} nfs vers=3,hard,_netdev,nofail,x-systemd.automount 0 0"
-        )
-        assert "UUID=1111 / ext4 defaults 0 1" in lines
-        assert (Path(env["NAS_ADMIN_DIR"]) / "users").is_dir()
-        assert (Path(env["NAS_ADMIN_DIR"]) / "datasets").is_dir()
-        assert (Path(env["NAS_ADMIN_DIR"]) / "backup" / "ml-gates").is_dir()
-
-        second = _run_install(["nas"], env=env)
-        assert second.returncode == 0
-        assert fstab.read_text(encoding="utf-8").splitlines() == lines
-
-    def test_nas_fails_when_root_squashed(self, tmp_path: Path):
-        env = _base_env(tmp_path)
-        fake_bin = tmp_path / "fake-bin"
-        for tool in ("showmount", "systemctl", "mountpoint", "mount"):
-            _write_fake_bin(fake_bin, tool, "#!/usr/bin/env bash\nexit 0\n")
-        _write_fake_bin(fake_bin, "stat", "#!/usr/bin/env bash\necho 65534\n")
-
-        res = _run_install(["nas"], env=env)
-        assert res.returncode != 0
-        assert "no_root_squash" in res.stderr
-        assert not (Path(env["NAS_ADMIN_DIR"]) / ".root_squash_check").exists()
-
-    def test_just_ctl_loads_env_literally_and_preserves_quoting(self, tmp_path: Path):
-        sudo_shim = _write_sudo_shim(tmp_path)
-        special_pw = "p@ss$word&semi;cmd$(id)`tick` (a b)"
-        env = _base_env(tmp_path, extra={"SUDO": str(sudo_shim)})
-        etc_dir = Path(env["MLGATES_ETC_DIR"])
-        etc_dir.mkdir(parents=True, exist_ok=True)
-        (etc_dir / "env").write_text(
-            "ML_GATES_ENV=prod\n"
-            "DISCORD_TOKEN=secret-from-env\n"
-            f"RESTIC_PASSWORD={special_pw}\n",
-            encoding="utf-8",
-        )
-        venv_bin = Path(env["MLGATES_OPT_DIR"]) / ".venv" / "bin"
-        venv_bin.mkdir(parents=True, exist_ok=True)
-        out_file = tmp_path / "ctl-args.json"
-        fake_ctl = venv_bin / "mlgatectl"
-        fake_ctl.write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, sys\n"
-            f"with open({str(out_file)!r}, 'w', encoding='utf-8') as fh:\n"
-            "    json.dump({'token': os.environ.get('DISCORD_TOKEN'), 'env': os.environ.get('ML_GATES_ENV'), 'pw': os.environ.get('RESTIC_PASSWORD'), 'args': sys.argv[1:]}, fh)\n",
-            encoding="utf-8",
-        )
-        fake_ctl.chmod(0o755)
-
-        res = subprocess.run(
-            [
-                "just",
-                "--dotenv-path",
-                "/dev/null",
-                "ctl",
-                "machine",
-                "onboard",
-                "ml 1",
-                "--note",
-                "a b",
-            ],
-            cwd=REPO_ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        assert res.returncode == 0
-        recorded = json.loads(out_file.read_text(encoding="utf-8"))
-        assert recorded == {
-            "token": "secret-from-env",
-            "env": "prod",
-            "pw": special_pw,
-            "args": ["machine", "onboard", "ml 1", "--note", "a b"],
-        }
-
-    def test_just_ctl_errors_cleanly_when_venv_missing(self, tmp_path: Path):
-        env = _base_env(tmp_path)
-        res = subprocess.run(
-            ["just", "--dotenv-path", "/dev/null", "ctl", "check-config"],
-            cwd=REPO_ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-        )
-        assert res.returncode != 0
-        assert "./install.sh python" in res.stderr
+        tpl_yaml = re.sub(r"\{%.*?%\}", "", tpl_yaml)
+        tpl_cfg = yaml.safe_load(tpl_yaml)
+        tpl_jobs = {j["job_name"]: j for j in tpl_cfg["scrape_configs"]}
+        assert tpl_jobs["ml-gate"].get("honor_labels") is True

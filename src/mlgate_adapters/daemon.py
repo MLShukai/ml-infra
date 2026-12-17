@@ -1,349 +1,455 @@
-"""Daemon entrypoint (``ml-gates``) running periodic schedulers and Discord Bot."""
+"""Control-plane daemon hosting HTTP install server, periodic scheduler, and Discord bot."""
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import signal
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Literal, Protocol, TextIO, cast, overload
 
 from mlgate_adapters.config import AppSettings, EnvironmentName, load_settings
 from mlgate_adapters.discord import MlgateDiscordBot
-from mlgate_adapters.runtime import RuntimeContainer
-from mlgate_core.ports import (
-    BackupRunner,
-    Clock,
-    GitSource,
-    MachineAgent,
-    MetricsClient,
-    NasManager,
-    Notifier,
-    Registry,
-    SelfUpdater,
-    TailscaleClient,
-)
+from mlgate_adapters.http_install import HttpInstallServer
+from mlgate_adapters.runtime import RuntimeContainer, build_runtime
 from mlgate_core.types import (
-    AdminRoleSyncResult,
-    BasePackages,
-    CoreConfig,
+    DiscordMessage,
+    Notification,
     Periodic1hResult,
     Periodic1mResult,
     Periodic5mResult,
-    Reminder7dResult,
 )
-from mlgate_core.usecases import (
-    run_1h_tasks,
-    run_1m_tasks,
-    run_5m_tasks,
-    run_7d_reminders,
-)
+from mlgate_core.usecases import run_1h_tasks, run_1m_tasks, run_5m_tasks
+
+__all__ = [
+    "DaemonRunner",
+    "DiscordBotFactory",
+    "DiscordBotLike",
+    "MlgateDaemon",
+    "RuntimeFactory",
+    "SchedulerLoop",
+    "SleepFn",
+    "TickKind",
+    "main",
+]
+
+type TickKind = Literal["1m", "5m", "1h"]
+type SleepFn = Callable[[float], Awaitable[None]]
+type RuntimeFactory = Callable[[AppSettings], RuntimeContainer]
+type DaemonRunner = Callable[[RuntimeContainer], Awaitable[None]]
 
 _LOGGER = logging.getLogger(__name__)
 
-type AdminSyncFn = Callable[[], Awaitable[AdminRoleSyncResult | None]]
+
+class DiscordBotLike(Protocol):
+    """Minimal lifecycle contract satisfied by ``MlgateDiscordBot`` and test fakes."""
+
+    async def start(self, token: str, *, reconnect: bool = True) -> None: ...
+
+    async def close(self) -> None: ...
 
 
-class SchedulerContext(Protocol):
-    """Minimal runtime port surface required by ``SchedulerLoop``."""
-
-    @property
-    def core_config(self) -> CoreConfig: ...
-
-    @property
-    def clock(self) -> Clock: ...
-
-    @property
-    def registry(self) -> Registry: ...
-
-    @property
-    def machine_agent(self) -> MachineAgent: ...
-
-    @property
-    def tailscale(self) -> TailscaleClient: ...
-
-    @property
-    def metrics(self) -> MetricsClient: ...
-
-    @property
-    def git_source(self) -> GitSource: ...
-
-    @property
-    def nas(self) -> NasManager: ...
-
-    @property
-    def backup(self) -> BackupRunner: ...
-
-    @property
-    def self_updater(self) -> SelfUpdater: ...
-
-    @property
-    def notifier(self) -> Notifier: ...
-
-    def load_base_packages(self) -> BasePackages: ...
+type DiscordBotFactory = Callable[[RuntimeContainer], DiscordBotLike]
 
 
-@dataclass(frozen=True, slots=True)
-class DaemonCycleResult:
-    """Combined outcome of one 1m/5m/1h/7d sweep."""
+class _RuntimeNotifier:
+    """Notifier proxy forwarding calls to ``runtime.notifier`` dynamically."""
 
-    res_1m: Periodic1mResult
-    res_5m: Periodic5mResult
-    res_1h: Periodic1hResult
-    res_7d: Reminder7dResult
+    def __init__(self, runtime: RuntimeContainer) -> None:
+        self._runtime = runtime
 
+    async def send(self, notification: Notification) -> str | None:
+        return await self._runtime.notifier.send(notification)
 
-async def _wait_or_stop(stop_event: asyncio.Event, timeout_s: float) -> bool:
-    """Return True if ``stop_event`` is set before ``timeout_s`` elapses."""
-    if stop_event.is_set():
-        return True
-    try:
-        await asyncio.wait_for(stop_event.wait(), timeout=timeout_s)
-        return True
-    except TimeoutError:
-        return stop_event.is_set()
+    async def edit(
+        self, channel: str, message_id: str, message: DiscordMessage
+    ) -> bool:
+        return await self._runtime.notifier.edit(channel, message_id, message)
+
+    async def test_dm(self, discord_id: str) -> bool:
+        return await self._runtime.notifier.test_dm(discord_id)
 
 
 class SchedulerLoop:
-    """Concurrent periodic scheduler for 1m, 5m, 1h, and 7d control-plane tasks."""
+    """Periodic 1m, 5m, and 1h scheduler serialized under ``runtime.mutation_lock``."""
 
     def __init__(
         self,
-        context: SchedulerContext,
+        runtime: RuntimeContainer,
         *,
-        interval_1m_s: float = 60.0,
-        interval_5m_s: float = 300.0,
-        interval_1h_s: float = 3600.0,
-        interval_7d_s: float = 3600.0,
+        interval_1m: float = 60.0,
+        interval_5m: float = 300.0,
+        interval_1h: float = 3600.0,
+        stop_event: asyncio.Event | None = None,
+        sleep_fn: SleepFn | None = None,
         status_channel_id: str = "channel:status",
-        admin_sync_fn: AdminSyncFn | None = None,
     ) -> None:
-        self._ctx = context
-        self._interval_1m_s = interval_1m_s
-        self._interval_5m_s = interval_5m_s
-        self._interval_1h_s = interval_1h_s
-        self._interval_7d_s = interval_7d_s
+        if interval_1m <= 0 or interval_5m <= 0 or interval_1h <= 0:
+            raise ValueError("Scheduler intervals must be positive numbers")
+        self._runtime = runtime
+        self._interval_1m = interval_1m
+        self._interval_5m = interval_5m
+        self._interval_1h = interval_1h
+        self._stop_event = asyncio.Event() if stop_event is None else stop_event
+        self._sleep_fn = sleep_fn
         self._status_channel_id = status_channel_id
-        self._admin_sync_fn = admin_sync_fn
+        self._run_task: asyncio.Task[None] | None = None
 
-    async def run_1m_cycle(self) -> Periodic1mResult:
-        """Execute one 1-minute task sweep."""
-        return await run_1m_tasks(
-            registry=self._ctx.registry,
-            machine_agent=self._ctx.machine_agent,
-            metrics=self._ctx.metrics,
-            notifier=self._ctx.notifier,
-            backup=self._ctx.backup,
-            clock=self._ctx.clock,
-            status_channel_id=self._status_channel_id,
-            config=self._ctx.core_config,
-        )
+    @overload
+    async def run_once(self, kind: Literal["1m"]) -> Periodic1mResult: ...
 
-    async def run_5m_cycle(self) -> Periodic5mResult:
-        """Execute one 5-minute git sync and self-update check."""
-        return await run_5m_tasks(
-            git_source=self._ctx.git_source,
-            registry=self._ctx.registry,
-            machine_agent=self._ctx.machine_agent,
-            tailscale=self._ctx.tailscale,
-            metrics=self._ctx.metrics,
-            notifier=self._ctx.notifier,
-            clock=self._ctx.clock,
-            self_updater=self._ctx.self_updater,
-            config=self._ctx.core_config,
-        )
+    @overload
+    async def run_once(self, kind: Literal["5m"]) -> Periodic5mResult: ...
 
-    async def run_1h_cycle(self) -> Periodic1hResult:
-        """Execute one 1-hour admin sync, deletions, retries, and backup."""
-        if self._admin_sync_fn is not None:
-            await self._admin_sync_fn()
-        return await run_1h_tasks(
-            base_packages=self._ctx.load_base_packages(),
-            registry=self._ctx.registry,
-            machine_agent=self._ctx.machine_agent,
-            nas=self._ctx.nas,
-            tailscale=self._ctx.tailscale,
-            metrics=self._ctx.metrics,
-            notifier=self._ctx.notifier,
-            backup=self._ctx.backup,
-            clock=self._ctx.clock,
-            config=self._ctx.core_config,
-        )
+    @overload
+    async def run_once(self, kind: Literal["1h"]) -> Periodic1hResult: ...
 
-    async def run_7d_cycle(self) -> Reminder7dResult:
-        """Execute one 7-day pending-package reminder check."""
-        return await run_7d_reminders(
-            registry=self._ctx.registry,
-            notifier=self._ctx.notifier,
-            clock=self._ctx.clock,
-            config=self._ctx.core_config,
-        )
+    async def run_once(
+        self, kind: TickKind
+    ) -> Periodic1mResult | Periodic5mResult | Periodic1hResult:
+        """Execute a single ``1m``, ``5m``, or ``1h`` periodic pass under ``mutation_lock``."""
+        rt = self._runtime
+        async with rt.mutation_lock:
+            if kind == "1m":
+                return await run_1m_tasks(
+                    registry=rt.registry,
+                    hypervisor=rt.hypervisor,
+                    smb=rt.smb,
+                    tailscale=rt.tailscale,
+                    metrics=rt.metrics,
+                    notifier=rt.notifier,
+                    clock=rt.clock,
+                    status_channel_id=self._status_channel_id,
+                    config=rt.core_config,
+                )
+            if kind == "5m":
+                return await run_5m_tasks(
+                    git_source=rt.git_source,
+                    registry=rt.registry,
+                    metrics=rt.metrics,
+                    notifier=rt.notifier,
+                    clock=rt.clock,
+                    self_updater=rt.self_updater,
+                    config=rt.core_config,
+                )
+            return await run_1h_tasks(
+                registry=rt.registry,
+                hypervisor=rt.hypervisor,
+                smb=rt.smb,
+                tailscale=rt.tailscale,
+                metrics=rt.metrics,
+                notifier=rt.notifier,
+                backup=rt.backup_runner,
+                clock=rt.clock,
+                config=rt.core_config,
+            )
 
-    async def run_once(self) -> DaemonCycleResult:
-        """Execute one cycle of each periodic cadence sequentially."""
-        res_1m = await self.run_1m_cycle()
-        res_5m = await self.run_5m_cycle()
-        res_1h = await self.run_1h_cycle()
-        res_7d = await self.run_7d_cycle()
-        return DaemonCycleResult(
-            res_1m=res_1m,
-            res_5m=res_5m,
-            res_1h=res_1h,
-            res_7d=res_7d,
-        )
-
-    async def _run_periodic_loop(
-        self,
-        name: str,
-        interval_s: float,
-        fn: Callable[[], Awaitable[object]],
-        stop_event: asyncio.Event,
-    ) -> None:
-        while not stop_event.is_set():
+    async def _wait_interval(self, interval: float) -> None:
+        if self._sleep_fn is None:
             try:
-                await fn()
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+            except TimeoutError:
+                return
+            return
+
+        async def _call_sleep() -> None:
+            assert self._sleep_fn is not None
+            await self._sleep_fn(interval)
+
+        sleep_task: asyncio.Task[None] = asyncio.create_task(_call_sleep())
+        stop_task: asyncio.Task[Literal[True]] = asyncio.create_task(
+            self._stop_event.wait()
+        )
+        wait_set: set[asyncio.Task[object]] = {
+            cast(asyncio.Task[object], sleep_task),
+            cast(asyncio.Task[object], stop_task),
+        }
+        try:
+            _, pending = await asyncio.wait(
+                wait_set,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            if sleep_task.done() and not sleep_task.cancelled():
+                sleep_task.result()
+        except asyncio.CancelledError:
+            for task in wait_set:
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            raise
+
+    async def _run_ticker(self, kind: TickKind, interval: float) -> None:
+        while not self._stop_event.is_set():
+            await self._wait_interval(interval)
+            if self._stop_event.is_set():
+                break
+            try:
+                await self.run_once(kind)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                _LOGGER.exception("Periodic task '%s' raised an unexpected error", name)
-            if await _wait_or_stop(stop_event, interval_s):
-                break
+                _LOGGER.exception("Periodic %s task failed", kind)
 
-    async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
-        """Run all periodic loops concurrently until ``stop_event`` or cancellation."""
-        effective_stop = stop_event if stop_event is not None else asyncio.Event()
-        await asyncio.gather(
-            self._run_periodic_loop(
-                "1m", self._interval_1m_s, self.run_1m_cycle, effective_stop
+    async def run(self) -> None:
+        """Run ``1m``, ``5m``, and ``1h`` ticker loops until stopped or cancelled."""
+        tasks = [
+            asyncio.create_task(
+                self._run_ticker("1m", self._interval_1m),
+                name="ml-gate-tick-1m",
             ),
-            self._run_periodic_loop(
-                "5m", self._interval_5m_s, self.run_5m_cycle, effective_stop
+            asyncio.create_task(
+                self._run_ticker("5m", self._interval_5m),
+                name="ml-gate-tick-5m",
             ),
-            self._run_periodic_loop(
-                "1h", self._interval_1h_s, self.run_1h_cycle, effective_stop
+            asyncio.create_task(
+                self._run_ticker("1h", self._interval_1h),
+                name="ml-gate-tick-1h",
             ),
-            self._run_periodic_loop(
-                "7d", self._interval_7d_s, self.run_7d_cycle, effective_stop
-            ),
-        )
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    async def start(self) -> None:
+        """Start the scheduler loop in the background (idempotent)."""
+        if self._run_task is not None and not self._run_task.done():
+            return
+        self._run_task = asyncio.create_task(self.run(), name="ml-gate-scheduler")
+
+    def request_stop(self) -> None:
+        """Signal the scheduler loop to exit cleanly."""
+        self._stop_event.set()
+
+    async def stop(self) -> None:
+        """Signal stop and wait for background ticker tasks to exit."""
+        self.request_stop()
+        if self._run_task is None:
+            return
+        task = self._run_task
+        self._run_task = None
+        if not task.done():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
-class DaemonRunner:
-    """Lifecycle coordinator for headless or Discord-connected ``ml-gates``."""
+def _default_discord_bot_factory(runtime: RuntimeContainer) -> DiscordBotLike:
+    return MlgateDiscordBot(runtime)
+
+
+class MlgateDaemon:
+    """Control-plane daemon orchestrating HTTP install, scheduler, and optional Discord bot."""
 
     def __init__(
         self,
-        settings: AppSettings,
+        runtime: RuntimeContainer,
         *,
-        interval_1m_s: float = 60.0,
-        interval_5m_s: float = 300.0,
-        interval_1h_s: float = 3600.0,
-        interval_7d_s: float = 3600.0,
-        container_factory: Callable[[AppSettings], RuntimeContainer] | None = None,
+        scheduler: SchedulerLoop | None = None,
+        http_server: HttpInstallServer | None = None,
+        bot_factory: DiscordBotFactory | None = None,
+        close_runtime: bool = True,
     ) -> None:
-        self._settings = settings
-        self._interval_1m_s = interval_1m_s
-        self._interval_5m_s = interval_5m_s
-        self._interval_1h_s = interval_1h_s
-        self._interval_7d_s = interval_7d_s
-        self._container_factory = container_factory
-
-    def _build_headless_container(self) -> RuntimeContainer:
-        if self._container_factory is not None:
-            return self._container_factory(self._settings)
-        return RuntimeContainer.build(self._settings)
-
-    async def run_once(self) -> DaemonCycleResult:
-        """Build runtime, execute a single full scheduler cycle, and close."""
-        container = self._build_headless_container()
-        try:
-            scheduler = SchedulerLoop(
-                container,
-                interval_1m_s=self._interval_1m_s,
-                interval_5m_s=self._interval_5m_s,
-                interval_1h_s=self._interval_1h_s,
-                interval_7d_s=self._interval_7d_s,
+        self._runtime = runtime
+        self._scheduler = SchedulerLoop(runtime) if scheduler is None else scheduler
+        self._http_server = (
+            HttpInstallServer(
+                host=runtime.settings.http_install.host,
+                port=runtime.settings.http_install.port,
+                registry=runtime.registry,
+                provisioner=runtime.provisioner,
+                metrics=runtime.metrics,
+                notifier=_RuntimeNotifier(runtime),
+                clock=runtime.clock,
+                core_config=runtime.core_config,
+                mutation_lock=runtime.mutation_lock,
             )
-            return await scheduler.run_once()
-        finally:
-            await container.aclose()
-
-    async def run(self, *, stop_event: asyncio.Event | None = None) -> None:
-        """Run headless scheduler or Discord Bot + scheduler until stopped."""
-        effective_stop = stop_event if stop_event is not None else asyncio.Event()
-
-        if self._settings.notifier == "discord":
-            token_secret = self._settings.discord_token
-            if token_secret is None or not token_secret.get_secret_value():
-                raise ValueError("DISCORD_TOKEN is required when notifier == 'discord'")
-            token = token_secret.get_secret_value()
-            bot = MlgateDiscordBot(self._settings)
-            container = RuntimeContainer.build(
-                self._settings,
-                discord_client=bot,
-                view_factory=bot.build_view,
-                discord_health_check=bot.health_check,
-            )
-            bot.bind_container(container)
-            scheduler = SchedulerLoop(
-                container,
-                interval_1m_s=self._interval_1m_s,
-                interval_5m_s=self._interval_5m_s,
-                interval_1h_s=self._interval_1h_s,
-                interval_7d_s=self._interval_7d_s,
-                admin_sync_fn=bot.sync_guild_admins,
-            )
-
-            async def _run_bot() -> None:
-                try:
-                    await bot.start(token)
-                finally:
-                    effective_stop.set()
-
-            async def _watch_stop() -> None:
-                await effective_stop.wait()
-                if not bot.is_closed():
-                    await bot.close()
-
-            try:
-                await asyncio.gather(
-                    _run_bot(),
-                    scheduler.run_forever(effective_stop),
-                    _watch_stop(),
-                )
-            finally:
-                effective_stop.set()
-                if not bot.is_closed():
-                    await bot.close()
-                await container.aclose()
-            return
-
-        container = self._build_headless_container()
-        scheduler = SchedulerLoop(
-            container,
-            interval_1m_s=self._interval_1m_s,
-            interval_5m_s=self._interval_5m_s,
-            interval_1h_s=self._interval_1h_s,
-            interval_7d_s=self._interval_7d_s,
+            if http_server is None
+            else http_server
         )
+        self._bot_factory: DiscordBotFactory = (
+            _default_discord_bot_factory if bot_factory is None else bot_factory
+        )
+        self._close_runtime = close_runtime
+        self._stop_event = asyncio.Event()
+        self._bot: DiscordBotLike | None = None
+        self._bot_task: asyncio.Task[None] | None = None
+        self._started = False
+        self._stopped = False
+        self._installed_signals: list[signal.Signals] = []
+
+    @property
+    def http_port(self) -> int:
+        """Return the bound TCP port of the embedded ``HttpInstallServer``."""
+        return self._http_server.bound_port
+
+    @property
+    def scheduler(self) -> SchedulerLoop:
+        """Return the ``SchedulerLoop`` managed by this daemon."""
+        return self._scheduler
+
+    @property
+    def is_discord_enabled(self) -> bool:
+        """Return whether Discord bot login is active for the current configuration."""
+        return self._discord_token() is not None
+
+    def _discord_token(self) -> str | None:
+        if self._runtime.settings.notifier != "discord":
+            return None
+        token = self._runtime.settings.discord_token
+        if token is None:
+            return None
+        raw = token.get_secret_value()
+        return raw if raw else None
+
+    async def start(self) -> None:
+        """Start HTTP install server, periodic scheduler, and optional Discord bot."""
+        if self._started:
+            return
+        self._stopped = False
+        await self._http_server.start()
+        await self._scheduler.start()
+
+        token = self._discord_token()
+        if token is not None:
+            bot = self._bot_factory(self._runtime)
+            self._bot = bot
+            self._bot_task = asyncio.create_task(
+                bot.start(token), name="ml-gate-discord"
+            )
+        elif self._runtime.settings.notifier == "discord":
+            _LOGGER.warning(
+                "notifier='discord' configured without DISCORD_TOKEN; running headless"
+            )
+
+        self._started = True
+
+    def request_stop(self) -> None:
+        """Request asynchronous shutdown of all daemon subsystems."""
+        self._stop_event.set()
+        self._scheduler.request_stop()
+
+    async def stop(self) -> None:
+        """Shut down Discord bot, scheduler, HTTP server, and runtime resources."""
+        if self._stopped:
+            return
+        self._stopped = True
+        self.request_stop()
+
+        if self._bot is not None:
+            try:
+                await self._bot.close()
+            except Exception:
+                _LOGGER.exception("Failed to close Discord bot cleanly")
+        if self._bot_task is not None:
+            bot_task = self._bot_task
+            self._bot_task = None
+            if not bot_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(bot_task), timeout=1.0)
+                except TimeoutError:
+                    bot_task.cancel()
+                except Exception:
+                    pass
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await bot_task
+        self._bot = None
+
+        await self._scheduler.stop()
+        await self._http_server.stop()
+        self._started = False
+
+        if self._close_runtime:
+            await self._runtime.aclose()
+
+    def _install_signal_handlers(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, self.request_stop)
+            except (NotImplementedError, RuntimeError):
+                continue
+            self._installed_signals.append(sig)
+
+    def _remove_signal_handlers(self) -> None:
+        if not self._installed_signals:
+            return
+        loop = asyncio.get_running_loop()
+        for sig in self._installed_signals:
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                loop.remove_signal_handler(sig)
+        self._installed_signals.clear()
+
+    async def _wait_for_termination(self) -> None:
+        stop_wait = asyncio.create_task(
+            self._stop_event.wait(), name="ml-gate-stop-wait"
+        )
+        wait_targets: set[asyncio.Task[object]] = {
+            cast(asyncio.Task[object], stop_wait)
+        }
+        if self._bot_task is not None:
+            wait_targets.add(cast(asyncio.Task[object], self._bot_task))
+
         try:
-            await scheduler.run_forever(effective_stop)
+            done, _ = await asyncio.wait(
+                wait_targets, return_when=asyncio.FIRST_COMPLETED
+            )
         finally:
-            await container.aclose()
+            if not stop_wait.done():
+                stop_wait.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await stop_wait
+
+        if (
+            self._bot_task is not None
+            and self._bot_task in done
+            and not self._stop_event.is_set()
+        ):
+            self._bot_task.result()
+
+    async def run(self, *, install_signals: bool = True) -> None:
+        """Start daemon subsystems, wait for shutdown or signal, and clean up."""
+        if install_signals:
+            self._install_signal_handlers()
+        try:
+            await self.start()
+            await self._wait_for_termination()
+        finally:
+            if install_signals:
+                self._remove_signal_handlers()
+            await self.stop()
+
+    async def __aenter__(self) -> "MlgateDaemon":
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.stop()
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="ml-gates",
-        description="Run the ml-gates control-plane daemon and periodic scheduler.",
+        prog="ml-gate",
+        description="Control-plane daemon for ml-gate.",
     )
     parser.add_argument(
         "--env",
         choices=("dev", "test", "prod"),
         default=None,
-        help="Target environment name (defaults to ML_GATES_ENV or 'dev').",
+        help="Target environment name (defaults to ML_GATE_ENV or 'dev').",
     )
     parser.add_argument(
         "--config-dir",
@@ -351,52 +457,81 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory containing <env>.toml files.",
     )
-    parser.add_argument(
-        "--once",
-        action="store_true",
-        default=False,
-        help="Execute one 1m/5m/1h/7d scheduler cycle headlessly and exit.",
-    )
     return parser
 
 
-async def _run_daemon_with_signals(runner: DaemonRunner) -> None:
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
-    await runner.run(stop_event=stop_event)
+async def _default_daemon_runner(runtime: RuntimeContainer) -> None:
+    await MlgateDaemon(runtime).run()
 
 
 def main(
     argv: Sequence[str] | None = None,
     *,
     environ: Mapping[str, str] | None = None,
+    runtime_factory: RuntimeFactory | None = None,
+    daemon_runner: DaemonRunner | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
 ) -> int:
-    """Entrypoint for the ``ml-gates`` daemon."""
-    parser = _build_parser()
-    args = parser.parse_args(argv)
+    """CLI entrypoint for the ``ml-gate`` daemon."""
+    out = sys.stdout if stdout is None else stdout
+    err = sys.stderr if stderr is None else stderr
 
-    env_arg = cast(EnvironmentName | None, args.env)
-    settings = load_settings(
-        env=env_arg,
-        config_dir=cast(Path | None, args.config_dir),
-        environ=environ,
-    )
-    runner = DaemonRunner(settings)
-    if args.once:
-        asyncio.run(runner.run_once())
-        return 0
+    parser = _build_parser()
+    try:
+        with contextlib.ExitStack() as stack:
+            if stdout is not None:
+                stack.enter_context(contextlib.redirect_stdout(out))
+            if stderr is not None:
+                stack.enter_context(contextlib.redirect_stderr(err))
+            args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        return code if isinstance(code, int) else 1
+
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
 
     try:
-        asyncio.run(_run_daemon_with_signals(runner))
+        settings = load_settings(
+            env=cast(EnvironmentName | None, args.env),
+            config_dir=cast(Path | None, args.config_dir),
+            environ=environ,
+        )
+    except Exception as exc:
+        err.write(f"error: {exc}\n")
+        err.flush()
+        return 2
+
+    factory: RuntimeFactory = (
+        build_runtime if runtime_factory is None else runtime_factory
+    )
+    try:
+        runtime = factory(settings)
+    except Exception as exc:
+        err.write(f"error: {exc}\n")
+        err.flush()
+        return 1
+
+    runner: DaemonRunner = (
+        _default_daemon_runner if daemon_runner is None else daemon_runner
+    )
+
+    async def _invoke_runner() -> None:
+        await runner(runtime)
+
+    try:
+        asyncio.run(_invoke_runner())
     except KeyboardInterrupt:
         return 0
+    except Exception as exc:
+        _LOGGER.exception("ml-gate daemon exited with error")
+        err.write(f"error: {exc}\n")
+        err.flush()
+        return 1
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

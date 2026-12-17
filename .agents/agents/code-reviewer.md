@@ -14,7 +14,7 @@ diff と計画書を突き合わせ、マージ可否を判定する。読み取
 
 1. **仕様準拠** — 計画書・`specs/` の要件と一致するか。diff の全行がユーザーの要求からトレースできるか（要求外変更・過剰実装の検出）
 2. **正しさ・安全性** — バグ、境界条件、状態遷移・排他（`flock`）・冪等性の欠陥、コマンドインジェクション（`shell=True` や文字列連結）、秘密情報の露出、本番環境への誤接続リスク
-3. **設計境界** — skill `architecture-boundaries` 準拠（`mlgate_core` の外部 I/O 非依存、`agent/` の標準ライブラリ限定、表示変換の純粋関数化）
+3. **設計境界** — skill `architecture-boundaries` 準拠（`mlgate_core` の外部 I/O 非依存、表示変換の純粋関数化）
 4. **テスト品質** — skill `testing-strategy` 準拠。決定性（壁時計・実ネットワーク非依存）、内部関数のモック、private の直接テスト、限界価値テストの混入
 5. **規約** — カプセル化（`_` prefix）、skill `refactor-conventions`
 

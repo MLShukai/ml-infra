@@ -1,190 +1,238 @@
-"""Tests for ``mlgate_adapters.cli`` (``mlgatectl``) and ``mlgate_adapters.runtime``."""
+"""Unit and contract tests for ``mlgate_adapters.cli`` (``mlgatectl``)."""
 
+import asyncio
 import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import timedelta
 from io import StringIO
 from pathlib import Path
+from typing import cast, override
 
 import httpx
 import pytest
 
-import mlgate_adapters.runtime as runtime_mod
 from mlgate_adapters.cli import main as cli_main
-from mlgate_adapters.config import AppSettings, SshConfig, load_settings
-from mlgate_adapters.notify import MemoryNotifier
-from mlgate_adapters.runtime import RuntimeContainer, SystemClock, open_runtime
-from mlgate_adapters.ssh import PyinfraProvisionRunner
-from mlgate_adapters.tailscale import HttpxTailscaleClient
-from mlgate_core.types import BasePackages, CoreConfig, GitSyncState, MachineDef
+from mlgate_adapters.config import AppSettings, load_settings
+from mlgate_adapters.runtime import RuntimeContainer, build_runtime
+from mlgate_core.machines import ExtraPoolDef, ExtraPoolName, FlavorDef, MachinesConfig
+from mlgate_core.types import (
+    AlertRuleFile,
+    BackupResult,
+    GitSyncState,
+    Node,
+    NodeGpuInfo,
+    NodeInventory,
+    VmImage,
+)
 from tests.mlgate_core.conftest import (
     FakeBackupRunner,
     FakeClock,
     FakeGitSource,
+    FakeHypervisor,
     FakeKeyInspector,
-    FakeMachineAgent,
     FakeMetricsClient,
-    FakeNasManager,
-    FakeProvisionRunner,
+    FakeNodeProvisioner,
+    FakeNotifier,
     FakeSelfUpdater,
+    FakeSmbGateway,
     FakeTailscaleClient,
-    InMemoryRegistry,
-    make_machine,
+    make_node,
+    sample_machines_config,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_DIR = REPO_ROOT / "config"
 
+_KEY_1 = "ssh-ed25519 AAAAC3NzaC1lZDI1Key1 alice@laptop"
+_KEY_2 = "ssh-ed25519 AAAAC3NzaC1lZDI2Key2 alice@workstation"
 
-class _FakeCliRuntime:
-    """In-memory ``RuntimeContainer`` substitute for deterministic CLI tests."""
 
-    def __init__(self, settings: AppSettings) -> None:
-        self.settings = settings
-        self.core_config = CoreConfig(
-            admin_user=settings.ssh.admin_user,
-            tailnet=settings.tailscale.tailnet,
-            user_guide_url=settings.docs.user_guide_url,
-            env_tag=settings.env_tag,
-            nvidia_driver_branch=settings.git.nvidia_driver_branch,
-        )
-        self.clock = FakeClock()
-        self.registry = InMemoryRegistry()
-        self.machine_agent = FakeMachineAgent(self.clock)
-        self.key_inspector = FakeKeyInspector()
-        self.provision = FakeProvisionRunner()
-        self.tailscale = FakeTailscaleClient()
-        self.metrics = FakeMetricsClient(self.clock)
-        self.nas = FakeNasManager()
-        self.backup = FakeBackupRunner()
-        self.self_updater = FakeSelfUpdater()
-        self.notifier = MemoryNotifier()
-        self.base_packages = BasePackages(
-            all=("git", "tmux"),
-            tags={"remote-desktop": ("obs-studio",)},
-        )
-        self.machine_defs: tuple[MachineDef, ...] = (
-            MachineDef(
-                name="gpu-a",
-                ip="192.168.250.21",
-                os="debian",
-                gpu="nvidia",
-                gpus=1,
-                shared=True,
-                manual_tags=("remote-desktop",),
-                sort_order=0,
+@dataclass
+class _CliHarness:
+    settings: AppSettings
+    runtime: RuntimeContainer
+    clock: FakeClock
+    hypervisor: FakeHypervisor
+    smb: FakeSmbGateway
+    tailscale: FakeTailscaleClient
+    metrics: FakeMetricsClient
+    provisioner: FakeNodeProvisioner
+    notifier: FakeNotifier
+    backup: FakeBackupRunner
+    git_source: FakeGitSource
+    machines: MachinesConfig
+
+
+def _make_settings(
+    tmp_path: Path,
+    *,
+    env: str = "test",
+    extra_environ: dict[str, str] | None = None,
+) -> AppSettings:
+    db_path = tmp_path / "registry.db"
+    snap_dir = tmp_path / "snapshot"
+    tokens_file = tmp_path / "pve-tokens.json"
+    smb_file = tmp_path / "smb-users.json"
+    env_map: dict[str, str] = {
+        "ML_GATE_ENV": env,
+        "MLGATE_PATHS__REGISTRY_DB": str(db_path),
+        "MLGATE_PATHS__SNAPSHOT_DIR": str(snap_dir),
+        "MLGATE_PATHS__PVE_TOKENS_FILE": str(tokens_file),
+        "MLGATE_PATHS__SMB_USERS_FILE": str(smb_file),
+    }
+    if env == "prod":
+        env_map["DISCORD_TOKEN"] = "prod-test-token"
+    if extra_environ:
+        env_map.update(extra_environ)
+    return load_settings(config_dir=CONFIG_DIR, environ=env_map)
+
+
+def _make_harness(
+    tmp_path: Path,
+    *,
+    env: str = "test",
+    seed_cluster: bool = True,
+    extra_environ: dict[str, str] | None = None,
+) -> _CliHarness:
+    settings = _make_settings(tmp_path, env=env, extra_environ=extra_environ)
+    clock = FakeClock()
+    hypervisor = FakeHypervisor()
+    smb = FakeSmbGateway()
+    tailscale = FakeTailscaleClient()
+    metrics = FakeMetricsClient(clock)
+    provisioner = FakeNodeProvisioner()
+    notifier = FakeNotifier()
+    key_inspector = FakeKeyInspector()
+    backup = FakeBackupRunner()
+    self_updater = FakeSelfUpdater()
+    machines = sample_machines_config()
+    git_source = FakeGitSource(
+        GitSyncState(
+            commit_sha="deadbeef0001",
+            machines_config=machines,
+            alerts=(
+                AlertRuleFile(filename="mlgate.rules.yml", content="groups: []\n"),
             ),
+            machines_yaml_hash="mh-1",
+            alerts_hash="ah-1",
+            ci_passed=True,
         )
-        self.git_source = FakeGitSource(
-            GitSyncState(
-                commit_sha="abc123def456",
-                machines=self.machine_defs,
-                base_packages=self.base_packages,
-                alerts=(),
-                machines_yaml_hash="h1",
-                base_packages_hash="h2",
-                alerts_hash="h3",
-                ci_passed=True,
+    )
+
+    runtime = build_runtime(
+        settings,
+        clock=clock,
+        hypervisor=hypervisor,
+        smb=smb,
+        tailscale=tailscale,
+        metrics=metrics,
+        provisioner=provisioner,
+        notifier=notifier,
+        key_inspector=key_inspector,
+        git_source=git_source,
+        backup_runner=backup,
+        self_updater=self_updater,
+    )
+
+    if seed_cluster:
+        runtime.registry.set_bot_state("machines_config_json", machines.to_json())
+        for node_name, node_def in machines.nodes.items():
+            node = make_node(
+                node_name,
+                ip=node_def.ip,
+                mac=node_def.mac,
+                install_disk=node_def.install_disk,
+                gpus=dict(node_def.gpus),
+                extra_pools=dict(node_def.extra_pools),
+                allow_flavors=node_def.allow_flavors,
+                pci_devices=node_def.pci_devices,
             )
-        )
-        self.closed = False
+            runtime.registry.upsert_node(node)
 
-    def load_base_packages(self) -> BasePackages:
-        return self.base_packages
-
-    def load_machine_defs(self) -> tuple[MachineDef, ...]:
-        return self.machine_defs
-
-    def close(self) -> None:
-        self.closed = True
-
-    async def aclose(self) -> None:
-        self.closed = True
+    return _CliHarness(
+        settings=settings,
+        runtime=runtime,
+        clock=clock,
+        hypervisor=hypervisor,
+        smb=smb,
+        tailscale=tailscale,
+        metrics=metrics,
+        provisioner=provisioner,
+        notifier=notifier,
+        backup=backup,
+        git_source=git_source,
+        machines=machines,
+    )
 
 
 def _run_cli(
     argv: list[str],
-    runtime: _FakeCliRuntime,
+    harness: _CliHarness | None = None,
     *,
     environ: dict[str, str] | None = None,
+    stdin_text: str = "",
+    tailscale_transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[int, str, str]:
     out = StringIO()
     err = StringIO()
+    inp = StringIO(stdin_text)
     code = cli_main(
         argv,
-        container_factory=lambda _settings: runtime,  # type: ignore[arg-type, return-value]
-        environ={} if environ is None else environ,
+        runtime_override=harness.runtime if harness is not None else None,
+        environ=environ,
         stdout=out,
         stderr=err,
+        stdin=inp,
+        tailscale_transport=tailscale_transport,
     )
     return code, out.getvalue(), err.getvalue()
 
 
-class TestRuntimeContainer:
-    async def test_builds_and_closes_runtime_with_temp_sqlite(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        captured_nas_exports: list[str | None] = []
-        orig_runner = PyinfraProvisionRunner
-
-        def _spy_runner(
-            ssh_cfg: SshConfig,
-            *,
-            nas_export: str | None = None,
-            tailscale_enabled: bool = True,
-            skip_hardware_gpu_when_absent: bool = False,
-        ) -> PyinfraProvisionRunner:
-            captured_nas_exports.append(nas_export)
-            return orig_runner(
-                ssh_cfg,
-                nas_export=nas_export,
-                tailscale_enabled=tailscale_enabled,
-                skip_hardware_gpu_when_absent=skip_hardware_gpu_when_absent,
-            )
-
-        monkeypatch.setattr(runtime_mod, "PyinfraProvisionRunner", _spy_runner)
-
-        settings = load_settings(
-            env="dev",
-            config_dir=CONFIG_DIR,
-            environ={
-                "MLGATES_PATHS__REGISTRY_DB": str(tmp_path / "registry.db"),
-                "MLGATES_PATHS__SNAPSHOT_DIR": str(tmp_path / "snapshot"),
-                "MLGATES_PATHS__GIT_REPO_DIR": str(REPO_ROOT),
-                "MLGATES_PATHS__NAS_EXPORT": "192.168.250.10:/volume1/ml",
-            },
-        )
-        clock = SystemClock()
-        assert clock.now().tzinfo is not None
-
-        async with open_runtime(settings) as container:
-            assert isinstance(container, RuntimeContainer)
-            assert container.core_config.env_tag == "[dev]"
-            assert container.settings.paths.nas_export == "192.168.250.10:/volume1/ml"
-            assert captured_nas_exports == ["192.168.250.10:/volume1/ml"]
-            base = container.load_base_packages()
-            assert "git" in base.all
-            mdefs = container.load_machine_defs()
-            assert isinstance(mdefs, tuple)
-
-
-class TestMlgatectlCli:
-    def test_check_config_outputs_json_summary(self):
-        out = StringIO()
-        err = StringIO()
-        code = cli_main(
+class TestCliConfigAndTailscale:
+    def test_check_config_human_and_json(self):
+        code_human, out_human, err_human = _run_cli(
             ["check-config", "--env", "dev", "--config-dir", str(CONFIG_DIR)],
             environ={},
-            stdout=out,
-            stderr=err,
         )
-        assert code == 0
-        payload = json.loads(out.getvalue())
-        assert payload["env"] == "dev"
-        assert payload["notifier"] == "console"
+        assert code_human == 0
+        assert err_human == ""
+        assert "env=dev" in out_human
+        assert "tailnet=dev.example.ts.net" in out_human
 
-    def test_check_tailscale_requires_oauth_credentials(self):
-        out = StringIO()
-        err = StringIO()
-        code = cli_main(
+        code_json, out_json, err_json = _run_cli(
+            [
+                "check-config",
+                "--env",
+                "test",
+                "--config-dir",
+                str(CONFIG_DIR),
+                "--json",
+            ],
+            environ={},
+        )
+        assert code_json == 0
+        assert err_json == ""
+        payload = cast(dict[str, object], json.loads(out_json))
+        assert payload["ok"] is True
+        result = cast(dict[str, object], payload["result"])
+        assert result["env"] == "test"
+        assert result["env_tag"] == "[test]"
+        assert result["tailnet"] == "test.example.ts.net"
+
+    def test_check_config_missing_dir_returns_nonzero(self, tmp_path: Path):
+        code, out, err = _run_cli(
+            ["--json", "check-config", "--env", "dev", "--config-dir", str(tmp_path)],
+            environ={},
+        )
+        assert code == 2
+        assert err == ""
+        payload = cast(dict[str, object], json.loads(out))
+        assert payload["ok"] is False
+        assert "not found" in str(payload["error"])
+
+    def test_check_tailscale_requires_oauth_credentials_without_fake(self):
+        code, out, _ = _run_cli(
             [
                 "--json",
                 "check-tailscale",
@@ -194,581 +242,742 @@ class TestMlgatectlCli:
                 str(CONFIG_DIR),
             ],
             environ={},
-            stdout=out,
-            stderr=err,
         )
         assert code == 1
-        payload = json.loads(out.getvalue())
+        payload = cast(dict[str, object], json.loads(out))
         assert payload["ok"] is False
-        assert payload["error_type"] == "ValidationError"
-        assert "TS_OAUTH_CLIENT_ID" in payload["error"]
+        assert "TS_OAUTH_CLIENT_ID" in str(payload["error"])
 
-        out_txt = StringIO()
-        err_txt = StringIO()
-        code_txt = cli_main(
-            ["check-tailscale", "--env", "dev", "--config-dir", str(CONFIG_DIR)],
-            environ={},
-            stdout=out_txt,
-            stderr=err_txt,
-        )
-        assert code_txt == 1
-        assert "TS_OAUTH_CLIENT_ID" in err_txt.getvalue()
-
-    def test_check_tailscale_outputs_json_and_summary(self):
+    def test_check_tailscale_live_httpx_mock_transport_and_fake_runtime(
+        self, tmp_path: Path
+    ):
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/api/v2/oauth/token":
                 return httpx.Response(
                     200,
                     json={
-                        "access_token": "secret-tok",
-                        "expires_in": 3600,
-                        "scope": "devices:core device_invites",
+                        "access_token": "secret-access-token",
+                        "scope": "policy_file:write users:read",
                     },
                 )
-            if (
-                request.method == "GET"
-                and request.url.path == "/api/v2/tailnet/dev.example.ts.net/devices"
-            ):
-                return httpx.Response(
-                    200,
-                    json={
-                        "devices": [
-                            {"id": "d-1", "hostname": "laptop", "tags": []},
-                            {"id": "d-2", "hostname": "gpu-1", "tags": ["tag:ml"]},
-                        ]
-                    },
+            if request.url.path == "/api/v2/tailnet/dev.example.ts.net/acl":
+                assert (
+                    request.headers.get("Authorization") == "Bearer secret-access-token"
                 )
-            if (
-                request.method == "GET"
-                and request.url.path == "/api/v2/device/d-1/device-invites"
-            ):
-                return httpx.Response(200, content=b"null")
+                return httpx.Response(200, json={"acls": []})
             return httpx.Response(404)
 
-        settings = load_settings(env="dev", config_dir=CONFIG_DIR, environ={})
-        creds_env = {
-            "TS_OAUTH_CLIENT_ID": "secret-cid",
-            "TS_OAUTH_CLIENT_SECRET": "secret-csec",
-        }
-
-        rt_json = _FakeCliRuntime(settings)
-        rt_json.tailscale = HttpxTailscaleClient(  # type: ignore[assignment]
-            tailnet=settings.tailscale.tailnet,
-            client_id="secret-cid",
-            client_secret="secret-csec",
-            transport=httpx.MockTransport(handler),
-        )
-        code_json, out_json, err_json = _run_cli(
+        transport = httpx.MockTransport(handler)
+        code, out, err = _run_cli(
             [
-                "--json",
                 "check-tailscale",
                 "--env",
                 "dev",
                 "--config-dir",
                 str(CONFIG_DIR),
+                "--json",
             ],
-            rt_json,
-            environ=creds_env,
+            environ={
+                "TS_OAUTH_CLIENT_ID": "super-secret-id",
+                "TS_OAUTH_CLIENT_SECRET": "super-secret-val",
+            },
+            tailscale_transport=transport,
         )
-        assert code_json == 0
-        assert err_json == ""
-        assert rt_json.closed is True
-        for secret in ("secret-tok", "secret-cid", "secret-csec"):
-            assert secret not in out_json
-        payload = json.loads(out_json)
+        assert code == 0
+        assert err == ""
+        assert "super-secret-val" not in out
+        assert "secret-access-token" not in out
+        payload = cast(dict[str, object], json.loads(out))
         assert payload["ok"] is True
-        assert payload["result"] == {
-            "tailnet": "dev.example.ts.net",
-            "oauth_ok": True,
-            "granted_scopes": ["devices:core", "device_invites"],
-            "total_devices": 2,
-            "untagged_devices": 1,
-            "tagged_devices": 1,
-            "device_invites_ok": True,
-            "checked_device_hostname": "laptop",
-        }
+        res = cast(dict[str, object], payload["result"])
+        assert res["oauth_ok"] is True
+        assert res["acl_ok"] is True
+        assert res["granted_scopes"] == ["policy_file:write", "users:read"]
 
-        rt_txt = _FakeCliRuntime(settings)
-        rt_txt.tailscale = HttpxTailscaleClient(  # type: ignore[assignment]
-            tailnet=settings.tailscale.tailnet,
-            client_id="secret-cid",
-            client_secret="secret-csec",
-            transport=httpx.MockTransport(handler),
-        )
-        code_txt, out_txt, err_txt = _run_cli(
-            ["check-tailscale", "--env", "dev", "--config-dir", str(CONFIG_DIR)],
-            rt_txt,
-            environ=creds_env,
-        )
-        assert code_txt == 0
-        assert err_txt == ""
-        assert "tailscale ok: tailnet=dev.example.ts.net" in out_txt
-        assert "devices=2 (untagged=1)" in out_txt
-        assert "device_invites_ok=True" in out_txt
-        for secret in ("secret-tok", "secret-cid", "secret-csec"):
-            assert secret not in out_txt
+        # With FakeTailscaleClient injected via build_runtime
+        harness = _make_harness(tmp_path)
+        try:
+            code_fake, out_fake, _ = _run_cli(["check-tailscale"], harness)
+            assert code_fake == 0
+            assert "tailscale ok:" in out_fake
+        finally:
+            harness.runtime.close()
 
-    def test_check_tailscale_fails_on_insufficient_scope_or_http_error(self):
-        def read_only_handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/api/v2/oauth/token":
-                return httpx.Response(
-                    200,
-                    json={
-                        "access_token": "secret-tok",
-                        "expires_in": 3600,
-                        "scope": "devices:core device_invites:read",
-                    },
-                )
-            if (
-                request.method == "GET"
-                and request.url.path == "/api/v2/tailnet/dev.example.ts.net/devices"
-            ):
-                return httpx.Response(200, json={"devices": []})
-            return httpx.Response(404)
 
-        def http_error_handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/api/v2/oauth/token":
-                return httpx.Response(401, json={"message": "unauthorized"})
-            return httpx.Response(404)
-
-        settings = load_settings(env="dev", config_dir=CONFIG_DIR, environ={})
-        creds_env = {
-            "TS_OAUTH_CLIENT_ID": "secret-cid",
-            "TS_OAUTH_CLIENT_SECRET": "secret-csec",
-        }
-
-        rt_ro = _FakeCliRuntime(settings)
-        rt_ro.tailscale = HttpxTailscaleClient(  # type: ignore[assignment]
-            tailnet=settings.tailscale.tailnet,
-            client_id="secret-cid",
-            client_secret="secret-csec",
-            transport=httpx.MockTransport(read_only_handler),
-        )
-        code_ro, out_ro, err_ro = _run_cli(
-            [
-                "--json",
-                "check-tailscale",
-                "--env",
-                "dev",
-                "--config-dir",
-                str(CONFIG_DIR),
-            ],
-            rt_ro,
-            environ=creds_env,
-        )
-        assert code_ro == 1
-        assert err_ro == ""
-        assert rt_ro.closed is True
-        ro_payload = json.loads(out_ro)
-        assert ro_payload["ok"] is False
-        assert ro_payload["error_type"] == "ValidationError"
-        assert "device_invites:read" in ro_payload["error"]
-
-        rt_err = _FakeCliRuntime(settings)
-        rt_err.tailscale = HttpxTailscaleClient(  # type: ignore[assignment]
-            tailnet=settings.tailscale.tailnet,
-            client_id="secret-cid",
-            client_secret="secret-csec",
-            transport=httpx.MockTransport(http_error_handler),
-        )
-        code_err, out_err, err_err = _run_cli(
-            ["check-tailscale", "--env", "dev", "--config-dir", str(CONFIG_DIR)],
-            rt_err,
-            environ=creds_env,
-        )
-        assert code_err == 1
-        assert out_err == ""
-        assert "401" in err_err
-        for secret in ("secret-tok", "secret-cid", "secret-csec"):
-            assert secret not in err_err
-
-        # Injected container without check_connectivity fails cleanly instead of hitting network
-        rt_fake = _FakeCliRuntime(settings)
-        code_fake, out_fake, _ = _run_cli(
-            [
-                "--json",
-                "check-tailscale",
-                "--env",
-                "dev",
-                "--config-dir",
-                str(CONFIG_DIR),
-            ],
-            rt_fake,
-            environ=creds_env,
-        )
-        assert code_fake == 1
-        assert rt_fake.closed is True
-        assert json.loads(out_fake)["error_type"] == "ValidationError"
-
+class TestCliProdGuardAndActorSimulation:
     @pytest.mark.parametrize(
-        "argv_tail",
+        "sim_flags",
         [
-            ["--as", "alice", "status"],
-            ["--admin", "status"],
-            ["--no-role", "status"],
-            ["status", "--admin"],
-            ["status", "--no-role"],
+            ["--as", "111222333"],
+            ["--admin"],
+            ["--no-role"],
         ],
     )
-    def test_rejects_impersonation_flags_in_prod_before_runtime_build(
-        self, argv_tail: list[str]
-    ):
-        out = StringIO()
-        err = StringIO()
-        built = False
-
-        def _fail_if_called(_settings: AppSettings) -> RuntimeContainer:
-            nonlocal built
-            built = True
-            raise AssertionError("RuntimeContainer.build must not be called")
-
-        code = cli_main(
-            [
-                "--env",
-                "prod",
-                "--config-dir",
-                str(CONFIG_DIR),
-                "--json",
-                *argv_tail,
-            ],
-            container_factory=_fail_if_called,
-            environ={"DISCORD_TOKEN": "prod-token"},
-            stdout=out,
-            stderr=err,
+    def test_prod_rejects_simulation_flags(self, tmp_path: Path, sim_flags: list[str]):
+        # Via environ ML_GATE_ENV=prod + --config-dir
+        code, out, err = _run_cli(
+            [*sim_flags, "check-config", "--config-dir", str(CONFIG_DIR)],
+            environ={"ML_GATE_ENV": "prod", "DISCORD_TOKEN": "prod-tok"},
         )
-        assert code != 0
-        assert built is False
-        data = json.loads(out.getvalue())
-        assert data["ok"] is False
-        assert data["error_type"] == "ValidationError"
-        assert "prod" in data["error"]
-        assert err.getvalue() == ""
+        assert code == 1
+        assert out == ""
+        assert "prod" in err
 
-    def test_prod_as_flag_fails_cleanly_with_default_runtime_factory(self):
-        out = StringIO()
-        err = StringIO()
-        code = cli_main(
-            [
-                "--env",
-                "prod",
-                "--config-dir",
-                str(CONFIG_DIR),
-                "--as",
-                "alice",
-                "status",
-            ],
-            environ={"DISCORD_TOKEN": "prod-token"},
-            stdout=out,
-            stderr=err,
-        )
-        assert code != 0
-        assert "prod" in err.getvalue()
+        # Via --json + runtime_override with prod settings
+        harness = _make_harness(tmp_path, env="prod", seed_cluster=False)
+        try:
+            code_j, out_j, _ = _run_cli([*sim_flags, "--json", "status"], harness)
+            assert code_j == 1
+            payload = cast(dict[str, object], json.loads(out_j))
+            assert payload["ok"] is False
+            assert "prod" in str(payload["error"])
+        finally:
+            harness.runtime.close()
 
-    def test_subcommand_admin_flag_matches_top_level_admin_flag(self):
-        settings = load_settings(env="dev", config_dir=CONFIG_DIR, environ={})
-        rt = _FakeCliRuntime(settings)
-        rt.registry.upsert_machine(make_machine("gpu-a"))
+    def test_actor_roles_and_flag_placement(self, tmp_path: Path):
+        harness = _make_harness(tmp_path)
+        try:
+            # --no-role rejected on register and admin commands
+            code, out, _ = _run_cli(
+                [
+                    "--no-role",
+                    "--json",
+                    "register",
+                    "--username",
+                    "alice",
+                    "--email",
+                    "alice@example.com",
+                    "--key",
+                    _KEY_1,
+                ],
+                harness,
+            )
+            assert code == 1
+            assert (
+                cast(dict[str, object], json.loads(out))["error_type"]
+                == "PermissionDeniedError"
+            )
 
-        code_before, out_before, _ = _run_cli(
-            [
-                "--env",
-                "dev",
-                "--config-dir",
-                str(CONFIG_DIR),
-                "--admin",
-                "--json",
-                "status",
-            ],
-            rt,
-        )
-        code_after, out_after, _ = _run_cli(
-            [
-                "--env",
-                "dev",
-                "--config-dir",
-                str(CONFIG_DIR),
-                "--json",
-                "status",
-                "--admin",
-            ],
-            rt,
-        )
-        assert code_before == 0
-        assert code_after == 0
-        assert json.loads(out_before) == json.loads(out_after)
+            # Register regular user with --as (global flags after subcommand too)
+            code, out, _ = _run_cli(
+                [
+                    "register",
+                    "--as",
+                    "1001",
+                    "--username",
+                    "alice",
+                    "--email",
+                    "alice@example.com",
+                    "--key",
+                    _KEY_1,
+                    "--json",
+                ],
+                harness,
+            )
+            assert code == 0
+            assert cast(dict[str, object], json.loads(out))["ok"] is True
 
-    def test_unregistered_as_user_register_and_no_role_denial(self):
-        settings = load_settings(env="dev", config_dir=CONFIG_DIR, environ={})
-        rt = _FakeCliRuntime(settings)
+            # Regular user (--as 1001 without --admin) rejected on admin commands
+            for admin_cmd in (
+                ["maintenance", "gpu-01", "on"],
+                ["config", "list"],
+                ["node", "sync"],
+                ["tick", "1m"],
+                ["backup"],
+            ):
+                code_adm, out_adm, _ = _run_cli(
+                    ["--as", "1001", "--json", *admin_cmd], harness
+                )
+                assert code_adm == 1
+                assert (
+                    cast(dict[str, object], json.loads(out_adm))["error_type"]
+                    == "PermissionDeniedError"
+                )
 
-        # Invalid username format for --as
-        bad_code, _, bad_err = _run_cli(
-            [
-                "--env",
-                "dev",
-                "--config-dir",
-                str(CONFIG_DIR),
-                "--as",
-                "BadName!",
-                "status",
-            ],
-            rt,
-        )
-        assert bad_code != 0
-        assert "Invalid --as" in bad_err
+            # Default operator actor has admin permissions (cli-operator)
+            code_op, out_op, _ = _run_cli(["--json", "config", "list"], harness)
+            assert code_op == 0
+            assert cast(dict[str, object], json.loads(out_op))["ok"] is True
 
-        # Unregistered --as alice register derives discord_id = "cli:alice"
-        code, out, _ = _run_cli(
-            [
-                "--env",
-                "dev",
-                "--config-dir",
-                str(CONFIG_DIR),
-                "--as",
-                "alice",
-                "--json",
-                "register",
-                "--ts-email",
-                "alice@example.com",
-                "--key",
-                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAliceTestKey alice@laptop",
-            ],
-            rt,
-        )
-        assert code == 0
-        payload = json.loads(out)
-        assert payload["ok"] is True
-        assert payload["result"]["user"]["discord_id"] == "cli:alice"
-        assert payload["result"]["user"]["username"] == "alice"
-        assert rt.nas.dirs["alice"] == 20000
+            # --admin and --no-role cannot be combined
+            code_bad, _, err_bad = _run_cli(["--admin", "--no-role", "status"], harness)
+            assert code_bad == 1
+            assert "cannot be used together" in err_bad
+        finally:
+            harness.runtime.close()
 
-        # --no-role denies commands
-        denied_code, denied_out, _ = _run_cli(
-            [
-                "--env",
-                "dev",
-                "--config-dir",
-                str(CONFIG_DIR),
-                "--as",
-                "alice",
-                "--no-role",
-                "--json",
-                "key",
-                "list",
-            ],
-            rt,
-        )
-        assert denied_code != 0
-        assert json.loads(denied_out)["ok"] is False
 
-    def test_full_user_and_admin_command_routing(self):
-        settings = load_settings(env="dev", config_dir=CONFIG_DIR, environ={})
-        rt = _FakeCliRuntime(settings)
-        rt.registry.upsert_machine(
-            make_machine("gpu-a", tags=("nvidia", "debian", "remote-desktop"))
-        )
-        base_flags = ["--env", "dev", "--config-dir", str(CONFIG_DIR)]
+class TestCliUserAndVmLifecycle:
+    def test_full_user_and_vm_lifecycle_json_and_human(self, tmp_path: Path):
+        harness = _make_harness(tmp_path)
+        try:
+            key_file = tmp_path / "alice_key.pub"
+            key_file.write_text(_KEY_2 + "\n", encoding="utf-8")
 
-        # Register alice
-        code, _, _ = _run_cli(
-            [
-                *base_flags,
-                "--as",
-                "alice",
-                "register",
-                "--ts-email",
-                "alice@example.com",
-                "--key",
-                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAlicePrimaryKey1 alice-1",
-            ],
-            rt,
-        )
-        assert code == 0
+            # 1. register
+            code, out, _ = _run_cli(
+                [
+                    "--as",
+                    "2001",
+                    "--json",
+                    "register",
+                    "--username",
+                    "alice",
+                    "--email",
+                    "alice@example.com",
+                    "--key",
+                    _KEY_1,
+                ],
+                harness,
+            )
+            assert code == 0
+            reg_payload = cast(dict[str, object], json.loads(out))
+            assert reg_payload["ok"] is True
+            reg_res = cast(dict[str, object], reg_payload["result"])
+            assert reg_res["is_update"] is False
+            assert cast(dict[str, object], reg_res["user"])["username"] == "alice"
 
-        # Key add / list / remove
-        code, out, _ = _run_cli(
-            [
-                *base_flags,
-                "--as",
-                "alice",
-                "--json",
-                "key",
-                "add",
-                "--key",
-                "ssh-ed25519 BBBBB3NzaC1lZDI1NTE5AAAAIAliceSecondKey2 alice-2",
-            ],
-            rt,
-        )
-        assert code == 0
-        assert json.loads(out)["result"]["added_count"] == 1
+            # 2. key add (--key-file), key list, key remove
+            code, out, _ = _run_cli(
+                ["--as", "2001", "key", "add", "--key-file", str(key_file)],
+                harness,
+            )
+            assert code == 0
+            assert "追加: 1 件" in out
 
-        code, out, _ = _run_cli(
-            [*base_flags, "--as", "alice", "--json", "key", "list"], rt
-        )
-        assert code == 0
-        assert len(json.loads(out)["result"]["keys"]) == 2
+            code, out, _ = _run_cli(["--as", "2001", "--json", "key", "list"], harness)
+            assert code == 0
+            keys_result = cast(
+                dict[str, object],
+                cast(dict[str, object], json.loads(out))["result"],
+            )
+            keys_list = cast(list[dict[str, object]], keys_result["keys"])
+            assert len(keys_list) == 2
 
-        code, _, _ = _run_cli(
-            [*base_flags, "--as", "alice", "key", "remove", "alice-2"], rt
-        )
-        assert code == 0
+            code, out, _ = _run_cli(
+                ["--as", "2001", "--json", "key", "remove", str(keys_list[1]["id"])],
+                harness,
+            )
+            assert code == 0
+            assert cast(dict[str, object], json.loads(out))["ok"] is True
 
-        # Request with desktop, desktop off, status list & detail, release, wipe
-        code, out, _ = _run_cli(
-            [
-                *base_flags,
-                "--as",
-                "alice",
-                "--json",
-                "request",
-                "gpu-a",
-                "2d",
-                "--desktop",
-            ],
-            rt,
-        )
-        assert code == 0
-        req_data = json.loads(out)["result"]
-        assert req_data["outcomes"][0]["status"] == "acquired"
-        assert req_data["outcomes"][0]["desktop_credentials"]["rdp_port"] == 3389
+            # 3. request (desktop image)
+            code, out, _ = _run_cli(
+                [
+                    "--as",
+                    "2001",
+                    "--json",
+                    "request",
+                    "4090-1",
+                    "--duration",
+                    "2h",
+                    "--image",
+                    "desktop",
+                    "--name",
+                    "train",
+                ],
+                harness,
+            )
+            assert code == 0
+            req_payload = cast(dict[str, object], json.loads(out))
+            assert req_payload["ok"] is True
+            vm_data = cast(
+                dict[str, object],
+                cast(dict[str, object], req_payload["result"])["vm"],
+            )
+            assert vm_data["name"] == "alice-train"
+            assert vm_data["state"] == "running"
+            assert vm_data["image"] == "desktop"
 
-        code, out, _ = _run_cli(
-            [*base_flags, "--as", "alice", "--json", "status", "gpu-a"], rt
-        )
-        assert code == 0
-        assert json.loads(out)["result"]["machine"]["name"] == "gpu-a"
+            # 4. desktop credentials re-issue
+            code, out, _ = _run_cli(["--as", "2001", "desktop", "alice-train"], harness)
+            assert code == 0
+            assert "alice-train" in out
+            assert "[test]" in out
 
-        code, out, _ = _run_cli(
-            [*base_flags, "--as", "alice", "--json", "status", "all"], rt
-        )
-        assert code == 0
-        assert len(json.loads(out)["result"]["entries"]) == 1
+            # 5. extend
+            code, out, _ = _run_cli(
+                ["--as", "2001", "--json", "extend", "alice-train", "2h"],
+                harness,
+            )
+            assert code == 0
+            assert cast(dict[str, object], json.loads(out))["ok"] is True
 
-        code, _, _ = _run_cli(
-            [*base_flags, "--as", "alice", "desktop", "off", "gpu-a"], rt
-        )
-        assert code == 0
+            # 6. status (cluster, mine, node detail)
+            code, out, _ = _run_cli(["--as", "2001", "status"], harness)
+            assert code == 0
+            assert "ML クラスタ稼働状況" in out
 
-        code, out, _ = _run_cli(
-            [*base_flags, "--as", "alice", "--json", "release", "gpu-a"], rt
-        )
-        assert code == 0
-        assert json.loads(out)["result"]["outcomes"][0]["status"] == "released"
+            code, out, _ = _run_cli(
+                ["--as", "2001", "--json", "status", "mine"], harness
+            )
+            assert code == 0
+            st_mine = cast(dict[str, object], json.loads(out))
+            assert cast(dict[str, object], st_mine["result"])["mode"] == "mine"
 
-        code, out, _ = _run_cli(
-            [*base_flags, "--as", "alice", "--json", "wipe", "gpu-a"], rt
-        )
-        assert code == 0
-        assert json.loads(out)["result"]["outcomes"][0]["account_purged"] is True
+            code, out, _ = _run_cli(
+                ["--as", "2001", "--json", "status", "gpu-01"], harness
+            )
+            assert code == 0
+            st_node = cast(dict[str, object], json.loads(out))
+            st_node_res = cast(dict[str, object], st_node["result"])
+            assert cast(dict[str, object], st_node_res["node"])["name"] == "gpu-01"
 
-        # Package lifecycle
-        code, out, _ = _run_cli(
-            [
-                *base_flags,
-                "--as",
-                "alice",
-                "--json",
-                "package",
-                "request",
-                "ripgrep",
-                "--target",
-                "gpu-a",
-                "--reason",
-                "search",
-            ],
-            rt,
-        )
-        assert code == 0
-        pkg_id = json.loads(out)["result"]["package"]["id"]
+            # 7. shutdown
+            code, out, _ = _run_cli(
+                ["--as", "2001", "shutdown", "alice-train"], harness
+            )
+            assert code == 0
+            assert "停止" in out
 
-        code, out, _ = _run_cli(
-            [*base_flags, "--json", "package", "approve", str(pkg_id)], rt
-        )
-        assert code == 0
-        assert json.loads(out)["result"]["approved"] is True
+            # 8. clone
+            code, out, _ = _run_cli(
+                ["--as", "2001", "--json", "clone", "alice-train", "exp2"],
+                harness,
+            )
+            assert code == 0
+            clone_res = cast(
+                dict[str, object],
+                cast(dict[str, object], json.loads(out))["result"],
+            )
+            assert (
+                cast(dict[str, object], clone_res["cloned_vm"])["name"] == "alice-exp2"
+            )
 
-        code, out, _ = _run_cli(
-            [*base_flags, "--as", "alice", "--json", "package", "list"], rt
-        )
-        assert code == 0
-        assert len(json.loads(out)["result"]["items"]) == 1
+            # 9. start with flavor/duration change
+            code, out, _ = _run_cli(
+                [
+                    "--as",
+                    "2001",
+                    "--json",
+                    "start",
+                    "alice-train",
+                    "--duration",
+                    "4h",
+                    "--flavor",
+                    "4090-2",
+                ],
+                harness,
+            )
+            assert code == 0
+            start_res = cast(
+                dict[str, object],
+                cast(dict[str, object], json.loads(out))["result"],
+            )
+            assert start_res["status"] == "running"
+            assert start_res["flavor_changed"] is True
 
-        code, _, _ = _run_cli(
-            [*base_flags, "package", "add", "htop-extra", "--target", "gpu-a"], rt
-        )
-        assert code == 0
-        code, _, _ = _run_cli([*base_flags, "package", "remove", "htop-extra"], rt)
-        assert code == 0
+            # 10. destroy confirmation guard & execution
+            code_no_yes, out_no_yes, _ = _run_cli(
+                ["--as", "2001", "--json", "destroy", "alice-train"],
+                harness,
+            )
+            assert code_no_yes == 1
+            assert "--yes" in str(json.loads(out_no_yes)["error"])
 
-        code, out, _ = _run_cli(
-            [
-                *base_flags,
-                "--as",
-                "alice",
-                "--json",
-                "package",
-                "request",
-                "htop-extra",
-            ],
-            rt,
-        )
-        assert code == 0
-        rej_id = json.loads(out)["result"]["package"]["id"]
-        code, out, _ = _run_cli(
-            [
-                *base_flags,
-                "--json",
-                "package",
-                "reject",
-                str(rej_id),
-                "--reason",
-                "not needed",
-            ],
-            rt,
-        )
-        assert code == 0
-        assert json.loads(out)["result"]["approved"] is False
+            code_declined, _, err_declined = _run_cli(
+                ["--as", "2001", "destroy", "alice-train"],
+                harness,
+                stdin_text="n\n",
+            )
+            assert code_declined == 1
+            assert "キャンセル" in err_declined
 
-        # Config set / list / reset
-        code, _, _ = _run_cli(
-            [*base_flags, "config", "set", "request.default_duration", "2d"], rt
-        )
-        assert code == 0
-        code, out, _ = _run_cli([*base_flags, "--json", "config", "list"], rt)
-        assert code == 0
-        items = {i["key"]: i["value"] for i in json.loads(out)["result"]["items"]}
-        assert items["request.default_duration"] == "2d"
-        code, _, _ = _run_cli(
-            [*base_flags, "config", "reset", "request.default_duration"], rt
-        )
-        assert code == 0
+            code_prompt_ok, out_prompt_ok, _ = _run_cli(
+                ["--as", "2001", "destroy", "alice-exp2"],
+                harness,
+                stdin_text="y\n",
+            )
+            assert code_prompt_ok == 0
+            assert "破棄" in out_prompt_ok
 
-        # Delete / restore / maintenance
-        code, _, _ = _run_cli([*base_flags, "delete", "alice", "--grace-days", "7"], rt)
-        assert code == 0
-        code, _, _ = _run_cli([*base_flags, "restore", "alice"], rt)
-        assert code == 0
-        code, _, _ = _run_cli([*base_flags, "maintenance", "gpu-a", "on"], rt)
-        assert code == 0
-        code, _, _ = _run_cli([*base_flags, "maintenance", "gpu-a", "off"], rt)
-        assert code == 0
+            code_yes, out_yes, _ = _run_cli(
+                ["--as", "2001", "--json", "destroy", "alice-train", "--yes"],
+                harness,
+            )
+            assert code_yes == 0
+            assert (
+                cast(
+                    dict[str, object],
+                    cast(dict[str, object], json.loads(out_yes))["result"],
+                )["previous_state"]
+                == "running"
+            )
+        finally:
+            harness.runtime.close()
 
-        # Machine admin commands, tick, backup
-        code, _, _ = _run_cli([*base_flags, "machine", "sync"], rt)
-        assert code == 0
-        code, _, _ = _run_cli(
-            [*base_flags, "machine", "onboard", "gpu-a", "--ts-device-id", "dev-1"],
-            rt,
+    def test_register_repeatable_keys_email_update_and_raw_image(self, tmp_path: Path):
+        harness = _make_harness(tmp_path)
+        try:
+            code, out, _ = _run_cli(
+                [
+                    "--as",
+                    "2099",
+                    "--json",
+                    "register",
+                    "--username",
+                    "carol",
+                    "--email",
+                    "carol@example.com",
+                    "--key",
+                    _KEY_1,
+                    "--key",
+                    _KEY_2,
+                ],
+                harness,
+            )
+            assert code == 0
+            res = cast(
+                dict[str, object],
+                cast(dict[str, object], json.loads(out))["result"],
+            )
+            assert len(cast(list[object], res["key_results"])) == 2
+
+            # 2nd register updates email without needing keys
+            code_upd, out_upd, _ = _run_cli(
+                [
+                    "--as",
+                    "2099",
+                    "--json",
+                    "register",
+                    "--username",
+                    "carol",
+                    "--email",
+                    "carol-new@example.com",
+                ],
+                harness,
+            )
+            assert code_upd == 0
+            upd_res = cast(
+                dict[str, object],
+                cast(dict[str, object], json.loads(out_upd))["result"],
+            )
+            assert upd_res["is_update"] is True
+            assert upd_res["ts_email_changed"] is True
+
+            # request --image raw
+            code_raw, out_raw, _ = _run_cli(
+                [
+                    "--as",
+                    "2099",
+                    "--json",
+                    "request",
+                    "4090-1",
+                    "--image",
+                    "raw",
+                ],
+                harness,
+            )
+            assert code_raw == 0
+            raw_vm = cast(
+                dict[str, object],
+                cast(dict[str, object], json.loads(out_raw))["result"],
+            )
+            assert cast(dict[str, object], raw_vm["vm"])["image"] == "raw"
+        finally:
+            harness.runtime.close()
+
+
+class TestCliAdminAndOperations:
+    def test_admin_user_node_config_tick_and_backup_commands(self, tmp_path: Path):
+        harness = _make_harness(tmp_path)
+        try:
+            # Register user alice and provision one running VM
+            assert (
+                _run_cli(
+                    [
+                        "--as",
+                        "3001",
+                        "register",
+                        "--username",
+                        "alice",
+                        "--email",
+                        "alice@example.com",
+                        "--key",
+                        _KEY_1,
+                    ],
+                    harness,
+                )[0]
+                == 0
+            )
+            assert (
+                _run_cli(
+                    ["--as", "3001", "request", "4090-1", "--name", "box"],
+                    harness,
+                )[0]
+                == 0
+            )
+
+            # maintenance on / off
+            code, out, _ = _run_cli(["--json", "maintenance", "gpu-01", "on"], harness)
+            assert code == 0
+            mnt_res = cast(
+                dict[str, object],
+                cast(dict[str, object], json.loads(out))["result"],
+            )
+            assert mnt_res["maintenance"] is True
+
+            code, out, _ = _run_cli(["maintenance", "gpu-01", "off"], harness)
+            assert code == 0
+            assert "メンテナンスを終了" in out
+
+            # config list / set / reset
+            code, out, _ = _run_cli(
+                [
+                    "--json",
+                    "config",
+                    "set",
+                    "request.default_duration",
+                    "12h",
+                    "--scope",
+                    "4090-1",
+                ],
+                harness,
+            )
+            assert code == 0
+            cfg_set = cast(
+                dict[str, object],
+                cast(dict[str, object], json.loads(out))["result"],
+            )
+            assert cfg_set["scope"] == "flavor:4090-1"
+            assert cfg_set["new_value"] == "12h"
+
+            code, out, _ = _run_cli(
+                ["--json", "config", "list", "--scope", "flavor:4090-1"],
+                harness,
+            )
+            assert code == 0
+            assert cast(dict[str, object], json.loads(out))["ok"] is True
+
+            code, out, _ = _run_cli(
+                [
+                    "--json",
+                    "config",
+                    "reset",
+                    "request.default_duration",
+                    "--scope",
+                    "4090-1",
+                ],
+                harness,
+            )
+            assert code == 0
+            assert cast(dict[str, object], json.loads(out))["ok"] is True
+
+            # delete (with --yes) and restore
+            code, out, _ = _run_cli(
+                ["--json", "delete", "alice", "--days", "7", "--yes"],
+                harness,
+            )
+            assert code == 0
+            del_res = cast(
+                dict[str, object],
+                cast(dict[str, object], json.loads(out))["result"],
+            )
+            assert del_res["stopped_vms"] == ["alice-box"]
+            assert "alice" in harness.smb.disabled
+
+            code, out, _ = _run_cli(["--json", "restore", "alice"], harness)
+            assert code == 0
+            assert "alice" not in harness.smb.disabled
+
+            # node sync / onboard / unlock-install / retire
+            code, out, _ = _run_cli(["--json", "node", "sync"], harness)
+            assert code == 0
+            assert cast(dict[str, object], json.loads(out))["ok"] is True
+
+            pending = make_node(
+                "gpu-new",
+                ip="192.168.250.29",
+                mac="aa:bb:cc:dd:ee:29",
+                state="pending_install",
+                install_locked=True,
+                gpus={},
+                with_inventory=False,
+            )
+            harness.runtime.registry.upsert_node(pending)
+
+            code, out, _ = _run_cli(["node", "unlock-install", "gpu-new"], harness)
+            assert code == 0
+            assert "pending_install" in out
+            unlocked = harness.runtime.registry.get_node("gpu-new")
+            assert unlocked is not None and unlocked.install_locked is False
+
+            harness.provisioner.inventories["gpu-new"] = NodeInventory(
+                cpu_cores=32,
+                ram_gb=128,
+                gpus=(),
+                iommu_isolated=True,
+            )
+            code, out, _ = _run_cli(["--json", "node", "onboard", "gpu-new"], harness)
+            assert code == 0
+            onb_res = cast(
+                dict[str, object],
+                cast(dict[str, object], json.loads(out))["result"],
+            )
+            assert cast(dict[str, object], onb_res["node"])["state"] == "active"
+
+            # Failed onboard returns exit 1 with structured result
+            harness.provisioner.fail_at_step = "3_vfio"
+            code_fail, out_fail, _ = _run_cli(
+                ["--json", "node", "onboard", "gpu-new"], harness
+            )
+            assert code_fail == 1
+            fail_payload = cast(dict[str, object], json.loads(out_fail))
+            assert fail_payload["ok"] is False
+            assert "result" in fail_payload
+            harness.provisioner.fail_at_step = None
+
+            code, out, _ = _run_cli(["--json", "node", "retire", "gpu-new"], harness)
+            assert code == 0
+            ret_res = cast(
+                dict[str, object],
+                cast(dict[str, object], json.loads(out))["result"],
+            )
+            assert ret_res["completed"] is True
+
+            # tick 1m / 5m / 1h
+            harness.clock.advance(timedelta(minutes=5))
+            for which in ("1m", "5m", "1h"):
+                code_t, out_t, _ = _run_cli(["--json", "tick", which], harness)
+                assert code_t == 0
+                assert cast(dict[str, object], json.loads(out_t))["ok"] is True
+
+            # backup success & failure
+            code_b, out_b, _ = _run_cli(["--json", "backup"], harness)
+            assert code_b == 0
+            assert cast(dict[str, object], json.loads(out_b))["ok"] is True
+
+            harness.backup.next_result = BackupResult(
+                local_ok=False, remote_ok=True, local_error="disk full"
+            )
+            code_bf, out_bf, _ = _run_cli(["--json", "backup"], harness)
+            assert code_bf == 1
+            bf_payload = cast(dict[str, object], json.loads(out_bf))
+            assert bf_payload["ok"] is False
+            assert "disk full" in str(bf_payload["error"])
+        finally:
+            harness.runtime.close()
+
+
+class _LockCheckingHypervisor(FakeHypervisor):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lock_ref: asyncio.Lock | None = None
+        self.lock_states: list[bool] = []
+
+    @override
+    async def create_vm(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        name: str,
+        template_vmid: int,
+        flavor: FlavorDef,
+        image: VmImage,
+        ip_cidr: str,
+        gateway: str,
+        username: str,
+        ssh_keys: Sequence[str],
+        assigned_gpus: Sequence[NodeGpuInfo],
+        extra_pools: Mapping[ExtraPoolName, ExtraPoolDef],
+        firewall_rules: Sequence[dict[str, object]],
+    ) -> None:
+        if self.lock_ref is not None:
+            self.lock_states.append(self.lock_ref.locked())
+        await super().create_vm(
+            node,
+            vmid=vmid,
+            name=name,
+            template_vmid=template_vmid,
+            flavor=flavor,
+            image=image,
+            ip_cidr=ip_cidr,
+            gateway=gateway,
+            username=username,
+            ssh_keys=ssh_keys,
+            assigned_gpus=assigned_gpus,
+            extra_pools=extra_pools,
+            firewall_rules=firewall_rules,
         )
-        assert code == 0
-        code, _, _ = _run_cli([*base_flags, "machine", "driver-upgrade", "gpu-a"], rt)
-        assert code == 0
-        code, _, _ = _run_cli([*base_flags, "machine", "reconcile-accounts"], rt)
-        assert code == 0
-        code, _, _ = _run_cli([*base_flags, "machine", "retire", "gpu-a"], rt)
-        assert code == 0
-        code, _, _ = _run_cli([*base_flags, "tick", "--which", "all"], rt)
-        assert code == 0
-        code, out, _ = _run_cli([*base_flags, "--json", "backup"], rt)
-        assert code == 0
-        assert json.loads(out)["result"]["local_ok"] is True
+
+
+class TestCliMutationLock:
+    def test_mutating_commands_acquire_runtime_mutation_lock(self, tmp_path: Path):
+        settings = _make_settings(tmp_path)
+        clock = FakeClock()
+        hypervisor = _LockCheckingHypervisor()
+        machines = sample_machines_config()
+        runtime = build_runtime(
+            settings,
+            clock=clock,
+            hypervisor=hypervisor,
+            smb=FakeSmbGateway(),
+            tailscale=FakeTailscaleClient(),
+            metrics=FakeMetricsClient(clock),
+            provisioner=FakeNodeProvisioner(),
+            notifier=FakeNotifier(),
+            key_inspector=FakeKeyInspector(),
+            git_source=FakeGitSource(
+                GitSyncState(
+                    commit_sha="deadbeef0001",
+                    machines_config=machines,
+                    alerts=(),
+                    machines_yaml_hash="mh-1",
+                    alerts_hash="ah-1",
+                )
+            ),
+            backup_runner=FakeBackupRunner(),
+            self_updater=FakeSelfUpdater(),
+        )
+        runtime.registry.set_bot_state("machines_config_json", machines.to_json())
+        for node_name, node_def in machines.nodes.items():
+            runtime.registry.upsert_node(
+                make_node(
+                    node_name,
+                    ip=node_def.ip,
+                    mac=node_def.mac,
+                    install_disk=node_def.install_disk,
+                    gpus=dict(node_def.gpus),
+                    extra_pools=dict(node_def.extra_pools),
+                    allow_flavors=node_def.allow_flavors,
+                    pci_devices=node_def.pci_devices,
+                )
+            )
+        hypervisor.lock_ref = runtime.mutation_lock
+
+        try:
+            out = StringIO()
+            err = StringIO()
+            assert (
+                cli_main(
+                    [
+                        "--as",
+                        "4001",
+                        "register",
+                        "--username",
+                        "bob",
+                        "--email",
+                        "bob@example.com",
+                        "--key",
+                        _KEY_1,
+                    ],
+                    runtime_override=runtime,
+                    stdout=out,
+                    stderr=err,
+                )
+                == 0
+            )
+            assert (
+                cli_main(
+                    ["--as", "4001", "request", "4090-1"],
+                    runtime_override=runtime,
+                    stdout=out,
+                    stderr=err,
+                )
+                == 0
+            )
+            assert hypervisor.lock_states == [True]
+            assert not runtime.mutation_lock.locked()
+        finally:
+            runtime.close()

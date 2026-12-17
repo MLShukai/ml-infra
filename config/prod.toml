@@ -1,21 +1,37 @@
-# Production settings (ML_GATES_ENV=prod). Secrets come from /etc/ml-gates/env only.
+# Production settings (ML_GATE_ENV=prod). Secrets come from /etc/ml-gate/env only.
 notifier = "discord"
 
 [discord]
-# Override IDs via config deployment or MLGATES_DISCORD__* environment variables.
+# Override IDs via config deployment or MLGATE_DISCORD__* environment variables.
 
 [paths]
-registry_db = "/var/lib/ml-gates/registry.db"
-machines_yaml = "/etc/ml-gates/ml-infra/machines.yaml"
-base_packages_yaml = "/etc/ml-gates/ml-infra/packages/base.yaml"
-alerts_dir = "/etc/ml-gates/ml-infra/alerts"
-nas_admin_root = "/nas-admin"
-nas_export = "192.168.200.11:/volume1/public"
-git_repo_dir = "/etc/ml-gates/ml-infra"
-prometheus_targets_path = "/etc/prometheus/targets/mlgate.json"
+registry_db = "/var/lib/ml-gate/registry.db"
+machines_yaml = "/etc/ml-gate/ml-infra/machines.yaml"
+alerts_dir = "/etc/ml-gate/ml-infra/alerts"
+git_repo_dir = "/etc/ml-gate/ml-infra"
+prometheus_node_targets_path = "/etc/prometheus/targets/pve_nodes.json"
+prometheus_vm_targets_path = "/etc/prometheus/targets/ml_vms.json"
 prometheus_alerts_dir = "/etc/prometheus/rules"
-snapshot_dir = "/var/lib/ml-gates/snapshot"
+storage_textfile_path = "/var/lib/prometheus/node-exporter/mlgate_node_storage.prom"
 backup_textfile_path = "/var/lib/prometheus/node-exporter/mlgate_backup.prom"
+snapshot_dir = "/var/lib/ml-gate/snapshot"
+pve_tokens_file = "/etc/ml-gate/pve-tokens.json"
+smb_users_file = "/etc/ml-gate/smb-users.json"
+
+[proxmox]
+verify_ssl = false
+timeout_s = 30.0
+task_poll_interval_s = 1.0
+qga_poll_timeout_s = 120.0
+
+[http_install]
+host = "0.0.0.0"
+port = 8880
+
+[smb]
+host = "192.168.200.3"
+ssh_user = "root"
+ssh_port = 22
 
 [prometheus]
 url = "http://127.0.0.1:9090"
@@ -25,15 +41,14 @@ reload_url = "http://127.0.0.1:9090/-/reload"
 tailnet = "tailf96df.ts.net"
 
 [ssh]
-agent_user = "mlgate"
 admin_user = "gop"
 port = 22
-private_key_path = "/etc/ml-gates/ssh/id_ed25519"
-known_hosts_path = "/etc/ml-gates/ssh/known_hosts"
-backup_sftp_key_path = "/etc/ml-gates/ssh/backup_sftp_ed25519"
+private_key_path = "/etc/ml-gate/ssh/id_ed25519"
+known_hosts_path = "/etc/ml-gate/ssh/known_hosts"
+backup_sftp_key_path = "/etc/ml-gate/ssh/backup_sftp_ed25519"
 
 [backup]
-local_repo = "/nas-admin/backup/ml-gates"
+local_repo = "/nas-admin/backup/ml-gate"
 remote_repo = "sftp:geson@100.108.249.10:/Volumes/Data/mlgate-backup"
 
 [git]
@@ -41,7 +56,14 @@ remote = "origin"
 branch = "main"
 github_repo = "MLShukai/ml-infra"
 self_update_enabled = true
-agent_deploy_enabled = true
-nvidia_driver_branch = "580"
 
 [docs]
+
+[network]
+ml_gate_ip = "192.168.200.2"
+smb_ip = "192.168.200.3"
+gateway_ip = "192.168.200.1"
+vm_subnet_cidr = "192.168.200.0/22"
+corp_subnet_cidr = "192.168.100.0/23"
+vm_ip_range_start = "192.168.201.1"
+vm_ip_range_end = "192.168.203.254"

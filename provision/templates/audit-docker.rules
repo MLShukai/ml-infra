@@ -1,2 +1,0 @@
-# Record access to the Docker daemon socket for post-incident attribution.
--w /var/run/docker.sock -p rwxa -k docker_sock

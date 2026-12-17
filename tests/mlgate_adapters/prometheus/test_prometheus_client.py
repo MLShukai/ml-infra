@@ -1,4 +1,4 @@
-"""Tests for ``HttpxMetricsClient`` using ``httpx.MockTransport``."""
+"""Tests for ``HttpxMetricsClient`` and ``alerts/mlgate.rules.yml``."""
 
 import json
 from datetime import UTC, datetime, timedelta
@@ -6,13 +6,15 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 
 from mlgate_adapters.prometheus import HttpxMetricsClient
-from mlgate_core.ports import MetricsClient
-from mlgate_core.types import AlertRuleFile, Machine
+from mlgate_core.types import AlertRuleFile, Node, NodeStorageMetric, Vm
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-class _FixedClock:
+class _StaticClock:
     def __init__(self, now: datetime) -> None:
         self._now = now
 
@@ -20,341 +22,427 @@ class _FixedClock:
         return self._now
 
 
-def _make_machine(
-    name: str, ip: str, *, tags: tuple[str, ...] = ("nvidia",)
-) -> Machine:
-    return Machine(
+def _make_node(
+    name: str,
+    *,
+    ip: str,
+    state: str = "active",
+    maintenance: bool = False,
+) -> Node:
+    return Node(
         name=name,
         ip=ip,
-        ts_device_id=f"ts-{name}",
-        tags=tags,
-        state="active",
-        onboard_step="10_publish",
+        mac="aa:bb:cc:dd:ee:01",
+        state=state,  # type: ignore[arg-type]
+        install_locked=True,
+        maintenance=maintenance,
+        onboard_step="completed",
         inventory=None,
-        enabled=True,
-        events_seq=0,
-        config_synced=True,
-        packages_synced=True,
-        admins_synced=True,
-        os="debian",
-        gpu="amd" if "amd" in tags else "nvidia",
-        gpus=1,
-        shared=True,
-        display="nvidia",
-        sort_order=1,
+        templates_rev=None,
     )
 
 
-def _sample(
-    labels: dict[str, str], value: float | int, ts: float = 1797249600.0
-) -> dict[str, object]:
-    return {"metric": labels, "value": [ts, str(value)]}
+def _make_vm(
+    vm_id: int,
+    name: str,
+    *,
+    ip: str,
+    node: str | None = "gpu-01",
+    flavor: str = "4090-1",
+    state: str = "running",
+    now: datetime,
+) -> Vm:
+    return Vm(
+        id=vm_id,
+        name=name,
+        user_id=1,
+        node=node,
+        vmid=100 + vm_id,
+        ip=ip,
+        flavor=flavor,
+        image="default",
+        state=state,  # type: ignore[arg-type]
+        assigned_gpus=("gpu-0",) if state == "running" else None,
+        requested_duration_s=3600,
+        queued_at=None,
+        started_at=now if state == "running" else None,
+        expires_at=now + timedelta(hours=1) if state == "running" else None,
+        expiring_notified=False,
+        created_at=now,
+    )
 
 
-class TestHttpxMetricsClient:
-    async def test_query_cluster_status_parses_occupied_leftover_amd_and_down(self):
-        now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
-        now_ts = int(now.timestamp())
-        exp_ts = int((now + timedelta(hours=6)).timestamp())
-        clock = _FixedClock(now)
-
-        m_nv = _make_machine("gpu-nv", "192.168.250.21", tags=("nvidia",))
-        m_amd = _make_machine("gpu-amd", "192.168.250.22", tags=("amd",))
-        m_down = _make_machine("gpu-down", "192.168.250.23", tags=("nvidia",))
-
-        instant_map: dict[str, list[dict[str, object]]] = {
-            'up{job="node"}': [
-                _sample({"instance": "gpu-nv"}, 1),
-                _sample({"instance": "192.168.250.22:9100"}, 1),
-                _sample({"instance": "gpu-down"}, 0),
-            ],
-            "mlgate_tick_timestamp_seconds": [
-                _sample({"instance": "gpu-nv"}, now_ts - 10),
-                _sample({"instance": "192.168.250.22:9100"}, now_ts - 20),
-                _sample({"instance": "gpu-down"}, now_ts - 900),
-            ],
-            "mlgate_holder_info": [
-                _sample({"instance": "gpu-nv", "user": "alice"}, 1),
-            ],
-            "mlgate_holder_expires_seconds": [
-                _sample({"instance": "gpu-nv"}, exp_ts),
-            ],
-            "mlgate_queue_info": [
-                _sample({"instance": "gpu-nv", "user": "carol", "position": "2"}, 1),
-                _sample({"instance": "gpu-nv", "user": "bob", "position": "1"}, 1),
-            ],
-            "mlgate_last_holder_info": [
-                _sample({"instance": "192.168.250.22:9100", "user": "dave"}, 1),
-            ],
-            "mlgate_maintenance": [
-                _sample({"instance": "gpu-nv"}, 0),
-                _sample({"instance": "192.168.250.22:9100"}, 0),
-            ],
-            "mlgate_leftover_info": [
-                _sample(
-                    {
-                        "instance": "192.168.250.22:9100",
-                        "user": "dave",
-                        "kind": "process",
-                    },
-                    1,
-                ),
-            ],
-            "mlgate_logged_in_info": [
-                _sample({"instance": "gpu-nv", "user": "alice"}, 1),
-            ],
-            "mlgate_nas_mounted": [
-                _sample({"instance": "gpu-nv"}, 1),
-                _sample({"instance": "192.168.250.22:9100"}, 1),
-            ],
-            "mlgate_gpu_info": [
-                _sample({"instance": "gpu-nv", "gpu": "0", "name": "RTX 4090"}, 1),
-                _sample(
-                    {
-                        "instance": "192.168.250.22:9100",
-                        "gpu": "0",
-                        "name": "Radeon RX 7900 XTX",
-                    },
-                    1,
-                ),
-            ],
-            "mlgate_gpu_utilization_ratio": [
-                _sample({"instance": "gpu-nv", "gpu": "0"}, 0.85),
-                _sample({"instance": "192.168.250.22:9100", "gpu": "0"}, 0.40),
-            ],
-            "mlgate_gpu_memory_used_bytes": [
-                _sample({"instance": "gpu-nv", "gpu": "0"}, 12 * 1024**3),
-                _sample({"instance": "192.168.250.22:9100", "gpu": "0"}, 4 * 1024**3),
-            ],
-            "mlgate_gpu_memory_total_bytes": [
-                _sample({"instance": "gpu-nv", "gpu": "0"}, 24 * 1024**3),
-                _sample({"instance": "192.168.250.22:9100", "gpu": "0"}, 24 * 1024**3),
-            ],
-            "mlgate_gpu_temperature_celsius": [
-                _sample({"instance": "gpu-nv", "gpu": "0"}, 68.0),
-                _sample({"instance": "192.168.250.22:9100", "gpu": "0"}, 55.0),
-            ],
-            "mlgate_gpu_power_watts": [
-                _sample({"instance": "gpu-nv", "gpu": "0"}, 310.0),
-                _sample({"instance": "192.168.250.22:9100", "gpu": "0"}, 180.0),
-            ],
-            "mlgate_gpu_user_memory_bytes": [
-                _sample(
-                    {
-                        "instance": "gpu-nv",
-                        "gpu": "0",
-                        "user": "alice",
-                        "kind": "container",
-                    },
-                    12 * 1024**3,
-                ),
-                _sample(
-                    {
-                        "instance": "192.168.250.22:9100",
-                        "gpu": "0",
-                        "user": "dave",
-                        "kind": "process",
-                    },
-                    4 * 1024**3,
-                ),
-            ],
-            "mlgate_reboot_required_days": [
-                _sample({"instance": "gpu-nv"}, 3),
-            ],
-            'count by (instance) (node_cpu_seconds_total{mode="idle"})': [
-                _sample({"instance": "gpu-nv"}, 32),
-                _sample({"instance": "192.168.250.22:9100"}, 16),
-            ],
-            "node_load1": [
-                _sample({"instance": "gpu-nv"}, 1.5),
-                _sample({"instance": "192.168.250.22:9100"}, 0.75),
-            ],
-            "node_memory_MemTotal_bytes": [
-                _sample({"instance": "gpu-nv"}, 64 * 1024**3),
-                _sample({"instance": "192.168.250.22:9100"}, 32 * 1024**3),
-            ],
-            "node_memory_MemAvailable_bytes": [
-                _sample({"instance": "gpu-nv"}, 48 * 1024**3),
-                _sample({"instance": "192.168.250.22:9100"}, 24 * 1024**3),
-            ],
-            'node_filesystem_avail_bytes{mountpoint=~"/|/home",fstype!~"tmpfs|overlay"}': [
-                _sample({"instance": "gpu-nv", "mountpoint": "/"}, 70),
-                _sample({"instance": "gpu-nv", "mountpoint": "/home"}, 80),
-            ],
-            'node_filesystem_size_bytes{mountpoint=~"/|/home",fstype!~"tmpfs|overlay"}': [
-                _sample({"instance": "gpu-nv", "mountpoint": "/"}, 100),
-                _sample({"instance": "gpu-nv", "mountpoint": "/home"}, 100),
-            ],
-        }
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/api/v1/query":
-                q = request.url.params.get("query", "")
-                return httpx.Response(
-                    200,
-                    json={
-                        "status": "success",
-                        "data": {
-                            "resultType": "vector",
-                            "result": instant_map.get(q, []),
-                        },
-                    },
-                )
-            if request.url.path == "/api/v1/query_range":
-                return httpx.Response(
-                    200,
-                    json={
-                        "status": "success",
-                        "data": {
-                            "resultType": "matrix",
-                            "result": [
-                                {
-                                    "metric": {"instance": "gpu-down"},
-                                    "values": [
-                                        [now_ts - 1200, "1"],
-                                        [now_ts - 720, "1"],
-                                        [now_ts - 660, "0"],
-                                    ],
-                                }
-                            ],
-                        },
-                    },
-                )
-            return httpx.Response(404)
-
-        client: MetricsClient = HttpxMetricsClient(
-            base_url="http://127.0.0.1:9090",
-            transport=httpx.MockTransport(handler),
-            clock=clock,
-        )
-
-        snapshot = await client.query_cluster_status([m_nv, m_amd, m_down])
-        assert snapshot.collected_at == now
-
-        nv = snapshot.machines["gpu-nv"]
-        assert nv.up is True
-        assert nv.holder == "alice"
-        assert nv.holder_expires == datetime.fromtimestamp(exp_ts, tz=UTC)
-        assert [u for u, _ in nv.queue] == ["bob", "carol"]
-        assert nv.logged_in_users == ("alice",)
-        assert nv.nas_mounted is True
-        assert nv.cpu_cores == 32
-        assert nv.load1 == 1.5
-        assert nv.mem_total_bytes == 64 * 1024**3
-        assert nv.mem_used_bytes == 16 * 1024**3
-        assert nv.disk_root_ratio == pytest.approx(0.30)
-        assert nv.disk_home_ratio == pytest.approx(0.20)
-        assert nv.reboot_required_days == 3
-        assert len(nv.gpus) == 1
-        assert nv.gpus[0].name == "RTX 4090"
-        assert nv.gpus[0].user_memories == (("alice", "container", 12 * 1024**3),)
-
-        amd = snapshot.machines["gpu-amd"]
-        assert amd.up is True
-        assert amd.holder is None
-        assert amd.last_holder == "dave"
-        assert amd.leftovers == (("dave", "process"),)
-        assert amd.gpus[0].name == "Radeon RX 7900 XTX"
-        assert amd.gpus[0].user_memories == (("dave", "process", 4 * 1024**3),)
-
-        down = snapshot.machines["gpu-down"]
-        assert down.up is False
-        assert down.down_since_seconds == 720
-
-    async def test_down_since_seconds_falls_back_to_timestamp_up_query(self):
-        now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
-        now_ts = int(now.timestamp())
-        m_down = _make_machine("gpu-down", "192.168.250.23")
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/api/v1/query":
-                q = request.url.params.get("query", "")
-                if q == 'up{job="node"}':
-                    return httpx.Response(
-                        200,
-                        json={
-                            "status": "success",
-                            "data": {"result": [_sample({"instance": "gpu-down"}, 0)]},
-                        },
-                    )
-                if q == 'timestamp(up{job="node"} == 1)':
-                    return httpx.Response(
-                        200,
-                        json={
-                            "status": "success",
-                            "data": {
-                                "result": [
-                                    _sample({"instance": "gpu-down"}, now_ts - 450)
-                                ]
-                            },
-                        },
-                    )
-                return httpx.Response(
-                    200, json={"status": "success", "data": {"result": []}}
-                )
-            if request.url.path == "/api/v1/query_range":
-                return httpx.Response(
-                    200, json={"status": "success", "data": {"result": []}}
-                )
-            return httpx.Response(404)
-
-        client = HttpxMetricsClient(
-            base_url="http://127.0.0.1:9090",
-            transport=httpx.MockTransport(handler),
-            clock=_FixedClock(now),
-        )
-        snap = await client.query_cluster_status([m_down])
-        assert snap.machines["gpu-down"].down_since_seconds == 450
-
-    async def test_sync_targets_and_alerts_write_atomically_and_reload(
+class TestHttpxMetricsClientTargetsAndStorage:
+    async def test_sync_targets_writes_separated_node_and_vm_files_atomically(
         self, tmp_path: Path
     ):
-        reloads: list[str] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            if request.method == "POST" and request.url.path == "/-/reload":
-                reloads.append(str(request.url))
-                return httpx.Response(200)
-            return httpx.Response(404)
-
-        targets_path = tmp_path / "targets" / "mlgate.json"
-        alerts_dir = tmp_path / "rules"
-        alerts_dir.mkdir(parents=True)
-        (alerts_dir / "stale.yml").write_text("stale", encoding="utf-8")
+        node_targets = tmp_path / "targets" / "pve_nodes.json"
+        vm_targets = tmp_path / "targets" / "ml_vms.json"
+        now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)
 
         client = HttpxMetricsClient(
-            base_url="http://127.0.0.1:9090",
-            targets_path=targets_path,
-            alerts_dir=alerts_dir,
-            transport=httpx.MockTransport(handler),
+            node_targets_path=node_targets,
+            vm_targets_path=vm_targets,
         )
+        try:
+            nodes = [
+                _make_node(
+                    "gpu-01", ip="192.168.250.20", state="active", maintenance=False
+                ),
+                _make_node(
+                    "gpu-02", ip="192.168.250.21", state="retiring", maintenance=True
+                ),
+                _make_node("gpu-03", ip="192.168.250.22", state="pending_install"),
+                _make_node("gpu-04", ip="192.168.250.23", state="installing"),
+                _make_node("gpu-05", ip="192.168.250.24", state="retired"),
+            ]
+            vms = [
+                _make_vm(
+                    1,
+                    "alice-1",
+                    ip="192.168.249.10",
+                    node="gpu-01",
+                    flavor="4090-1",
+                    state="running",
+                    now=now,
+                ),
+                _make_vm(
+                    2,
+                    "bob-1",
+                    ip="192.168.249.11",
+                    node="gpu-01",
+                    flavor="4090-1",
+                    state="stopped",
+                    now=now,
+                ),
+                _make_vm(
+                    3,
+                    "carol-1",
+                    ip="192.168.249.12",
+                    node=None,
+                    flavor="4090-1",
+                    state="create_queued",
+                    now=now,
+                ),
+            ]
+            await client.sync_targets(nodes, vms)
+        finally:
+            await client.aclose()
 
-        m1 = _make_machine("gpu-a", "192.168.250.21", tags=("nvidia", "debian"))
-        await client.sync_targets([m1])
-
-        targets_data = json.loads(targets_path.read_text(encoding="utf-8"))
-        assert targets_data == [
+        parsed_nodes = json.loads(node_targets.read_text(encoding="utf-8"))
+        assert parsed_nodes == [
+            {
+                "targets": ["192.168.250.20:9100"],
+                "labels": {
+                    "job": "pve_node",
+                    "node": "gpu-01",
+                    "maintenance": "false",
+                },
+            },
             {
                 "targets": ["192.168.250.21:9100"],
                 "labels": {
-                    "instance": "gpu-a",
-                    "machine": "gpu-a",
-                    "tags": "nvidia,debian",
+                    "job": "pve_node",
+                    "node": "gpu-02",
+                    "maintenance": "true",
+                },
+            },
+        ]
+
+        parsed_vms = json.loads(vm_targets.read_text(encoding="utf-8"))
+        assert parsed_vms == [
+            {
+                "targets": ["192.168.249.10:9100"],
+                "labels": {
+                    "job": "ml_vm",
+                    "vm": "alice-1",
+                    "node": "gpu-01",
+                    "flavor": "4090-1",
                 },
             }
         ]
-        assert len(reloads) == 1
+        assert list(node_targets.parent.glob("*.tmp")) == []
 
-        await client.sync_alerts(
-            [AlertRuleFile(filename="mlgate.rules.yml", content="groups: []\n")]
+    async def test_publish_node_storage_writes_prometheus_textfile_atomically(
+        self, tmp_path: Path
+    ):
+        textfile = tmp_path / "node_exporter" / "mlgate_node_storage.prom"
+        client = HttpxMetricsClient(storage_textfile_path=textfile)
+        try:
+            await client.publish_node_storage(
+                [
+                    NodeStorageMetric("gpu-01", "fast", 20 * 1024**3, 100 * 1024**3),
+                    NodeStorageMetric(
+                        "gpu-01", "local-zfs", 10 * 1024**3, 50 * 1024**3
+                    ),
+                ]
+            )
+        finally:
+            await client.aclose()
+
+        body = textfile.read_text(encoding="utf-8")
+        assert "# TYPE mlgate_node_storage_used_bytes gauge" in body
+        assert "# TYPE mlgate_node_storage_total_bytes gauge" in body
+        assert (
+            f'mlgate_node_storage_used_bytes{{node="gpu-01",pool="fast"}} {20 * 1024**3}'
+            in body
         )
+        assert (
+            f'mlgate_node_storage_total_bytes{{node="gpu-01",pool="local-zfs"}} {50 * 1024**3}'
+            in body
+        )
+        assert list(textfile.parent.glob("*.tmp")) == []
+
+
+class TestHttpxMetricsClientQueriesAndAlerts:
+    async def test_query_cluster_metrics_parses_host_vm_gpu_and_down_since(self):
+        now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)
+        last_up_ts = int((now - timedelta(minutes=15)).timestamp())
+        requests_seen: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            query = request.url.params.get("query", "")
+            requests_seen.append((path, query))
+            if path == "/api/v1/query_range":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {
+                            "result": [
+                                {
+                                    "metric": {"job": "pve_node", "node": "gpu-02"},
+                                    "values": [
+                                        [last_up_ts - 60, "1"],
+                                        [last_up_ts, "1"],
+                                        [last_up_ts + 60, "0"],
+                                    ],
+                                }
+                            ]
+                        },
+                    },
+                )
+
+            instant_map: dict[str, list[dict[str, object]]] = {
+                'up{job="pve_node"}': [
+                    {"metric": {"node": "gpu-01"}, "value": [1, "1"]},
+                    {"metric": {"node": "gpu-02"}, "value": [1, "0"]},
+                ],
+                'count by (node) (node_cpu_seconds_total{job="pve_node",mode="idle"})': [
+                    {"metric": {"node": "gpu-01"}, "value": [1, "32"]},
+                ],
+                'node_load1{job="pve_node"}': [
+                    {"metric": {"node": "gpu-01"}, "value": [1, "1.75"]},
+                ],
+                'node_memory_MemTotal_bytes{job="pve_node"}': [
+                    {"metric": {"node": "gpu-01"}, "value": [1, str(128 * 1024**3)]},
+                ],
+                'node_memory_MemAvailable_bytes{job="pve_node"}': [
+                    {"metric": {"node": "gpu-01"}, "value": [1, str(96 * 1024**3)]},
+                ],
+                "mlgate_node_storage_used_bytes": [
+                    {
+                        "metric": {"node": "gpu-01", "pool": "local-zfs"},
+                        "value": [1, str(25 * 1024**3)],
+                    }
+                ],
+                "mlgate_node_storage_total_bytes": [
+                    {
+                        "metric": {"node": "gpu-01", "pool": "local-zfs"},
+                        "value": [1, str(100 * 1024**3)],
+                    }
+                ],
+                'node_filesystem_avail_bytes{job="pve_node",mountpoint="/"}': [
+                    {
+                        "metric": {
+                            "node": "gpu-02",
+                            "mountpoint": "/",
+                            "fstype": "zfs",
+                        },
+                        "value": [1, str(20 * 1024**3)],
+                    }
+                ],
+                'node_filesystem_size_bytes{job="pve_node",mountpoint="/"}': [
+                    {
+                        "metric": {
+                            "node": "gpu-02",
+                            "mountpoint": "/",
+                            "fstype": "zfs",
+                        },
+                        "value": [1, str(80 * 1024**3)],
+                    }
+                ],
+                'up{job="ml_vm"}': [
+                    {"metric": {"vm": "alice-1"}, "value": [1, "1"]},
+                ],
+                "mlgate_gpu_info": [
+                    {
+                        "metric": {"vm": "alice-1", "gpu": "0", "name": "RTX 4090"},
+                        "value": [1, "1"],
+                    }
+                ],
+                "mlgate_gpu_utilization_ratio": [
+                    {"metric": {"vm": "alice-1", "gpu": "0"}, "value": [1, "0.85"]},
+                ],
+                "mlgate_gpu_memory_used_bytes": [
+                    {
+                        "metric": {"vm": "alice-1", "gpu": "0"},
+                        "value": [1, str(12 * 1024**3)],
+                    }
+                ],
+                "mlgate_gpu_memory_total_bytes": [
+                    {
+                        "metric": {"vm": "alice-1", "gpu": "0"},
+                        "value": [1, str(24 * 1024**3)],
+                    }
+                ],
+                "mlgate_gpu_temperature_celsius": [
+                    {"metric": {"vm": "alice-1", "gpu": "0"}, "value": [1, "68.5"]},
+                ],
+                "mlgate_gpu_power_watts": [
+                    {"metric": {"vm": "alice-1", "gpu": "0"}, "value": [1, "245.0"]},
+                ],
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {"result": instant_map.get(query, [])},
+                },
+            )
+
+        client = HttpxMetricsClient(
+            base_url="http://prometheus.local",
+            transport=httpx.MockTransport(handler),
+            clock=_StaticClock(now),
+        )
+        try:
+            nodes = [
+                _make_node("gpu-01", ip="192.168.250.20"),
+                _make_node("gpu-02", ip="192.168.250.21"),
+            ]
+            vms = [_make_vm(1, "alice-1", ip="192.168.249.10", now=now)]
+            snap = await client.query_cluster_metrics(nodes, vms)
+        finally:
+            await client.aclose()
+
+        assert snap.collected_at == now
+        n1 = snap.nodes["gpu-01"]
+        assert n1.up is True
+        assert n1.down_since_seconds is None
+        assert n1.cpu_cores == 32
+        assert n1.load1 == 1.75
+        assert n1.mem_total_bytes == 128 * 1024**3
+        assert n1.mem_used_bytes == 32 * 1024**3
+        assert n1.storage_pools == (
+            NodeStorageMetric("gpu-01", "local-zfs", 25 * 1024**3, 100 * 1024**3),
+        )
+
+        n2 = snap.nodes["gpu-02"]
+        assert n2.up is False
+        assert n2.down_since_seconds == 900
+        # Falls back to `/` filesystem when mlgate_node_storage_* is absent
+        assert n2.storage_pools == (
+            NodeStorageMetric("gpu-02", "/", 60 * 1024**3, 80 * 1024**3),
+        )
+
+        vm1 = snap.vms["alice-1"]
+        assert vm1.up is True
+        assert len(vm1.gpus) == 1
+        assert vm1.gpus[0].name == "RTX 4090"
+        assert vm1.gpus[0].utilization_ratio == 0.85
+        assert vm1.gpus[0].memory_used_bytes == 12 * 1024**3
+        assert vm1.gpus[0].memory_total_bytes == 24 * 1024**3
+        assert vm1.gpus[0].temperature_celsius == 68.5
+        assert vm1.gpus[0].power_watts == 245.0
+        assert any(path == "/api/v1/query_range" for path, _ in requests_seen)
+
+    async def test_sync_alerts_writes_rules_removes_stale_and_optionally_reloads(
+        self, tmp_path: Path
+    ):
+        alerts_dir = tmp_path / "rules"
+        alerts_dir.mkdir()
+        (alerts_dir / "old.yml").write_text("groups: []\n", encoding="utf-8")
+
+        reloads: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            reloads.append(str(request.url))
+            return httpx.Response(200)
+
+        client_no_reload = HttpxMetricsClient(
+            alerts_dir=alerts_dir,
+            reload_url=None,
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            await client_no_reload.sync_alerts(
+                [AlertRuleFile("mlgate.rules.yml", "groups: []\n")]
+            )
+        finally:
+            await client_no_reload.aclose()
+
+        assert not (alerts_dir / "old.yml").exists()
         assert (alerts_dir / "mlgate.rules.yml").read_text(
             encoding="utf-8"
         ) == "groups: []\n"
-        assert not (alerts_dir / "stale.yml").exists()
-        assert len(reloads) == 2
+        assert reloads == []
 
-        with pytest.raises(ValueError, match="Invalid alert rule filename"):
-            await client.sync_alerts(
-                [AlertRuleFile(filename="../evil.yml", content="bad")]
+        client_with_reload = HttpxMetricsClient(
+            alerts_dir=alerts_dir,
+            reload_url="http://prometheus.local/-/reload",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            await client_with_reload.sync_alerts(
+                [AlertRuleFile("mlgate.rules.yml", "groups: []\n")]
             )
+            with pytest.raises(ValueError, match="Invalid alert rule filename"):
+                await client_with_reload.sync_alerts(
+                    [AlertRuleFile("../escape.yml", "groups: []\n")]
+                )
+        finally:
+            await client_with_reload.aclose()
+
+        assert reloads == ["http://prometheus.local/-/reload"]
+
+
+class TestV2AlertRulesYaml:
+    def test_alerts_mlgate_rules_yml_defines_v2_rules(self):
+        rules_path = REPO_ROOT / "alerts" / "mlgate.rules.yml"
+        raw = yaml.safe_load(rules_path.read_text(encoding="utf-8"))
+        assert isinstance(raw, dict)
+        groups = raw["groups"]
+        assert len(groups) == 1
+        rules_by_name = {r["alert"]: r for r in groups[0]["rules"]}
+
+        assert set(rules_by_name) == {
+            "NodeDown",
+            "NodeStorageHigh",
+            "GpuTemperatureHigh",
+            "BackupStale",
+        }
+        assert 'job="pve_node"' in rules_by_name["NodeDown"]["expr"]
+        assert 'maintenance="false"' in rules_by_name["NodeDown"]["expr"]
+        assert rules_by_name["NodeDown"]["for"] == "5m"
+        assert rules_by_name["NodeDown"]["labels"]["severity"] == "critical"
+
+        storage_expr = rules_by_name["NodeStorageHigh"]["expr"]
+        assert 'job="pve_node"' in storage_expr
+        assert "mlgate_node_storage_used_bytes" in storage_expr
+        assert "0.85" in storage_expr
+        assert rules_by_name["NodeStorageHigh"]["labels"]["severity"] == "warning"
+
+        assert (
+            "mlgate_gpu_temperature_celsius > 85"
+            in rules_by_name["GpuTemperatureHigh"]["expr"]
+        )
+        assert rules_by_name["GpuTemperatureHigh"]["labels"]["severity"] == "warning"
+
+        assert (
+            "mlgate_backup_last_success_timestamp_seconds"
+            in rules_by_name["BackupStale"]["expr"]
+        )
+        assert "7200" in rules_by_name["BackupStale"]["expr"]
+        assert rules_by_name["BackupStale"]["labels"]["severity"] == "critical"

@@ -1,26 +1,43 @@
-"""Core domain logic for ml-gates, decoupled from Discord and external I/O."""
+"""Core domain logic for ``ml-gate``, decoupled from Discord and external I/O."""
 
 from mlgate_core.errors import (
     ConflictError,
+    ExternalServiceError,
     MlgateError,
     NotFoundError,
     PermissionDeniedError,
     StateError,
     ValidationError,
 )
-from mlgate_core.types import Actor, CoreConfig, DiscordMessage, Notification
-from mlgate_core.validation import resolve_machine_config
+from mlgate_core.machines import (
+    ExtraPoolDef,
+    FlavorDef,
+    GpuTypeDef,
+    MachinesConfig,
+    NodeDef,
+    normalize_mac,
+    parse_machines_data,
+)
+from mlgate_core.types import UNSET, Actor, CoreConfig, DiscordMessage, Notification
 
 __all__ = [
     "Actor",
     "ConflictError",
     "CoreConfig",
     "DiscordMessage",
+    "ExternalServiceError",
+    "ExtraPoolDef",
+    "FlavorDef",
+    "GpuTypeDef",
+    "MachinesConfig",
     "MlgateError",
+    "NodeDef",
     "NotFoundError",
     "Notification",
     "PermissionDeniedError",
     "StateError",
+    "UNSET",
     "ValidationError",
-    "resolve_machine_config",
+    "normalize_mac",
+    "parse_machines_data",
 ]

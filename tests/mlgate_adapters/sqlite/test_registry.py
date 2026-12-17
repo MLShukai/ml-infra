@@ -8,47 +8,99 @@ from pathlib import Path
 
 import pytest
 
-from mlgate_adapters.sqlite import SCHEMA_VERSION, SqliteRegistry, apply_migrations
+from mlgate_adapters.sqlite import (
+    SCHEMA_VERSION,
+    SqliteRegistry,
+    apply_migrations,
+)
+from mlgate_core.machines import ExtraPoolDef
 from mlgate_core.ports import Registry
-from mlgate_core.types import Machine, StatusMessageRecord
+from mlgate_core.types import (
+    Node,
+    NodeGpuInfo,
+    NodeInventory,
+    StatusMessageRecord,
+)
 
 
 def _dt(hour: int = 12, minute: int = 0) -> datetime:
-    return datetime(2026, 12, 14, hour, minute, 0, tzinfo=UTC)
+    return datetime(2026, 12, 16, hour, minute, 0, tzinfo=UTC)
 
 
-def _sample_machine(name: str = "gpu-a", sort_order: int = 0) -> Machine:
-    return Machine(
+def _sample_inventory() -> NodeInventory:
+    return NodeInventory(
+        cpu_cores=32,
+        ram_gb=128,
+        gpus=(
+            NodeGpuInfo(
+                gpu_id="gpu0",
+                gpu_type="rtx4090",
+                pci_address="0000:01:00.0",
+                iommu_group=14,
+                vram_gb=24,
+            ),
+            NodeGpuInfo(
+                gpu_id="gpu1",
+                gpu_type="rtx4090",
+                pci_address="0000:02:00.0",
+                iommu_group=15,
+                vram_gb=24,
+            ),
+        ),
+        pools={
+            "local-zfs": {"used_bytes": 1000, "total_bytes": 10000},
+            "fast": {"used_bytes": 500, "total_bytes": 20000},
+        },
+        iommu_isolated=True,
+    )
+
+
+def _sample_node(
+    name: str = "pve-a",
+    *,
+    ip: str = "192.168.250.21",
+    mac: str | None = "aa:bb:cc:dd:ee:01",
+    state: str = "pending_install",
+    install_locked: bool = False,
+) -> Node:
+    return Node(
         name=name,
-        ip="192.168.250.21",
-        ts_device_id="dev-1",
-        tags=("nvidia", "debian"),
-        state="active",
-        onboard_step="10_publish",
-        inventory={"gpu": "nvidia", "gpus": 2},
-        enabled=True,
-        events_seq=0,
-        config_synced=True,
-        packages_synced=True,
-        admins_synced=True,
-        os="debian",
-        gpu="nvidia",
-        gpus=2,
-        shared=True,
-        display="nvidia",
-        sort_order=sort_order,
+        ip=ip,
+        mac=mac,
+        state=state,  # type: ignore[arg-type]
+        install_locked=install_locked,
+        maintenance=False,
+        onboard_step=None,
+        inventory=None,
+        templates_rev=None,
+        install_disk="/dev/nvme0n1",
+        gpus={"rtx4090": 2},
+        extra_pools={
+            "fast": ExtraPoolDef(
+                name="fast",
+                device="/dev/nvme1n1",
+                kind="zfs",
+                vm_quota_gb=200,
+            ),
+            "hdd": ExtraPoolDef(
+                name="hdd",
+                device="/dev/sda",
+                kind="lvmthin",
+                vm_quota_gb=1000,
+            ),
+        },
+        allow_flavors=("4090-1", "4090-2"),
+        pci_devices=("0000:01:00.0", "0000:02:00.0"),
     )
 
 
 class TestSqliteSchemaAndPragmas:
-    def test_file_db_sets_wal_fk_busy_timeout_and_schema_version(self, tmp_path: Path):
+    def test_file_db_sets_wal_fk_busy_timeout_and_v2_schema(self, tmp_path: Path):
         db_path = tmp_path / "nested" / "registry.db"
         reg = SqliteRegistry(db_path)
         try:
-            assert reg.schema_version() == SCHEMA_VERSION
-            # Idempotent re-migration
+            assert reg.schema_version() == SCHEMA_VERSION == 1
             assert reg.run_migrations() == SCHEMA_VERSION
-            # Protocol conformance check
             proto_reg: Registry = reg
             assert proto_reg.list_users() == []
         finally:
@@ -69,16 +121,36 @@ class TestSqliteSchemaAndPragmas:
             assert {
                 "users",
                 "ssh_keys",
-                "accounts",
-                "machines",
+                "nodes",
+                "vms",
                 "settings",
                 "events",
-                "packages",
-                "package_requesters",
-                "package_status",
                 "status_messages",
                 "bot_state",
             }.issubset(tables)
+            # Legacy v1 tables must not exist
+            assert tables.isdisjoint(
+                {
+                    "accounts",
+                    "machines",
+                    "packages",
+                    "package_requesters",
+                    "package_status",
+                }
+            )
+            indexes = {
+                row[0]
+                for row in raw.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                ).fetchall()
+            }
+            assert {
+                "users_live_name",
+                "users_live_discord",
+                "vms_live_name",
+                "vms_live_ip",
+                "vms_live_node_vmid",
+            }.issubset(indexes)
         finally:
             raw.close()
 
@@ -91,8 +163,9 @@ class TestSqliteSchemaAndPragmas:
             apply_migrations(conn)
         conn.close()
 
-    def test_enforces_foreign_keys(self):
-        reg = SqliteRegistry(":memory:")
+    def test_enforces_foreign_keys_and_busy_timeout(self, tmp_path: Path):
+        db_path = tmp_path / "fk.db"
+        reg = SqliteRegistry(db_path)
         try:
             with pytest.raises(sqlite3.IntegrityError):
                 reg.add_ssh_key(
@@ -102,13 +175,32 @@ class TestSqliteSchemaAndPragmas:
                     fingerprint="SHA256:missing",
                     added_at=_dt(),
                 )
+            with pytest.raises(sqlite3.IntegrityError):
+                reg.create_vm(
+                    name="orphan-1",
+                    user_id=9999,
+                    node="pve-a",
+                    vmid=100,
+                    ip="192.168.249.1",
+                    flavor="4090-1",
+                    image="default",
+                    state="running",
+                    assigned_gpus=("gpu0",),
+                    requested_duration_s=3600,
+                    queued_at=None,
+                    started_at=_dt(),
+                    expires_at=_dt(13),
+                    created_at=_dt(),
+                )
         finally:
             reg.close()
 
 
 class TestSqliteUsersAndUidPolicy:
-    def test_uid_allocation_starts_at_20000_never_reused_and_respects_floor(self):
-        reg = SqliteRegistry(":memory:")
+    def test_uid_allocation_20000_to_59999_never_reused_and_respects_floor(
+        self, tmp_path: Path
+    ):
+        reg = SqliteRegistry(tmp_path / "uids.db")
         try:
             uid1 = reg.allocate_next_uid()
             assert uid1 == 20000
@@ -122,7 +214,7 @@ class TestSqliteUsersAndUidPolicy:
             )
             reg.mark_user_deleted(user1.id, _dt(11))
 
-            # Deleted user's UID is never reused; same username & discord_id can re-register
+            # Deleted user's UID is never reused; username & discord_id become reusable
             uid2 = reg.allocate_next_uid()
             assert uid2 == 20001
             user2 = reg.create_user(
@@ -134,21 +226,32 @@ class TestSqliteUsersAndUidPolicy:
                 created_at=_dt(12),
             )
             assert user2.id != user1.id
+            assert user2.uid == 20001
             assert reg.get_user_by_username("alice") == user2
             assert reg.get_user_by_discord_id("d-1") == user2
             assert len(reg.list_users(include_deleted=False)) == 1
             assert len(reg.list_users(include_deleted=True)) == 2
 
-            # ensure_uid_floor raises floor without lowering it later
-            reg.ensure_uid_floor(20050)
+            # ensure_uid_floor raises floor monotonically without lowering it
+            reg.ensure_uid_floor(59998)
             reg.ensure_uid_floor(20010)
-            assert reg.allocate_next_uid() == 20050
-            assert reg.allocate_next_uid() == 20051
+            assert reg.allocate_next_uid() == 59998
+            assert reg.allocate_next_uid() == 59999
+            assert reg.get_bot_state("uid_floor") == "60000"
         finally:
             reg.close()
 
-    def test_live_partial_unique_indexes_reject_duplicate_active_users(self):
-        reg = SqliteRegistry(":memory:")
+    @pytest.mark.parametrize(
+        ("dup_discord", "dup_username"),
+        [
+            ("d-other", "alice"),
+            ("d-alice", "bob"),
+        ],
+    )
+    def test_users_partial_unique_indexes_block_live_duplicates(
+        self, tmp_path: Path, dup_discord: str, dup_username: str
+    ):
+        reg = SqliteRegistry(tmp_path / "user-idx.db")
         try:
             reg.create_user(
                 discord_id="d-alice",
@@ -160,27 +263,20 @@ class TestSqliteUsersAndUidPolicy:
             )
             with pytest.raises(sqlite3.IntegrityError):
                 reg.create_user(
-                    discord_id="d-other",
-                    username="alice",
+                    discord_id=dup_discord,
+                    username=dup_username,
                     uid=20001,
-                    ts_email="other@example.com",
-                    is_admin=False,
-                    created_at=_dt(),
-                )
-            with pytest.raises(sqlite3.IntegrityError):
-                reg.create_user(
-                    discord_id="d-alice",
-                    username="bob",
-                    uid=20002,
-                    ts_email="bob@example.com",
+                    ts_email="dup@example.com",
                     is_admin=False,
                     created_at=_dt(),
                 )
         finally:
             reg.close()
 
-    def test_user_lifecycle_schedule_restore_due_deletions_and_keys(self):
-        reg = SqliteRegistry(":memory:")
+    def test_user_lifecycle_schedule_restore_due_deletions_and_keys(
+        self, tmp_path: Path
+    ):
+        reg = SqliteRegistry(tmp_path / "lifecycle.db")
         try:
             u = reg.create_user(
                 discord_id="d-bob",
@@ -227,11 +323,304 @@ class TestSqliteUsersAndUidPolicy:
             reg.close()
 
 
-class TestSqliteEntitiesAndBackup:
-    def test_machines_accounts_settings_events_packages_and_bot_state(self):
-        reg = SqliteRegistry(":memory:")
+class TestSqliteNodesAndInstallLock:
+    def test_node_spec_json_and_inventory_round_trip(self, tmp_path: Path):
+        reg = SqliteRegistry(tmp_path / "nodes.db")
         try:
-            user = reg.create_user(
+            node = _sample_node("pve-a")
+            stored = reg.upsert_node(node)
+            assert stored == node
+
+            inv = _sample_inventory()
+            reg.update_node_inventory("pve-a", inv)
+            reg.update_node_templates_rev("pve-a", "rev-20261216")
+            reg.set_node_maintenance("pve-a", True)
+            reg.update_node_state("pve-a", "active", onboard_step="completed")
+
+            loaded = reg.get_node("pve-a")
+            assert loaded is not None
+            assert loaded.inventory == inv
+            assert loaded.templates_rev == "rev-20261216"
+            assert loaded.maintenance is True
+            assert loaded.state == "active"
+            assert loaded.onboard_step == "completed"
+            assert loaded.install_disk == "/dev/nvme0n1"
+            assert loaded.gpus == {"rtx4090": 2}
+            assert loaded.extra_pools == node.extra_pools
+            assert loaded.allow_flavors == ("4090-1", "4090-2")
+            assert loaded.pci_devices == ("0000:01:00.0", "0000:02:00.0")
+
+            # Verify update_node_state(..., onboard_step=None) clears onboard_step
+            unlocked = reg.update_node_state(
+                "pve-a", "pending_install", onboard_step=None
+            )
+            assert unlocked.state == "pending_install"
+            assert unlocked.onboard_step is None
+
+            reg.upsert_node(_sample_node("pve-b", ip="192.168.250.22", mac=None))
+            assert [n.name for n in reg.list_nodes()] == ["pve-a", "pve-b"]
+            assert [
+                n.name for n in reg.list_nodes(states=frozenset({"pending_install"}))
+            ] == ["pve-a", "pve-b"]
+            assert reg.list_nodes(states=frozenset()) == []
+        finally:
+            reg.close()
+
+    def test_atomic_lock_node_for_install_transitions_and_blocks_reinstall(
+        self, tmp_path: Path
+    ):
+        reg = SqliteRegistry(tmp_path / "lock.db")
+        try:
+            reg.upsert_node(_sample_node("pve-a", mac="aa:bb:cc:dd:ee:01"))
+
+            status_unknown, node_unknown = reg.atomic_lock_node_for_install(
+                "ff:ff:ff:ff:ff:ff"
+            )
+            assert status_unknown == "unknown"
+            assert node_unknown is None
+
+            status1, node1 = reg.atomic_lock_node_for_install("AA-BB-CC-DD-EE-01")
+            assert status1 == "ok"
+            assert node1 is not None
+            assert node1.install_locked is True
+            assert node1.state == "installing"
+
+            status2, node2 = reg.atomic_lock_node_for_install("aa:bb:cc:dd:ee:01")
+            assert status2 == "locked"
+            assert node2 is not None
+            assert node2.name == "pve-a"
+            assert node2.install_locked is True
+
+            # Admin unlock allows another install cycle
+            reg.set_node_install_locked("pve-a", False)
+            reg.update_node_state("pve-a", "pending_install", onboard_step=None)
+            status3, node3 = reg.atomic_lock_node_for_install("aa:bb:cc:dd:ee:01")
+            assert status3 == "ok"
+            assert node3 is not None
+            assert node3.state == "installing"
+        finally:
+            reg.close()
+
+
+class TestSqliteVmsAndPartialIndexes:
+    @pytest.mark.parametrize(
+        ("dup_name", "dup_node", "dup_vmid", "dup_ip"),
+        [
+            ("alice-1", "pve-a", 101, "192.168.249.2"),  # duplicate live name
+            ("alice-2", "pve-a", 101, "192.168.249.1"),  # duplicate live IP
+            ("alice-2", "pve-a", 100, "192.168.249.2"),  # duplicate live (node, vmid)
+        ],
+    )
+    def test_vms_partial_unique_indexes_block_live_conflicts_and_allow_after_destroy(
+        self,
+        tmp_path: Path,
+        dup_name: str,
+        dup_node: str,
+        dup_vmid: int,
+        dup_ip: str,
+    ):
+        reg = SqliteRegistry(tmp_path / "vms-idx.db")
+        try:
+            u = reg.create_user(
+                discord_id="d-alice",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=False,
+                created_at=_dt(9),
+            )
+            vm1 = reg.create_vm(
+                name="alice-1",
+                user_id=u.id,
+                node="pve-a",
+                vmid=100,
+                ip="192.168.249.1",
+                flavor="4090-1",
+                image="default",
+                state="running",
+                assigned_gpus=("gpu0",),
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=_dt(10),
+                expires_at=_dt(11),
+                created_at=_dt(10),
+            )
+
+            with pytest.raises(sqlite3.IntegrityError):
+                reg.create_vm(
+                    name=dup_name,
+                    user_id=u.id,
+                    node=dup_node,
+                    vmid=dup_vmid,
+                    ip=dup_ip,
+                    flavor="4090-1",
+                    image="default",
+                    state="running",
+                    assigned_gpus=("gpu1",),
+                    requested_duration_s=3600,
+                    queued_at=None,
+                    started_at=_dt(10),
+                    expires_at=_dt(11),
+                    created_at=_dt(10),
+                )
+
+            # Same vmid on a DIFFERENT node is allowed
+            other_node_vm = reg.create_vm(
+                name="alice-other-node",
+                user_id=u.id,
+                node="pve-b",
+                vmid=100,
+                ip="192.168.249.9",
+                flavor="4090-1",
+                image="default",
+                state="running",
+                assigned_gpus=("gpu0",),
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=_dt(10),
+                expires_at=_dt(11),
+                created_at=_dt(10),
+            )
+            assert other_node_vm.vmid == 100
+
+            # Destroying vm1 frees name, IP, and (node, vmid) for reuse
+            reg.update_vm(
+                vm1.id,
+                state="destroyed",
+                destroyed_at=_dt(12),
+                assigned_gpus=None,
+            )
+            reused = reg.create_vm(
+                name=dup_name,
+                user_id=u.id,
+                node=dup_node,
+                vmid=dup_vmid,
+                ip=dup_ip,
+                flavor="4090-1",
+                image="default",
+                state="stopped",
+                assigned_gpus=None,
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=None,
+                expires_at=None,
+                created_at=_dt(13),
+            )
+            assert reused.name == dup_name
+            assert reused.ip == dup_ip
+        finally:
+            reg.close()
+
+    def test_vm_needs_identity_regen_unset_vs_none_and_queries(self, tmp_path: Path):
+        reg = SqliteRegistry(tmp_path / "vms-crud.db")
+        try:
+            u = reg.create_user(
+                discord_id="d-alice",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=False,
+                created_at=_dt(9),
+            )
+            q1 = reg.create_vm(
+                name="alice-q1",
+                user_id=u.id,
+                node=None,
+                vmid=None,
+                ip="192.168.249.1",
+                flavor="4090-1",
+                image="default",
+                state="create_queued",
+                assigned_gpus=None,
+                requested_duration_s=3600,
+                queued_at=_dt(10),
+                started_at=None,
+                expires_at=None,
+                created_at=_dt(10),
+            )
+            q2 = reg.create_vm(
+                name="alice-q2",
+                user_id=u.id,
+                node=None,
+                vmid=None,
+                ip="192.168.249.2",
+                flavor="4090-1",
+                image="desktop",
+                state="create_queued",
+                assigned_gpus=None,
+                requested_duration_s=7200,
+                queued_at=_dt(10, 5),
+                started_at=None,
+                expires_at=None,
+                created_at=_dt(10, 5),
+                needs_identity_regen=True,
+            )
+            assert q1.needs_identity_regen is False
+            assert q2.needs_identity_regen is True
+            assert reg.list_live_vm_ips() == {"192.168.249.1", "192.168.249.2"}
+            assert reg.list_live_vmids("pve-a") == set()
+
+            # Promote q2 to running; UNSET preserves image/created_at/requested_duration_s
+            running = reg.update_vm(
+                q2.id,
+                node="pve-a",
+                vmid=105,
+                state="running",
+                assigned_gpus=("gpu0",),
+                queued_at=None,
+                started_at=_dt(11),
+                expires_at=_dt(13),
+                expiring_notified=True,
+            )
+            assert running.node == "pve-a"
+            assert running.vmid == 105
+            assert running.queued_at is None
+            assert running.assigned_gpus == ("gpu0",)
+            assert running.expiring_notified is True
+            assert running.needs_identity_regen is True
+            assert running.requested_duration_s == 7200
+
+            # Clear specific fields with None while leaving others UNSET
+            stopped = reg.update_vm(
+                q2.id,
+                state="stopped",
+                assigned_gpus=None,
+                started_at=None,
+                expires_at=None,
+                expiring_notified=False,
+                needs_identity_regen=False,
+            )
+            assert stopped.node == "pve-a"
+            assert stopped.vmid == 105
+            assert stopped.assigned_gpus is None
+            assert stopped.started_at is None
+            assert stopped.expires_at is None
+            assert stopped.expiring_notified is False
+            assert stopped.needs_identity_regen is False
+            assert reg.list_live_vmids("pve-a") == {105}
+            assert reg.get_vm_by_name("alice-q2") == stopped
+
+            # Destroyed VM is hidden from live queries & get_vm_by_name
+            reg.update_vm(q2.id, state="destroyed", destroyed_at=_dt(14))
+            assert reg.get_vm_by_name("alice-q2") is None
+            assert reg.get_vm_by_id(q2.id) is not None
+            assert reg.list_live_vmids("pve-a") == set()
+            assert len(reg.list_vms(include_destroyed=False)) == 1
+            assert len(reg.list_vms(include_destroyed=True)) == 2
+
+            # Rollback delete_vm_record releases IP immediately
+            reg.delete_vm_record(q1.id)
+            assert reg.get_vm_by_id(q1.id) is None
+            assert reg.list_live_vm_ips() == set()
+        finally:
+            reg.close()
+
+
+class TestSqliteSettingsEventsStatusAndBackup:
+    def test_settings_events_status_messages_and_bot_state(self, tmp_path: Path):
+        reg = SqliteRegistry(tmp_path / "misc.db")
+        try:
+            u = reg.create_user(
                 discord_id="d-1",
                 username="alice",
                 uid=20000,
@@ -239,177 +628,35 @@ class TestSqliteEntitiesAndBackup:
                 is_admin=True,
                 created_at=_dt(9),
             )
-
-            # Machines & sort_order
-            reg.upsert_machine(_sample_machine("gpu-b", sort_order=2))
-            reg.upsert_machine(_sample_machine("gpu-a", sort_order=1))
-            assert [m.name for m in reg.list_machines()] == ["gpu-a", "gpu-b"]
-
-            m_upd = reg.update_machine_state(
-                "gpu-a", "retiring", onboard_step="retire_wait", enabled=False
-            )
-            assert m_upd.state == "retiring"
-            assert m_upd.onboard_step == "retire_wait"
-            assert m_upd.enabled is False
-
-            reg.update_machine_inventory("gpu-a", {"gpu": "nvidia", "gpus": 4})
-            reg.update_machine_ts_device_id("gpu-a", "ts-new")
-            reg.update_machine_events_seq("gpu-a", 42)
-            reg.set_machine_sync_flags(
-                "gpu-a", config_synced=False, packages_synced=False, admins_synced=False
-            )
-            m_after = reg.get_machine("gpu-a")
-            assert m_after is not None
-            assert m_after.inventory == {"gpu": "nvidia", "gpus": 4}
-            assert m_after.ts_device_id == "ts-new"
-            assert m_after.events_seq == 42
-            assert m_after.config_synced is False
-            assert m_after.packages_synced is False
-            assert m_after.admins_synced is False
-            assert [
-                m.name for m in reg.list_machines(states=frozenset({"active"}))
-            ] == ["gpu-b"]
-
-            # Accounts
-            reg.upsert_account(
-                user_id=user.id,
-                machine="gpu-a",
-                state="active",
-                keys_synced=False,
-                ts_invite_id="inv-1",
-                created_at=_dt(10),
-            )
-            assert len(reg.list_unsynced_key_accounts()) == 1
-            reg.set_account_keys_synced(user.id, "gpu-a", True)
-            reg.set_account_ts_invite_id(user.id, "gpu-a", None)
-            acct = reg.get_account(user.id, "gpu-a")
-            assert acct is not None
-            assert acct.keys_synced is True
-            assert acct.ts_invite_id is None
-            assert len(reg.list_accounts_for_user(user.id)) == 1
-            assert len(reg.list_accounts_for_machine("gpu-a")) == 1
-            reg.delete_account(user.id, "gpu-a")
-            assert reg.get_account(user.id, "gpu-a") is None
-
-            # Settings
             reg.set_setting(
-                key="kill.term_grace",
+                key="shutdown.timeout",
                 scope="*",
-                value="15s",
-                updated_by=user.id,
+                value="120s",
+                updated_by=u.id,
                 updated_at=_dt(10),
             )
-            assert len(reg.list_settings(key="kill.term_grace", scope="*")) == 1
-            assert reg.delete_setting("kill.term_grace", "*") is True
-            assert reg.delete_setting("kill.term_grace", "*") is False
+            assert len(reg.list_settings(key="shutdown.timeout", scope="*")) == 1
+            assert reg.delete_setting("shutdown.timeout", "*") is True
+            assert reg.delete_setting("shutdown.timeout", "*") is False
 
-            # Events: NULL (machine, seq) allows multiple; non-NULL deduplicates
-            _, ins1 = reg.record_event(
+            ev1 = reg.record_event(
                 at=_dt(10),
-                machine=None,
-                seq=None,
                 kind="user_registered",
-                user_id=user.id,
+                user_id=u.id,
                 payload={"username": "alice"},
-                notified=True,
             )
-            _, ins2 = reg.record_event(
+            ev2 = reg.record_event(
                 at=_dt(11),
-                machine=None,
-                seq=None,
-                kind="config_changed",
-                user_id=user.id,
-                payload=None,
-                notified=True,
+                kind="node_onboarded",
+                node="pve-a",
             )
-            assert ins1 is True and ins2 is True
+            assert ev1.id < ev2.id
+            events = reg.list_events(limit=10)
+            assert [e.id for e in events] == [ev2.id, ev1.id]
+            assert events[0].payload is None
+            assert events[1].payload == {"username": "alice"}
+            assert reg.list_events(limit=1) == [ev2]
 
-            ev_m1, ins_m1 = reg.record_event(
-                at=_dt(12),
-                machine="gpu-a",
-                seq=7,
-                kind="expired",
-                user_id=user.id,
-                payload={"user": "alice"},
-                notified=False,
-            )
-            ev_m1_dup, ins_m1_dup = reg.record_event(
-                at=_dt(12),
-                machine="gpu-a",
-                seq=7,
-                kind="expired",
-                user_id=user.id,
-                payload={"user": "alice"},
-                notified=False,
-            )
-            assert ins_m1 is True
-            assert ins_m1_dup is False
-            assert ev_m1_dup.id == ev_m1.id
-            assert reg.has_machine_event("gpu-a", 7) is True
-            reg.mark_event_notified(ev_m1.id)
-
-            # Packages, partial unique index, requesters, statuses
-            pkg = reg.create_package(
-                name="ripgrep",
-                target="all",
-                state="pending",
-                reason="fast search",
-                requested_by=user.id,
-                requested_at=_dt(10),
-            )
-            with pytest.raises(sqlite3.IntegrityError):
-                reg.create_package(
-                    name="ripgrep",
-                    target="tag:nvidia",
-                    state="pending",
-                    reason=None,
-                    requested_by=user.id,
-                    requested_at=_dt(10),
-                )
-            pkg = reg.update_package(
-                pkg.id,
-                state="rejected",
-                decided_by=user.id,
-                decided_at=_dt(11),
-                reject_reason="no",
-                admin_message_id="msg-100",
-                reminded_at=_dt(12),
-            )
-            assert pkg.admin_message_id == "msg-100"
-            assert pkg.reminded_at == _dt(12)
-            assert reg.get_live_package_by_name("ripgrep") is None
-
-            # Re-requesting after rejection succeeds
-            pkg2 = reg.create_package(
-                name="ripgrep",
-                target="all",
-                state="approved",
-                reason=None,
-                requested_by=user.id,
-                requested_at=_dt(13),
-                decided_by=user.id,
-                decided_at=_dt(13),
-            )
-            assert reg.get_live_package_by_name("ripgrep") == pkg2
-            assert len(reg.list_packages(states=frozenset({"approved"}))) == 1
-
-            reg.add_package_requester(pkg2.id, user.id)
-            reg.add_package_requester(pkg2.id, user.id)
-            assert reg.list_package_requesters(pkg2.id) == [user.id]
-
-            reg.upsert_package_status(
-                package_id=pkg2.id,
-                machine="gpu-a",
-                state="installed",
-                version="14.1.0",
-                message=None,
-                updated_at=_dt(14),
-            )
-            assert len(reg.list_package_statuses(package_id=pkg2.id)) == 1
-            reg.delete_package_statuses_for_machine(pkg2.id, "gpu-a")
-            assert reg.list_package_statuses(machine="gpu-a") == []
-
-            # Status messages & bot_state
             sm = StatusMessageRecord(
                 channel_id="channel:status",
                 page_index=0,
@@ -430,14 +677,12 @@ class TestSqliteEntitiesAndBackup:
         finally:
             reg.close()
 
-    def test_backup_to_and_restore_from_produce_consistent_snapshots(
-        self, tmp_path: Path
-    ):
+    def test_backup_to_and_restore_from_atomic_snapshots(self, tmp_path: Path):
         live_path = tmp_path / "live.db"
         backup_path = tmp_path / "snapshot" / "registry.db"
         reg = SqliteRegistry(live_path)
         try:
-            reg.create_user(
+            u = reg.create_user(
                 discord_id="d-alice",
                 username="alice",
                 uid=20000,
@@ -445,11 +690,29 @@ class TestSqliteEntitiesAndBackup:
                 is_admin=False,
                 created_at=_dt(10),
             )
+            reg.upsert_node(_sample_node("pve-a"))
+            reg.create_vm(
+                name="alice-1",
+                user_id=u.id,
+                node="pve-a",
+                vmid=100,
+                ip="192.168.249.1",
+                flavor="4090-1",
+                image="default",
+                state="running",
+                assigned_gpus=("gpu0",),
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=_dt(10),
+                expires_at=_dt(11),
+                created_at=_dt(10),
+            )
             reg.set_bot_state("last_git_sha", "good-sha")
             reg.backup_to(backup_path)
             assert backup_path.is_file()
+            assert [p for p in backup_path.parent.iterdir() if p.suffix == ".tmp"] == []
 
-            # Mutate live DB after backup
+            # Mutate live DB after snapshot
             reg.create_user(
                 discord_id="d-bob",
                 username="bob",
@@ -461,18 +724,21 @@ class TestSqliteEntitiesAndBackup:
             reg.set_bot_state("last_git_sha", "bad-sha")
             assert len(reg.list_users()) == 2
 
-            # Restore rolls live DB back to snapshot state
+            # Restore rolls live DB back atomically to snapshot state
             reg.restore_from(backup_path)
-            assert [u.username for u in reg.list_users()] == ["alice"]
+            assert [user.username for user in reg.list_users()] == ["alice"]
+            assert [vm.name for vm in reg.list_vms()] == ["alice-1"]
+            assert reg.get_node("pve-a") is not None
             assert reg.get_bot_state("last_git_sha") == "good-sha"
+
+            with pytest.raises(FileNotFoundError):
+                reg.restore_from(tmp_path / "missing.db")
         finally:
             reg.close()
 
 
-class TestSqliteConcurrencyFixes:
-    async def test_shared_registry_concurrent_backup_and_crud_across_threads(
-        self, tmp_path: Path
-    ):
+class TestSqliteConcurrency:
+    async def test_shared_registry_concurrent_backup_and_crud(self, tmp_path: Path):
         db_path = tmp_path / "shared.db"
         reg = SqliteRegistry(db_path)
         try:
@@ -500,6 +766,14 @@ class TestSqliteConcurrencyFixes:
 
             await asyncio.gather(backup_worker(), crud_worker())
             assert len(reg.list_users()) == 30
+
+            # Every produced backup snapshot is self-consistent and readable
+            snap_reg = SqliteRegistry(tmp_path / "snaps" / "snap-14.db")
+            try:
+                users = snap_reg.list_users()
+                assert len(users) <= 30
+            finally:
+                snap_reg.close()
         finally:
             reg.close()
 
@@ -524,3 +798,26 @@ class TestSqliteConcurrencyFixes:
         assert len(allocated) == 100
         assert len(set(allocated)) == 100
         assert sorted(allocated) == list(range(20000, 20100))
+
+    def test_atomic_lock_node_for_install_races_safely_across_connections(
+        self, tmp_path: Path
+    ):
+        db_path = tmp_path / "lock-race.db"
+        init_reg = SqliteRegistry(db_path)
+        init_reg.upsert_node(_sample_node("pve-a", mac="aa:bb:cc:dd:ee:01"))
+        init_reg.close()
+
+        def try_lock() -> str:
+            reg = SqliteRegistry(db_path)
+            try:
+                status, _ = reg.atomic_lock_node_for_install("aa:bb:cc:dd:ee:01")
+                return status
+            finally:
+                reg.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(try_lock) for _ in range(6)]
+            results = [fut.result() for fut in futs]
+
+        assert results.count("ok") == 1
+        assert results.count("locked") == 5

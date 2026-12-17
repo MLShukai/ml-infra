@@ -2,343 +2,517 @@
 
 from datetime import timedelta
 
+import pytest
+
 from mlgate_core.render import (
     VISUAL_STATUS_ICON,
+    render_activity_maintenance,
+    render_activity_node_published,
+    render_activity_vm_destroyed,
+    render_activity_vm_expired,
+    render_activity_vm_extended,
+    render_activity_vm_poweroff,
+    render_activity_vm_queued,
+    render_activity_vm_started,
+    render_activity_vm_stopped,
+    render_activity_vms_stopped_for_delete,
+    render_add_keys_reply,
+    render_admin_config_changed,
+    render_admin_delete_scheduled,
+    render_admin_maintenance,
+    render_admin_pve_install_locked,
+    render_admin_pve_install_served,
+    render_admin_queue_dispatch_failed,
+    render_admin_unknown_pve_install,
+    render_admin_user_purged,
+    render_admin_user_registered,
+    render_admin_user_restored,
+    render_admin_vm_destroyed_by_admin,
+    render_admin_vm_missing,
+    render_admin_vm_stopped_by_admin,
+    render_backup_failed_alert,
+    render_clone_vm_reply,
+    render_config_list_reply,
+    render_config_reset_reply,
+    render_config_set_reply,
     render_confirm_prompt,
+    render_delete_user_reply,
+    render_desktop_credentials_dm,
     render_desktop_reply,
-    render_package_approval_request,
-    render_package_approval_resolved,
+    render_destroy_vm_reply,
+    render_dm_blocked_fallback,
+    render_error,
+    render_expired_dm,
+    render_expiring_dm,
+    render_extend_vm_reply,
+    render_list_keys_reply,
+    render_maintenance_reply,
+    render_node_sync_admin,
+    render_onboard_result,
+    render_poweroff_dm,
+    render_queued_started_dm,
     render_register_reply,
-    render_release_reply,
-    render_request_reply,
+    render_remove_key_reply,
+    render_request_vm_reply,
+    render_restore_user_reply,
+    render_retire_completed,
+    render_retire_notice_dm,
+    render_shutdown_vm_reply,
+    render_start_vm_reply,
     render_status_board_page,
     render_status_detail,
     render_status_list,
-    render_tailscale_revoke_notice,
+    render_user_guide_dm,
 )
 from mlgate_core.types import (
-    DesktopControlResult,
-    DesktopMachineOutcome,
+    AddKeysResult,
+    BackupResult,
+    CloneVmResult,
+    ConfigListResult,
+    ConfigResetResult,
+    ConfigSetResult,
+    DeleteUserResult,
+    DesktopCredentials,
+    DesktopInfoResult,
+    DestroyVmResult,
+    ExtendVmResult,
     GpuMetric,
     KeyLineResult,
-    MachineMetrics,
-    MachineStatusEntry,
-    PackageRecord,
-    PackageStatusRecord,
+    ListKeysResult,
+    MaintenanceResult,
+    NodeHostMetrics,
+    NodeStatusEntry,
+    NodeStorageMetric,
+    OnboardNodeResult,
+    PurgedUserSummary,
+    PveInstallDisk,
+    PveInstallProbe,
+    QueueSummaryEntry,
     RegisterResult,
-    ReleaseMachineOutcome,
-    ReleaseMachinesResult,
-    RequestMachineOutcome,
-    RequestMachinesResult,
+    RemoveKeyResult,
+    RequestVmResult,
+    ResolvedSetting,
+    RestoreUserResult,
+    RetireNodeResult,
     SelectMenuSpec,
+    ShutdownVmResult,
+    SshKey,
+    StartVmResult,
     StatusDetailResult,
     StatusListResult,
+    SyncMachinesResult,
     User,
+    Vm,
+    VmMetrics,
+    VmStatusEntry,
 )
-from tests.mlgate_core.conftest import FakeClock, make_machine
+from tests.mlgate_core.conftest import FakeClock, make_node
 
 
-class TestRenderSnapshots:
-    def test_status_board_icons_and_env_tag(self, clock: FakeClock):
+def _sample_vm(
+    clock: FakeClock,
+    *,
+    name: str = "alice-1",
+    node: str | None = "gpu-01",
+    state: str = "running",
+    flavor: str = "4090-1",
+) -> Vm:
+    now = clock.now()
+    return Vm(
+        id=1,
+        name=name,
+        user_id=1,
+        node=node,
+        vmid=100 if node else None,
+        ip="192.168.249.10",
+        flavor=flavor,
+        image="default",
+        state=state,  # type: ignore[arg-type]
+        assigned_gpus=("gpu-0",) if state == "running" else None,
+        requested_duration_s=3600,
+        queued_at=now if "queued" in state else None,
+        started_at=now if state == "running" else None,
+        expires_at=now + timedelta(hours=18) if state == "running" else None,
+        expiring_notified=False,
+        created_at=now,
+    )
+
+
+class TestRenderStatusSnapshots:
+    @pytest.mark.parametrize("env_tag", ["[dev]", "[test]", ""])
+    def test_status_board_and_list_with_set_frame_and_refresh_button(
+        self, clock: FakeClock, env_tag
+    ):
         now = clock.now()
-        entries = [
-            MachineStatusEntry(
-                machine=make_machine(
-                    "gpu-b", tags=("nvidia", "multigpu"), sort_order=1
+        vm = _sample_vm(clock)
+        vm_entry = VmStatusEntry(
+            vm=vm,
+            owner_username="alice",
+            metrics=VmMetrics(
+                vm_name=vm.name,
+                ip=vm.ip,
+                up=True,
+                gpus=(
+                    GpuMetric(
+                        index=0,
+                        name="RTX 4090",
+                        utilization_ratio=0.9,
+                        memory_used_bytes=20 * 1024**3,
+                        memory_total_bytes=24 * 1024**3,
+                        temperature_celsius=70.0,
+                        power_watts=320.0,
+                    ),
                 ),
-                metrics=MachineMetrics(
-                    machine="gpu-b",
-                    up=True,
-                    tick_timestamp=now,
-                    down_since_seconds=None,
-                    cpu_cores=32,
-                    load1=2.0,
-                    mem_used_bytes=16 * 1024**3,
-                    mem_total_bytes=64 * 1024**3,
-                    disk_root_ratio=0.3,
-                    disk_home_ratio=0.2,
-                    nas_mounted=True,
-                    maintenance=False,
-                    holder="alice",
-                    holder_expires=now + timedelta(hours=18),
-                    queue=(("bob", 86400),),
-                    last_holder=None,
-                    leftovers=(),
-                    logged_in_users=("alice",),
-                    gpus=(
-                        GpuMetric(
-                            index=0,
-                            name="RTX 4090",
-                            utilization_ratio=0.92,
-                            memory_used_bytes=80 * 1024**3,
-                            memory_total_bytes=96 * 1024**3,
-                            temperature_celsius=71.0,
-                            power_watts=350.0,
-                            user_memories=(("alice", "process", 80 * 1024**3),),
+            ),
+        )
+        entries = [
+            NodeStatusEntry(
+                node=make_node("gpu-01", gpus={"rtx4090": 2}),
+                metrics=NodeHostMetrics("gpu-01", True, None, 32, 1.0, 16, 128),
+                visual_status="partial",
+                running_vms=(vm_entry,),
+                stopped_count=1,
+                free_gpus={"rtx4090": 1},
+                total_gpus={"rtx4090": 2},
+            ),
+            NodeStatusEntry(
+                node=make_node(
+                    "amd-set",
+                    gpus={"radeon-pro": 1, "mi100": 1},
+                    allow_flavors=("radeon-set",),
+                ),
+                metrics=NodeHostMetrics("amd-set", True, None, 32, 0.5, 8, 128),
+                visual_status="free",
+                free_gpus={"radeon-pro": 1, "mi100": 1},
+                total_gpus={"radeon-pro": 1, "mi100": 1},
+            ),
+            NodeStatusEntry(
+                node=make_node("gpu-maint", maintenance=True),
+                metrics=NodeHostMetrics("gpu-maint", True, None, 32, 0.1, 4, 128),
+                visual_status="maintenance",
+                free_gpus={"rtx4090": 2},
+                total_gpus={"rtx4090": 2},
+            ),
+            NodeStatusEntry(
+                node=make_node("gpu-down"),
+                metrics=NodeHostMetrics("gpu-down", False, 720, 0, 0.0, 0, 0),
+                visual_status="down",
+                free_gpus={"rtx4090": 2},
+                total_gpus={"rtx4090": 2},
+            ),
+            NodeStatusEntry(
+                node=make_node("gpu-full"),
+                metrics=NodeHostMetrics("gpu-full", True, None, 32, 2.0, 64, 128),
+                visual_status="full",
+                free_gpus={"rtx4090": 0},
+                total_gpus={"rtx4090": 2},
+            ),
+        ]
+        queue_items = (QueueSummaryEntry("rtx4090", "bob", "4090-2"),)
+
+        board = render_status_board_page(
+            entries,
+            now,
+            queue_items=queue_items,
+            available_flavors=("radeon-set",),
+            page=0,
+            total_pages=1,
+            env_tag=env_tag,
+        )
+        assert board.ephemeral is False
+        assert board.suppress_mentions is True
+        desc = board.embeds[0].description or ""
+        assert f"{VISUAL_STATUS_ICON['partial']} **gpu-01**" in desc
+        assert "(セット枠)" in desc
+        assert "12分前から応答なし" in desc
+        assert "予約待ち: rtx4090 (1件: @bob 4090-2)" in desc
+        if env_tag:
+            assert (board.embeds[0].footer or "").endswith(env_tag)
+
+        list_msg = render_status_list(
+            StatusListResult(
+                mode="cluster",
+                entries=tuple(entries),
+                collected_at=now,
+                tailnet="test.example.ts.net",
+                queue_items=queue_items,
+                available_flavors=("radeon-set",),
+                page=0,
+                total_pages=2,
+            ),
+            env_tag=env_tag,
+        )
+        assert list_msg.ephemeral is True
+        assert list_msg.components[0].components[0].label == "更新"  # type: ignore[union-attr]
+        assert list_msg.components[0].components[0].custom_id == "status:refresh:all:0"
+        assert "(セット枠)" in (list_msg.embeds[0].description or "")
+        sel = list_msg.components[1].components[0]
+        assert isinstance(sel, SelectMenuSpec) and sel.custom_id == "status:select"
+
+        mine_msg = render_status_list(
+            StatusListResult(
+                mode="mine",
+                entries=(),
+                collected_at=now,
+                tailnet="test.example.ts.net",
+                my_vms=(vm_entry,),
+                vm_limit=5,
+            ),
+            env_tag=env_tag,
+        )
+        assert mine_msg.components[0].components[0].label == "更新"  # type: ignore[union-attr]
+        assert mine_msg.components[0].components[0].custom_id == "status:refresh:mine:0"
+
+    def test_status_detail_snapshot(self, clock: FakeClock):
+        now = clock.now()
+        n = make_node("gpu-01", gpus={"rtx4090": 2})
+        vm = _sample_vm(clock)
+        detail = render_status_detail(
+            StatusDetailResult(
+                node=n,
+                metrics=NodeHostMetrics(
+                    "gpu-01",
+                    True,
+                    None,
+                    32,
+                    1.5,
+                    32 * 1024**3,
+                    128 * 1024**3,
+                    storage_pools=(
+                        NodeStorageMetric(
+                            "gpu-01", "fast", 10 * 1024**3, 100 * 1024**3
                         ),
                     ),
                 ),
-                visual_status="occupied",
-            ),
-            MachineStatusEntry(
-                machine=make_machine("gpu-c", tags=("nvidia",), sort_order=2),
-                metrics=MachineMetrics(
-                    machine="gpu-c",
-                    up=True,
-                    tick_timestamp=now,
-                    down_since_seconds=None,
-                    cpu_cores=16,
-                    load1=1.0,
-                    mem_used_bytes=8 * 1024**3,
-                    mem_total_bytes=32 * 1024**3,
-                    disk_root_ratio=0.2,
-                    disk_home_ratio=0.1,
-                    nas_mounted=True,
-                    maintenance=False,
-                    holder=None,
-                    holder_expires=None,
-                    queue=(),
-                    last_holder="bob",
-                    leftovers=(("bob", "process"),),
-                    logged_in_users=(),
-                    gpus=(),
-                ),
-                visual_status="idle_leftover",
-            ),
-            MachineStatusEntry(
-                machine=make_machine("gpu-a", tags=("nvidia",), sort_order=3),
-                metrics=None,
-                visual_status="idle",
-            ),
-            MachineStatusEntry(
-                machine=make_machine("gpu-m", tags=("nvidia",), sort_order=4),
-                metrics=None,
-                visual_status="maintenance",
-            ),
-            MachineStatusEntry(
-                machine=make_machine("gpu-d", tags=("nvidia",), sort_order=5),
-                metrics=MachineMetrics(
-                    machine="gpu-d",
-                    up=False,
-                    tick_timestamp=now - timedelta(minutes=12),
-                    down_since_seconds=720,
-                    cpu_cores=0,
-                    load1=0.0,
-                    mem_used_bytes=0,
-                    mem_total_bytes=0,
-                    disk_root_ratio=0.0,
-                    disk_home_ratio=0.0,
-                    nas_mounted=False,
-                    maintenance=False,
-                    holder=None,
-                    holder_expires=None,
-                    queue=(),
-                    last_holder=None,
-                    leftovers=(),
-                    logged_in_users=(),
-                    gpus=(),
-                ),
-                visual_status="down",
-            ),
-        ]
-
-        msg = render_status_board_page(
-            entries, now, page=0, total_pages=1, env_tag="[test]"
-        )
-        assert msg.ephemeral is False
-        assert msg.suppress_mentions is True
-        desc = msg.embeds[0].description or ""
-        assert f"{VISUAL_STATUS_ICON['occupied']} **gpu-b**" in desc
-        assert "@alice 残り18時間・予約1" in desc
-        assert "GPU 92%・80/96GB" in desc
-        assert f"{VISUAL_STATUS_ICON['idle_leftover']} **gpu-c**" in desc
-        assert "@bob のジョブが動作中" in desc
-        assert f"{VISUAL_STATUS_ICON['idle']} **gpu-a**" in desc
-        assert f"{VISUAL_STATUS_ICON['maintenance']} **gpu-m**" in desc
-        assert f"{VISUAL_STATUS_ICON['down']} **gpu-d**" in desc
-        assert "12分前から応答なし" in desc
-        assert msg.embeds[0].footer == "取得: 12:00 | [test]"
-        assert len(msg.components) == 2
-        assert msg.components[0].components[0].custom_id == "board:mine"
-        select_comp = msg.components[1].components[0]
-        assert isinstance(select_comp, SelectMenuSpec)
-        assert select_comp.custom_id == "board:detail:0"
-        assert [opt.value for opt in select_comp.options] == [
-            "gpu-b",
-            "gpu-c",
-            "gpu-a",
-            "gpu-m",
-            "gpu-d",
-        ]
-
-        empty_msg = render_status_board_page([], now, page=0, total_pages=1)
-        assert len(empty_msg.components) == 1
-        assert empty_msg.components[0].components[0].custom_id == "board:mine"
-
-    def test_status_list_and_detail_components(self, clock: FakeClock):
-        now = clock.now()
-        m = make_machine("gpu-a")
-        entry = MachineStatusEntry(machine=m, metrics=None, visual_status="idle")
-        list_msg = render_status_list(
-            StatusListResult(
-                entries=(entry,),
+                visual_status="partial",
+                running_vms=(VmStatusEntry(vm, "alice"),),
+                stopped_vms=(),
+                start_queued_vms=(),
+                free_gpus={"rtx4090": 1},
+                total_gpus={"rtx4090": 2},
+                used_vcpus=8,
+                total_vcpus=32,
+                used_ram_gb=32,
+                total_ram_gb=128,
                 collected_at=now,
-                tailnet="test.ts.net",
-                page=0,
-                total_pages=2,
-                selector="all",
             ),
             env_tag="[dev]",
         )
-        assert list_msg.ephemeral is True
-        assert len(list_msg.components) == 2
-        assert list_msg.components[0].components[0].custom_id == "status:refresh:all:0"
-        assert list_msg.components[1].components[0].custom_id == "status:select"
-        assert "[dev]" in (list_msg.embeds[0].footer or "")
+        assert detail.ephemeral is True
+        assert detail.components[0].components[0].custom_id == "status:detail:gpu-01"
+        assert any(f.name == "GPU 割り当て" for f in detail.embeds[0].fields)
 
-        detail_msg = render_status_detail(
-            StatusDetailResult(
-                machine=m,
-                metrics=None,
-                visual_status="idle",
-                collected_at=now,
-                tailnet="test.ts.net",
-                package_statuses=(
-                    (
-                        "ripgrep",
-                        PackageStatusRecord(1, "gpu-a", "installed", "14.1", None, now),
-                    ),
-                ),
+
+class TestRenderAllUseCaseRepliesAndChannels:
+    def test_activity_messages_always_suppress_mentions(self, clock: FakeClock):
+        now = clock.now()
+        vm = _sample_vm(clock)
+        activity_msgs = [
+            render_activity_vm_started(vm, "alice", "4090-1", env_tag="[dev]"),
+            render_activity_vm_queued(vm, "alice", "4090-1", 1, env_tag="[dev]"),
+            render_activity_vm_stopped("alice-1", "alice", env_tag="[dev]"),
+            render_activity_vm_extended("alice-1", "alice", now, env_tag="[dev]"),
+            render_activity_vm_destroyed("alice-1", "alice", env_tag="[dev]"),
+            render_activity_vm_expired("alice-1", "alice", env_tag="[dev]"),
+            render_activity_vm_poweroff("alice-1", "alice", env_tag="[dev]"),
+            render_activity_maintenance("gpu-01", True, "gop", env_tag="[dev]"),
+            render_activity_node_published("gpu-01", env_tag="[dev]"),
+            render_activity_vms_stopped_for_delete(
+                "alice", ["alice-1"], env_tag="[dev]"
             ),
-            env_tag="",
-        )
-        assert detail_msg.components[0].components[0].custom_id == "status:detail:gpu-a"
-        assert any(
-            f.name == "タグ・IP・接続先" and "gpu-a.test.ts.net" in f.value
-            for f in detail_msg.embeds[0].fields
-        )
+        ]
+        for msg in activity_msgs:
+            assert msg.suppress_mentions is True
+            assert msg.ephemeral is False
+            assert msg.content.endswith("[dev]")
 
-    def test_register_dm_blocked_warning_and_buttons(self, clock: FakeClock):
+    def test_users_keys_vm_admin_config_and_dm_renderers(self, clock: FakeClock):
         now = clock.now()
         user = User(1, "d1", "alice", 20000, "alice@example.com", False, now)
-        msg = render_register_reply(
+        vm = _sample_vm(clock)
+        creds = DesktopCredentials("alice", vm.ip, 3389, 47989, 47990, "secretpw")
+        key = SshKey(1, 1, "ssh-ed25519 AAAAC3", "pc", "SHA256:abc", now)
+
+        reg_msg = render_register_reply(
             RegisterResult(
-                is_update=False,
+                False, user, (KeyLineResult(1, True, "SHA256:abc", "pc"),), False
+            ),
+            env_tag="[test]",
+        )
+        assert reg_msg.ephemeral is True and "テスト用の DM" in reg_msg.content
+        assert "[test]" in render_admin_user_registered(user, env_tag="[test]").content
+        assert (
+            "削除予定"
+            in render_delete_user_reply(
+                DeleteUserResult(user, now, ("alice-1",), ("alice-2",)),
+                env_tag="[test]",
+            ).content
+        )
+        assert "削除予定" in render_admin_delete_scheduled(user, now).content
+        assert "復元" in render_restore_user_reply(RestoreUserResult(user)).content
+        assert "復元" in render_admin_user_restored(user).content
+        assert (
+            "本削除"
+            in render_admin_user_purged(
+                PurgedUserSummary(user, ("alice-1",), ())
+            ).content
+        )
+        assert (
+            "追加結果"
+            in render_add_keys_reply(
+                AddKeysResult(user, (KeyLineResult(1, True, "SHA256:abc", "pc"),), 1)
+            ).content
+        )
+        assert (
+            "削除しました"
+            in render_remove_key_reply(RemoveKeyResult(user, key)).content
+        )
+        assert (
+            "登録済み" in render_list_keys_reply(ListKeysResult(user, (key,))).content
+        )
+
+        req_msg = render_request_vm_reply(
+            RequestVmResult(
+                vm=vm,
                 user=user,
-                key_results=(KeyLineResult(1, True, "SHA256:abc", "laptop"),),
-                dm_ok=False,
+                status="running",
+                desktop_credentials=creds,
+                dm_blocked=True,
+                user_guide_url="https://guide.example",
+                is_first_request=True,
             ),
-            env_tag="[test]",
+            env_tag="[dev]",
         )
-        assert msg.ephemeral is True
-        assert "テスト用の DM を送信できませんでした" in msg.content
-        assert msg.content.endswith("[test]")
-
-        pkg = PackageRecord(
-            id=7,
-            name="ripgrep",
-            target="all",
-            state="pending",
-            reason="search",
-            requested_by=1,
-            requested_at=now,
-            decided_by=None,
-            decided_at=None,
-            reject_reason=None,
+        assert "https://guide.example" in req_msg.content
+        assert "secretpw" in req_msg.content
+        assert req_msg.content.endswith("[dev]")
+        assert (
+            "停止し"
+            in render_shutdown_vm_reply(ShutdownVmResult(vm, "running")).content
         )
-        req_msg = render_package_approval_request(
-            pkg,
-            "alice",
-            "14.1",
-            "fast grep",
-            ("gpu-a",),
-            admin_role_id="999",
-            env_tag="[test]",
+        assert (
+            "起動しました"
+            in render_start_vm_reply(
+                StartVmResult(vm, "running", flavor_changed=True)
+            ).content
         )
-        assert "<@&999>" in req_msg.content
-        assert req_msg.components[0].components[0].custom_id == "pkg_approve:7"
-        assert req_msg.components[0].components[1].custom_id == "pkg_reject:7"
-
-        res_msg = render_package_approval_resolved(
-            pkg, approved=True, decided_by="admin", decided_at=now, env_tag="[test]"
+        assert (
+            "延長しました"
+            in render_extend_vm_reply(
+                ExtendVmResult(vm, now, now + timedelta(hours=2))
+            ).content
         )
-        assert res_msg.components == ()
-
-        rev_msg = render_tailscale_revoke_notice(
-            "alice", "alice@example.com", "gpu-a", 1, env_tag="[test]"
+        assert "複製しました" in render_clone_vm_reply(CloneVmResult(vm, vm)).content
+        assert (
+            "完全に破棄"
+            in render_destroy_vm_reply(DestroyVmResult(vm, "running", vm.ip)).content
         )
-        assert rev_msg.components[0].components[0].custom_id == "ts_revoke:1:gpu-a"
-
-        conf_msg = render_confirm_prompt("確認", "実行しますか？", "ok:1", "cancel:1")
-        assert conf_msg.ephemeral is True
-        assert conf_msg.components[0].components[0].custom_id == "ok:1"
-
-    def test_request_and_desktop_replies_include_ephemeral_dm_blocked_warning(
-        self, clock: FakeClock
-    ):
-        now = clock.now()
-        user = User(1, "d1", "alice", 20000, "alice@example.com", False, now)
-
-        req_msg = render_request_reply(
-            RequestMachinesResult(
-                user=user,
-                duration_s=3600,
-                desktop=True,
-                outcomes=(
-                    RequestMachineOutcome(
-                        machine="gpu-a",
-                        ok=True,
-                        status="acquired",
-                        expires=now + timedelta(hours=1),
-                        first_time_machine=True,
-                        ts_invite_sent=True,
-                        dm_blocked=True,
-                    ),
-                ),
-            ),
-            env_tag="[test]",
+        assert (
+            "secretpw"
+            in render_desktop_reply(
+                DesktopInfoResult(vm, creds, dm_blocked=True)
+            ).content
         )
-        assert req_msg.ephemeral is True
-        assert "DM を送信できませんでした" in req_msg.content
-        assert "ダイレクトメッセージを受け取れる設定" in req_msg.content
-        assert "DM の Tailscale 招待を承認" not in req_msg.content
 
-        desk_msg = render_desktop_reply(
-            DesktopControlResult(
-                state="on",
-                outcomes=(
-                    DesktopMachineOutcome(
-                        machine="gpu-a",
-                        ok=True,
-                        state="on",
-                        dm_blocked=True,
-                    ),
-                ),
-            ),
-            env_tag="[test]",
+        # DMs and fallback
+        assert "guide" in render_user_guide_dm("https://guide.example").content
+        assert "secretpw" in render_desktop_credentials_dm(vm.name, creds).content
+        assert (
+            "起動しました"
+            in render_queued_started_dm(vm, "alice", desktop_creds=creds).content
         )
-        assert desk_msg.ephemeral is True
-        assert "接続情報の DM 送信に失敗しました" in desk_msg.content
-        assert "接続情報を DM で送信しました" not in desk_msg.content
-        assert "DM を送信できませんでした" in desk_msg.content
-        assert "ダイレクトメッセージを受け取れる設定" in desk_msg.content
+        assert "/extend" in render_expiring_dm(vm, has_queue=False).content
+        assert "予約待ち" in render_expiring_dm(vm, has_queue=True).content
+        assert "期限が切れた" in render_expired_dm(vm).content
+        assert "poweroff" in render_poweroff_dm(vm).content
+        assert "取り外し" in render_retire_notice_dm("gpu-01").content
+        fb = render_dm_blocked_fallback("12345", env_tag="[test]")
+        assert "<@12345>" in fb.content and "/status mine" in fb.content
+        assert "secretpw" not in fb.content
 
-        rel_msg = render_release_reply(
-            ReleaseMachinesResult(
-                actor_username="alice",
-                is_admin=False,
-                outcomes=(
-                    ReleaseMachineOutcome(
-                        machine="gpu-a",
-                        ok=True,
-                        status="handover",
-                        new_holder="bob",
-                        dm_blocked=True,
-                    ),
-                ),
-            ),
-            env_tag="[test]",
+        # Admin, pve-install, nodes, config, backup, confirm, error
+        node = make_node("gpu-01")
+        assert (
+            "停止"
+            in render_admin_vm_stopped_by_admin("alice-1", "alice", "gop").content
         )
-        assert rel_msg.ephemeral is True
-        assert "DM を送信できませんでした" in rel_msg.content
-        assert "ダイレクトメッセージを受け取れる設定" in rel_msg.content
+        assert (
+            "破棄"
+            in render_admin_vm_destroyed_by_admin("alice-1", "alice", "gop").content
+        )
+        assert "missing" in render_admin_vm_missing(vm).content
+        assert "ロールバック" in render_admin_queue_dispatch_failed(vm, "err").content
+        assert (
+            "200" in render_admin_pve_install_served(node, "aa:bb:cc:dd:ee:01").content
+        )
+        assert (
+            "403" in render_admin_pve_install_locked(node, "aa:bb:cc:dd:ee:01").content
+        )
+        assert (
+            "404"
+            in render_admin_unknown_pve_install(
+                PveInstallProbe(
+                    macs=("aa:bb:cc:dd:ee:ff",),
+                    dmi_manufacturer="Dell",
+                    dmi_product="R750",
+                    disks=(PveInstallDisk("/dev/nvme0n1", "NVMe", 1024**4),),
+                )
+            ).content
+        )
+        assert (
+            "新規ノード"
+            in render_node_sync_admin(
+                SyncMachinesResult(added=("gpu-01",), alerts_synced=True)
+            ).content
+        )
+        assert (
+            "完了"
+            in render_onboard_result(
+                OnboardNodeResult(node, ("1_token", "2_storage"))
+            ).content
+        )
+        assert (
+            "retired"
+            in render_retire_completed(RetireNodeResult(node, True, False)).content
+        )
+        assert (
+            "メンテナンス"
+            in render_maintenance_reply(MaintenanceResult(node, True)).content
+        )
+        assert "メンテナンス" in render_admin_maintenance("gpu-01", True, "gop").content
+        assert (
+            "設定一覧"
+            in render_config_list_reply(
+                ConfigListResult(
+                    "*",
+                    (ResolvedSetting("vm.max_per_user", "5", "5", "default"),),
+                )
+            ).content
+        )
+        assert (
+            "変更しました"
+            in render_config_set_reply(
+                ConfigSetResult("vm.max_per_user", "*", "5", "8")
+            ).content
+        )
+        assert (
+            "解除しました"
+            in render_config_reset_reply(
+                ConfigResetResult("vm.max_per_user", "*", "8", "5")
+            ).content
+        )
+        assert (
+            "設定変更"
+            in render_admin_config_changed(
+                "vm.max_per_user", "*", "5", "8", "gop"
+            ).content
+        )
+        assert (
+            "バックアップ失敗"
+            in render_backup_failed_alert(
+                BackupResult(local_ok=False, remote_ok=True, local_error="disk full")
+            ).content
+        )
+        conf = render_confirm_prompt("確認", "続行？", "ok", "cancel", env_tag="[dev]")
+        assert conf.ephemeral is True and (conf.embeds[0].footer or "") == "[dev]"
+        assert "❌ boom [test]" == render_error("boom", env_tag="[test]").content

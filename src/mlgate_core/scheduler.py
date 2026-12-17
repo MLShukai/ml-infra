@@ -1,0 +1,427 @@
+"""Pure Best-Fit GPU scheduler, strict FIFO queue planner, and Proxmox helpers."""
+
+import ipaddress
+from collections import Counter
+from collections.abc import Mapping, Sequence, Set as AbstractSet
+from dataclasses import dataclass, replace
+from typing import Literal
+
+from mlgate_core.errors import StateError, ValidationError
+from mlgate_core.machines import FlavorDef, GpuTypeDef
+from mlgate_core.types import CoreConfig, Node, NodeGpuInfo, Vm, VmImage
+
+_MIN_VMID = 100
+_MAX_VMID = 8999
+
+
+@dataclass(frozen=True, slots=True)
+class QueueDispatchAction:
+    """Single queued VM scheduled for immediate provisioning or startup."""
+
+    vm: Vm
+    kind: Literal["create", "start"]
+    node: Node
+    assigned_gpus: tuple[NodeGpuInfo, ...]
+
+
+def allocate_vm_ip(
+    used_ips: AbstractSet[str],
+    *,
+    range_start: str,
+    range_end: str,
+) -> str:
+    """Allocate lowest free IPv4 in ``[range_start, range_end]`` skipping ``.0``/``.255``."""
+    try:
+        start_addr = ipaddress.IPv4Address(range_start)
+        end_addr = ipaddress.IPv4Address(range_end)
+    except ipaddress.AddressValueError as exc:
+        raise ValidationError(f"VM IP レンジ指定が不正です: {exc}") from exc
+
+    start_int = int(start_addr)
+    end_int = int(end_addr)
+    if start_int > end_int:
+        raise ValidationError("VM IP レンジの開始が終了より大きいです")
+
+    for ip_int in range(start_int, end_int + 1):
+        last_octet = ip_int & 0xFF
+        if last_octet in {0, 255}:
+            continue
+        candidate = str(ipaddress.IPv4Address(ip_int))
+        if candidate not in used_ips:
+            return candidate
+
+    raise StateError("割り当て可能な VM 用 IP アドレスが不足しています")
+
+
+def allocate_vmid(used_vmids: AbstractSet[int]) -> int:
+    """Allocate lowest free Proxmox VMID in ``100..8999``."""
+    for vmid in range(_MIN_VMID, _MAX_VMID + 1):
+        if vmid not in used_vmids:
+            return vmid
+    raise StateError("割り当て可能な VMID（100〜8999）が不足しています")
+
+
+def _used_node_resources(
+    node_name: str,
+    running_vms: Sequence[Vm],
+    flavors: Mapping[str, FlavorDef],
+) -> tuple[int, int, set[str]]:
+    used_vcpus = 0
+    used_ram_gb = 0
+    used_gpu_ids: set[str] = set()
+    for vm in running_vms:
+        if vm.state != "running" or vm.node != node_name:
+            continue
+        flavor = flavors.get(vm.flavor)
+        if flavor is not None:
+            used_vcpus += flavor.vcpus
+            used_ram_gb += flavor.ram_gb
+        if vm.assigned_gpus:
+            used_gpu_ids.update(vm.assigned_gpus)
+    return used_vcpus, used_ram_gb, used_gpu_ids
+
+
+def node_can_ever_host_flavor(
+    node: Node,
+    flavor: FlavorDef,
+    *,
+    host_reserved_ram_gb: int = 4,
+) -> bool:
+    """Return True if an active non-maintenance node can host ``flavor`` when empty."""
+    if node.state != "active" or node.maintenance:
+        return False
+    if node.allow_flavors and flavor.name not in node.allow_flavors:
+        return False
+    inv = node.inventory
+    if inv is None or not inv.iommu_isolated:
+        return False
+    if inv.cpu_cores < flavor.vcpus:
+        return False
+    if (inv.ram_gb - host_reserved_ram_gb) < flavor.ram_gb:
+        return False
+    gpu_counts = Counter(g.gpu_type for g in inv.gpus)
+    for gpu_type, needed in flavor.gpus.items():
+        if gpu_counts.get(gpu_type, 0) < needed:
+            return False
+    return True
+
+
+def select_gpu_slice(
+    node: Node,
+    flavor: FlavorDef,
+    running_vms: Sequence[Vm],
+    flavors: Mapping[str, FlavorDef],
+    *,
+    host_reserved_ram_gb: int = 4,
+) -> tuple[NodeGpuInfo, ...] | None:
+    """Select an unallocated GPU slice and compute fit on ``node`` for ``flavor``."""
+    if node.state != "active" or node.maintenance:
+        return None
+    if node.allow_flavors and flavor.name not in node.allow_flavors:
+        return None
+    inv = node.inventory
+    if inv is None or not inv.iommu_isolated:
+        return None
+
+    used_vcpus, used_ram_gb, used_gpu_ids = _used_node_resources(
+        node.name, running_vms, flavors
+    )
+    if (inv.cpu_cores - used_vcpus) < flavor.vcpus:
+        return None
+    if (inv.ram_gb - host_reserved_ram_gb - used_ram_gb) < flavor.ram_gb:
+        return None
+
+    selected: list[NodeGpuInfo] = []
+    for gpu_type in sorted(flavor.gpus):
+        needed = flavor.gpus[gpu_type]
+        candidates = sorted(
+            (
+                g
+                for g in inv.gpus
+                if g.gpu_type == gpu_type and g.gpu_id not in used_gpu_ids
+            ),
+            key=lambda g: g.gpu_id,
+        )
+        if len(candidates) < needed:
+            return None
+        chosen = candidates[:needed]
+        selected.extend(chosen)
+        used_gpu_ids.update(g.gpu_id for g in chosen)
+
+    return tuple(selected)
+
+
+def select_best_fit_node(
+    nodes: Sequence[Node],
+    flavor: FlavorDef,
+    running_vms: Sequence[Vm],
+    flavors: Mapping[str, FlavorDef],
+    *,
+    host_reserved_ram_gb: int = 4,
+    blocked_pairs: AbstractSet[tuple[str, str]] = frozenset(),
+) -> tuple[Node, tuple[NodeGpuInfo, ...]] | None:
+    """Choose the Best-Fit active node with fewest remaining GPUs after placement."""
+    best_score: tuple[int, int, str] | None = None
+    best_result: tuple[Node, tuple[NodeGpuInfo, ...]] | None = None
+
+    for node in nodes:
+        if any((node.name, gt) in blocked_pairs for gt in flavor.gpus):
+            continue
+        gpu_slice = select_gpu_slice(
+            node,
+            flavor,
+            running_vms,
+            flavors,
+            host_reserved_ram_gb=host_reserved_ram_gb,
+        )
+        if gpu_slice is None or node.inventory is None:
+            continue
+
+        _, _, used_gpu_ids = _used_node_resources(node.name, running_vms, flavors)
+        chosen_ids = {g.gpu_id for g in gpu_slice}
+        remaining = [
+            g
+            for g in node.inventory.gpus
+            if g.gpu_id not in used_gpu_ids and g.gpu_id not in chosen_ids
+        ]
+        remaining_requested = sum(1 for g in remaining if g.gpu_type in flavor.gpus)
+        score = (remaining_requested, len(remaining), node.name)
+        if best_score is None or score < best_score:
+            best_score = score
+            best_result = (node, gpu_slice)
+
+    return best_result
+
+
+def _evaluate_queue(
+    queued_vms: Sequence[Vm],
+    nodes: Sequence[Node],
+    running_vms: Sequence[Vm],
+    flavors: Mapping[str, FlavorDef],
+    *,
+    host_reserved_ram_gb: int = 4,
+) -> tuple[list[QueueDispatchAction], set[tuple[str, str]]]:
+    virtual_running: list[Vm] = [vm for vm in running_vms if vm.state == "running"]
+    blocked: set[tuple[str, str]] = set()
+    actions: list[QueueDispatchAction] = []
+    nodes_by_name = {n.name: n for n in nodes}
+
+    ordered_queue = sorted(
+        (vm for vm in queued_vms if vm.state in {"create_queued", "start_queued"}),
+        key=lambda vm: (vm.queued_at or vm.created_at, vm.id),
+    )
+
+    for vm in ordered_queue:
+        flavor = flavors.get(vm.flavor)
+        if flavor is None:
+            continue
+
+        if vm.state == "start_queued":
+            if vm.node is None:
+                continue
+            node = nodes_by_name.get(vm.node)
+            if node is None:
+                for gt in flavor.gpus:
+                    blocked.add((vm.node, gt))
+                continue
+
+            is_blocked = any((node.name, gt) in blocked for gt in flavor.gpus)
+            gpu_slice = (
+                None
+                if is_blocked
+                else select_gpu_slice(
+                    node,
+                    flavor,
+                    virtual_running,
+                    flavors,
+                    host_reserved_ram_gb=host_reserved_ram_gb,
+                )
+            )
+            if gpu_slice is not None:
+                actions.append(
+                    QueueDispatchAction(
+                        vm=vm,
+                        kind="start",
+                        node=node,
+                        assigned_gpus=gpu_slice,
+                    )
+                )
+                virtual_running.append(
+                    replace(
+                        vm,
+                        state="running",
+                        node=node.name,
+                        assigned_gpus=tuple(g.gpu_id for g in gpu_slice),
+                    )
+                )
+            else:
+                for gt in flavor.gpus:
+                    blocked.add((node.name, gt))
+        else:
+            candidates = [
+                n
+                for n in nodes
+                if node_can_ever_host_flavor(
+                    n, flavor, host_reserved_ram_gb=host_reserved_ram_gb
+                )
+            ]
+            best = select_best_fit_node(
+                candidates,
+                flavor,
+                virtual_running,
+                flavors,
+                host_reserved_ram_gb=host_reserved_ram_gb,
+                blocked_pairs=blocked,
+            )
+            if best is not None:
+                best_node, best_slice = best
+                actions.append(
+                    QueueDispatchAction(
+                        vm=vm,
+                        kind="create",
+                        node=best_node,
+                        assigned_gpus=best_slice,
+                    )
+                )
+                virtual_running.append(
+                    replace(
+                        vm,
+                        state="running",
+                        node=best_node.name,
+                        assigned_gpus=tuple(g.gpu_id for g in best_slice),
+                    )
+                )
+            else:
+                for cand in candidates:
+                    for gt in flavor.gpus:
+                        blocked.add((cand.name, gt))
+
+    return actions, blocked
+
+
+def compute_blocked_gpu_pairs(
+    queued_vms: Sequence[Vm],
+    nodes: Sequence[Node],
+    running_vms: Sequence[Vm],
+    flavors: Mapping[str, FlavorDef],
+    *,
+    host_reserved_ram_gb: int = 4,
+) -> set[tuple[str, str]]:
+    """Return ``(node_name, gpu_type)`` pairs currently blocked by waiting queue items."""
+    _, blocked = _evaluate_queue(
+        queued_vms,
+        nodes,
+        running_vms,
+        flavors,
+        host_reserved_ram_gb=host_reserved_ram_gb,
+    )
+    return blocked
+
+
+def plan_queue_dispatch(
+    queued_vms: Sequence[Vm],
+    nodes: Sequence[Node],
+    running_vms: Sequence[Vm],
+    flavors: Mapping[str, FlavorDef],
+    *,
+    host_reserved_ram_gb: int = 4,
+) -> list[QueueDispatchAction]:
+    """Plan strict FIFO queue dispatch actions with anti-starvation GPU blocking."""
+    actions, _ = _evaluate_queue(
+        queued_vms,
+        nodes,
+        running_vms,
+        flavors,
+        host_reserved_ram_gb=host_reserved_ram_gb,
+    )
+    return actions
+
+
+def resolve_template_vmid(
+    image: VmImage,
+    flavor: FlavorDef,
+    gpu_types: Mapping[str, GpuTypeDef],
+) -> int:
+    """Resolve reserved Proxmox template VMID for ``(image, flavor)``."""
+    if image == "raw":
+        return 9000
+
+    vendors: set[str] = set()
+    for gt in flavor.gpus:
+        gdef = gpu_types.get(gt)
+        if gdef is None:
+            raise ValidationError(f"未定義の GPU 種別 '{gt}' です")
+        vendors.add(gdef.vendor)
+
+    if len(vendors) != 1:
+        raise ValidationError(
+            f"Flavor '{flavor.name}' に複数ベンダーの GPU が混在しています"
+        )
+    vendor = next(iter(vendors))
+    if image == "default":
+        return 9001 if vendor == "nvidia" else 9011
+    return 9002 if vendor == "nvidia" else 9012
+
+
+def build_vm_firewall_rules(core_config: CoreConfig) -> list[dict[str, object]]:
+    """Build Proxmox host-side VM firewall rules isolating lateral & corp traffic."""
+    return [
+        {
+            "type": "out",
+            "action": "ACCEPT",
+            "dest": core_config.gateway_ip,
+            "enable": 1,
+            "comment": "Allow gateway and DNS",
+        },
+        {
+            "type": "out",
+            "action": "ACCEPT",
+            "dest": core_config.smb_ip,
+            "proto": "tcp",
+            "dport": "445",
+            "enable": 1,
+            "comment": "Allow ml-smb SMB",
+        },
+        {
+            "type": "out",
+            "action": "DROP",
+            "dest": core_config.vm_subnet_cidr,
+            "enable": 1,
+            "comment": "Block ML cluster subnet lateral access",
+        },
+        {
+            "type": "out",
+            "action": "DROP",
+            "dest": core_config.corp_subnet_cidr,
+            "enable": 1,
+            "comment": "Block corporate subnet",
+        },
+        {
+            "type": "in",
+            "action": "ACCEPT",
+            "source": core_config.ml_gate_ip,
+            "enable": 1,
+            "comment": "Allow ml-gate Subnet Router and Prometheus",
+        },
+        {
+            "type": "in",
+            "action": "ACCEPT",
+            "source": "100.64.0.0/10",
+            "enable": 1,
+            "comment": "Allow Tailscale CGNAT",
+        },
+        {
+            "type": "in",
+            "action": "DROP",
+            "source": core_config.vm_subnet_cidr,
+            "enable": 1,
+            "comment": "Block inbound from ML subnet",
+        },
+        {
+            "type": "in",
+            "action": "DROP",
+            "source": core_config.corp_subnet_cidr,
+            "enable": 1,
+            "comment": "Block inbound from corporate subnet",
+        },
+    ]

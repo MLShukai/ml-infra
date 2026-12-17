@@ -1,15 +1,31 @@
-# Isolated test / E2E settings (ML_GATES_ENV=test). Never put secrets in this file.
+# Isolated test / E2E settings (ML_GATE_ENV=test). Never put secrets in this file.
 notifier = "console"
 
 [discord]
 
 [paths]
-registry_db = "/tmp/ml-gates-test/registry.db"
+registry_db = "/tmp/ml-gate-test/registry.db"
 machines_yaml = "e2e/machines.test.yaml"
-base_packages_yaml = "packages/base.yaml"
 alerts_dir = "alerts"
 git_repo_dir = "."
-snapshot_dir = "/tmp/ml-gates-test/snapshot"
+snapshot_dir = "/tmp/ml-gate-test/snapshot"
+pve_tokens_file = "/tmp/ml-gate-test/pve-tokens.json"
+smb_users_file = "/tmp/ml-gate-test/smb-users.json"
+
+[proxmox]
+verify_ssl = false
+timeout_s = 30.0
+task_poll_interval_s = 1.0
+qga_poll_timeout_s = 120.0
+
+[http_install]
+host = "0.0.0.0"
+port = 8880
+
+[smb]
+host = "192.168.250.3"
+ssh_user = "root"
+ssh_port = 22
 
 [prometheus]
 url = "http://127.0.0.1:9090"
@@ -18,7 +34,6 @@ url = "http://127.0.0.1:9090"
 tailnet = "test.example.ts.net"
 
 [ssh]
-agent_user = "mlgate"
 admin_user = "gop"
 port = 22
 
@@ -28,7 +43,14 @@ port = 22
 remote = "origin"
 branch = "main"
 self_update_enabled = false
-agent_deploy_enabled = false
-nvidia_driver_branch = "580"
 
 [docs]
+
+[network]
+ml_gate_ip = "192.168.250.2"
+smb_ip = "192.168.250.3"
+gateway_ip = "192.168.250.1"
+vm_subnet_cidr = "192.168.248.0/22"
+corp_subnet_cidr = "192.168.100.0/23"
+vm_ip_range_start = "192.168.249.1"
+vm_ip_range_end = "192.168.249.254"

@@ -1,0 +1,45 @@
+services:
+  ml-smb:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ml-smb
+    restart: unless-stopped
+    environment:
+      ML_SMB_AUTHORIZED_KEYS: ${ML_SMB_AUTHORIZED_KEYS:-}
+    volumes:
+      - ${SMB_USERS_VOLUME:-ml_smb_users}:/srv/ml/users
+      - ${SMB_DATASETS_VOLUME:-ml_smb_datasets}:/srv/ml/datasets
+      - ${SMB_SAMBA_PRIVATE_VOLUME:-ml_smb_samba_private}:/var/lib/samba/private
+      - ${SMB_SAMBA_ETC_VOLUME:-ml_smb_samba_etc}:/etc/samba
+      - ${SMB_STATE_VOLUME:-ml_smb_state}:/var/lib/ml-smb
+    networks:
+      ml_lan:
+        ipv4_address: ${SMB_IP:-192.168.200.3}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "testparm -s /etc/samba/smb.conf >/dev/null && smbcontrol smbd ping >/dev/null",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  ml_lan:
+    driver: macvlan
+    driver_opts:
+      parent: ${MACVLAN_PARENT:-eth0}
+    ipam:
+      config:
+        - subnet: ${SMB_SUBNET:-192.168.200.0/22}
+          gateway: ${SMB_GATEWAY:-192.168.200.1}
+
+volumes:
+  ml_smb_users:
+  ml_smb_datasets:
+  ml_smb_samba_private:
+  ml_smb_samba_etc:
+  ml_smb_state:

@@ -1,39 +1,16 @@
 locals {
   e2e_vms = {
-    t-gates = {
-      vm_id         = 200
-      ip            = "192.168.250.10/24"
-      cores         = 2
-      memory_mb     = 2048
-      extra_disk_gb = 0
+    t-gate = {
+      vm_id     = 200
+      ip        = "192.168.250.10/22"
+      cores     = 2
+      memory_mb = 2048
     }
-    t-nas = {
-      vm_id         = 201
-      ip            = "192.168.250.11/24"
-      cores         = 1
-      memory_mb     = 1024
-      extra_disk_gb = 0
-    }
-    t-ml-1 = {
-      vm_id         = 211
-      ip            = "192.168.250.21/24"
-      cores         = 2
-      memory_mb     = 2048
-      extra_disk_gb = 0
-    }
-    t-ml-2 = {
-      vm_id         = 212
-      ip            = "192.168.250.22/24"
-      cores         = 2
-      memory_mb     = 2048
-      extra_disk_gb = 2
-    }
-    t-ml-3 = {
-      vm_id         = 213
-      ip            = "192.168.250.23/24"
-      cores         = 2
-      memory_mb     = 2048
-      extra_disk_gb = 0
+    t-smb = {
+      vm_id     = 201
+      ip        = "192.168.250.11/22"
+      cores     = 1
+      memory_mb = 1024
     }
   }
 }
@@ -45,16 +22,16 @@ resource "proxmox_virtual_environment_vm" "e2e" {
   node_name     = var.node_name
   vm_id         = each.value.vm_id
   started       = true
-  scsi_hardware = "virtio-scsi-pci"
+  scsi_hardware = "virtio-scsi-single"
 
   clone {
     vm_id        = var.template_vm_id
-    datastore_id = "local-lvm"
+    datastore_id = "local-zfs"
     full         = true
   }
 
   agent {
-    enabled = false
+    enabled = true
   }
 
   cpu {
@@ -67,20 +44,12 @@ resource "proxmox_virtual_environment_vm" "e2e" {
   }
 
   disk {
-    datastore_id = "local-lvm"
+    datastore_id = "local-zfs"
     interface    = "scsi0"
     size         = 20
     file_format  = "raw"
-  }
-
-  dynamic "disk" {
-    for_each = each.value.extra_disk_gb > 0 ? [each.value.extra_disk_gb] : []
-    content {
-      datastore_id = "local-lvm"
-      interface    = "scsi1"
-      size         = disk.value
-      file_format  = "raw"
-    }
+    discard      = "on"
+    iothread     = true
   }
 
   network_device {
@@ -88,10 +57,10 @@ resource "proxmox_virtual_environment_vm" "e2e" {
   }
 
   initialization {
-    datastore_id = "local-lvm"
+    datastore_id = "local-zfs"
 
     dns {
-      servers = ["10.0.2.3", "1.1.1.1"]
+      servers = [var.gateway, "10.0.2.3"]
     }
 
     ip_config {

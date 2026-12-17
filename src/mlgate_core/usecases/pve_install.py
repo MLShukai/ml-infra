@@ -1,0 +1,211 @@
+"""Unattended Proxmox VE HTTP installer (``/pve-install`` & ``/pve-firstboot``)."""
+
+import ipaddress
+
+from mlgate_core.errors import NotFoundError, ValidationError
+from mlgate_core.machines import normalize_mac
+from mlgate_core.ports import (
+    Clock,
+    MetricsClient,
+    NodeProvisioner,
+    Notifier,
+    Registry,
+)
+from mlgate_core.render import (
+    render_admin_pve_install_locked,
+    render_admin_pve_install_served,
+    render_admin_unknown_pve_install,
+)
+from mlgate_core.types import (
+    Actor,
+    CoreConfig,
+    Node,
+    Notification,
+    PveFirstbootResult,
+    PveInstallProbe,
+    PveInstallResponse,
+)
+from mlgate_core.usecases._common import effective_config, require_admin_actor
+from mlgate_core.usecases.nodes import onboard_node
+
+
+def _toml_str(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def render_pve_answer_toml(
+    node: Node,
+    *,
+    config: CoreConfig,
+    root_password_hash: str = "!",
+) -> str:
+    """Render Proxmox ``answer.toml`` targeting only ``node.install_disk``."""
+    prefix_len = ipaddress.IPv4Network(config.vm_subnet_cidr, strict=False).prefixlen
+    ssh_keys = (
+        f"[{_toml_str(config.onboard_ssh_public_key.strip())}]"
+        if config.onboard_ssh_public_key.strip()
+        else "[]"
+    )
+    firstboot_url = (
+        f"http://{config.ml_gate_ip}:{config.http_install_port}/pve-firstboot"
+    )
+    lines = [
+        "[global]",
+        'keyboard = "en-us"',
+        'country = "jp"',
+        f"fqdn = {_toml_str(f'{node.name}.ml.local')}",
+        'mailto = "admin@ml.local"',
+        'timezone = "Asia/Tokyo"',
+        f"root-password-hashed = {_toml_str(root_password_hash)}",
+        f"root-ssh-keys = {ssh_keys}",
+        "",
+        "[network]",
+        'source = "from-answer"',
+        f"cidr = {_toml_str(f'{node.ip}/{prefix_len}')}",
+        f"gateway = {_toml_str(config.gateway_ip)}",
+        f"dns = {_toml_str(config.gateway_ip)}",
+        "",
+        "[disk-setup]",
+        'filesystem = "zfs"',
+        'zfs.raid = "raid0"',
+        f"disk-list = [{_toml_str(node.install_disk)}]",
+        "",
+        "[first-boot]",
+        'source = "from-url"',
+        f"url = {_toml_str(firstboot_url)}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+async def handle_pve_install(
+    payload: PveInstallProbe,
+    *,
+    registry: Registry,
+    notifier: Notifier,
+    config: CoreConfig | None = None,
+    root_password_hash: str = "!",
+) -> PveInstallResponse:
+    """Handle ``POST /pve-install`` with atomic install-lock check-and-set."""
+    cfg = effective_config(config)
+
+    normalized_macs: list[str] = []
+    for raw_mac in payload.macs:
+        try:
+            normalized_macs.append(normalize_mac(raw_mac))
+        except ValidationError:
+            continue
+
+    for mac in normalized_macs:
+        status, node = registry.atomic_lock_node_for_install(mac)
+        if status == "ok" and node is not None:
+            answer = render_pve_answer_toml(
+                node,
+                config=cfg,
+                root_password_hash=root_password_hash,
+            )
+            await notifier.send(
+                Notification(
+                    destination="channel:admin",
+                    kind="pve_install_served",
+                    message=render_admin_pve_install_served(
+                        node, mac, env_tag=cfg.env_tag
+                    ),
+                )
+            )
+            return PveInstallResponse(status_code=200, answer_toml=answer)
+        if status == "locked" and node is not None:
+            await notifier.send(
+                Notification(
+                    destination="channel:admin",
+                    kind="pve_install_locked",
+                    message=render_admin_pve_install_locked(
+                        node, mac, env_tag=cfg.env_tag
+                    ),
+                )
+            )
+            return PveInstallResponse(
+                status_code=403,
+                locked_node=node.name,
+                reason="install_locked",
+            )
+
+    await notifier.send(
+        Notification(
+            destination="channel:admin",
+            kind="pve_install_unknown",
+            message=render_admin_unknown_pve_install(payload, env_tag=cfg.env_tag),
+        )
+    )
+    return PveInstallResponse(status_code=404, reason="unknown_mac")
+
+
+async def handle_pve_firstboot(
+    node_name_or_mac: str,
+    *,
+    registry: Registry,
+    provisioner: NodeProvisioner,
+    metrics: MetricsClient,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> PveFirstbootResult:
+    """Handle ``POST /pve-firstboot`` idempotently (only when ``state == 'installing'``)."""
+    cfg = effective_config(config)
+    cleaned = node_name_or_mac.strip()
+    node = registry.get_node(cleaned)
+    if node is None:
+        try:
+            mac = normalize_mac(cleaned)
+        except ValidationError:
+            mac = None
+        if mac is not None:
+            node = registry.get_node_by_mac(mac)
+
+    if node is None:
+        raise NotFoundError(f"ノード '{node_name_or_mac}' が見つかりません")
+
+    if node.state != "installing":
+        return PveFirstbootResult(node=node, triggered=False, onboard_result=None)
+
+    onboard_res = await onboard_node(
+        node.name,
+        registry=registry,
+        provisioner=provisioner,
+        metrics=metrics,
+        notifier=notifier,
+        clock=clock,
+        config=cfg,
+    )
+    return PveFirstbootResult(
+        node=onboard_res.node,
+        triggered=True,
+        onboard_result=onboard_res,
+    )
+
+
+async def unlock_node_install(
+    actor: Actor,
+    node_name: str,
+    *,
+    registry: Registry,
+    clock: Clock,
+) -> Node:
+    """Clear ``install_locked`` and return node to ``pending_install`` for re-install."""
+    admin_user = require_admin_actor(actor, registry)
+    node = registry.get_node(node_name.strip())
+    if node is None:
+        raise NotFoundError(f"ノード '{node_name}' が見つかりません")
+
+    registry.set_node_install_locked(node.name, False)
+    updated = registry.update_node_state(
+        node.name, "pending_install", onboard_step=None
+    )
+    registry.record_event(
+        at=clock.now(),
+        kind="node_install_unlocked",
+        user_id=admin_user.id if admin_user else None,
+        node=updated.name,
+    )
+    return updated

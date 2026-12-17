@@ -4,7 +4,7 @@
 [global]
 keyboard = "en-us"
 country = "jp"
-fqdn = "pve-e2e.test.local"
+fqdn = "pve-e2e-a.test.local"
 mailto = "e2e@example.invalid"
 timezone = "Asia/Tokyo"
 # Dummy placeholder hash for automated test installation only.
@@ -15,7 +15,8 @@ reboot-on-error = false
 source = "from-dhcp"
 
 [disk-setup]
-filesystem = "ext4"
+filesystem = "zfs"
+zfs.raid = "raid0"
 disk-list = ["vda"]
 
 [first-boot]

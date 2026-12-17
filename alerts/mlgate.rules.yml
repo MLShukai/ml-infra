@@ -1,32 +1,25 @@
-# Prometheus alert rules managed in git (specs/04_status_spec.md §7).
+# Prometheus alert rules managed in git (specs/04_status_spec.md §5).
 groups:
   - name: mlgate
     rules:
-      - alert: MachineDown
-        expr: up{job="node"} == 0
+      - alert: NodeDown
+        expr: up{job="pve_node",maintenance="false"} == 0
         for: 5m
         labels:
           severity: critical
         annotations:
-          summary: "Machine {{ $labels.instance }} is unreachable"
+          summary: "Proxmox node {{ $labels.node }} is unreachable"
 
-      - alert: MlgateTickStale
-        expr: (time() - mlgate_tick_timestamp_seconds) > 300
-        for: 1m
-        labels:
-          severity: warning
-        annotations:
-          summary: "mlgate tick on {{ $labels.instance }} has not updated for 5m"
-
-      - alert: DiskUsageHigh
+      - alert: NodeStorageHigh
         expr: >
-          (1 - (node_filesystem_avail_bytes{mountpoint=~"/|/home|/mnt/.*",fstype!~"tmpfs|overlay"}
-          / node_filesystem_size_bytes{mountpoint=~"/|/home|/mnt/.*",fstype!~"tmpfs|overlay"})) > 0.90
+          (1 - (node_filesystem_avail_bytes{job="pve_node",mountpoint="/"}
+          / node_filesystem_size_bytes{job="pve_node",mountpoint="/"})) > 0.85
+          or (mlgate_node_storage_used_bytes / mlgate_node_storage_total_bytes) > 0.85
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "Disk usage exceeds 90% on {{ $labels.instance }} ({{ $labels.mountpoint }})"
+          summary: "Node storage usage exceeds 85% on {{ $labels.node }}"
 
       - alert: GpuTemperatureHigh
         expr: mlgate_gpu_temperature_celsius > 85
@@ -34,20 +27,12 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "GPU {{ $labels.gpu }} temperature exceeds 85C on {{ $labels.instance }}"
-
-      - alert: NasNotMounted
-        expr: mlgate_nas_mounted == 0
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "/nas is not mounted on {{ $labels.instance }}"
+          summary: "GPU {{ $labels.gpu }} temperature exceeds 85C on {{ $labels.vm }}"
 
       - alert: BackupStale
         expr: (time() - mlgate_backup_last_success_timestamp_seconds) > 7200
         for: 5m
         labels:
-          severity: warning
+          severity: critical
         annotations:
-          summary: "ml-gates backup ({{ $labels.target }}) is older than 2 hours"
+          summary: "ml-gate backup ({{ $labels.target }}) is older than 2 hours"

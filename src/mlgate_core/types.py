@@ -1,19 +1,47 @@
 """Pure domain models, port payloads, UI specs, and use-case results."""
 
-from dataclasses import dataclass
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal
+from typing import Literal, cast, override
 
-type MachineState = Literal["onboarding", "active", "retiring", "retired"]
-type PackageState = Literal["pending", "approved", "rejected", "removed"]
-type PackageInstallState = Literal["installed", "failed", "removed"]
-type UserStatus = Literal["active", "pending_deletion", "deleted"]
-type MachineVisualStatus = Literal[
-    "down", "maintenance", "occupied", "idle_leftover", "idle"
+from mlgate_core.errors import ValidationError
+from mlgate_core.machines import ExtraPoolDef, ExtraPoolName, MachinesConfig
+
+type NodeState = Literal[
+    "pending_install",
+    "installing",
+    "onboarding",
+    "active",
+    "retiring",
+    "retired",
 ]
-type AccountState = Literal["active", "purged"]
-type ConfigScopeKind = Literal["global", "tag", "machine"]
+type VmState = Literal[
+    "create_queued",
+    "running",
+    "stopped",
+    "start_queued",
+    "destroyed",
+]
+type VmImage = Literal["default", "desktop", "raw"]
+type UserStatus = Literal["active", "pending_deletion", "deleted"]
+type NodeVisualStatus = Literal["down", "maintenance", "free", "partial", "full"]
+type ConfigScopeKind = Literal["global", "flavor", "node"]
 type ButtonStyle = Literal["primary", "secondary", "success", "danger"]
+
+
+class UnsetType:
+    """Sentinel type distinguishing omitted keyword arguments from ``None``."""
+
+    __slots__ = ()
+
+    @override
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET = UnsetType()
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,8 +53,16 @@ class CoreConfig:
     user_guide_url: str | None = None
     env_tag: str = ""
     admin_role_id: str | None = None
-    nvidia_driver_branch: str = "580"
     onboard_ssh_public_key: str = ""
+    ml_gate_ip: str = "192.168.200.2"
+    http_install_port: int = 8880
+    smb_ip: str = "192.168.200.3"
+    gateway_ip: str = "192.168.200.1"
+    vm_subnet_cidr: str = "192.168.200.0/22"
+    corp_subnet_cidr: str = "192.168.100.0/23"
+    vm_ip_range_start: str = "192.168.201.1"
+    vm_ip_range_end: str = "192.168.203.254"
+    host_reserved_ram_gb: int = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,110 +124,225 @@ class InspectedKey:
 
 
 @dataclass(frozen=True, slots=True)
-class Account:
-    """Per-machine Linux account tracking record."""
+class NodeGpuInfo:
+    """Discovered passthrough GPU entry inside a Proxmox node's inventory."""
 
-    user_id: int
-    machine: str
-    state: AccountState
-    keys_synced: bool
-    ts_invite_id: str | None
-    created_at: datetime
+    gpu_id: str
+    gpu_type: str
+    pci_address: str
+    iommu_group: int
+    vram_gb: int
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize GPU entry to JSON-compatible dict."""
+        return {
+            "gpu_id": self.gpu_id,
+            "gpu_type": self.gpu_type,
+            "pci_address": self.pci_address,
+            "iommu_group": self.iommu_group,
+            "vram_gb": self.vram_gb,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> "NodeGpuInfo":
+        """Deserialize GPU entry from JSON dict."""
+        gpu_id = raw.get("gpu_id")
+        gpu_type = raw.get("gpu_type")
+        pci_address = raw.get("pci_address")
+        iommu_group = raw.get("iommu_group")
+        vram_gb = raw.get("vram_gb")
+        if (
+            not isinstance(gpu_id, str)
+            or not isinstance(gpu_type, str)
+            or not isinstance(pci_address, str)
+            or not isinstance(iommu_group, int)
+            or isinstance(iommu_group, bool)
+            or not isinstance(vram_gb, int)
+            or isinstance(vram_gb, bool)
+        ):
+            raise ValidationError("NodeGpuInfo の JSON 形式が不正です")
+        return cls(
+            gpu_id=gpu_id,
+            gpu_type=gpu_type,
+            pci_address=pci_address,
+            iommu_group=iommu_group,
+            vram_gb=vram_gb,
+        )
 
 
 @dataclass(frozen=True, slots=True)
-class StorageHomeDef:
-    """Declarative secondary disk definition for ``/home``."""
+class NodeInventory:
+    """Probed hardware and storage inventory for a Proxmox node."""
 
-    device: str
-    fstype: str = "ext4"
+    cpu_cores: int
+    ram_gb: int
+    gpus: tuple[NodeGpuInfo, ...]
+    pools: dict[str, dict[str, int]] = field(default_factory=dict[str, dict[str, int]])
+    iommu_isolated: bool = True
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize inventory to JSON-compatible dict."""
+        return {
+            "cpu_cores": self.cpu_cores,
+            "ram_gb": self.ram_gb,
+            "gpus": [g.to_dict() for g in self.gpus],
+            "pools": {k: dict(v) for k, v in self.pools.items()},
+            "iommu_isolated": self.iommu_isolated,
+        }
+
+    def to_json(self) -> str:
+        """Serialize inventory into JSON string."""
+        return json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True)
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> "NodeInventory":
+        """Deserialize inventory from JSON dict."""
+        cpu_cores = raw.get("cpu_cores")
+        ram_gb = raw.get("ram_gb")
+        raw_gpus = raw.get("gpus", [])
+        raw_pools = raw.get("pools", {})
+        iommu_isolated = raw.get("iommu_isolated", True)
+        if (
+            not isinstance(cpu_cores, int)
+            or isinstance(cpu_cores, bool)
+            or not isinstance(ram_gb, int)
+            or isinstance(ram_gb, bool)
+            or not isinstance(raw_gpus, list)
+            or not isinstance(raw_pools, Mapping)
+            or not isinstance(iommu_isolated, bool)
+        ):
+            raise ValidationError("NodeInventory の JSON 形式が不正です")
+
+        gpus: list[NodeGpuInfo] = []
+        for item in cast(list[object], raw_gpus):
+            if not isinstance(item, Mapping):
+                raise ValidationError("NodeInventory.gpus 要素が不正です")
+            gpus.append(NodeGpuInfo.from_dict(cast(Mapping[str, object], item)))
+
+        pools: dict[str, dict[str, int]] = {}
+        for pname, pstats in cast(Mapping[object, object], raw_pools).items():
+            if not isinstance(pname, str) or not isinstance(pstats, Mapping):
+                raise ValidationError("NodeInventory.pools 形式が不正です")
+            inner: dict[str, int] = {}
+            for skey, sval in cast(Mapping[object, object], pstats).items():
+                if (
+                    not isinstance(skey, str)
+                    or not isinstance(sval, int)
+                    or isinstance(sval, bool)
+                ):
+                    raise ValidationError("NodeInventory.pools 値が不正です")
+                inner[skey] = sval
+            pools[pname] = inner
+
+        return cls(
+            cpu_cores=cpu_cores,
+            ram_gb=ram_gb,
+            gpus=tuple(gpus),
+            pools=pools,
+            iommu_isolated=iommu_isolated,
+        )
+
+    @classmethod
+    def from_json(cls, raw_json: str) -> "NodeInventory":
+        """Deserialize inventory from JSON string."""
+        loaded = cast(object, json.loads(raw_json))
+        if not isinstance(loaded, Mapping):
+            raise ValidationError(
+                "NodeInventory JSON はオブジェクトである必要があります"
+            )
+        return cls.from_dict(cast(Mapping[str, object], loaded))
 
 
 @dataclass(frozen=True, slots=True)
-class StorageVolumeDef:
-    """Declarative per-machine extra storage volume exposed as ``~/<name>``."""
-
-    name: str
-    device: str
-    mountpoint: str
-    fstype: str = "ext4"
-
-
-@dataclass(frozen=True, slots=True)
-class StorageConfigDef:
-    """Optional per-machine disk storage layout."""
-
-    home: StorageHomeDef | None = None
-    volumes: tuple[StorageVolumeDef, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class MachineDef:
-    """Declarative machine entry parsed from ``machines.yaml``."""
+class Node:
+    """Standalone Proxmox VE physical node record stored in the registry."""
 
     name: str
     ip: str
-    os: str
-    gpu: str
-    gpus: int
-    shared: bool
-    manual_tags: tuple[str, ...] = ()
-    display: str = "nvidia"
-    sort_order: int = 0
-    state: Literal["active", "retire"] = "active"
-    nvidia_driver_branch: str | None = None
-    storage: StorageConfigDef | None = None
-
-    @property
-    def all_tags(self) -> tuple[str, ...]:
-        """Compute deduplicated auto-tags union manual tags."""
-        auto: list[str] = []
-        if self.gpu == "nvidia":
-            auto.append("nvidia")
-        elif self.gpu == "amd":
-            auto.append("amd")
-        else:
-            auto.append("cpu-only")
-        if self.gpus >= 2:
-            auto.append("multigpu")
-        auto.append(self.os)
-
-        seen: set[str] = set()
-        merged: list[str] = []
-        for tag in (*auto, *self.manual_tags):
-            if tag not in seen:
-                seen.add(tag)
-                merged.append(tag)
-        return tuple(merged)
-
-
-@dataclass(frozen=True, slots=True)
-class Machine:
-    """Managed ML machine state stored in the registry."""
-
-    name: str
-    ip: str
-    ts_device_id: str
-    tags: tuple[str, ...]
-    state: MachineState
+    mac: str | None
+    state: NodeState
+    install_locked: bool
+    maintenance: bool
     onboard_step: str | None
-    inventory: dict[str, object] | None
-    enabled: bool
-    events_seq: int
-    config_synced: bool
-    packages_synced: bool
-    admins_synced: bool
-    os: str
-    gpu: str
-    gpus: int
-    shared: bool
-    display: str
-    sort_order: int
+    inventory: NodeInventory | None
+    templates_rev: str | None
+    install_disk: str = ""
+    gpus: dict[str, int] = field(default_factory=dict[str, int])
+    extra_pools: dict[ExtraPoolName, ExtraPoolDef] = field(
+        default_factory=dict[ExtraPoolName, ExtraPoolDef]
+    )
+    allow_flavors: tuple[str, ...] = ()
+    pci_devices: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Vm:
+    """Tenant GPU VM lifecycle record stored in the registry."""
+
+    id: int
+    name: str
+    user_id: int
+    node: str | None
+    vmid: int | None
+    ip: str
+    flavor: str
+    image: VmImage
+    state: VmState
+    assigned_gpus: tuple[str, ...] | None
+    requested_duration_s: int
+    queued_at: datetime | None
+    started_at: datetime | None
+    expires_at: datetime | None
+    expiring_notified: bool
+    created_at: datetime
+    destroyed_at: datetime | None = None
+    needs_identity_regen: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopCredentials:
+    """Remote desktop connection details generated inside a ``desktop`` VM."""
+
+    username: str
+    ip: str
+    rdp_port: int = 3389
+    sunshine_port: int = 47989
+    sunshine_web_port: int = 47990
+    password: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SmbAccountCredentials:
+    """POSIX/Samba credentials managed on ``ml-smb``."""
+
+    username: str
+    uid: int
+    secret: str
+
+
+@dataclass(frozen=True, slots=True)
+class TailscaleInvite:
+    """Tailscale tailnet membership invitation."""
+
+    id: str
+    email: str
+    invite_url: str | None
+    accepted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class NodeStorageMetric:
+    """Storage pool capacity/usage for a Proxmox node."""
+
+    node: str
+    pool: str
+    used_bytes: int
+    total_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
 class GpuMetric:
-    """Point-in-time metrics for a single GPU device."""
+    """Point-in-time GPU metrics reported by a running guest VM."""
 
     index: int
     name: str
@@ -200,41 +351,39 @@ class GpuMetric:
     memory_total_bytes: int
     temperature_celsius: float
     power_watts: float
-    user_memories: tuple[tuple[str, str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
-class MachineMetrics:
-    """Prometheus snapshot for one machine."""
+class NodeHostMetrics:
+    """Prometheus host metrics snapshot for one Proxmox node."""
 
-    machine: str
+    node: str
     up: bool
-    tick_timestamp: datetime | None
     down_since_seconds: int | None
     cpu_cores: int
     load1: float
     mem_used_bytes: int
     mem_total_bytes: int
-    disk_root_ratio: float
-    disk_home_ratio: float
-    nas_mounted: bool
-    maintenance: bool
-    holder: str | None
-    holder_expires: datetime | None
-    queue: tuple[tuple[str, int], ...]
-    last_holder: str | None
-    leftovers: tuple[tuple[str, str], ...]
-    logged_in_users: tuple[str, ...]
-    gpus: tuple[GpuMetric, ...]
-    reboot_required_days: int = 0
+    storage_pools: tuple[NodeStorageMetric, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
-class ClusterSnapshot:
-    """Cluster-wide Prometheus scrape snapshot."""
+class VmMetrics:
+    """Prometheus metrics snapshot for one running guest VM."""
+
+    vm_name: str
+    ip: str
+    up: bool
+    gpus: tuple[GpuMetric, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ClusterMetricsSnapshot:
+    """Cluster-wide Prometheus scrape snapshot across nodes and running VMs."""
 
     collected_at: datetime
-    machines: dict[str, MachineMetrics]
+    nodes: dict[str, NodeHostMetrics]
+    vms: dict[str, VmMetrics]
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,47 +398,16 @@ class SettingRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class PackageRecord:
-    """Extra OS package request/approval record."""
-
-    id: int
-    name: str
-    target: str
-    state: PackageState
-    reason: str | None
-    requested_by: int | None
-    requested_at: datetime
-    decided_by: int | None
-    decided_at: datetime | None
-    reject_reason: str | None
-    admin_message_id: str | None = None
-    reminded_at: datetime | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class PackageStatusRecord:
-    """Per-machine installation status for an extra package."""
-
-    package_id: int
-    machine: str
-    state: PackageInstallState
-    version: str | None
-    message: str | None
-    updated_at: datetime
-
-
-@dataclass(frozen=True, slots=True)
 class AuditEvent:
-    """Recorded machine or control-plane event."""
+    """Recorded control-plane audit event."""
 
     id: int
     at: datetime
-    machine: str | None
-    seq: int | None
     kind: str
     user_id: int | None
+    vm_id: int | None
+    node: str | None
     payload: dict[str, object] | None
-    notified: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,201 +419,6 @@ class StatusMessageRecord:
     message_id: str
     content_hash: str
     updated_at: datetime
-
-
-# ---------------------------------------------------------------------------
-# Port I/O DTOs
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class AgentEvent:
-    """Single event read from ``mlgate events --since``."""
-
-    seq: int
-    at: datetime
-    kind: str
-    user: str | None
-    payload: dict[str, object]
-
-
-@dataclass(frozen=True, slots=True)
-class AccountCreateResult:
-    """Result from ``mlgate account-create``."""
-
-    user: str
-    uid: int
-    created: bool
-
-
-@dataclass(frozen=True, slots=True)
-class KeysSetResult:
-    """Result from ``mlgate keys-set`` or ``mlgate account-enable``."""
-
-    user: str
-    count: int
-
-
-@dataclass(frozen=True, slots=True)
-class AdminsSetResult:
-    """Result from ``mlgate admins-set``."""
-
-    count: int
-
-
-@dataclass(frozen=True, slots=True)
-class AccountDisableResult:
-    """Result from ``mlgate account-disable``."""
-
-    user: str
-    released: bool
-    emitted_seqs: tuple[int, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class AccountPurgeResult:
-    """Result from ``mlgate account-purge``."""
-
-    user: str
-    purged: bool
-    emitted_seqs: tuple[int, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class MachineAccountInfo:
-    """Existing ``mlusers`` account returned by ``mlgate accounts``."""
-
-    user: str
-    uid: int
-
-
-@dataclass(frozen=True, slots=True)
-class DesktopCredentials:
-    """Remote desktop connection details generated by ``mlgate``."""
-
-    user: str
-    rdp_port: int
-    sunshine_port: int
-    password: str
-
-
-@dataclass(frozen=True, slots=True)
-class AgentRequestResult:
-    """Result from ``mlgate request``."""
-
-    ok: bool
-    status: Literal["acquired", "queued", "error"]
-    expires: datetime | None = None
-    position: int | None = None
-    leftover_killed: tuple[str, ...] = ()
-    desktop: DesktopCredentials | None = None
-    desktop_error: str | None = None
-    emitted_seqs: tuple[int, ...] = ()
-    error_code: str | None = None
-    message: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class AgentReleaseResult:
-    """Result from ``mlgate release``."""
-
-    status: Literal["handover", "released", "unbooked", "noop"]
-    previous_holder: str | None = None
-    new_holder: str | None = None
-    new_expires: datetime | None = None
-    desktop: DesktopCredentials | None = None
-    desktop_error: str | None = None
-    emitted_seqs: tuple[int, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class AgentWipeResult:
-    """Result from ``mlgate wipe``."""
-
-    user: str
-    emitted_seqs: tuple[int, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class AgentDesktopResult:
-    """Result from ``mlgate desktop <on|off>``."""
-
-    state: Literal["on", "off"]
-    user: str
-    credentials: DesktopCredentials | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class AgentEventsResult:
-    """Result from ``mlgate events --since``."""
-
-    events: tuple[AgentEvent, ...]
-    last_seq: int
-
-
-@dataclass(frozen=True, slots=True)
-class AgentPkgCheckResult:
-    """Result from ``mlgate pkg-check``."""
-
-    name: str
-    found: bool
-    version: str | None
-    description: str | None
-    is_base: bool
-
-
-@dataclass(frozen=True, slots=True)
-class AgentPkgCheckRemoveResult:
-    """Result from ``mlgate pkg-check-remove``."""
-
-    name: str
-    safe: bool
-    blocked_by_base: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class AgentPkgApplyItem:
-    """Per-package outcome from ``mlgate pkg-apply``."""
-
-    name: str
-    state: PackageInstallState
-    version: str | None = None
-    message: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class AgentPkgApplyResult:
-    """Result from ``mlgate pkg-apply``."""
-
-    results: tuple[AgentPkgApplyItem, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class AgentStatusResult:
-    """Summary returned by ``mlgate status``."""
-
-    holder: str | None
-    holder_expires: datetime | None
-    queue: tuple[str, ...]
-    maintenance: bool
-
-
-@dataclass(frozen=True, slots=True)
-class TailscaleInvite:
-    """Tailscale device sharing invite."""
-
-    id: str
-    email: str
-    invite_url: str | None
-    accepted: bool
-
-
-@dataclass(frozen=True, slots=True)
-class BasePackages:
-    """Parsed ``packages/base.yaml`` contents."""
-
-    all: tuple[str, ...]
-    tags: dict[str, tuple[str, ...]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,24 +434,12 @@ class GitSyncState:
     """Snapshot produced by ``GitSource.fetch_and_check``."""
 
     commit_sha: str
-    machines: tuple[MachineDef, ...]
-    base_packages: BasePackages
+    machines_config: MachinesConfig | None
     alerts: tuple[AlertRuleFile, ...]
     machines_yaml_hash: str
-    base_packages_hash: str
     alerts_hash: str
     ci_passed: bool | None = None
     error: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class OnboardProvisionResult:
-    """Result returned by ``ProvisionRunner.run_onboard_steps``."""
-
-    inventory: dict[str, object]
-    ts_login_url: str | None = None
-    os_match: bool = True
-    os_detail: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -550,8 +461,36 @@ class UpdateResult:
     rolled_back: bool = False
     old_sha: str | None = None
     new_sha: str | None = None
-    agent_deployed: bool = False
     error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PveInstallDisk:
+    """Disk entry reported by Proxmox auto-installer HTTP probe."""
+
+    devpath: str
+    model: str | None = None
+    size_bytes: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PveInstallProbe:
+    """Hardware probe payload sent by ``POST /pve-install``."""
+
+    macs: tuple[str, ...]
+    dmi_product: str | None = None
+    dmi_manufacturer: str | None = None
+    disks: tuple[PveInstallDisk, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PveInstallResponse:
+    """Outcome of ``handle_pve_install``."""
+
+    status_code: int
+    answer_toml: str | None = None
+    locked_node: str | None = None
+    reason: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -634,7 +573,8 @@ class Notification:
     kind: str
     message: DiscordMessage
     target_user_discord_id: str | None = None
-    fallback_on_dm_block: bool = True
+    fallback_on_dm_block: bool = False
+    fallback_discord_id: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -662,41 +602,7 @@ class RegisterResult:
     key_results: tuple[KeyLineResult, ...]
     dm_ok: bool
     ts_email_changed: bool = False
-    invites_cleared: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class DeleteUserResult:
-    """Outcome of ``delete_user``."""
-
-    user: User
-    delete_at: datetime
-    machine_results: tuple[tuple[str, bool, str | None], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class RestoreUserResult:
-    """Outcome of ``restore_user``."""
-
-    user: User
-    machine_results: tuple[tuple[str, bool, str | None], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class PurgedUserSummary:
-    """Per-user outcome of ``process_due_deletions``."""
-
-    user: User
-    machine_results: tuple[tuple[str, bool, str | None], ...]
-    nas_removed: bool
-    manual_revoke_machines: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class DueDeletionsResult:
-    """Outcome of ``process_due_deletions``."""
-
-    processed: tuple[PurgedUserSummary, ...]
+    ts_invite_sent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -706,7 +612,7 @@ class AddKeysResult:
     user: User
     key_results: tuple[KeyLineResult, ...]
     added_count: int
-    machine_results: tuple[tuple[str, bool, str | None], ...]
+    vm_results: tuple[tuple[str, bool, str | None], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -715,7 +621,7 @@ class RemoveKeyResult:
 
     user: User
     removed_key: SshKey
-    machine_results: tuple[tuple[str, bool, str | None], ...]
+    vm_results: tuple[tuple[str, bool, str | None], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -727,142 +633,144 @@ class ListKeysResult:
 
 
 @dataclass(frozen=True, slots=True)
-class RequestMachineOutcome:
-    """Per-machine outcome of ``request_machines``."""
+class RequestVmResult:
+    """Outcome of ``request_vm``."""
 
-    machine: str
-    ok: bool
-    status: Literal["acquired", "queued", "error"]
-    expires: datetime | None = None
-    position: int | None = None
-    first_time_machine: bool = False
-    ts_invite_sent: bool = False
+    vm: Vm
+    user: User
+    status: Literal["running", "create_queued"]
+    queue_position: int | None = None
     desktop_credentials: DesktopCredentials | None = None
     desktop_error: str | None = None
     dm_blocked: bool = False
-    error: str | None = None
+    user_guide_url: str | None = None
+    is_first_request: bool = False
 
 
 @dataclass(frozen=True, slots=True)
-class RequestMachinesResult:
-    """Outcome of ``request_machines``."""
+class ShutdownVmResult:
+    """Outcome of ``shutdown_vm``."""
 
-    user: User
-    duration_s: int | None
-    desktop: bool
-    outcomes: tuple[RequestMachineOutcome, ...]
+    vm: Vm
+    previous_state: VmState
+    dispatched: tuple[Vm, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
-class ReleaseMachineOutcome:
-    """Per-machine outcome of ``release_machines``."""
+class StartVmResult:
+    """Outcome of ``start_vm``."""
 
-    machine: str
-    ok: bool
-    status: Literal["handover", "released", "unbooked", "noop", "error"]
-    new_holder: str | None = None
+    vm: Vm
+    status: Literal["running", "start_queued"]
+    queue_position: int | None = None
+    flavor_changed: bool = False
+    desktop_credentials: DesktopCredentials | None = None
+    desktop_error: str | None = None
     dm_blocked: bool = False
-    error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class ReleaseMachinesResult:
-    """Outcome of ``release_machines``."""
+class ExtendVmResult:
+    """Outcome of ``extend_vm``."""
 
-    actor_username: str | None
-    is_admin: bool
-    outcomes: tuple[ReleaseMachineOutcome, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class WipeMachineOutcome:
-    """Per-machine outcome of ``wipe_machines``."""
-
-    machine: str
-    ok: bool
-    account_purged: bool = False
-    ts_invite_deleted: bool = False
-    manual_revoke_required: bool = False
-    error: str | None = None
+    vm: Vm
+    old_expires_at: datetime | None
+    new_expires_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
-class WipeMachinesResult:
-    """Outcome of ``wipe_machines``."""
+class CloneVmResult:
+    """Outcome of ``clone_vm``."""
 
-    user: User
-    outcomes: tuple[WipeMachineOutcome, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class DesktopMachineOutcome:
-    """Per-machine outcome of ``desktop_control``."""
-
-    machine: str
-    ok: bool
-    state: Literal["on", "off"]
-    credentials: DesktopCredentials | None = None
-    dm_blocked: bool = False
-    error: str | None = None
+    source_vm: Vm
+    cloned_vm: Vm
 
 
 @dataclass(frozen=True, slots=True)
-class DesktopControlResult:
+class DestroyVmResult:
+    """Outcome of ``destroy_vm``."""
+
+    vm: Vm
+    previous_state: VmState
+    ip_released: str
+    dispatched: tuple[Vm, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopInfoResult:
     """Outcome of ``desktop_control``."""
 
-    state: Literal["on", "off"]
-    outcomes: tuple[DesktopMachineOutcome, ...]
+    vm: Vm
+    credentials: DesktopCredentials
+    dm_blocked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
-class MaintenanceMachineOutcome:
-    """Per-machine outcome of ``maintenance_control``."""
+class VmStatusEntry:
+    """VM entry paired with live metrics and optional queue position."""
 
-    machine: str
-    ok: bool
-    maintenance: bool
-    error: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class MaintenanceControlResult:
-    """Outcome of ``maintenance_control``."""
-
-    maintenance: bool
-    outcomes: tuple[MaintenanceMachineOutcome, ...]
+    vm: Vm
+    owner_username: str | None = None
+    metrics: VmMetrics | None = None
+    queue_position: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class MachineStatusEntry:
-    """Combined machine metadata, Prometheus metrics, and computed visual state."""
+class NodeStatusEntry:
+    """Combined Proxmox node metadata, Prometheus metrics, and GPU occupancy."""
 
-    machine: Machine
-    metrics: MachineMetrics | None
-    visual_status: MachineVisualStatus
+    node: Node
+    metrics: NodeHostMetrics | None
+    visual_status: NodeVisualStatus
+    running_vms: tuple[VmStatusEntry, ...] = ()
+    stopped_count: int = 0
+    queued_start_count: int = 0
+    free_gpus: dict[str, int] = field(default_factory=dict[str, int])
+    total_gpus: dict[str, int] = field(default_factory=dict[str, int])
+
+
+@dataclass(frozen=True, slots=True)
+class QueueSummaryEntry:
+    """Queued VM summary item shown on cluster status board."""
+
+    gpu_label: str
+    username: str
+    flavor: str
 
 
 @dataclass(frozen=True, slots=True)
 class StatusListResult:
-    """Paginated status list returned by ``get_status_list``."""
+    """Result returned by ``get_status_list`` for cluster overview or ``mine``."""
 
-    entries: tuple[MachineStatusEntry, ...]
+    mode: Literal["cluster", "mine"]
+    entries: tuple[NodeStatusEntry, ...]
     collected_at: datetime
     tailnet: str
+    my_vms: tuple[VmStatusEntry, ...] = ()
+    vm_limit: int = 5
+    queue_items: tuple[QueueSummaryEntry, ...] = ()
+    available_flavors: tuple[str, ...] = ()
     page: int = 0
     total_pages: int = 1
-    selector: str = "all"
 
 
 @dataclass(frozen=True, slots=True)
 class StatusDetailResult:
-    """Detailed machine status returned by ``get_status_detail``."""
+    """Detailed single-node status returned by ``get_status_detail``."""
 
-    machine: Machine
-    metrics: MachineMetrics | None
-    visual_status: MachineVisualStatus
+    node: Node
+    metrics: NodeHostMetrics | None
+    visual_status: NodeVisualStatus
+    running_vms: tuple[VmStatusEntry, ...]
+    stopped_vms: tuple[Vm, ...]
+    start_queued_vms: tuple[Vm, ...]
+    free_gpus: dict[str, int]
+    total_gpus: dict[str, int]
+    used_vcpus: int
+    total_vcpus: int
+    used_ram_gb: int
+    total_ram_gb: int
     collected_at: datetime
-    tailnet: str
-    package_statuses: tuple[tuple[str, PackageStatusRecord], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -876,69 +784,47 @@ class StatusBoardSyncResult:
 
 
 @dataclass(frozen=True, slots=True)
-class PackageRequestResult:
-    """Outcome of ``request_package``."""
+class MaintenanceResult:
+    """Outcome of ``maintenance_control``."""
 
-    package: PackageRecord
-    merged_with_existing: bool
-    candidate_version: str | None
-    description: str | None
-    target_machines: tuple[str, ...]
+    node: Node
+    maintenance: bool
 
 
 @dataclass(frozen=True, slots=True)
-class PackageDecisionResult:
-    """Outcome of ``approve_package`` / ``reject_package``."""
+class DeleteUserResult:
+    """Outcome of ``delete_user``."""
 
-    package: PackageRecord
-    approved: bool
-    decided_by: str
-    apply_results: tuple[tuple[str, bool, str | None], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class PackageAddResult:
-    """Outcome of ``add_package``."""
-
-    package: PackageRecord
-    updated_existing: bool
-    apply_results: tuple[tuple[str, bool, str | None], ...]
+    user: User
+    delete_at: datetime
+    stopped_vms: tuple[str, ...] = ()
+    cancelled_queues: tuple[str, ...] = ()
+    smb_disabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)
-class PackageRemoveResult:
-    """Outcome of ``remove_package``."""
+class RestoreUserResult:
+    """Outcome of ``restore_user``."""
 
-    package: PackageRecord
-    full_removal: bool
-    apply_results: tuple[tuple[str, bool, str | None], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class PackageListItem:
-    """Joined package row for ``list_packages``."""
-
-    package: PackageRecord
-    requester_usernames: tuple[str, ...]
-    decider_username: str | None
-    statuses: tuple[PackageStatusRecord, ...]
+    user: User
+    smb_enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)
-class PackageListResult:
-    """Outcome of ``list_packages``."""
+class PurgedUserSummary:
+    """Per-user outcome of ``process_due_deletions``."""
 
-    items: tuple[PackageListItem, ...]
-    target: str | None = None
+    user: User
+    destroyed_vms: tuple[str, ...] = ()
+    failed_vms: tuple[tuple[str, str], ...] = ()
+    smb_deleted: bool = True
 
 
 @dataclass(frozen=True, slots=True)
-class PackageSyncResult:
-    """Outcome of ``sync_packages``."""
+class DueDeletionsResult:
+    """Outcome of ``process_due_deletions``."""
 
-    machines_synced: int
-    failed_machines: tuple[str, ...]
-    alerts_sent: int
+    processed: tuple[PurgedUserSummary, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -969,7 +855,6 @@ class ConfigSetResult:
     scope: str
     old_value: str
     new_value: str
-    machines_pushed: tuple[tuple[str, bool, str | None], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -980,78 +865,61 @@ class ConfigResetResult:
     scope: str
     previous_value: str | None
     effective_value: str
-    machines_pushed: tuple[tuple[str, bool, str | None], ...]
 
 
 @dataclass(frozen=True, slots=True)
-class MachineSyncResult:
-    """Outcome of ``sync_machines_from_yaml``."""
+class OnboardNodeResult:
+    """Outcome of ``onboard_node``."""
 
-    added: tuple[str, ...]
-    updated: tuple[str, ...]
-    retiring: tuple[str, ...]
-    tag_conflicts: tuple[str, ...]
-    base_packages_synced: bool
-    alerts_synced: bool
-    error: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class OnboardMachineResult:
-    """Outcome of ``onboard_machine``."""
-
-    machine: Machine
+    node: Node
     completed_steps: tuple[str, ...]
-    ts_login_url: str | None = None
-    inventory_warnings: tuple[str, ...] = ()
     failed_step: str | None = None
     error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class RetireMachineResult:
-    """Outcome of ``retire_machine``."""
+class PveFirstbootResult:
+    """Outcome of ``handle_pve_firstboot``."""
 
-    machine: Machine
+    node: Node
+    triggered: bool
+    onboard_result: OnboardNodeResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RetireNodeResult:
+    """Outcome of ``retire_node``."""
+
+    node: Node
     completed: bool
-    waiting_for_release: bool
-    wiped_users: tuple[str, ...] = ()
-    manual_revoke_users: tuple[str, ...] = ()
+    waiting_for_destroy: bool
+    remaining_vms: int = 0
+    notified_users: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
-class ReconcileAccountsResult:
-    """Outcome of ``reconcile_accounts``."""
+class SyncMachinesResult:
+    """Outcome of ``sync_machines_from_yaml``."""
 
-    max_uid_found: int
-    uid_floor_updated: bool
-    unmanaged_accounts: tuple[tuple[str, str, int], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class AdminRoleSyncResult:
-    """Outcome of ``sync_admin_roles``."""
-
-    updated_users: tuple[str, ...]
-    pushed_machines: tuple[tuple[str, bool], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class PollEventsResult:
-    """Outcome of ``poll_events_1m``."""
-
-    events_processed: int
-    notifications_sent: int
-    errors: tuple[tuple[str, str], ...] = ()
+    added: tuple[str, ...] = ()
+    updated: tuple[str, ...] = ()
+    retiring: tuple[str, ...] = ()
+    alerts_synced: bool = False
+    error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Periodic1mResult:
     """Outcome of ``run_1m_tasks``."""
 
-    events: PollEventsResult
-    status_sync: StatusBoardSyncResult | None
-    backup_ran: bool
+    expiring_notified: int = 0
+    expired_shutdown: int = 0
+    poweroff_synced: int = 0
+    missing_synced: int = 0
+    dispatched: int = 0
+    storage_published: int = 0
+    status_sync: StatusBoardSyncResult | None = None
+    errors: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1059,6 +927,7 @@ class Periodic5mResult:
     """Outcome of ``run_5m_tasks``."""
 
     git_synced: bool
+    sync_result: SyncMachinesResult | None = None
     self_update: UpdateResult | None = None
     error: str | None = None
 
@@ -1068,15 +937,6 @@ class Periodic1hResult:
     """Outcome of ``run_1h_tasks``."""
 
     due_deletions: DueDeletionsResult
-    retried_keys: int
-    retried_admins: int
-    retried_config: int
-    retried_packages: int
-    backup: BackupResult | None
-
-
-@dataclass(frozen=True, slots=True)
-class Reminder7dResult:
-    """Outcome of ``run_7d_reminders``."""
-
-    reminded_packages: tuple[str, ...]
+    retried_retired_nodes: int = 0
+    reconciled_vms: int = 0
+    backup: BackupResult | None = None

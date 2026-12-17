@@ -9,7 +9,7 @@ route:
   receiver: "discord-alerts"
   routes:
     - matchers:
-        - alertname="MachineDown"
+        - alertname="NodeDown"
       receiver: "discord-alerts-admin"
 
 receivers:
@@ -26,8 +26,8 @@ receivers:
     discord_configs:
       - webhook_url: "{{ discord_webhook_url | default('${DISCORD_ALERT_WEBHOOK_URL}') }}"
         send_resolved: true
-        title: '{{ "{{" }} if eq .Status "firing" {{ "}}" }}[CRITICAL]{{ "{{" }} else {{ "}}" }}[RESOLVED]{{ "{{" }} end {{ "}}" }} MachineDown'
+        title: '{{ "{{" }} if eq .Status "firing" {{ "}}" }}[CRITICAL]{{ "{{" }} else {{ "}}" }}[RESOLVED]{{ "{{" }} end {{ "}}" }} NodeDown'
         message: |
-          <@&${DISCORD_ROLE_ADMIN_ID}>
+          <@&{{ discord_role_admin_id | default('${MLGATE_DISCORD__ROLE_ADMIN}') }}>
           {{ "{{" }} range .Alerts {{ "}}" }}• {{ "{{" }} .Annotations.summary {{ "}}" }} ({{ "{{" }} .Labels.instance {{ "}}" }})
           {{ "{{" }} end {{ "}}" }}

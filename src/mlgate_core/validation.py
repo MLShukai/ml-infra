@@ -1,82 +1,28 @@
-"""Pure input validation, target selector expansion, and config scope resolution."""
+"""Pure input validation, VM name normalization, and config scope resolution."""
 
-import posixpath
 import re
-from collections.abc import Sequence
+from collections.abc import Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from typing import Literal
 
-from mlgate_core.errors import ConflictError, StateError, ValidationError
+from mlgate_core.errors import ValidationError
 from mlgate_core.ports import KeyInspector
-from mlgate_core.types import (
-    ConfigScopeKind,
-    Machine,
-    MachineState,
-    SettingRecord,
-    StorageConfigDef,
-    StorageHomeDef,
-    StorageVolumeDef,
-)
+from mlgate_core.types import ConfigScopeKind, SettingRecord
 
-USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
-TAG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
-PACKAGE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
-STORAGE_VOLUME_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-_STORAGE_DEVICE_RE = re.compile(r"^/dev/[A-Za-z0-9._:+/-]+$")
-_STORAGE_MOUNTPOINT_RE = re.compile(r"^/[A-Za-z0-9._:+/-]+$")
+USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,20}$")
+VM_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{2,40}$")
+VM_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 REQUEST_DURATION_RE = re.compile(r"^(\d+)([hdw])$")
 CONFIG_DURATION_RE = re.compile(r"^(\d+)([mhdw])$")
 GRACE_DURATION_RE = re.compile(r"^(\d+)([smhdw])$")
 
-RESERVED_STORAGE_VOLUME_NAMES: frozenset[str] = frozenset(
-    {"all", "lost+found", "nas", "datasets"}
-)
-ALLOWED_STORAGE_FSTYPES: frozenset[str] = frozenset({"ext4", "xfs", "btrfs"})
-_RESERVED_STORAGE_MOUNTPOINTS: frozenset[str] = frozenset(
-    {
-        "/",
-        "/home",
-        "/boot",
-        "/etc",
-        "/var",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/lib",
-        "/lib64",
-        "/dev",
-        "/proc",
-        "/sys",
-        "/run",
-        "/tmp",
-        "/root",
-        "/nas",
-        "/nas-admin",
-    }
-)
-_FORBIDDEN_STORAGE_MOUNTPOINT_ROOTS: tuple[str, ...] = (
-    "/boot",
-    "/etc",
-    "/home",
-    "/nas",
-    "/nas-admin",
-    "/dev",
-    "/proc",
-    "/sys",
-    "/run",
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/lib",
-    "/lib64",
-    "/root",
-    "/tmp",
-)
-
 BASE_RESERVED_USERNAMES: frozenset[str] = frozenset(
     {
         "root",
+        "ubuntu",
+        "debian",
         "admin",
+        "gop",
         "mlgate",
         "nobody",
         "daemon",
@@ -138,58 +84,56 @@ class ConfigKeySpec:
     default_value: str
     allowed_scopes: frozenset[ConfigScopeKind]
     value_kind: ConfigValueKind
-    machine_pushed: bool
 
 
 CONFIG_SPECS: dict[str, ConfigKeySpec] = {
     "request.default_duration": ConfigKeySpec(
         key="request.default_duration",
         default_value="1d",
-        allowed_scopes=frozenset({"global", "tag", "machine"}),
+        allowed_scopes=frozenset({"global", "flavor", "node"}),
         value_kind="duration",
-        machine_pushed=False,
     ),
     "request.min_duration": ConfigKeySpec(
         key="request.min_duration",
         default_value="1h",
-        allowed_scopes=frozenset({"global", "tag", "machine"}),
+        allowed_scopes=frozenset({"global", "flavor", "node"}),
         value_kind="duration",
-        machine_pushed=False,
     ),
     "request.max_duration": ConfigKeySpec(
         key="request.max_duration",
         default_value="14d",
-        allowed_scopes=frozenset({"global", "tag", "machine"}),
+        allowed_scopes=frozenset({"global", "flavor", "node"}),
         value_kind="duration",
-        machine_pushed=False,
+    ),
+    "vm.max_per_user": ConfigKeySpec(
+        key="vm.max_per_user",
+        default_value="5",
+        allowed_scopes=frozenset({"global"}),
+        value_kind="positive_int",
+    ),
+    "notify.expiring_before": ConfigKeySpec(
+        key="notify.expiring_before",
+        default_value="1h",
+        allowed_scopes=frozenset({"global", "flavor", "node"}),
+        value_kind="duration_or_zero",
+    ),
+    "shutdown.timeout": ConfigKeySpec(
+        key="shutdown.timeout",
+        default_value="120s",
+        allowed_scopes=frozenset({"global", "node"}),
+        value_kind="grace_duration",
     ),
     "delete.grace_days": ConfigKeySpec(
         key="delete.grace_days",
         default_value="30",
         allowed_scopes=frozenset({"global"}),
         value_kind="positive_int",
-        machine_pushed=False,
     ),
     "keys.max_per_user": ConfigKeySpec(
         key="keys.max_per_user",
         default_value="10",
         allowed_scopes=frozenset({"global"}),
         value_kind="positive_int",
-        machine_pushed=False,
-    ),
-    "notify.expiring_before": ConfigKeySpec(
-        key="notify.expiring_before",
-        default_value="1h",
-        allowed_scopes=frozenset({"global", "tag", "machine"}),
-        value_kind="duration_or_zero",
-        machine_pushed=True,
-    ),
-    "kill.term_grace": ConfigKeySpec(
-        key="kill.term_grace",
-        default_value="10s",
-        allowed_scopes=frozenset({"global", "tag", "machine"}),
-        value_kind="grace_duration",
-        machine_pushed=True,
     ),
 }
 
@@ -206,21 +150,12 @@ class ParsedKeyLine:
     error: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class TagConfigConflict:
-    """Detected ambiguity when a machine inherits >=2 tag overrides for one key."""
-
-    machine: str
-    key: str
-    conflicting_tags: tuple[str, ...]
-
-
 def validate_username(username: str, *, admin_user: str = "gop") -> str:
     """Validate Linux/ML-cluster username format and reserved word rules."""
     cleaned = username.strip()
     if not USERNAME_RE.match(cleaned):
         raise ValidationError(
-            "ユーザー名は英小文字で始まり、英小文字・数字・'_'・'-' の 2〜32 文字にしてください"
+            "ユーザー名は英小文字で始まり、英小文字・数字・'_'・'-' の 2〜21 文字にしてください"
         )
     reserved = BASE_RESERVED_USERNAMES | {admin_user}
     if cleaned in reserved:
@@ -244,138 +179,42 @@ def validate_ts_email(email: str) -> str:
     return cleaned
 
 
-def validate_tag_name(tag: str, *, machine_names: frozenset[str] = frozenset()) -> str:
-    """Validate group tag naming rules."""
-    cleaned = tag.strip()
-    if not TAG_RE.match(cleaned):
-        raise ValidationError(
-            f"タグ名 '{cleaned}' は英小文字・数字・'-' の 1〜32 文字にしてください"
-        )
-    if cleaned == "all":
-        raise ValidationError("タグ名 'all' は予約語のため使用できません")
-    if cleaned in machine_names:
-        raise ValidationError(f"タグ名 '{cleaned}' はマシン名と同じため使用できません")
-    return cleaned
+def normalize_vm_name(
+    username: str,
+    raw_name: str | None,
+    existing_names: AbstractSet[str],
+) -> str:
+    """Normalize or auto-number a tenant VM name as ``<username>-<slug>``."""
+    prefix = f"{username}-"
+    if raw_name is None or not raw_name.strip():
+        idx = 1
+        while True:
+            candidate = f"{prefix}{idx}"
+            if candidate not in existing_names:
+                if not VM_NAME_RE.match(candidate):
+                    raise ValidationError(f"VM 名 '{candidate}' が長すぎます")
+                return candidate
+            idx += 1
 
-
-def validate_package_name(name: str) -> str:
-    """Validate Debian/apt package name."""
-    cleaned = name.strip()
-    if not PACKAGE_NAME_RE.match(cleaned):
-        raise ValidationError(f"パッケージ名 '{cleaned}' の形式が不正です")
-    return cleaned
-
-
-def validate_storage_volume_name(name: str) -> str:
-    """Validate per-machine storage volume identifier used for ``~/<name>``."""
-    cleaned = name.strip()
-    if not STORAGE_VOLUME_NAME_RE.match(cleaned):
-        raise ValidationError(
-            f"ボリューム名 '{cleaned}' は英小文字・数字で始まり、英小文字・数字・'_'・'-' の 1〜32 文字にしてください"
-        )
-    if cleaned in RESERVED_STORAGE_VOLUME_NAMES:
-        raise ValidationError(f"ボリューム名 '{cleaned}' は予約語のため使用できません")
-    return cleaned
-
-
-def validate_storage_fstype(fstype: str) -> str:
-    """Validate supported Linux filesystem type for machine storage."""
-    cleaned = fstype.strip()
-    if cleaned not in ALLOWED_STORAGE_FSTYPES:
-        allowed = ", ".join(sorted(ALLOWED_STORAGE_FSTYPES))
-        raise ValidationError(
-            f"ファイルシステム '{cleaned}' は未対応です（許可: {allowed}）"
-        )
-    return cleaned
-
-
-def validate_storage_device(device: str) -> str:
-    """Validate block device path under ``/dev/`` without path traversal."""
-    cleaned = device.strip()
-    if ".." in cleaned.split("/"):
-        raise ValidationError(f"デバイスパス '{cleaned}' に '..' は使用できません")
-    if (
-        not cleaned.startswith("/dev/")
-        or len(cleaned) <= 5
-        or not _STORAGE_DEVICE_RE.match(cleaned)
-    ):
-        raise ValidationError(
-            f"デバイスパス '{cleaned}' は '/dev/...' 形式の安全なパスである必要があります"
-        )
-    normalized = posixpath.normpath(cleaned)
-    if (
-        not normalized.startswith("/dev/")
-        or len(normalized) <= 5
-        or not _STORAGE_DEVICE_RE.match(normalized)
-    ):
-        raise ValidationError(
-            f"デバイスパス '{cleaned}' は '/dev/...' 形式の安全なパスである必要があります"
-        )
-    return normalized
-
-
-def validate_storage_mountpoint(mountpoint: str) -> str:
-    """Validate absolute non-system mountpoint path without path traversal."""
-    cleaned = mountpoint.strip()
-    if ".." in cleaned.split("/"):
-        raise ValidationError(f"マウントポイント '{cleaned}' に '..' は使用できません")
-    if not cleaned.startswith("/") or not _STORAGE_MOUNTPOINT_RE.match(cleaned):
-        raise ValidationError(
-            f"マウントポイント '{cleaned}' は '/' から始まる安全な絶対パスである必要があります"
-        )
-    normalized = posixpath.normpath(cleaned)
-    if normalized.startswith("//"):
-        raise ValidationError(f"マウントポイント '{cleaned}' の形式が不正です")
-    if normalized in _RESERVED_STORAGE_MOUNTPOINTS or any(
-        normalized == root or normalized.startswith(f"{root}/")
-        for root in _FORBIDDEN_STORAGE_MOUNTPOINT_ROOTS
-    ):
-        raise ValidationError(
-            f"マウントポイント '{normalized}' はシステム領域のため指定できません"
-        )
-    return normalized
-
-
-def validate_storage_config(storage: StorageConfigDef) -> StorageConfigDef:
-    """Validate and normalize a machine ``StorageConfigDef``."""
-    seen_devices: set[str] = set()
-    seen_names: set[str] = set()
-    seen_mountpoints: set[str] = {"/home"}
-
-    validated_home: StorageHomeDef | None = None
-    if storage.home is not None:
-        home_device = validate_storage_device(storage.home.device)
-        home_fstype = validate_storage_fstype(storage.home.fstype)
-        seen_devices.add(home_device)
-        validated_home = StorageHomeDef(device=home_device, fstype=home_fstype)
-
-    validated_volumes: list[StorageVolumeDef] = []
-    for vol in storage.volumes:
-        name = validate_storage_volume_name(vol.name)
-        device = validate_storage_device(vol.device)
-        mountpoint = validate_storage_mountpoint(vol.mountpoint)
-        fstype = validate_storage_fstype(vol.fstype)
-
-        if name in seen_names:
-            raise ValidationError(f"ストレージボリューム名 '{name}' が重複しています")
-        if device in seen_devices:
-            raise ValidationError(f"ストレージデバイス '{device}' が重複しています")
-        if mountpoint in seen_mountpoints:
-            raise ValidationError(f"マウントポイント '{mountpoint}' が重複しています")
-
-        seen_names.add(name)
-        seen_devices.add(device)
-        seen_mountpoints.add(mountpoint)
-        validated_volumes.append(
-            StorageVolumeDef(
-                name=name,
-                device=device,
-                mountpoint=mountpoint,
-                fstype=fstype,
+    cleaned = raw_name.strip()
+    if cleaned.startswith(prefix):
+        slug = cleaned.removeprefix(prefix)
+        if not slug or not VM_SLUG_RE.match(slug) or not VM_NAME_RE.match(cleaned):
+            raise ValidationError(
+                f"VM 名 '{cleaned}' は英小文字・数字・'-' の形式で指定してください"
             )
-        )
+        return cleaned
 
-    return StorageConfigDef(home=validated_home, volumes=tuple(validated_volumes))
+    if not VM_SLUG_RE.match(cleaned):
+        raise ValidationError(
+            f"VM 名 '{cleaned}' は英小文字・数字で始まり、英小文字・数字・'-' の 1〜31 文字にしてください"
+        )
+    candidate = f"{prefix}{cleaned}"
+    if not VM_NAME_RE.match(candidate):
+        raise ValidationError(
+            f"VM 名 '{candidate}' は 3〜41 文字の英小文字・数字・'-' にしてください"
+        )
+    return candidate
 
 
 def parse_ssh_keys(raw_keys: str, key_inspector: KeyInspector) -> list[ParsedKeyLine]:
@@ -450,18 +289,32 @@ def parse_ssh_keys(raw_keys: str, key_inspector: KeyInspector) -> list[ParsedKey
     return results
 
 
-def parse_request_duration(raw: str, *, allow_minutes: bool = False) -> int:
-    """Parse ``/request`` duration into seconds (``h/d/w``, or ``m/h/d/w`` if allowed)."""
+def parse_duration(
+    raw: str,
+    *,
+    allow_minutes: bool = False,
+    allow_seconds: bool = False,
+    allow_zero: bool = False,
+) -> int:
+    """Parse duration text into seconds."""
     cleaned = raw.strip()
-    pattern = CONFIG_DURATION_RE if allow_minutes else REQUEST_DURATION_RE
+    if allow_zero and cleaned == "0":
+        return 0
+    if allow_seconds:
+        pattern = GRACE_DURATION_RE
+        units_label = "s / m / h / d / w"
+    elif allow_minutes:
+        pattern = CONFIG_DURATION_RE
+        units_label = "m / h / d / w"
+    else:
+        pattern = REQUEST_DURATION_RE
+        units_label = "h / d / w"
+
     match = pattern.match(cleaned)
     if match is None:
-        if allow_minutes:
-            raise ValidationError(
-                "期間は '5m', '12h', '2d', '1w' の形式で指定してください（単位: m / h / d / w）"
-            )
+        extra = " または '0'" if allow_zero else ""
         raise ValidationError(
-            "期間は '12h', '2d', '1w' の形式で指定してください（単位: h / d / w）"
+            f"期間 '{cleaned}' が不正です（単位: {units_label}{extra}）"
         )
     amount = int(match.group(1))
     unit = match.group(2)
@@ -470,24 +323,23 @@ def parse_request_duration(raw: str, *, allow_minutes: bool = False) -> int:
     return amount * _UNIT_SECONDS[unit]
 
 
-def parse_config_duration(
-    raw: str, *, allow_zero: bool = False, allow_seconds: bool = False
-) -> int:
-    """Parse ``/config`` duration value into seconds."""
-    cleaned = raw.strip()
-    if allow_zero and cleaned == "0":
-        return 0
-    pattern = GRACE_DURATION_RE if allow_seconds else CONFIG_DURATION_RE
-    match = pattern.match(cleaned)
-    if match is None:
-        units = "s / m / h / d / w" if allow_seconds else "m / h / d / w"
-        extra = " または '0'" if allow_zero else ""
-        raise ValidationError(f"期間 '{cleaned}' が不正です（単位: {units}{extra}）")
-    amount = int(match.group(1))
-    unit = match.group(2)
-    if amount <= 0:
-        raise ValidationError("期間は 1 以上を指定してください")
-    return amount * _UNIT_SECONDS[unit]
+def format_duration(seconds: int) -> str:
+    """Format integer seconds into a concise Japanese duration string."""
+    if seconds <= 0:
+        return "0秒"
+    if seconds % 604800 == 0 and seconds >= 604800:
+        return f"{seconds // 604800}週間"
+    if seconds >= 86400:
+        days = seconds // 86400
+        rem_hours = (seconds % 86400) // 3600
+        return f"{days}日{rem_hours}時間" if rem_hours else f"{days}日"
+    if seconds >= 3600:
+        hours = seconds // 3600
+        rem_min = (seconds % 3600) // 60
+        return f"{hours}時間{rem_min}分" if rem_min else f"{hours}時間"
+    if seconds >= 60:
+        return f"{seconds // 60}分"
+    return f"{seconds}秒"
 
 
 def validate_config_value(key: str, raw_value: str) -> str:
@@ -497,15 +349,20 @@ def validate_config_value(key: str, raw_value: str) -> str:
         raise ValidationError(f"不明な設定キーです: '{key}'")
     cleaned = raw_value.strip()
     if spec.value_kind == "duration":
-        parse_config_duration(cleaned, allow_zero=False, allow_seconds=False)
+        parse_duration(
+            cleaned, allow_minutes=True, allow_seconds=False, allow_zero=False
+        )
         return cleaned
     if spec.value_kind == "duration_or_zero":
-        parse_config_duration(cleaned, allow_zero=True, allow_seconds=False)
+        parse_duration(
+            cleaned, allow_minutes=True, allow_seconds=False, allow_zero=True
+        )
         return cleaned
     if spec.value_kind == "grace_duration":
-        parse_config_duration(cleaned, allow_zero=False, allow_seconds=True)
+        parse_duration(
+            cleaned, allow_minutes=True, allow_seconds=True, allow_zero=False
+        )
         return cleaned
-    # positive_int
     if not cleaned.isdigit() or int(cleaned) < 1:
         raise ValidationError(f"'{key}' は 1 以上の整数を指定してください")
     return str(int(cleaned))
@@ -515,101 +372,54 @@ def parse_setting_seconds(key: str, raw_value: str) -> int:
     """Convert a stored duration setting string into integer seconds."""
     spec = CONFIG_SPECS[key]
     if spec.value_kind == "duration":
-        return parse_config_duration(raw_value, allow_zero=False, allow_seconds=False)
+        return parse_duration(
+            raw_value, allow_minutes=True, allow_seconds=False, allow_zero=False
+        )
     if spec.value_kind == "duration_or_zero":
-        return parse_config_duration(raw_value, allow_zero=True, allow_seconds=False)
+        return parse_duration(
+            raw_value, allow_minutes=True, allow_seconds=False, allow_zero=True
+        )
     if spec.value_kind == "grace_duration":
-        return parse_config_duration(raw_value, allow_zero=False, allow_seconds=True)
+        return parse_duration(
+            raw_value, allow_minutes=True, allow_seconds=True, allow_zero=False
+        )
     raise ValidationError(f"キー '{key}' は期間ではありません")
-
-
-def expand_target_selector(
-    selector: str,
-    machines: Sequence[Machine],
-    *,
-    require_shared: bool = False,
-    shared_only_for_all: bool = True,
-    allowed_states: frozenset[MachineState] = frozenset({"active"}),
-) -> list[Machine]:
-    """Expand comma-separated target tokens while preserving machine order."""
-    cleaned = selector.strip()
-    if not cleaned:
-        raise ValidationError("対象マシンを指定してください")
-
-    ordered = sorted(machines, key=lambda m: (m.sort_order, m.name))
-    by_name: dict[str, Machine] = {m.name: m for m in ordered}
-    selected_names: set[str] = set()
-
-    tokens = [part.strip() for part in cleaned.split(",")]
-    if any(not tok for tok in tokens):
-        raise ValidationError(f"対象指定の形式が不正です: '{selector}'")
-
-    for token in tokens:
-        if token == "all":
-            matched = [
-                m
-                for m in ordered
-                if m.state in allowed_states
-                and ((not shared_only_for_all and not require_shared) or m.shared)
-            ]
-            selected_names.update(m.name for m in matched)
-        elif token.startswith("tag:"):
-            tag_expr = token.removeprefix("tag:")
-            required_tags = [t.strip() for t in tag_expr.split("+")]
-            if not required_tags or any(not t for t in required_tags):
-                raise ValidationError(f"タグ指定の形式が不正です: '{token}'")
-            for tag_name in required_tags:
-                validate_tag_name(tag_name)
-            matched = [
-                m
-                for m in ordered
-                if m.state in allowed_states
-                and (not require_shared or m.shared)
-                and all(req in m.tags for req in required_tags)
-            ]
-            selected_names.update(m.name for m in matched)
-        else:
-            machine = by_name.get(token)
-            if machine is None:
-                raise ValidationError(f"不明なマシン名です: '{token}'")
-            if machine.state not in allowed_states:
-                raise StateError(
-                    f"マシン '{token}' は現在利用できない状態です（state={machine.state}）"
-                )
-            if require_shared and not machine.shared:
-                raise ValidationError(
-                    f"マシン '{token}' は共用対象（shared=true）ではありません"
-                )
-            selected_names.add(machine.name)
-
-    expanded = [m for m in ordered if m.name in selected_names]
-    if not expanded:
-        raise ValidationError(f"対象 '{selector}' に一致するマシンがありません")
-    return expanded
 
 
 def normalize_config_scope(
     raw_scope: str | None,
-    machines: Sequence[Machine],
     *,
+    flavor_names: AbstractSet[str] = frozenset(),
+    node_names: AbstractSet[str] = frozenset(),
     key: str | None = None,
 ) -> str:
-    """Validate and normalize a ``/config`` scope string."""
+    """Validate and normalize a ``/config`` scope (``*``, ``flavor:<name>``, ``node:<name>``)."""
     if raw_scope is None or raw_scope.strip() in {"", "*", "global"}:
         return "*"
     cleaned = raw_scope.strip()
-    machine_names = frozenset(m.name for m in machines)
 
-    if cleaned.startswith("tag:"):
-        tag_name = cleaned.removeprefix("tag:").strip()
-        validated_tag = validate_tag_name(tag_name, machine_names=machine_names)
-        scope_kind: ConfigScopeKind = "tag"
-        normalized = f"tag:{validated_tag}"
+    if cleaned.startswith("flavor:"):
+        flavor_name = cleaned.removeprefix("flavor:").strip()
+        if not flavor_name or (flavor_names and flavor_name not in flavor_names):
+            raise ValidationError(f"不明な Flavor スコープです: '{cleaned}'")
+        scope_kind: ConfigScopeKind = "flavor"
+        normalized = f"flavor:{flavor_name}"
+    elif cleaned.startswith("node:"):
+        node_name = cleaned.removeprefix("node:").strip()
+        if not node_name or (node_names and node_name not in node_names):
+            raise ValidationError(f"不明なノードスコープです: '{cleaned}'")
+        scope_kind = "node"
+        normalized = f"node:{node_name}"
+    elif cleaned in node_names:
+        scope_kind = "node"
+        normalized = f"node:{cleaned}"
+    elif cleaned in flavor_names:
+        scope_kind = "flavor"
+        normalized = f"flavor:{cleaned}"
     else:
-        if cleaned not in machine_names:
-            raise ValidationError(f"不明なマシンまたはスコープです: '{cleaned}'")
-        scope_kind = "machine"
-        normalized = cleaned
+        raise ValidationError(
+            f"不明なスコープです: '{cleaned}'（'*', 'flavor:<name>', 'node:<name>' を指定してください）"
+        )
 
     if key is not None:
         spec = CONFIG_SPECS.get(key)
@@ -617,19 +427,19 @@ def normalize_config_scope(
             raise ValidationError(f"不明な設定キーです: '{key}'")
         if scope_kind not in spec.allowed_scopes:
             raise ValidationError(
-                f"設定キー '{key}' は全体（global）でのみ設定できます"
+                f"設定キー '{key}' はスコープ '{normalized}' では設定できません"
             )
     return normalized
 
 
-def resolve_setting_for_machine(
-    machine: Machine,
+def resolve_setting(
     key: str,
     settings: Sequence[SettingRecord],
     *,
-    strict_tag_conflict: bool = True,
+    node: str | None = None,
+    flavor: str | None = None,
 ) -> tuple[str, str]:
-    """Resolve ``(value, source_scope)`` following machine -> tag -> global -> default."""
+    """Resolve ``(value, source_scope)`` via ``node:<node>`` -> ``flavor:<flavor>`` -> ``*`` -> ``default``."""
     spec = CONFIG_SPECS.get(key)
     if spec is None:
         raise ValidationError(f"不明な設定キーです: '{key}'")
@@ -638,116 +448,50 @@ def resolve_setting_for_machine(
         rec.scope: rec.value for rec in settings if rec.key == key
     }
 
-    if machine.name in by_scope:
-        return by_scope[machine.name], machine.name
-
-    matched_tags: list[tuple[str, str]] = []
-    for tag in machine.tags:
-        tag_scope = f"tag:{tag}"
-        if tag_scope in by_scope:
-            matched_tags.append((tag, by_scope[tag_scope]))
-
-    if len(matched_tags) >= 2:
-        if strict_tag_conflict:
-            tag_list = ", ".join(sorted(tag for tag, _ in matched_tags))
-            raise ConflictError(
-                f"マシン '{machine.name}' で設定 '{key}' のタグ上書きが競合しています: {tag_list}"
-            )
-        if "*" in by_scope:
-            return by_scope["*"], "*"
-        return spec.default_value, "default"
-
-    if len(matched_tags) == 1:
-        tag_name, val = matched_tags[0]
-        return val, f"tag:{tag_name}"
-
+    if node:
+        node_scope = f"node:{node}"
+        if node_scope in by_scope:
+            return by_scope[node_scope], node_scope
+    if flavor:
+        flavor_scope = f"flavor:{flavor}"
+        if flavor_scope in by_scope:
+            return by_scope[flavor_scope], flavor_scope
     if "*" in by_scope:
         return by_scope["*"], "*"
-
     return spec.default_value, "default"
 
 
-def find_config_tag_conflicts(
-    machines: Sequence[Machine],
+def validate_duration_ranges(
     settings: Sequence[SettingRecord],
     *,
-    keys: frozenset[str] | None = None,
-) -> list[TagConfigConflict]:
-    """Detect machines that have >= 2 tag overrides for a setting key."""
-    conflicts: list[TagConfigConflict] = []
-    settings_by_key: dict[str, dict[str, str]] = {}
-    for rec in settings:
-        if keys is not None and rec.key not in keys:
-            continue
-        settings_by_key.setdefault(rec.key, {})[rec.scope] = rec.value
-
-    for machine in machines:
-        for key, scope_map in settings_by_key.items():
-            matched = tuple(
-                sorted(tag for tag in machine.tags if f"tag:{tag}" in scope_map)
-            )
-            if len(matched) >= 2:
-                conflicts.append(
-                    TagConfigConflict(
-                        machine=machine.name,
-                        key=key,
-                        conflicting_tags=matched,
-                    )
-                )
-    return conflicts
-
-
-def validate_machine_duration_ranges(
-    machines: Sequence[Machine],
-    settings: Sequence[SettingRecord],
-    *,
-    strict_tag_conflict: bool = True,
+    flavor_names: AbstractSet[str] = frozenset(),
+    node_names: AbstractSet[str] = frozenset(),
 ) -> None:
-    """Verify ``min_duration <= default_duration <= max_duration`` for each machine."""
-    for machine in machines:
-        min_raw, _ = resolve_setting_for_machine(
-            machine,
-            "request.min_duration",
-            settings,
-            strict_tag_conflict=strict_tag_conflict,
+    """Verify ``min_duration <= default_duration <= max_duration`` across all scopes."""
+    check_targets: list[tuple[str | None, str | None, str]] = [(None, None, "*")]
+    for fname in sorted(flavor_names):
+        check_targets.append((None, fname, f"flavor:{fname}"))
+    for nname in sorted(node_names):
+        check_targets.append((nname, None, f"node:{nname}"))
+    for nname in sorted(node_names):
+        for fname in sorted(flavor_names):
+            check_targets.append((nname, fname, f"node:{nname} / flavor:{fname}"))
+
+    for node_name, flavor_name, label in check_targets:
+        min_raw, _ = resolve_setting(
+            "request.min_duration", settings, node=node_name, flavor=flavor_name
         )
-        default_raw, _ = resolve_setting_for_machine(
-            machine,
-            "request.default_duration",
-            settings,
-            strict_tag_conflict=strict_tag_conflict,
+        default_raw, _ = resolve_setting(
+            "request.default_duration", settings, node=node_name, flavor=flavor_name
         )
-        max_raw, _ = resolve_setting_for_machine(
-            machine,
-            "request.max_duration",
-            settings,
-            strict_tag_conflict=strict_tag_conflict,
+        max_raw, _ = resolve_setting(
+            "request.max_duration", settings, node=node_name, flavor=flavor_name
         )
         min_s = parse_setting_seconds("request.min_duration", min_raw)
         default_s = parse_setting_seconds("request.default_duration", default_raw)
         max_s = parse_setting_seconds("request.max_duration", max_raw)
         if not (min_s <= default_s <= max_s):
             raise ValidationError(
-                f"マシン '{machine.name}' の期間設定が整合しません"
+                f"スコープ '{label}' の期間設定が整合しません"
                 f"（min={min_raw} <= default={default_raw} <= max={max_raw}）"
             )
-
-
-def resolve_machine_config(
-    machine: Machine, settings: Sequence[SettingRecord]
-) -> dict[str, object]:
-    """Build JSON payload for ``mlgate config-set`` on ``machine``."""
-    expiring_raw, _ = resolve_setting_for_machine(
-        machine, "notify.expiring_before", settings, strict_tag_conflict=False
-    )
-    grace_raw, _ = resolve_setting_for_machine(
-        machine, "kill.term_grace", settings, strict_tag_conflict=False
-    )
-    return {
-        "notify_expiring_before_s": parse_setting_seconds(
-            "notify.expiring_before", expiring_raw
-        ),
-        "kill_term_grace_s": parse_setting_seconds("kill.term_grace", grace_raw),
-        "gpu": machine.gpu,
-        "remote_desktop": "remote-desktop" in machine.tags,
-    }

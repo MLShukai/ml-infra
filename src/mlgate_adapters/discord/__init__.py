@@ -1,58 +1,26 @@
-"""Discord adapter package (Bot, slash commands, views, modals, translator)."""
+"""Discord adapter package for ``ml-gate``."""
 
 from mlgate_adapters.discord.bot import MlgateDiscordBot
-from mlgate_adapters.discord.commands import DiscordCommandSuite, register_commands
-from mlgate_adapters.discord.modals import (
-    KeyAddModal,
-    PackageRejectModal,
-    RegisterModal,
-)
-from mlgate_adapters.discord.translator import (
-    DiscordAppContext,
-    allowed_mentions_for,
-    build_actor_from_interaction,
-    edit_with_message,
-    extract_admin_discord_ids,
-    respond_with_message,
-    to_discord_embeds,
-)
+from mlgate_adapters.discord.commands import register_commands
+from mlgate_adapters.discord.modals import RegisterModal
+from mlgate_adapters.discord.translator import actor_from_interaction, to_discord_kwargs
 from mlgate_adapters.discord.views import (
     ConfirmView,
-    InteractiveViewFactory,
-    PackageApprovalView,
-    PackageApproveButton,
-    PackageRejectButton,
     StatusBoardDetailSelect,
-    StatusBoardMineButton,
     StatusBoardView,
-    StatusView,
-    TailscaleRevokeButton,
-    TailscaleRevokeView,
+    StatusRefreshView,
+    build_discord_notifier_callbacks,
 )
 
 __all__ = [
     "ConfirmView",
-    "DiscordAppContext",
-    "DiscordCommandSuite",
-    "InteractiveViewFactory",
-    "KeyAddModal",
     "MlgateDiscordBot",
-    "PackageApprovalView",
-    "PackageApproveButton",
-    "PackageRejectButton",
-    "PackageRejectModal",
     "RegisterModal",
     "StatusBoardDetailSelect",
-    "StatusBoardMineButton",
     "StatusBoardView",
-    "StatusView",
-    "TailscaleRevokeButton",
-    "TailscaleRevokeView",
-    "allowed_mentions_for",
-    "build_actor_from_interaction",
-    "edit_with_message",
-    "extract_admin_discord_ids",
+    "StatusRefreshView",
+    "actor_from_interaction",
+    "build_discord_notifier_callbacks",
     "register_commands",
-    "respond_with_message",
-    "to_discord_embeds",
+    "to_discord_kwargs",
 ]

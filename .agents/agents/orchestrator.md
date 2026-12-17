@@ -1,6 +1,6 @@
 ---
 name: orchestrator
-description: エージェントチームの統括役（メインエージェント）。要件の分解、各 agent への委譲と進行管理、レビュー結果の裁定、合流検証、ユーザーへの報告を担う。src/ agent/ tests/ の編集は下位 agent に任せる。
+description: エージェントチームの統括役（メインエージェント）。要件の分解、各 agent への委譲と進行管理、レビュー結果の裁定、合流検証、ユーザーへの報告を担う。src/ provision/ tests/ の編集は下位 agent に任せる。
 subagent: true
 mainAgent: true
 tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
@@ -17,7 +17,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 - 要件をタスクに分解し、skill `agent-team-startup` のフローで各 agent を `invoke_subagent` で起動する
 - 高度な判断（要件解釈・設計上の裁定・レビュー指摘の採否）を行う
 - **ユーザーに質問できるのは orchestrator だけ**。サブエージェントは `ask_question` を持たないため、下位 agent からの質問は報告に含めて返され、こちらが中継する
-- `src/` `agent/` `tests/` の編集は `plan-implementer` / `spec-test-author` / `code-simplifier` に委譲する
+- `src/` `provision/` `tests/` の編集は `plan-implementer` / `spec-test-author` / `code-simplifier` に委譲する
 - 合流検証（`just run`）を実行する
 
 ## 進め方

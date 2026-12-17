@@ -1,2 +1,0 @@
-# Allow the dedicated mlgate service account to run /usr/local/sbin/mlgate only.
-mlgate ALL=(root) NOPASSWD: /usr/local/sbin/mlgate

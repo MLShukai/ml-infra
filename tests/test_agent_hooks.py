@@ -313,6 +313,9 @@ class TestBoundaryGuard:
             "from asyncssh import connect\n",
             "import httpx\n",
             "import sqlite3\n",
+            "import pydantic\n",
+            "from pydantic_settings import BaseSettings\n",
+            "import yaml\n",
             "from mlgate_adapters.discord import bot\n",
         ],
     )
@@ -333,17 +336,12 @@ class TestBoundaryGuard:
     @pytest.mark.parametrize(
         ("relative", "source"),
         [
-            ("agent/mlgate.py", "import httpx\n"),
-            (
-                "agent/mlgate.py",
-                "import subprocess\nsubprocess.run('ls', shell=True)\n",
-            ),
             (".agents/worktrees/wt/src/mlgate_core/x.py", "import discord\n"),
-            (".agents/worktrees/wt/agent/mlgate.py", "import yaml\n"),
+            (".agents/worktrees/wt/src/mlgate_core/x.py", "import yaml\n"),
             (".claude/worktrees/wt/src/mlgate_core/x.py", "import sqlite3\n"),
         ],
     )
-    def test_warns_on_agent_and_worktree_violations(
+    def test_warns_on_worktree_violations(
         self, tmp_path: Path, relative: str, source: str
     ):
         project = tmp_path / "repo"
@@ -353,13 +351,12 @@ class TestBoundaryGuard:
 
         assert "BOUNDARY GUARD" in json.dumps(first, ensure_ascii=False)
 
-    def test_allows_stdlib_and_local_imports_in_agent(self, tmp_path: Path):
+    def test_allows_stdlib_and_local_imports_in_core(self, tmp_path: Path):
         project = tmp_path / "repo"
         path = self.write_source(
             project,
-            "agent/mlgate.py",
-            "import json\nimport subprocess\nfrom agent import state\n"
-            "subprocess.run(['ls', '-la'], check=True)\n",
+            "src/mlgate_core/pure.py",
+            "import json\nfrom mlgate_core.types import Actor\n",
         )
 
         post, first, _ = self.trigger_and_consume(path, project, tmp_path)

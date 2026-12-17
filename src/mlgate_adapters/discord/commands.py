@@ -1,881 +1,1043 @@
-"""Discord slash commands (``app_commands.CommandTree``) delegating to core use cases."""
+"""Slash command definitions and autocomplete handlers for ``ml-gate``."""
 
-from dataclasses import dataclass
+import logging
+from collections.abc import Awaitable, Callable
 from typing import Literal
 
 import discord
 from discord import app_commands
 
-from mlgate_adapters.discord.modals import KeyAddModal, RegisterModal
+from mlgate_adapters.discord.modals import RegisterModal
 from mlgate_adapters.discord.translator import (
-    DiscordAppContext,
-    build_actor_from_interaction,
-    respond_with_message,
-    to_discord_embeds,
+    actor_from_interaction,
+    send_interaction_message,
 )
-from mlgate_adapters.discord.views import ConfirmView, StatusView
-from mlgate_core.errors import MlgateError
+from mlgate_adapters.discord.views import ConfirmView, StatusRefreshView
+from mlgate_adapters.runtime import RuntimeContainer
+from mlgate_core.errors import (
+    ConflictError,
+    MlgateError,
+    NotFoundError,
+    PermissionDeniedError,
+    ValidationError,
+)
 from mlgate_core.render import (
+    render_add_keys_reply,
+    render_clone_vm_reply,
     render_config_list_reply,
     render_config_reset_reply,
     render_config_set_reply,
     render_confirm_prompt,
     render_delete_user_reply,
     render_desktop_reply,
+    render_destroy_vm_reply,
     render_error,
+    render_extend_vm_reply,
     render_list_keys_reply,
     render_maintenance_reply,
-    render_package_add_reply,
-    render_package_list_reply,
-    render_package_remove_reply,
-    render_package_request_reply,
-    render_release_reply,
     render_remove_key_reply,
-    render_request_reply,
+    render_request_vm_reply,
     render_restore_user_reply,
+    render_shutdown_vm_reply,
+    render_start_vm_reply,
     render_status_detail,
     render_status_list,
-    render_wipe_reply,
 )
-from mlgate_core.types import Actor, DiscordMessage
-from mlgate_core.usecases import (
-    add_package,
-    delete_user,
+from mlgate_core.scheduler import node_can_ever_host_flavor
+from mlgate_core.types import DiscordMessage, VmState
+from mlgate_core.usecases._common import (
+    get_machines_config,
+    require_actor_user,
+    require_admin_actor,
+)
+from mlgate_core.usecases.config_ops import list_config, reset_config, set_config
+from mlgate_core.usecases.keys import add_keys, list_keys, remove_key
+from mlgate_core.usecases.nodes import maintenance_control
+from mlgate_core.usecases.status import get_status_detail, get_status_list
+from mlgate_core.usecases.users import delete_user, restore_user
+from mlgate_core.usecases.vms import (
+    clone_vm,
     desktop_control,
-    get_status_detail,
-    get_status_list,
-    list_config,
-    list_keys,
-    list_packages,
-    maintenance_control,
-    release_machines,
-    remove_key,
-    remove_package,
-    request_machines,
-    request_package,
-    reset_config,
-    restore_user,
-    set_config,
-    wipe_machines,
+    destroy_vm,
+    extend_vm,
+    request_vm,
+    shutdown_vm,
+    start_vm,
 )
 from mlgate_core.validation import CONFIG_SPECS
 
+__all__ = ["register_commands"]
 
-def _require_any_role(actor: Actor, env_tag: str) -> DiscordMessage | None:
-    if not actor.has_user_role and not actor.has_admin_role:
-        return render_error(
-            "権限がありません（ml-user ロールが必要です）",
-            env_tag=env_tag,
-        )
-    return None
+_LOGGER = logging.getLogger(__name__)
+_MAX_AUTOCOMPLETE = 25
 
 
-def _require_admin(actor: Actor, env_tag: str) -> DiscordMessage | None:
-    if not actor.has_admin_role:
-        return render_error(
-            "このコマンドは管理者（ml-admin）のみ実行できます",
-            env_tag=env_tag,
-        )
-    return None
-
-
-async def _send_confirm_prompt(
+async def _run_ephemeral(
     interaction: discord.Interaction,
+    runtime: RuntimeContainer,
+    action: Callable[[], Awaitable[DiscordMessage]],
     *,
-    title: str,
-    description: str,
-    confirm_custom_id: str,
-    cancel_custom_id: str,
-    view: ConfirmView,
-    env_tag: str,
+    locked: bool = False,
+    view_for_message: Callable[[DiscordMessage], discord.ui.View] | None = None,
 ) -> None:
-    prompt_msg = render_confirm_prompt(
-        title,
-        description,
-        confirm_custom_id,
-        cancel_custom_id,
-        env_tag=env_tag,
-    )
-    await interaction.response.send_message(
-        content=prompt_msg.content if prompt_msg.content else None,
-        embeds=to_discord_embeds(prompt_msg),
-        ephemeral=True,
-        view=view,
-    )
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
     try:
-        orig = await interaction.original_response()
-        view.bind_message(orig)
-    except (discord.HTTPException, AttributeError, NotImplementedError):
+        if locked:
+            async with runtime.mutation_lock:
+                msg = await action()
+        else:
+            msg = await action()
+    except MlgateError as exc:
+        await send_interaction_message(
+            interaction,
+            render_error(str(exc), env_tag=runtime.settings.env_tag),
+        )
+        return
+    except Exception as exc:
+        _LOGGER.exception("Discord command handler failed")
+        await send_interaction_message(
+            interaction,
+            render_error(
+                f"コマンド処理中にエラーが発生しました: {exc}",
+                env_tag=runtime.settings.env_tag,
+            ),
+        )
         return
 
+    view = view_for_message(msg) if view_for_message is not None else None
+    await send_interaction_message(interaction, msg, view=view)
 
-def _machine_target_choices(
-    context: DiscordAppContext, current: str, *, include_mine: bool = False
+
+def _match_choices(
+    items: list[tuple[str, str]], current: str
 ) -> list[app_commands.Choice[str]]:
-    machines = context.registry.list_machines(states=frozenset({"active", "retiring"}))
-    candidates: list[str] = ["all"]
-    if include_mine:
-        candidates.append("mine")
-    candidates.extend(m.name for m in machines)
-    seen_tags: set[str] = set()
-    for m in machines:
-        for tag in m.tags:
-            if tag not in seen_tags:
-                seen_tags.add(tag)
-                candidates.append(f"tag:{tag}")
-    lowered = current.strip().lower()
-    matched = [c for c in candidates if lowered in c.lower()]
-    return [app_commands.Choice(name=c, value=c) for c in matched[:25]]
+    needle = current.strip().lower()
+    choices: list[app_commands.Choice[str]] = []
+    for label, value in items:
+        if needle and needle not in label.lower() and needle not in value.lower():
+            continue
+        choices.append(app_commands.Choice(name=label[:100], value=value[:100]))
+        if len(choices) >= _MAX_AUTOCOMPLETE:
+            break
+    return choices
 
 
-def _config_key_choices(current: str) -> list[app_commands.Choice[str]]:
-    lowered = current.strip().lower()
-    matched = [k for k in CONFIG_SPECS if lowered in k.lower()]
-    return [app_commands.Choice(name=k, value=k) for k in matched[:25]]
+def _flavor_choices(
+    runtime: RuntimeContainer,
+    current: str,
+    *,
+    node_name: str | None = None,
+) -> list[app_commands.Choice[str]]:
+    machines_cfg = get_machines_config(runtime.registry)
+    node = runtime.registry.get_node(node_name) if node_name else None
+    items: list[tuple[str, str]] = []
+    for fname in sorted(machines_cfg.flavors):
+        fdef = machines_cfg.flavors[fname]
+        if node is not None:
+            if node.allow_flavors and fname not in node.allow_flavors:
+                continue
+            if not node_can_ever_host_flavor(
+                node,
+                fdef,
+                host_reserved_ram_gb=runtime.core_config.host_reserved_ram_gb,
+            ):
+                continue
+        gpu_desc = "+".join(f"{gt}x{cnt}" for gt, cnt in sorted(fdef.gpus.items()))
+        items.append((f"{fname} ({gpu_desc}, {fdef.vcpus}c/{fdef.ram_gb}GB)", fname))
+    return _match_choices(items, current)
 
 
-@dataclass(frozen=True, slots=True)
-class DiscordCommandSuite:
-    """Registered Discord application command references for testing and inspection."""
+def _vm_choices(
+    runtime: RuntimeContainer,
+    interaction: discord.Interaction,
+    current: str,
+    *,
+    states: frozenset[VmState],
+    allow_admin_all: bool = False,
+    desktop_only: bool = False,
+) -> list[app_commands.Choice[str]]:
+    actor = actor_from_interaction(interaction, runtime.settings)
+    if not actor.has_user_role and not actor.has_admin_role:
+        return []
+    if allow_admin_all and actor.has_admin_role:
+        vms = runtime.registry.list_vms(states=states)
+    else:
+        user = runtime.registry.get_user_by_discord_id(actor.discord_id)
+        if user is None or user.deleted or user.delete_at is not None:
+            return []
+        vms = runtime.registry.list_vms(user_id=user.id, states=states)
 
-    register: app_commands.Command[app_commands.Group, ..., None]
-    key_group: app_commands.Group
-    request: app_commands.Command[app_commands.Group, ..., None]
-    desktop: app_commands.Command[app_commands.Group, ..., None]
-    release: app_commands.Command[app_commands.Group, ..., None]
-    wipe: app_commands.Command[app_commands.Group, ..., None]
-    status: app_commands.Command[app_commands.Group, ..., None]
-    package_group: app_commands.Group
-    config_group: app_commands.Group
-    delete: app_commands.Command[app_commands.Group, ..., None]
-    restore: app_commands.Command[app_commands.Group, ..., None]
-    maintenance: app_commands.Command[app_commands.Group, ..., None]
+    items: list[tuple[str, str]] = []
+    for vm in vms:
+        if desktop_only and vm.image != "desktop":
+            continue
+        loc = vm.node or "queued"
+        items.append((f"{vm.name} [{vm.state}] ({loc} / {vm.flavor})", vm.name))
+    return _match_choices(items, current)
+
+
+def _scope_choices(
+    runtime: RuntimeContainer, current: str, *, key_name: str | None = None
+) -> list[app_commands.Choice[str]]:
+    spec = CONFIG_SPECS.get(key_name) if key_name else None
+    allowed = (
+        spec.allowed_scopes
+        if spec is not None
+        else frozenset({"global", "flavor", "node"})
+    )
+    items: list[tuple[str, str]] = []
+    if "global" in allowed:
+        items.append(("* (全体)", "*"))
+    machines_cfg = get_machines_config(runtime.registry)
+    if "flavor" in allowed:
+        for fname in sorted(machines_cfg.flavors):
+            items.append((f"flavor:{fname}", f"flavor:{fname}"))
+    if "node" in allowed:
+        node_names = sorted(
+            set(machines_cfg.nodes) | {n.name for n in runtime.registry.list_nodes()}
+        )
+        for nname in node_names:
+            items.append((f"node:{nname}", f"node:{nname}"))
+    return _match_choices(items, current)
 
 
 def register_commands(
     tree: app_commands.CommandTree,
-    context: DiscordAppContext,
-) -> DiscordCommandSuite:
-    """Register all ``ml-gates`` slash commands onto ``tree``."""
-    env_tag = context.core_config.env_tag
+    runtime: RuntimeContainer,
+) -> None:
+    """Register all v2 slash commands and autocomplete handlers on ``tree``."""
 
-    async def _ac_machines(
-        interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return _machine_target_choices(context, current, include_mine=False)
-
-    async def _ac_status_target(
-        interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return _machine_target_choices(context, current, include_mine=True)
-
-    async def _ac_config_key(
-        interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        return _config_key_choices(current)
-
-    async def _ac_user_keys(
-        interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        user = context.registry.get_user_by_discord_id(actor.discord_id)
-        if user is None or user.deleted:
-            return []
-        lowered = current.strip().lower()
-        choices: list[app_commands.Choice[str]] = []
-        for k in context.registry.list_ssh_keys(user.id):
-            label = f"{k.comment or '(no comment)'} ({k.fingerprint[-12:]})"
-            val = k.fingerprint
-            if lowered in label.lower() or lowered in val.lower():
-                choices.append(app_commands.Choice(name=label[:100], value=val[:100]))
-        return choices[:25]
-
-    async def _ac_users(
-        interaction: discord.Interaction, current: str
-    ) -> list[app_commands.Choice[str]]:
-        lowered = current.strip().lower()
-        choices: list[app_commands.Choice[str]] = []
-        for u in context.registry.list_users():
-            if lowered in u.username.lower():
-                choices.append(app_commands.Choice(name=u.username, value=u.username))
-        return choices[:25]
+    # ------------------------------------------------------------------
+    # /register
+    # ------------------------------------------------------------------
 
     @tree.command(
-        name="register", description="ML クラスタの利用者登録・Tailscale メール更新"
+        name="register", description="ML クラスタの利用者登録・メール更新を行います"
     )
     async def cmd_register(interaction: discord.Interaction) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        denied = _require_any_role(actor, env_tag)
-        if denied is not None:
-            await respond_with_message(interaction, denied)
-            return
-        existing = context.registry.get_user_by_discord_id(actor.discord_id)
-        if existing is not None and existing.delete_at is not None:
-            await respond_with_message(
+        actor = actor_from_interaction(interaction, runtime.settings)
+        if not actor.has_user_role and not actor.has_admin_role:
+            await send_interaction_message(
                 interaction,
                 render_error(
-                    "現在アカウント削除予定のため操作できません", env_tag=env_tag
+                    "権限がありません（ml-user ロールが必要です）",
+                    env_tag=runtime.settings.env_tag,
                 ),
             )
             return
+        existing = runtime.registry.get_user_by_discord_id(actor.discord_id)
+        if (
+            existing is not None
+            and not existing.deleted
+            and existing.delete_at is not None
+        ):
+            await send_interaction_message(
+                interaction,
+                render_error(
+                    "現在アカウント削除予定のため操作できません",
+                    env_tag=runtime.settings.env_tag,
+                ),
+            )
+            return
+        default_username = (
+            existing.username if existing is not None and not existing.deleted else None
+        )
+        default_email = (
+            existing.ts_email if existing is not None and not existing.deleted else None
+        )
         modal = RegisterModal(
-            context,
-            default_username=existing.username if existing else None,
-            default_ts_email=existing.ts_email if existing else None,
+            runtime,
+            default_username=default_username,
+            default_ts_email=default_email,
         )
         await interaction.response.send_modal(modal)
 
-    # /key group
-    key_group = app_commands.Group(name="key", description="SSH 公開鍵の管理")
+    # ------------------------------------------------------------------
+    # /key add | remove | list
+    # ------------------------------------------------------------------
 
-    @key_group.command(name="add", description="SSH 公開鍵を追加する")
-    async def cmd_key_add(interaction: discord.Interaction) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        denied = _require_any_role(actor, env_tag)
-        if denied is not None:
-            await respond_with_message(interaction, denied)
-            return
-        await interaction.response.send_modal(KeyAddModal(context))
+    key_group = app_commands.Group(name="key", description="SSH 公開鍵の管理を行います")
 
-    @key_group.command(name="remove", description="登録済みの SSH 公開鍵を削除する")
-    @app_commands.describe(key="削除する鍵（コメント・指紋・ID）")
-    @app_commands.autocomplete(key=_ac_user_keys)
-    async def cmd_key_remove(interaction: discord.Interaction, key: str) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        try:
-            res = await remove_key(
+    @key_group.command(
+        name="add", description="SSH 公開鍵を追加し、保有中の全 VM に反映します"
+    )
+    @app_commands.describe(key="SSH 公開鍵（1行または改行区切り）")
+    async def cmd_key_add(interaction: discord.Interaction, key: str) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
+            res = await add_keys(
                 actor,
                 key,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                clock=context.clock,
+                registry=runtime.registry,
+                key_inspector=runtime.key_inspector,
+                hypervisor=runtime.hypervisor,
+                clock=runtime.clock,
             )
-            msg = render_remove_key_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
+            return render_add_keys_reply(res, env_tag=runtime.settings.env_tag)
 
-    @key_group.command(name="list", description="登録済みの SSH 公開鍵を一覧表示する")
-    async def cmd_key_list(interaction: discord.Interaction) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        try:
-            res = await list_keys(
-                actor,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-            )
-            msg = render_list_keys_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
 
-    @tree.command(name="request", description="ML マシンを占有または予約する")
-    @app_commands.describe(
-        machines="対象マシン（マシン名 / tag:<タグ> / all / カンマ区切り）",
-        duration="占有期間（例: 12h, 2d, 1w）",
-        desktop="リモートデスクトップを用意する",
+    @key_group.command(
+        name="remove", description="SSH 公開鍵を削除します（最後の1本は削除不可）"
     )
-    @app_commands.autocomplete(machines=_ac_machines)
+    @app_commands.describe(fingerprint_or_id="削除する鍵の指紋（SHA256:...）または ID")
+    async def cmd_key_remove(
+        interaction: discord.Interaction, fingerprint_or_id: str
+    ) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
+            res = await remove_key(
+                actor,
+                fingerprint_or_id,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                clock=runtime.clock,
+            )
+            return render_remove_key_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
+
+    @cmd_key_remove.autocomplete("fingerprint_or_id")
+    async def ac_key_remove(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        user = runtime.registry.get_user_by_discord_id(actor.discord_id)
+        if user is None or user.deleted:
+            return []
+        keys = runtime.registry.list_ssh_keys(user.id)
+        items = [
+            (f"{k.comment or k.fingerprint} ({k.fingerprint})", k.fingerprint)
+            for k in keys
+        ]
+        return _match_choices(items, current)
+
+    @key_group.command(name="list", description="登録済みの SSH 公開鍵を一覧表示します")
+    async def cmd_key_list(interaction: discord.Interaction) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
+            res = await list_keys(actor, registry=runtime.registry)
+            return render_list_keys_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(interaction, runtime, _action, locked=False)
+
+    tree.add_command(key_group)
+
+    # ------------------------------------------------------------------
+    # /request
+    # ------------------------------------------------------------------
+
+    @tree.command(
+        name="request", description="新しい GPU VM を作成・起動（または予約）します"
+    )
+    @app_commands.describe(
+        flavor="使用する GPU Flavor 名",
+        duration="利用期限（例: 12h, 2d, 1w。省略時は既定値）",
+        image="VM イメージ種別（default / desktop / raw）",
+        name="任意の VM 識別名（省略時は連番）",
+    )
     async def cmd_request(
         interaction: discord.Interaction,
-        machines: str,
+        flavor: str,
         duration: str | None = None,
-        desktop: bool = False,
+        image: Literal["default", "desktop", "raw"] = "default",
+        name: str | None = None,
     ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        try:
-            res = await request_machines(
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
+            res = await request_vm(
                 actor,
-                machines,
+                flavor,
                 duration,
-                desktop=desktop,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                tailscale=context.tailscale,
-                notifier=context.notifier,
-                clock=context.clock,
-                config=context.core_config,
+                image,
+                name,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                smb=runtime.smb,
+                tailscale=runtime.tailscale,
+                metrics=runtime.metrics,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
             )
-            msg = render_request_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
+            return render_request_vm_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
+
+    @cmd_request.autocomplete("flavor")
+    async def ac_request_flavor(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        _ = interaction
+        return _flavor_choices(runtime, current)
+
+    # ------------------------------------------------------------------
+    # /shutdown
+    # ------------------------------------------------------------------
 
     @tree.command(
-        name="desktop", description="占有中マシンのリモートデスクトップを切り替える"
+        name="shutdown",
+        description="稼働中 VM を停止して GPU を解放（または起動予約を取消）します",
+    )
+    @app_commands.describe(vm="停止する VM 名")
+    async def cmd_shutdown(interaction: discord.Interaction, vm: str) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
+            res = await shutdown_vm(
+                actor,
+                vm,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                smb=runtime.smb,
+                tailscale=runtime.tailscale,
+                metrics=runtime.metrics,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
+            )
+            return render_shutdown_vm_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
+
+    @cmd_shutdown.autocomplete("vm")
+    async def ac_shutdown_vm(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return _vm_choices(
+            runtime,
+            interaction,
+            current,
+            states=frozenset({"running", "start_queued"}),
+            allow_admin_all=True,
+        )
+
+    # ------------------------------------------------------------------
+    # /start
+    # ------------------------------------------------------------------
+
+    @tree.command(
+        name="start",
+        description="停止中（stopped）の VM を再起動（または起動予約）します",
     )
     @app_commands.describe(
-        machines="対象マシン",
-        action="on または off",
-        admin="管理者権限で操作する（ml-admin のみ）",
+        vm="起動する VM 名",
+        duration="利用期限（例: 12h, 2d。省略時は前回値）",
+        flavor="変更する Flavor（同一ノードで許可・収容可能な場合のみ）",
     )
-    @app_commands.autocomplete(machines=_ac_machines)
-    async def cmd_desktop(
+    async def cmd_start(
         interaction: discord.Interaction,
-        machines: str,
-        action: Literal["on", "off"],
-        admin: bool = False,
+        vm: str,
+        duration: str | None = None,
+        flavor: str | None = None,
     ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        denied = (
-            _require_admin(actor, env_tag)
-            if admin
-            else _require_any_role(actor, env_tag)
-        )
-        if denied is not None:
-            await respond_with_message(interaction, denied)
-            return
+        actor = actor_from_interaction(interaction, runtime.settings)
 
-        if action == "off":
-
-            async def _on_confirm_desktop_off(
-                confirm_interaction: discord.Interaction,
-            ) -> DiscordMessage:
-                confirm_actor = build_actor_from_interaction(
-                    confirm_interaction, context.discord_config
-                )
-                res = await desktop_control(
-                    confirm_actor,
-                    machines,
-                    "off",
-                    admin=admin,
-                    registry=context.registry,
-                    machine_agent=context.machine_agent,
-                    notifier=context.notifier,
-                    config=context.core_config,
-                )
-                return render_desktop_reply(res, env_tag=env_tag)
-
-            view = ConfirmView(
-                actor_discord_id=actor.discord_id,
-                on_confirm=_on_confirm_desktop_off,
-                confirm_custom_id="confirm:desktop_off:yes",
-                cancel_custom_id="confirm:desktop_off:no",
-                env_tag=env_tag,
+        async def _action() -> DiscordMessage:
+            res = await start_vm(
+                actor,
+                vm,
+                duration,
+                flavor,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                smb=runtime.smb,
+                tailscale=runtime.tailscale,
+                metrics=runtime.metrics,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
             )
-            await _send_confirm_prompt(
-                interaction,
-                title="リモートデスクトップ停止の確認",
-                description=(
-                    f"対象 `{machines}` のリモートデスクトップセッションを停止します。"
-                    "（SSH ジョブとコンテナは維持されます）"
-                ),
-                confirm_custom_id="confirm:desktop_off:yes",
-                cancel_custom_id="confirm:desktop_off:no",
-                view=view,
-                env_tag=env_tag,
-            )
-            return
+            return render_start_vm_reply(res, env_tag=runtime.settings.env_tag)
 
-        await interaction.response.defer(ephemeral=True)
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
+
+    @cmd_start.autocomplete("vm")
+    async def ac_start_vm(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return _vm_choices(runtime, interaction, current, states=frozenset({"stopped"}))
+
+    @cmd_start.autocomplete("flavor")
+    async def ac_start_flavor(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        raw_vm = getattr(interaction.namespace, "vm", None)
+        node_name: str | None = None
+        if isinstance(raw_vm, str) and raw_vm.strip():
+            vm_rec = runtime.registry.get_vm_by_name(raw_vm.strip())
+            if vm_rec is not None:
+                node_name = vm_rec.node
+        return _flavor_choices(runtime, current, node_name=node_name)
+
+    # ------------------------------------------------------------------
+    # /extend
+    # ------------------------------------------------------------------
+
+    @tree.command(name="extend", description="稼働中 VM の利用期限を延長します")
+    @app_commands.describe(
+        vm="延長する VM 名",
+        duration="延長する期間（例: 6h, 1d）",
+    )
+    async def cmd_extend(
+        interaction: discord.Interaction, vm: str, duration: str
+    ) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
+            res = await extend_vm(
+                actor,
+                vm,
+                duration,
+                registry=runtime.registry,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
+            )
+            return render_extend_vm_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
+
+    @cmd_extend.autocomplete("vm")
+    async def ac_extend_vm(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return _vm_choices(runtime, interaction, current, states=frozenset({"running"}))
+
+    # ------------------------------------------------------------------
+    # /clone
+    # ------------------------------------------------------------------
+
+    @tree.command(
+        name="clone", description="停止中（stopped）の VM を同一ノード上で複製します"
+    )
+    @app_commands.describe(
+        source_vm="複製元の VM 名（stopped 状態のみ）",
+        new_name="新しい VM 識別名（省略時は連番）",
+    )
+    async def cmd_clone(
+        interaction: discord.Interaction,
+        source_vm: str,
+        new_name: str | None = None,
+    ) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
+            res = await clone_vm(
+                actor,
+                source_vm,
+                new_name,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                clock=runtime.clock,
+                config=runtime.core_config,
+            )
+            return render_clone_vm_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
+
+    @cmd_clone.autocomplete("source_vm")
+    async def ac_clone_source(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return _vm_choices(runtime, interaction, current, states=frozenset({"stopped"}))
+
+    # ------------------------------------------------------------------
+    # /destroy (60s ConfirmView)
+    # ------------------------------------------------------------------
+
+    @tree.command(
+        name="destroy",
+        description="VM と全ローカルディスクを完全に破棄します（確認あり）",
+    )
+    @app_commands.describe(vm="破棄する VM 名")
+    async def cmd_destroy(interaction: discord.Interaction, vm: str) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
         try:
+            actor_user = (
+                require_admin_actor(actor, runtime.registry)
+                if actor.has_admin_role
+                else require_actor_user(actor, runtime.registry)
+            )
+            target_vm = runtime.registry.get_vm_by_name(vm.strip())
+            if target_vm is None or target_vm.state == "destroyed":
+                raise NotFoundError(f"VM '{vm}' が見つかりません")
+            if not actor.has_admin_role and (
+                actor_user is None or actor_user.id != target_vm.user_id
+            ):
+                raise PermissionDeniedError("他の利用者の VM は破棄できません")
+        except MlgateError as exc:
+            await send_interaction_message(
+                interaction,
+                render_error(str(exc), env_tag=runtime.settings.env_tag),
+            )
+            return
+
+        async def _confirm_destroy() -> DiscordMessage:
+            res = await destroy_vm(
+                actor,
+                target_vm.name,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                smb=runtime.smb,
+                tailscale=runtime.tailscale,
+                metrics=runtime.metrics,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
+            )
+            return render_destroy_vm_reply(res, env_tag=runtime.settings.env_tag)
+
+        confirm_id = f"confirm:destroy:{target_vm.name}"
+        cancel_id = f"cancel:destroy:{target_vm.name}"
+        prompt_msg = render_confirm_prompt(
+            title=f"VM `{target_vm.name}` を破棄しますか？",
+            description=(
+                f"ノード: `{target_vm.node or '未配置'}` / IP: `{target_vm.ip}` / 状態: `{target_vm.state}`\n"
+                "ローカルディスク（`/`・`~/fast`・`~/hdd`）はすべて完全に消去されます"
+                "（`~/nas` と `~/datasets` は残ります）。\n"
+                "60 秒以内に選択してください。"
+            ),
+            confirm_custom_id=confirm_id,
+            cancel_custom_id=cancel_id,
+            env_tag=runtime.settings.env_tag,
+        )
+        view = ConfirmView(
+            author_id=interaction.user.id,
+            on_confirm=_confirm_destroy,
+            mutation_lock=runtime.mutation_lock,
+            env_tag=runtime.settings.env_tag,
+            timeout=60.0,
+            confirm_custom_id=confirm_id,
+            cancel_custom_id=cancel_id,
+        )
+        await send_interaction_message(interaction, prompt_msg, view=view)
+        try:
+            orig = await interaction.original_response()
+            view.bind_message(orig)
+        except (discord.HTTPException, AttributeError, NotImplementedError):
+            pass
+
+    @cmd_destroy.autocomplete("vm")
+    async def ac_destroy_vm(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return _vm_choices(
+            runtime,
+            interaction,
+            current,
+            states=frozenset({"create_queued", "running", "stopped", "start_queued"}),
+            allow_admin_all=True,
+        )
+
+    # ------------------------------------------------------------------
+    # /desktop
+    # ------------------------------------------------------------------
+
+    @tree.command(
+        name="desktop",
+        description="desktop VM の RDP/Sunshine 一時パスワードを再発行します",
+    )
+    @app_commands.describe(vm="対象の稼働中 desktop VM 名")
+    async def cmd_desktop(interaction: discord.Interaction, vm: str) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
             res = await desktop_control(
                 actor,
-                machines,
-                "on",
-                admin=admin,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                notifier=context.notifier,
-                config=context.core_config,
+                vm,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                notifier=runtime.notifier,
+                config=runtime.core_config,
             )
-            msg = render_desktop_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
+            return render_desktop_reply(res, env_tag=runtime.settings.env_tag)
 
-    @tree.command(name="release", description="マシンの占有を終了または予約を取り消す")
-    @app_commands.describe(
-        machines="対象マシン",
-        admin="他人の占有を管理者として解放する（ml-admin のみ）",
-    )
-    @app_commands.autocomplete(machines=_ac_machines)
-    async def cmd_release(
-        interaction: discord.Interaction,
-        machines: str,
-        admin: bool = False,
-    ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        try:
-            res = await release_machines(
-                actor,
-                machines,
-                admin=admin,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                notifier=context.notifier,
-                clock=context.clock,
-                config=context.core_config,
-            )
-            msg = render_release_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
+
+    @cmd_desktop.autocomplete("vm")
+    async def ac_desktop_vm(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return _vm_choices(
+            runtime,
+            interaction,
+            current,
+            states=frozenset({"running"}),
+            desktop_only=True,
+        )
+
+    # ------------------------------------------------------------------
+    # /status
+    # ------------------------------------------------------------------
 
     @tree.command(
-        name="wipe", description="指定マシン上の自分のアカウントとホームを削除する"
+        name="status",
+        description="クラスタ稼働状況・自分の VM 一覧・ノード詳細を表示します",
     )
-    @app_commands.describe(machines="対象マシン")
-    @app_commands.autocomplete(machines=_ac_machines)
-    async def cmd_wipe(interaction: discord.Interaction, machines: str) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        denied = _require_any_role(actor, env_tag)
-        if denied is not None:
-            await respond_with_message(interaction, denied)
-            return
-
-        async def _on_confirm_wipe(
-            confirm_interaction: discord.Interaction,
-        ) -> DiscordMessage:
-            confirm_actor = build_actor_from_interaction(
-                confirm_interaction, context.discord_config
-            )
-            res = await wipe_machines(
-                confirm_actor,
-                machines,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                tailscale=context.tailscale,
-                notifier=context.notifier,
-                clock=context.clock,
-                config=context.core_config,
-            )
-            return render_wipe_reply(res, env_tag=env_tag)
-
-        view = ConfirmView(
-            actor_discord_id=actor.discord_id,
-            on_confirm=_on_confirm_wipe,
-            confirm_custom_id="confirm:wipe:yes",
-            cancel_custom_id="confirm:wipe:no",
-            env_tag=env_tag,
-        )
-        await _send_confirm_prompt(
-            interaction,
-            title="マシンデータ削除（wipe）の確認",
-            description=(
-                f"対象 `{machines}` 上のアカウント・ホームディレクトリを削除し、"
-                "Tailscale 共有を取り消します。この操作は元に戻せません。"
-            ),
-            confirm_custom_id="confirm:wipe:yes",
-            cancel_custom_id="confirm:wipe:no",
-            view=view,
-            env_tag=env_tag,
-        )
-
-    @tree.command(name="status", description="ML マシンの状態を表示する")
-    @app_commands.describe(target="マシン名 / tag:<タグ> / mine / all（省略時は all）")
-    @app_commands.autocomplete(target=_ac_status_target)
-    async def cmd_status(interaction: discord.Interaction, target: str = "all") -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        cleaned = target.strip() or "all"
-        is_list = (
-            cleaned in {"all", "mine"}
-            or cleaned.startswith("tag:")
-            or "," in cleaned
-            or context.registry.get_machine(cleaned) is None
-        )
-        try:
-            if not is_list:
-                detail = await get_status_detail(
-                    actor,
-                    cleaned,
-                    registry=context.registry,
-                    machine_agent=context.machine_agent,
-                    metrics=context.metrics,
-                    clock=context.clock,
-                    config=context.core_config,
-                )
-                msg = render_status_detail(detail, env_tag=env_tag)
-            else:
-                listing = await get_status_list(
-                    actor,
-                    cleaned,
-                    page=0,
-                    registry=context.registry,
-                    machine_agent=context.machine_agent,
-                    metrics=context.metrics,
-                    clock=context.clock,
-                    config=context.core_config,
-                )
-                msg = render_status_list(listing, env_tag=env_tag)
-            view = StatusView(msg, context=context) if msg.components else None
-            await respond_with_message(interaction, msg, view=view)
-        except MlgateError as exc:
-            await respond_with_message(
-                interaction, render_error(str(exc), env_tag=env_tag)
-            )
-
-    # /package group
-    package_group = app_commands.Group(
-        name="package", description="OS パッケージの申請・管理"
-    )
-
-    @package_group.command(name="request", description="OS パッケージ追加を申請する")
-    @app_commands.describe(
-        name="apt パッケージ名",
-        target="対象マシン（省略時は all）",
-        reason="申請理由",
-    )
-    @app_commands.autocomplete(target=_ac_machines)
-    async def cmd_pkg_request(
-        interaction: discord.Interaction,
-        name: str,
-        target: str = "all",
-        reason: str | None = None,
-    ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        try:
-            res = await request_package(
-                actor,
-                name,
-                target,
-                reason,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                notifier=context.notifier,
-                clock=context.clock,
-                config=context.core_config,
-            )
-            msg = render_package_request_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
-
-    @package_group.command(name="list", description="追加・審査待ちパッケージ一覧")
-    @app_commands.describe(target="対象マシンで絞り込み")
-    @app_commands.autocomplete(target=_ac_machines)
-    async def cmd_pkg_list(
+    @app_commands.describe(target="省略で全体一覧、'mine' で自分の VM、またはノード名")
+    async def cmd_status(
         interaction: discord.Interaction, target: str | None = None
     ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        try:
-            res = await list_packages(
-                actor,
-                target,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-            )
-            msg = render_package_list_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
+        actor = actor_from_interaction(interaction, runtime.settings)
+        cleaned = target.strip() if target else ""
 
-    @package_group.command(
-        name="add", description="OS パッケージを即時承認・導入する（ml-admin）"
-    )
-    @app_commands.describe(name="apt パッケージ名", target="対象マシン（省略時は all）")
-    @app_commands.autocomplete(target=_ac_machines)
-    async def cmd_pkg_add(
-        interaction: discord.Interaction, name: str, target: str = "all"
-    ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        try:
-            res = await add_package(
+        async def _action() -> DiscordMessage:
+            if not cleaned or cleaned.lower() in {"all", "mine"}:
+                selector = "mine" if cleaned.lower() == "mine" else "all"
+                res = await get_status_list(
+                    actor,
+                    selector,
+                    registry=runtime.registry,
+                    metrics=runtime.metrics,
+                    clock=runtime.clock,
+                    config=runtime.core_config,
+                )
+                return render_status_list(res, env_tag=runtime.settings.env_tag)
+            detail = await get_status_detail(
                 actor,
-                name,
-                target,
-                base_packages=context.load_base_packages(),
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                notifier=context.notifier,
-                clock=context.clock,
-                config=context.core_config,
+                cleaned,
+                registry=runtime.registry,
+                metrics=runtime.metrics,
+                clock=runtime.clock,
+                config=runtime.core_config,
             )
-            msg = render_package_add_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
+            return render_status_detail(detail, env_tag=runtime.settings.env_tag)
 
-    @package_group.command(
-        name="remove", description="追加 OS パッケージを削除する（ml-admin）"
+        await _run_ephemeral(
+            interaction,
+            runtime,
+            _action,
+            locked=False,
+            view_for_message=lambda msg: StatusRefreshView(runtime, msg),
+        )
+
+    @cmd_status.autocomplete("target")
+    async def ac_status_target(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        _ = interaction
+        items: list[tuple[str, str]] = [("mine (自分の VM 一覧)", "mine")]
+        for node in runtime.registry.list_nodes(
+            states=frozenset({"active", "retiring"})
+        ):
+            items.append((node.name, node.name))
+        return _match_choices(items, current)
+
+    # ------------------------------------------------------------------
+    # /delete (Admin, 60s ConfirmView)
+    # ------------------------------------------------------------------
+
+    @tree.command(
+        name="delete",
+        description="利用者の削除予定を登録します（管理者のみ・確認あり）",
     )
     @app_commands.describe(
-        name="apt パッケージ名",
-        target="対象から除外するマシン（省略時は全マシンから削除）",
+        user="削除対象の利用者名",
+        days="削除までの猶予日数（省略時は設定値・既定 30 日）",
     )
-    @app_commands.autocomplete(target=_ac_machines)
-    async def cmd_pkg_remove(
-        interaction: discord.Interaction, name: str, target: str | None = None
+    async def cmd_delete(
+        interaction: discord.Interaction,
+        user: str,
+        days: int | None = None,
     ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        denied = _require_admin(actor, env_tag)
-        if denied is not None:
-            await respond_with_message(interaction, denied)
+        actor = actor_from_interaction(interaction, runtime.settings)
+        try:
+            require_admin_actor(actor, runtime.registry)
+            target = runtime.registry.get_user_by_username(user.strip())
+            if target is None or target.deleted:
+                raise NotFoundError(f"利用者 '{user}' が見つかりません")
+            if target.delete_at is not None:
+                raise ConflictError(f"利用者 '{target.username}' はすでに削除予定です")
+            if days is not None and days < 1:
+                raise ValidationError("猶予日数は 1 以上を指定してください")
+        except MlgateError as exc:
+            await send_interaction_message(
+                interaction,
+                render_error(str(exc), env_tag=runtime.settings.env_tag),
+            )
             return
 
-        async def _on_confirm_pkg_remove(
-            confirm_interaction: discord.Interaction,
-        ) -> DiscordMessage:
-            confirm_actor = build_actor_from_interaction(
-                confirm_interaction, context.discord_config
+        async def _confirm_delete() -> DiscordMessage:
+            res = await delete_user(
+                actor,
+                target.username,
+                days,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                smb=runtime.smb,
+                tailscale=runtime.tailscale,
+                metrics=runtime.metrics,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
             )
-            res = await remove_package(
-                confirm_actor,
-                name,
-                target,
-                base_packages=context.load_base_packages(),
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                notifier=context.notifier,
-                clock=context.clock,
-                config=context.core_config,
-            )
-            return render_package_remove_reply(res, env_tag=env_tag)
+            return render_delete_user_reply(res, env_tag=runtime.settings.env_tag)
 
-        scope_desc = f"対象 `{target}`" if target else "全対象マシン"
+        confirm_id = f"confirm:delete:{target.username}"
+        cancel_id = f"cancel:delete:{target.username}"
+        days_note = f"{days} 日後" if days is not None else "設定猶予日数後"
+        prompt_msg = render_confirm_prompt(
+            title=f"利用者 `{target.username}` を削除予定にしますか？",
+            description=(
+                f"実行すると稼働中 VM を即時停止し、予約を取り消し、SMB・Tailscale ACL を無効化します。\n"
+                f"{days_note}に全 VM・SMB 個人領域・SSH 鍵が完全削除されます。\n"
+                "60 秒以内に選択してください。"
+            ),
+            confirm_custom_id=confirm_id,
+            cancel_custom_id=cancel_id,
+            env_tag=runtime.settings.env_tag,
+        )
         view = ConfirmView(
-            actor_discord_id=actor.discord_id,
-            on_confirm=_on_confirm_pkg_remove,
-            confirm_custom_id=f"confirm:pkg_rm:{name}:yes",
-            cancel_custom_id=f"confirm:pkg_rm:{name}:no",
-            env_tag=env_tag,
+            author_id=interaction.user.id,
+            on_confirm=_confirm_delete,
+            mutation_lock=runtime.mutation_lock,
+            env_tag=runtime.settings.env_tag,
+            timeout=60.0,
+            confirm_custom_id=confirm_id,
+            cancel_custom_id=cancel_id,
         )
-        await _send_confirm_prompt(
-            interaction,
-            title="パッケージ削除の確認",
-            description=f"追加パッケージ `{name}` を {scope_desc} から削除します。",
-            confirm_custom_id=f"confirm:pkg_rm:{name}:yes",
-            cancel_custom_id=f"confirm:pkg_rm:{name}:no",
-            view=view,
-            env_tag=env_tag,
-        )
+        await send_interaction_message(interaction, prompt_msg, view=view)
+        try:
+            orig = await interaction.original_response()
+            view.bind_message(orig)
+        except (discord.HTTPException, AttributeError, NotImplementedError):
+            pass
 
-    # /config group
+    @cmd_delete.autocomplete("user")
+    async def ac_delete_user(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        if not actor.has_admin_role:
+            return []
+        items = [
+            (u.username, u.username)
+            for u in runtime.registry.list_users(include_deleted=False)
+            if u.delete_at is None
+        ]
+        return _match_choices(items, current)
+
+    # ------------------------------------------------------------------
+    # /restore (Admin)
+    # ------------------------------------------------------------------
+
+    @tree.command(
+        name="restore", description="削除予定の利用者を復元します（管理者のみ）"
+    )
+    @app_commands.describe(user="復元対象の利用者名")
+    async def cmd_restore(interaction: discord.Interaction, user: str) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
+            res = await restore_user(
+                actor,
+                user,
+                registry=runtime.registry,
+                smb=runtime.smb,
+                tailscale=runtime.tailscale,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
+            )
+            return render_restore_user_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
+
+    @cmd_restore.autocomplete("user")
+    async def ac_restore_user(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        if not actor.has_admin_role:
+            return []
+        items = [
+            (u.username, u.username)
+            for u in runtime.registry.list_users(include_deleted=False)
+            if u.delete_at is not None
+        ]
+        return _match_choices(items, current)
+
+    # ------------------------------------------------------------------
+    # /maintenance (Admin)
+    # ------------------------------------------------------------------
+
+    @tree.command(
+        name="maintenance",
+        description="ノードのメンテナンスモードを切り替えます（管理者のみ）",
+    )
+    @app_commands.describe(node="対象ノード名", state="on または off")
+    async def cmd_maintenance(
+        interaction: discord.Interaction,
+        node: str,
+        state: Literal["on", "off"],
+    ) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        enabled = state == "on"
+
+        async def _action() -> DiscordMessage:
+            res = await maintenance_control(
+                actor,
+                node,
+                enabled,
+                registry=runtime.registry,
+                metrics=runtime.metrics,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
+            )
+            return render_maintenance_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
+
+    @cmd_maintenance.autocomplete("node")
+    async def ac_maintenance_node(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        if not actor.has_admin_role:
+            return []
+        items = [
+            (f"{n.name} ({'maint' if n.maintenance else n.state})", n.name)
+            for n in runtime.registry.list_nodes()
+            if n.state != "retired"
+        ]
+        return _match_choices(items, current)
+
+    # ------------------------------------------------------------------
+    # /config list | set | reset (Admin)
+    # ------------------------------------------------------------------
+
     config_group = app_commands.Group(
-        name="config", description="クラスタ設定値の参照・変更（ml-admin）"
+        name="config", description="クラスタ設定値を管理します（管理者のみ）"
     )
 
-    @config_group.command(name="list", description="設定一覧を表示する")
-    @app_commands.describe(scope="全体 / tag:<タグ> / マシン名")
-    @app_commands.autocomplete(scope=_ac_machines)
-    async def cmd_cfg_list(
+    @config_group.command(name="list", description="現在の設定値一覧を表示します")
+    @app_commands.describe(scope="対象スコープ（*, flavor:<name>, node:<name>）")
+    async def cmd_config_list(
         interaction: discord.Interaction, scope: str | None = None
     ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        try:
-            res = await list_config(
-                actor,
-                scope,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-            )
-            msg = render_config_list_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
+        actor = actor_from_interaction(interaction, runtime.settings)
 
-    @config_group.command(name="set", description="設定値を変更する")
+        async def _action() -> DiscordMessage:
+            res = await list_config(actor, scope, registry=runtime.registry)
+            return render_config_list_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(interaction, runtime, _action, locked=False)
+
+    @cmd_config_list.autocomplete("scope")
+    async def ac_config_list_scope(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        if not actor.has_admin_role:
+            return []
+        return _scope_choices(runtime, current)
+
+    @config_group.command(name="set", description="設定値を変更します")
     @app_commands.describe(
         key="設定キー",
-        value="設定値",
-        scope="全体 / tag:<タグ> / マシン名（省略時は全体）",
+        value="新しい値",
+        scope="対象スコープ（省略時は '*'）",
     )
-    @app_commands.autocomplete(key=_ac_config_key, scope=_ac_machines)
-    async def cmd_cfg_set(
+    async def cmd_config_set(
         interaction: discord.Interaction,
         key: str,
         value: str,
         scope: str | None = None,
     ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        try:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
             res = await set_config(
                 actor,
                 key,
                 value,
                 scope,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                notifier=context.notifier,
-                clock=context.clock,
-                config=context.core_config,
+                registry=runtime.registry,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
             )
-            msg = render_config_set_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
+            return render_config_set_reply(res, env_tag=runtime.settings.env_tag)
 
-    @config_group.command(name="reset", description="設定の上書きを解除する")
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
+
+    @cmd_config_set.autocomplete("key")
+    async def ac_config_set_key(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        if not actor.has_admin_role:
+            return []
+        items = [
+            (f"{k} (既定: {spec.default_value})", k) for k, spec in CONFIG_SPECS.items()
+        ]
+        return _match_choices(items, current)
+
+    @cmd_config_set.autocomplete("scope")
+    async def ac_config_set_scope(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        if not actor.has_admin_role:
+            return []
+        raw_key = getattr(interaction.namespace, "key", None)
+        key_name = raw_key if isinstance(raw_key, str) else None
+        return _scope_choices(runtime, current, key_name=key_name)
+
+    @config_group.command(
+        name="reset", description="設定値の上書きを解除して既定値に戻します"
+    )
     @app_commands.describe(
         key="設定キー",
-        scope="全体 / tag:<タグ> / マシン名（省略時は全体）",
+        scope="対象スコープ（省略時は '*'）",
     )
-    @app_commands.autocomplete(key=_ac_config_key, scope=_ac_machines)
-    async def cmd_cfg_reset(
+    async def cmd_config_reset(
         interaction: discord.Interaction,
         key: str,
         scope: str | None = None,
     ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        try:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
             res = await reset_config(
                 actor,
                 key,
                 scope,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                notifier=context.notifier,
-                clock=context.clock,
-                config=context.core_config,
+                registry=runtime.registry,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
             )
-            msg = render_config_reset_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
+            return render_config_reset_reply(res, env_tag=runtime.settings.env_tag)
 
-    @tree.command(
-        name="delete",
-        description="利用者の削除予定を登録しアカウントを無効化する（ml-admin）",
-    )
-    @app_commands.describe(username="対象ユーザー名", days="削除実行までの猶予日数")
-    @app_commands.autocomplete(username=_ac_users)
-    async def cmd_delete(
-        interaction: discord.Interaction, username: str, days: int | None = None
-    ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        denied = _require_admin(actor, env_tag)
-        if denied is not None:
-            await respond_with_message(interaction, denied)
-            return
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
 
-        async def _on_confirm_delete(
-            confirm_interaction: discord.Interaction,
-        ) -> DiscordMessage:
-            confirm_actor = build_actor_from_interaction(
-                confirm_interaction, context.discord_config
-            )
-            res = await delete_user(
-                confirm_actor,
-                username,
-                days,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                notifier=context.notifier,
-                clock=context.clock,
-                config=context.core_config,
-            )
-            return render_delete_user_reply(res, env_tag=env_tag)
+    @cmd_config_reset.autocomplete("key")
+    async def ac_config_reset_key(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        if not actor.has_admin_role:
+            return []
+        items = [(k, k) for k in CONFIG_SPECS]
+        return _match_choices(items, current)
 
-        days_text = f"{days}日後" if days is not None else "規定の猶予日数後"
-        view = ConfirmView(
-            actor_discord_id=actor.discord_id,
-            on_confirm=_on_confirm_delete,
-            confirm_custom_id=f"confirm:delete:{username}:yes",
-            cancel_custom_id=f"confirm:delete:{username}:no",
-            env_tag=env_tag,
-        )
-        await _send_confirm_prompt(
-            interaction,
-            title="利用者削除予定の登録確認",
-            description=(
-                f"利用者 `{username}` の削除予定を登録し（{days_text}に本削除）、"
-                "全マシンでアカウントを直ちに無効化・プロセス停止します。"
-            ),
-            confirm_custom_id=f"confirm:delete:{username}:yes",
-            cancel_custom_id=f"confirm:delete:{username}:no",
-            view=view,
-            env_tag=env_tag,
-        )
+    @cmd_config_reset.autocomplete("scope")
+    async def ac_config_reset_scope(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        if not actor.has_admin_role:
+            return []
+        raw_key = getattr(interaction.namespace, "key", None)
+        key_name = raw_key if isinstance(raw_key, str) else None
+        return _scope_choices(runtime, current, key_name=key_name)
 
-    @tree.command(name="restore", description="削除予定の利用者を復元する（ml-admin）")
-    @app_commands.describe(username="対象ユーザー名")
-    @app_commands.autocomplete(username=_ac_users)
-    async def cmd_restore(interaction: discord.Interaction, username: str) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        denied = _require_admin(actor, env_tag)
-        if denied is not None:
-            await respond_with_message(interaction, denied)
-            return
-
-        async def _on_confirm_restore(
-            confirm_interaction: discord.Interaction,
-        ) -> DiscordMessage:
-            confirm_actor = build_actor_from_interaction(
-                confirm_interaction, context.discord_config
-            )
-            res = await restore_user(
-                confirm_actor,
-                username,
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                notifier=context.notifier,
-                clock=context.clock,
-                config=context.core_config,
-            )
-            return render_restore_user_reply(res, env_tag=env_tag)
-
-        view = ConfirmView(
-            actor_discord_id=actor.discord_id,
-            on_confirm=_on_confirm_restore,
-            confirm_custom_id=f"confirm:restore:{username}:yes",
-            cancel_custom_id=f"confirm:restore:{username}:no",
-            env_tag=env_tag,
-        )
-        await _send_confirm_prompt(
-            interaction,
-            title="利用者復元の確認",
-            description=f"削除予定の利用者 `{username}` を復元し、各マシンの鍵を再有効化します。",
-            confirm_custom_id=f"confirm:restore:{username}:yes",
-            cancel_custom_id=f"confirm:restore:{username}:no",
-            view=view,
-            env_tag=env_tag,
-        )
-
-    @tree.command(
-        name="maintenance",
-        description="マシンのメンテナンスモードを切り替える（ml-admin）",
-    )
-    @app_commands.describe(machines="対象マシン", mode="on または off")
-    @app_commands.autocomplete(machines=_ac_machines)
-    async def cmd_maintenance(
-        interaction: discord.Interaction,
-        machines: str,
-        mode: Literal["on", "off"],
-    ) -> None:
-        actor = build_actor_from_interaction(interaction, context.discord_config)
-        await interaction.response.defer(ephemeral=True)
-        try:
-            res = await maintenance_control(
-                actor,
-                machines,
-                mode == "on",
-                registry=context.registry,
-                machine_agent=context.machine_agent,
-                notifier=context.notifier,
-                clock=context.clock,
-                config=context.core_config,
-            )
-            msg = render_maintenance_reply(res, env_tag=env_tag)
-        except MlgateError as exc:
-            msg = render_error(str(exc), env_tag=env_tag)
-        await respond_with_message(interaction, msg)
-
-    tree.add_command(key_group)
-    tree.add_command(package_group)
     tree.add_command(config_group)
-
-    return DiscordCommandSuite(
-        register=cmd_register,
-        key_group=key_group,
-        request=cmd_request,
-        desktop=cmd_desktop,
-        release=cmd_release,
-        wipe=cmd_wipe,
-        status=cmd_status,
-        package_group=package_group,
-        config_group=config_group,
-        delete=cmd_delete,
-        restore=cmd_restore,
-        maintenance=cmd_maintenance,
-    )

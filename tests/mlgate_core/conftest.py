@@ -1,65 +1,60 @@
 """Deterministic in-memory fakes and fixtures for ``tests/mlgate_core``."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 import pytest
 
+from mlgate_core.machines import (
+    ExtraPoolDef,
+    ExtraPoolName,
+    FlavorDef,
+    GpuTypeDef,
+    MachinesConfig,
+    NodeDef,
+)
+from mlgate_core.render import render_dm_blocked_fallback
 from mlgate_core.types import (
-    Account,
-    AccountCreateResult,
-    AccountDisableResult,
-    AccountPurgeResult,
-    AccountState,
-    AdminsSetResult,
-    AgentDesktopResult,
-    AgentEvent,
-    AgentEventsResult,
-    AgentPkgApplyItem,
-    AgentPkgApplyResult,
-    AgentPkgCheckRemoveResult,
-    AgentPkgCheckResult,
-    AgentReleaseResult,
-    AgentRequestResult,
-    AgentStatusResult,
-    AgentWipeResult,
+    UNSET,
     AlertRuleFile,
     AuditEvent,
     BackupResult,
-    BasePackages,
-    ClusterSnapshot,
+    ClusterMetricsSnapshot,
     CoreConfig,
     DesktopCredentials,
     DiscordMessage,
     GitSyncState,
     InspectedKey,
-    KeysSetResult,
-    Machine,
-    MachineAccountInfo,
-    MachineDef,
-    MachineMetrics,
-    MachineState,
+    Node,
+    NodeGpuInfo,
+    NodeHostMetrics,
+    NodeInventory,
+    NodeState,
+    NodeStorageMetric,
     Notification,
-    OnboardProvisionResult,
-    PackageInstallState,
-    PackageRecord,
-    PackageState,
-    PackageStatusRecord,
     SettingRecord,
+    SmbAccountCredentials,
     SshKey,
     StatusMessageRecord,
     TailscaleInvite,
+    UnsetType,
     UpdateResult,
     User,
+    Vm,
+    VmImage,
+    VmMetrics,
+    VmState,
 )
+from mlgate_core.usecases._common import MACHINES_CONFIG_STATE_KEY
 
 
 class FakeClock:
     """Advanceable deterministic UTC clock."""
 
     def __init__(self, initial: datetime | None = None) -> None:
-        self._now = initial or datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
+        self._now = initial or datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)
 
     def now(self) -> datetime:
         return self._now
@@ -69,8 +64,8 @@ class FakeClock:
         return self._now
 
 
-class InMemoryRegistry:
-    """In-memory ``Registry`` implementation mirroring SQLite constraints."""
+class FakeRegistry:
+    """In-memory ``Registry`` implementation mirroring v2 SQLite constraints."""
 
     def __init__(self) -> None:
         self._users: dict[int, User] = {}
@@ -78,18 +73,16 @@ class InMemoryRegistry:
         self._next_uid = 20000
         self._ssh_keys: dict[int, SshKey] = {}
         self._next_key_id = 1
-        self._accounts: dict[tuple[int, str], Account] = {}
-        self._machines: dict[str, Machine] = {}
+        self._nodes: dict[str, Node] = {}
+        self._vms: dict[int, Vm] = {}
+        self._next_vm_id = 1
         self._settings: dict[tuple[str, str], SettingRecord] = {}
         self._events: list[AuditEvent] = []
         self._next_event_id = 1
-        self._packages: dict[int, PackageRecord] = {}
-        self._next_package_id = 1
-        self._package_requesters: dict[int, list[int]] = {}
-        self._package_statuses: dict[tuple[int, str], PackageStatusRecord] = {}
         self._status_messages: dict[tuple[str, int], StatusMessageRecord] = {}
         self._bot_state: dict[str, str] = {}
 
+    # Users
     def get_user_by_discord_id(self, discord_id: str) -> User | None:
         for user in self._users.values():
             if user.discord_id == discord_id and not user.deleted:
@@ -145,93 +138,37 @@ class InMemoryRegistry:
         )
         self._users[user.id] = user
         self._next_user_id += 1
+        self.ensure_uid_floor(uid + 1)
         return user
 
     def update_user_ts_email(self, user_id: int, ts_email: str) -> User:
-        u = self._users[user_id]
-        updated = User(
-            id=u.id,
-            discord_id=u.discord_id,
-            username=u.username,
-            uid=u.uid,
-            ts_email=ts_email,
-            is_admin=u.is_admin,
-            created_at=u.created_at,
-            delete_at=u.delete_at,
-            deleted=u.deleted,
-            deleted_at=u.deleted_at,
-        )
+        updated = replace(self._users[user_id], ts_email=ts_email)
         self._users[user_id] = updated
         return updated
 
     def update_user_admin(self, user_id: int, is_admin: bool) -> User:
-        u = self._users[user_id]
-        updated = User(
-            id=u.id,
-            discord_id=u.discord_id,
-            username=u.username,
-            uid=u.uid,
-            ts_email=u.ts_email,
-            is_admin=is_admin,
-            created_at=u.created_at,
-            delete_at=u.delete_at,
-            deleted=u.deleted,
-            deleted_at=u.deleted_at,
-        )
+        updated = replace(self._users[user_id], is_admin=is_admin)
         self._users[user_id] = updated
         return updated
 
     def schedule_user_deletion(self, user_id: int, delete_at: datetime) -> User:
-        u = self._users[user_id]
-        updated = User(
-            id=u.id,
-            discord_id=u.discord_id,
-            username=u.username,
-            uid=u.uid,
-            ts_email=u.ts_email,
-            is_admin=u.is_admin,
-            created_at=u.created_at,
-            delete_at=delete_at,
-            deleted=u.deleted,
-            deleted_at=u.deleted_at,
-        )
+        updated = replace(self._users[user_id], delete_at=delete_at)
         self._users[user_id] = updated
         return updated
 
     def restore_user(self, user_id: int) -> User:
-        u = self._users[user_id]
-        updated = User(
-            id=u.id,
-            discord_id=u.discord_id,
-            username=u.username,
-            uid=u.uid,
-            ts_email=u.ts_email,
-            is_admin=u.is_admin,
-            created_at=u.created_at,
-            delete_at=None,
-            deleted=False,
-            deleted_at=None,
+        updated = replace(
+            self._users[user_id], delete_at=None, deleted=False, deleted_at=None
         )
         self._users[user_id] = updated
         return updated
 
     def mark_user_deleted(self, user_id: int, deleted_at: datetime) -> User:
-        u = self._users[user_id]
-        updated = User(
-            id=u.id,
-            discord_id=u.discord_id,
-            username=u.username,
-            uid=u.uid,
-            ts_email=u.ts_email,
-            is_admin=u.is_admin,
-            created_at=u.created_at,
-            delete_at=u.delete_at,
-            deleted=True,
-            deleted_at=deleted_at,
-        )
+        updated = replace(self._users[user_id], deleted=True, deleted_at=deleted_at)
         self._users[user_id] = updated
         return updated
 
+    # SSH keys
     def list_ssh_keys(self, user_id: int) -> list[SshKey]:
         return [k for k in self._ssh_keys.values() if k.user_id == user_id]
 
@@ -263,218 +200,224 @@ class InMemoryRegistry:
         for kid in [k.id for k in self._ssh_keys.values() if k.user_id == user_id]:
             del self._ssh_keys[kid]
 
-    def get_account(self, user_id: int, machine: str) -> Account | None:
-        return self._accounts.get((user_id, machine))
+    # Nodes
+    def get_node(self, name: str) -> Node | None:
+        return self._nodes.get(name)
 
-    def list_accounts_for_user(self, user_id: int) -> list[Account]:
-        return [a for a in self._accounts.values() if a.user_id == user_id]
+    def get_node_by_mac(self, mac: str) -> Node | None:
+        cleaned = mac.strip().lower()
+        for node in self._nodes.values():
+            if node.mac and node.mac.lower() == cleaned:
+                return node
+        return None
 
-    def list_accounts_for_machine(self, machine: str) -> list[Account]:
-        return [a for a in self._accounts.values() if a.machine == machine]
-
-    def list_unsynced_key_accounts(self) -> list[Account]:
-        return [a for a in self._accounts.values() if not a.keys_synced]
-
-    def upsert_account(
-        self,
-        *,
-        user_id: int,
-        machine: str,
-        state: AccountState,
-        keys_synced: bool,
-        ts_invite_id: str | None,
-        created_at: datetime,
-    ) -> Account:
-        acct = Account(
-            user_id=user_id,
-            machine=machine,
-            state=state,
-            keys_synced=keys_synced,
-            ts_invite_id=ts_invite_id,
-            created_at=created_at,
-        )
-        self._accounts[(user_id, machine)] = acct
-        return acct
-
-    def set_account_keys_synced(self, user_id: int, machine: str, synced: bool) -> None:
-        a = self._accounts[(user_id, machine)]
-        self._accounts[(user_id, machine)] = Account(
-            user_id=a.user_id,
-            machine=a.machine,
-            state=a.state,
-            keys_synced=synced,
-            ts_invite_id=a.ts_invite_id,
-            created_at=a.created_at,
-        )
-
-    def set_account_ts_invite_id(
-        self, user_id: int, machine: str, ts_invite_id: str | None
-    ) -> None:
-        a = self._accounts[(user_id, machine)]
-        self._accounts[(user_id, machine)] = Account(
-            user_id=a.user_id,
-            machine=a.machine,
-            state=a.state,
-            keys_synced=a.keys_synced,
-            ts_invite_id=ts_invite_id,
-            created_at=a.created_at,
-        )
-
-    def delete_account(self, user_id: int, machine: str) -> None:
-        self._accounts.pop((user_id, machine), None)
-
-    def get_machine(self, name: str) -> Machine | None:
-        return self._machines.get(name)
-
-    def list_machines(
-        self, *, states: frozenset[MachineState] | None = None
-    ) -> list[Machine]:
-        items = list(self._machines.values())
+    def list_nodes(self, *, states: frozenset[NodeState] | None = None) -> list[Node]:
+        items = list(self._nodes.values())
         if states is not None:
-            items = [m for m in items if m.state in states]
-        return sorted(items, key=lambda m: (m.sort_order, m.name))
+            items = [n for n in items if n.state in states]
+        return sorted(items, key=lambda n: n.name)
 
-    def upsert_machine(self, machine: Machine) -> Machine:
-        self._machines[machine.name] = machine
-        return machine
+    def upsert_node(self, node: Node) -> Node:
+        self._nodes[node.name] = node
+        return node
 
-    def update_machine_state(
+    def update_node_state(
         self,
         name: str,
-        state: MachineState,
+        state: NodeState,
         *,
         onboard_step: str | None = None,
-        enabled: bool | None = None,
-    ) -> Machine:
-        m = self._machines[name]
-        updated = Machine(
-            name=m.name,
-            ip=m.ip,
-            ts_device_id=m.ts_device_id,
-            tags=m.tags,
+    ) -> Node:
+        n = self._nodes[name]
+        updated = replace(
+            n,
             state=state,
-            onboard_step=onboard_step if onboard_step is not None else m.onboard_step,
-            inventory=m.inventory,
-            enabled=enabled if enabled is not None else m.enabled,
-            events_seq=m.events_seq,
-            config_synced=m.config_synced,
-            packages_synced=m.packages_synced,
-            admins_synced=m.admins_synced,
-            os=m.os,
-            gpu=m.gpu,
-            gpus=m.gpus,
-            shared=m.shared,
-            display=m.display,
-            sort_order=m.sort_order,
+            onboard_step=onboard_step,
         )
-        self._machines[name] = updated
+        self._nodes[name] = updated
         return updated
 
-    def update_machine_inventory(self, name: str, inventory: dict[str, object]) -> None:
-        m = self._machines[name]
-        self._machines[name] = Machine(
-            name=m.name,
-            ip=m.ip,
-            ts_device_id=m.ts_device_id,
-            tags=m.tags,
-            state=m.state,
-            onboard_step=m.onboard_step,
-            inventory=inventory,
-            enabled=m.enabled,
-            events_seq=m.events_seq,
-            config_synced=m.config_synced,
-            packages_synced=m.packages_synced,
-            admins_synced=m.admins_synced,
-            os=m.os,
-            gpu=m.gpu,
-            gpus=m.gpus,
-            shared=m.shared,
-            display=m.display,
-            sort_order=m.sort_order,
-        )
+    def set_node_install_locked(self, name: str, locked: bool) -> Node:
+        updated = replace(self._nodes[name], install_locked=locked)
+        self._nodes[name] = updated
+        return updated
 
-    def update_machine_ts_device_id(self, name: str, ts_device_id: str) -> None:
-        m = self._machines[name]
-        self._machines[name] = Machine(
-            name=m.name,
-            ip=m.ip,
-            ts_device_id=ts_device_id,
-            tags=m.tags,
-            state=m.state,
-            onboard_step=m.onboard_step,
-            inventory=m.inventory,
-            enabled=m.enabled,
-            events_seq=m.events_seq,
-            config_synced=m.config_synced,
-            packages_synced=m.packages_synced,
-            admins_synced=m.admins_synced,
-            os=m.os,
-            gpu=m.gpu,
-            gpus=m.gpus,
-            shared=m.shared,
-            display=m.display,
-            sort_order=m.sort_order,
-        )
+    def set_node_maintenance(self, name: str, maintenance: bool) -> Node:
+        updated = replace(self._nodes[name], maintenance=maintenance)
+        self._nodes[name] = updated
+        return updated
 
-    def update_machine_events_seq(self, name: str, seq: int) -> None:
-        m = self._machines[name]
-        self._machines[name] = Machine(
-            name=m.name,
-            ip=m.ip,
-            ts_device_id=m.ts_device_id,
-            tags=m.tags,
-            state=m.state,
-            onboard_step=m.onboard_step,
-            inventory=m.inventory,
-            enabled=m.enabled,
-            events_seq=seq,
-            config_synced=m.config_synced,
-            packages_synced=m.packages_synced,
-            admins_synced=m.admins_synced,
-            os=m.os,
-            gpu=m.gpu,
-            gpus=m.gpus,
-            shared=m.shared,
-            display=m.display,
-            sort_order=m.sort_order,
-        )
+    def update_node_inventory(self, name: str, inventory: NodeInventory) -> Node:
+        updated = replace(self._nodes[name], inventory=inventory)
+        self._nodes[name] = updated
+        return updated
 
-    def set_machine_sync_flags(
+    def update_node_templates_rev(self, name: str, templates_rev: str) -> Node:
+        updated = replace(self._nodes[name], templates_rev=templates_rev)
+        self._nodes[name] = updated
+        return updated
+
+    def atomic_lock_node_for_install(
+        self, mac: str
+    ) -> tuple[Literal["ok", "locked", "unknown"], Node | None]:
+        node = self.get_node_by_mac(mac)
+        if node is None:
+            return "unknown", None
+        if node.install_locked:
+            return "locked", node
+        updated = replace(node, install_locked=True, state="installing")
+        self._nodes[node.name] = updated
+        return "ok", updated
+
+    # VMs
+    def get_vm_by_id(self, vm_id: int) -> Vm | None:
+        return self._vms.get(vm_id)
+
+    def get_vm_by_name(self, name: str) -> Vm | None:
+        for vm in self._vms.values():
+            if vm.name == name and vm.state != "destroyed":
+                return vm
+        return None
+
+    def list_vms(
         self,
-        name: str,
         *,
-        config_synced: bool | None = None,
-        packages_synced: bool | None = None,
-        admins_synced: bool | None = None,
-    ) -> None:
-        m = self._machines[name]
-        self._machines[name] = Machine(
-            name=m.name,
-            ip=m.ip,
-            ts_device_id=m.ts_device_id,
-            tags=m.tags,
-            state=m.state,
-            onboard_step=m.onboard_step,
-            inventory=m.inventory,
-            enabled=m.enabled,
-            events_seq=m.events_seq,
-            config_synced=(
-                config_synced if config_synced is not None else m.config_synced
-            ),
-            packages_synced=(
-                packages_synced if packages_synced is not None else m.packages_synced
-            ),
-            admins_synced=(
-                admins_synced if admins_synced is not None else m.admins_synced
-            ),
-            os=m.os,
-            gpu=m.gpu,
-            gpus=m.gpus,
-            shared=m.shared,
-            display=m.display,
-            sort_order=m.sort_order,
-        )
+        user_id: int | None = None,
+        node: str | None = None,
+        states: frozenset[VmState] | None = None,
+        include_destroyed: bool = False,
+    ) -> list[Vm]:
+        items = list(self._vms.values())
+        if not include_destroyed:
+            items = [v for v in items if v.state != "destroyed"]
+        if user_id is not None:
+            items = [v for v in items if v.user_id == user_id]
+        if node is not None:
+            items = [v for v in items if v.node == node]
+        if states is not None:
+            items = [v for v in items if v.state in states]
+        return sorted(items, key=lambda v: v.id)
 
+    def list_live_vm_ips(self) -> set[str]:
+        return {v.ip for v in self._vms.values() if v.state != "destroyed"}
+
+    def list_live_vmids(self, node: str) -> set[int]:
+        return {
+            v.vmid
+            for v in self._vms.values()
+            if v.state != "destroyed" and v.node == node and v.vmid is not None
+        }
+
+    def create_vm(
+        self,
+        *,
+        name: str,
+        user_id: int,
+        node: str | None,
+        vmid: int | None,
+        ip: str,
+        flavor: str,
+        image: VmImage,
+        state: VmState,
+        assigned_gpus: tuple[str, ...] | None,
+        requested_duration_s: int,
+        queued_at: datetime | None,
+        started_at: datetime | None,
+        expires_at: datetime | None,
+        created_at: datetime,
+        needs_identity_regen: bool = False,
+    ) -> Vm:
+        vm = Vm(
+            id=self._next_vm_id,
+            name=name,
+            user_id=user_id,
+            node=node,
+            vmid=vmid,
+            ip=ip,
+            flavor=flavor,
+            image=image,
+            state=state,
+            assigned_gpus=assigned_gpus,
+            requested_duration_s=requested_duration_s,
+            queued_at=queued_at,
+            started_at=started_at,
+            expires_at=expires_at,
+            expiring_notified=False,
+            created_at=created_at,
+            destroyed_at=None,
+            needs_identity_regen=needs_identity_regen,
+        )
+        self._vms[vm.id] = vm
+        self._next_vm_id += 1
+        return vm
+
+    def update_vm(
+        self,
+        vm_id: int,
+        *,
+        node: str | None | UnsetType = UNSET,
+        vmid: int | None | UnsetType = UNSET,
+        flavor: str | UnsetType = UNSET,
+        state: VmState | UnsetType = UNSET,
+        assigned_gpus: tuple[str, ...] | None | UnsetType = UNSET,
+        requested_duration_s: int | UnsetType = UNSET,
+        queued_at: datetime | None | UnsetType = UNSET,
+        started_at: datetime | None | UnsetType = UNSET,
+        expires_at: datetime | None | UnsetType = UNSET,
+        expiring_notified: bool | UnsetType = UNSET,
+        destroyed_at: datetime | None | UnsetType = UNSET,
+        needs_identity_regen: bool | UnsetType = UNSET,
+    ) -> Vm:
+        vm = self._vms[vm_id]
+        updated = Vm(
+            id=vm.id,
+            name=vm.name,
+            user_id=vm.user_id,
+            node=vm.node if isinstance(node, UnsetType) else node,
+            vmid=vm.vmid if isinstance(vmid, UnsetType) else vmid,
+            ip=vm.ip,
+            flavor=vm.flavor if isinstance(flavor, UnsetType) else flavor,
+            image=vm.image,
+            state=vm.state if isinstance(state, UnsetType) else state,
+            assigned_gpus=(
+                vm.assigned_gpus
+                if isinstance(assigned_gpus, UnsetType)
+                else assigned_gpus
+            ),
+            requested_duration_s=(
+                vm.requested_duration_s
+                if isinstance(requested_duration_s, UnsetType)
+                else requested_duration_s
+            ),
+            queued_at=vm.queued_at if isinstance(queued_at, UnsetType) else queued_at,
+            started_at=(
+                vm.started_at if isinstance(started_at, UnsetType) else started_at
+            ),
+            expires_at=(
+                vm.expires_at if isinstance(expires_at, UnsetType) else expires_at
+            ),
+            expiring_notified=(
+                vm.expiring_notified
+                if isinstance(expiring_notified, UnsetType)
+                else expiring_notified
+            ),
+            created_at=vm.created_at,
+            destroyed_at=(
+                vm.destroyed_at if isinstance(destroyed_at, UnsetType) else destroyed_at
+            ),
+            needs_identity_regen=(
+                vm.needs_identity_regen
+                if isinstance(needs_identity_regen, UnsetType)
+                else needs_identity_regen
+            ),
+        )
+        self._vms[vm_id] = updated
+        return updated
+
+    def delete_vm_record(self, vm_id: int) -> None:
+        self._vms.pop(vm_id, None)
+
+    # Settings
     def list_settings(
         self, *, key: str | None = None, scope: str | None = None
     ) -> list[SettingRecord]:
@@ -506,179 +449,34 @@ class InMemoryRegistry:
     def delete_setting(self, key: str, scope: str) -> bool:
         return self._settings.pop((key, scope), None) is not None
 
+    # Events
     def record_event(
         self,
         *,
         at: datetime,
-        machine: str | None,
-        seq: int | None,
         kind: str,
-        user_id: int | None,
-        payload: dict[str, object] | None,
-        notified: bool,
-    ) -> tuple[AuditEvent, bool]:
-        if machine is not None and seq is not None:
-            for existing in self._events:
-                if existing.machine == machine and existing.seq == seq:
-                    return existing, False
+        user_id: int | None = None,
+        vm_id: int | None = None,
+        node: str | None = None,
+        payload: dict[str, object] | None = None,
+    ) -> AuditEvent:
         ev = AuditEvent(
             id=self._next_event_id,
             at=at,
-            machine=machine,
-            seq=seq,
             kind=kind,
             user_id=user_id,
+            vm_id=vm_id,
+            node=node,
             payload=payload,
-            notified=notified,
         )
         self._events.append(ev)
         self._next_event_id += 1
-        return ev, True
+        return ev
 
-    def has_machine_event(self, machine: str, seq: int) -> bool:
-        return any(ev.machine == machine and ev.seq == seq for ev in self._events)
+    def list_events(self, *, limit: int = 100) -> list[AuditEvent]:
+        return list(reversed(self._events))[:limit]
 
-    def mark_event_notified(self, event_id: int) -> None:
-        for idx, ev in enumerate(self._events):
-            if ev.id == event_id:
-                self._events[idx] = AuditEvent(
-                    id=ev.id,
-                    at=ev.at,
-                    machine=ev.machine,
-                    seq=ev.seq,
-                    kind=ev.kind,
-                    user_id=ev.user_id,
-                    payload=ev.payload,
-                    notified=True,
-                )
-                return
-
-    def list_events(self) -> list[AuditEvent]:
-        return list(self._events)
-
-    def get_package_by_id(self, package_id: int) -> PackageRecord | None:
-        return self._packages.get(package_id)
-
-    def get_live_package_by_name(self, name: str) -> PackageRecord | None:
-        for p in self._packages.values():
-            if p.name == name and p.state in {"pending", "approved"}:
-                return p
-        return None
-
-    def list_packages(
-        self, *, states: frozenset[PackageState] | None = None
-    ) -> list[PackageRecord]:
-        items = list(self._packages.values())
-        if states is not None:
-            items = [p for p in items if p.state in states]
-        return items
-
-    def create_package(
-        self,
-        *,
-        name: str,
-        target: str,
-        state: PackageState,
-        reason: str | None,
-        requested_by: int | None,
-        requested_at: datetime,
-        decided_by: int | None = None,
-        decided_at: datetime | None = None,
-    ) -> PackageRecord:
-        pkg = PackageRecord(
-            id=self._next_package_id,
-            name=name,
-            target=target,
-            state=state,
-            reason=reason,
-            requested_by=requested_by,
-            requested_at=requested_at,
-            decided_by=decided_by,
-            decided_at=decided_at,
-            reject_reason=None,
-        )
-        self._packages[pkg.id] = pkg
-        self._next_package_id += 1
-        return pkg
-
-    def update_package(
-        self,
-        package_id: int,
-        *,
-        target: str | None = None,
-        state: PackageState | None = None,
-        decided_by: int | None = None,
-        decided_at: datetime | None = None,
-        reject_reason: str | None = None,
-        admin_message_id: str | None = None,
-        reminded_at: datetime | None = None,
-    ) -> PackageRecord:
-        p = self._packages[package_id]
-        updated = PackageRecord(
-            id=p.id,
-            name=p.name,
-            target=target if target is not None else p.target,
-            state=state if state is not None else p.state,
-            reason=p.reason,
-            requested_by=p.requested_by,
-            requested_at=p.requested_at,
-            decided_by=decided_by if decided_by is not None else p.decided_by,
-            decided_at=decided_at if decided_at is not None else p.decided_at,
-            reject_reason=(
-                reject_reason if reject_reason is not None else p.reject_reason
-            ),
-            admin_message_id=(
-                admin_message_id if admin_message_id is not None else p.admin_message_id
-            ),
-            reminded_at=(reminded_at if reminded_at is not None else p.reminded_at),
-        )
-        self._packages[package_id] = updated
-        return updated
-
-    def add_package_requester(self, package_id: int, user_id: int) -> None:
-        reqs = self._package_requesters.setdefault(package_id, [])
-        if user_id not in reqs:
-            reqs.append(user_id)
-
-    def list_package_requesters(self, package_id: int) -> list[int]:
-        return list(self._package_requesters.get(package_id, []))
-
-    def upsert_package_status(
-        self,
-        *,
-        package_id: int,
-        machine: str,
-        state: PackageInstallState,
-        version: str | None,
-        message: str | None,
-        updated_at: datetime,
-    ) -> PackageStatusRecord:
-        rec = PackageStatusRecord(
-            package_id=package_id,
-            machine=machine,
-            state=state,
-            version=version,
-            message=message,
-            updated_at=updated_at,
-        )
-        self._package_statuses[(package_id, machine)] = rec
-        return rec
-
-    def list_package_statuses(
-        self, *, package_id: int | None = None, machine: str | None = None
-    ) -> list[PackageStatusRecord]:
-        return [
-            r
-            for r in self._package_statuses.values()
-            if (package_id is None or r.package_id == package_id)
-            and (machine is None or r.machine == machine)
-        ]
-
-    def delete_package_statuses_for_machine(
-        self, package_id: int, machine: str
-    ) -> None:
-        self._package_statuses.pop((package_id, machine), None)
-
+    # Status messages & bot state
     def get_status_message(
         self, channel_id: str, page_index: int
     ) -> StatusMessageRecord | None:
@@ -703,485 +501,449 @@ class InMemoryRegistry:
             self._bot_state[key] = value
 
 
-class FakeMachineAgent:
-    """Controllable in-memory ``MachineAgent`` recording calls and simulating state."""
+class FakeHypervisor:
+    """In-memory ``Hypervisor`` recording calls and simulating Proxmox VMs."""
 
-    def __init__(self, clock: FakeClock) -> None:
-        self._clock = clock
-        self.calls: list[tuple[str, str, object]] = []
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict[str, object]]] = []
+        self.vms: dict[tuple[str, int], dict[str, object]] = {}
+        self.vm_statuses: dict[
+            tuple[str, int], Literal["running", "stopped", "missing"]
+        ] = {}
+        self.node_storage: dict[str, tuple[NodeStorageMetric, ...]] = {}
+        self.probed_inventories: dict[str, NodeInventory] = {}
         self.fail_methods: set[tuple[str, str]] = set()
-        self.machine_accounts: dict[str, dict[str, int]] = {}
-        self.machine_keys: dict[tuple[str, str], list[str]] = {}
-        self.machine_admins: dict[str, list[str]] = {}
-        self.machine_configs: dict[str, dict[str, object]] = {}
-        self.holders: dict[str, tuple[str, datetime, bool]] = {}
-        self.queues: dict[str, list[tuple[str, int, bool]]] = {}
-        self.maintenance_flags: dict[str, bool] = {}
-        self.leftovers: dict[str, list[str]] = {}
-        self.events_by_machine: dict[str, list[AgentEvent]] = {}
-        self.next_seq: dict[str, int] = {}
-        self.pkg_catalog: dict[str, tuple[str, str, bool]] = {
-            "tmux": ("3.4-1", "terminal multiplexer", True),
-            "ripgrep": ("14.1.0-1", "fast grep", False),
-            "htop-extra": ("1.0-1", "extra monitor", False),
+        self.fail_vmids: set[tuple[str, str, int]] = set()
+
+    def _maybe_fail(self, method: str, node_name: str, vmid: int | None = None) -> None:
+        if (method, node_name) in self.fail_methods:
+            raise RuntimeError(f"Simulated {method} failure on {node_name}")
+        if vmid is not None and (method, node_name, vmid) in self.fail_vmids:
+            raise RuntimeError(f"Simulated {method} failure on {node_name}:{vmid}")
+
+    async def create_vm(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        name: str,
+        template_vmid: int,
+        flavor: FlavorDef,
+        image: VmImage,
+        ip_cidr: str,
+        gateway: str,
+        username: str,
+        ssh_keys: Sequence[str],
+        assigned_gpus: Sequence[NodeGpuInfo],
+        extra_pools: Mapping[ExtraPoolName, ExtraPoolDef],
+        firewall_rules: Sequence[dict[str, object]],
+    ) -> None:
+        self.calls.append(
+            (
+                "create_vm",
+                node.name,
+                {
+                    "vmid": vmid,
+                    "name": name,
+                    "template_vmid": template_vmid,
+                    "flavor": flavor.name,
+                    "image": image,
+                    "ip_cidr": ip_cidr,
+                    "gateway": gateway,
+                    "username": username,
+                    "ssh_keys": list(ssh_keys),
+                    "assigned_gpus": [g.gpu_id for g in assigned_gpus],
+                    "extra_pools": list(extra_pools.keys()),
+                    "firewall_rules_count": len(firewall_rules),
+                },
+            )
+        )
+        self._maybe_fail("create_vm", node.name, vmid)
+        self.vms[(node.name, vmid)] = {
+            "name": name,
+            "flavor": flavor.name,
+            "image": image,
+            "ip_cidr": ip_cidr,
+            "ssh_keys": list(ssh_keys),
+            "gpus": [g.gpu_id for g in assigned_gpus],
         }
-        self.pkg_remove_blocked: dict[str, tuple[str, ...]] = {}
-        self.pkg_apply_failures: dict[tuple[str, str], str] = {}
+        self.vm_statuses[(node.name, vmid)] = "running"
 
-    def _check_fail(self, method: str, machine: str) -> None:
-        if (method, machine) in self.fail_methods:
-            raise RuntimeError(f"Simulated {method} failure on {machine}")
-
-    def _emit(
+    async def start_vm(
         self,
-        machine: str,
-        kind: str,
-        user: str | None,
-        payload: dict[str, object],
-    ) -> int:
-        seq = self.next_seq.get(machine, 1)
-        self.next_seq[machine] = seq + 1
-        self.events_by_machine.setdefault(machine, []).append(
-            AgentEvent(
-                seq=seq,
-                at=self._clock.now(),
-                kind=kind,
-                user=user,
-                payload=payload,
-            )
-        )
-        return seq
-
-    async def account_create(
-        self, machine: Machine, username: str, uid: int, keys: Sequence[str]
-    ) -> AccountCreateResult:
-        self._check_fail("account_create", machine.name)
-        self.calls.append(("account_create", machine.name, (username, uid, list(keys))))
-        accts = self.machine_accounts.setdefault(machine.name, {})
-        created = username not in accts
-        accts[username] = uid
-        self.machine_keys[(machine.name, username)] = list(keys)
-        return AccountCreateResult(user=username, uid=uid, created=created)
-
-    async def keys_set(
-        self, machine: Machine, username: str, keys: Sequence[str]
-    ) -> KeysSetResult:
-        self._check_fail("keys_set", machine.name)
-        self.calls.append(("keys_set", machine.name, (username, list(keys))))
-        self.machine_keys[(machine.name, username)] = list(keys)
-        return KeysSetResult(user=username, count=len(keys))
-
-    async def admins_set(
-        self, machine: Machine, admins: Sequence[str]
-    ) -> AdminsSetResult:
-        self._check_fail("admins_set", machine.name)
-        self.calls.append(("admins_set", machine.name, list(admins)))
-        self.machine_admins[machine.name] = list(admins)
-        return AdminsSetResult(count=len(admins))
-
-    async def account_disable(
-        self, machine: Machine, username: str
-    ) -> AccountDisableResult:
-        self._check_fail("account_disable", machine.name)
-        self.calls.append(("account_disable", machine.name, username))
-        self.machine_keys.pop((machine.name, username), None)
-        seqs: list[int] = []
-        released = False
-        holder = self.holders.get(machine.name)
-        if holder is not None and holder[0] == username:
-            released = True
-            q = self.queues.get(machine.name, [])
-            if q:
-                nxt_user, nxt_dur, nxt_desk = q.pop(0)
-                exp = self._clock.now() + timedelta(seconds=nxt_dur)
-                self.holders[machine.name] = (nxt_user, exp, nxt_desk)
-                payload: dict[str, object] = {
-                    "old_user": username,
-                    "new_user": nxt_user,
-                    "expires": exp.isoformat(),
-                }
-                if nxt_desk:
-                    payload["desktop_credentials"] = {
-                        "user": nxt_user,
-                        "rdp_port": 3389,
-                        "sunshine_port": 47990,
-                        "password": f"pw-{nxt_user}",
-                    }
-                seqs.append(
-                    self._emit(
-                        machine.name,
-                        "handover",
-                        nxt_user,
-                        payload,
-                    )
-                )
-            else:
-                self.holders.pop(machine.name, None)
-                seqs.append(
-                    self._emit(machine.name, "released", username, {"user": username})
-                )
-        q = self.queues.get(machine.name, [])
-        self.queues[machine.name] = [item for item in q if item[0] != username]
-        return AccountDisableResult(
-            user=username, released=released, emitted_seqs=tuple(seqs)
-        )
-
-    async def account_enable(
-        self, machine: Machine, username: str, keys: Sequence[str]
-    ) -> KeysSetResult:
-        self._check_fail("account_enable", machine.name)
-        self.calls.append(("account_enable", machine.name, (username, list(keys))))
-        self.machine_keys[(machine.name, username)] = list(keys)
-        return KeysSetResult(user=username, count=len(keys))
-
-    async def account_purge(
-        self, machine: Machine, username: str
-    ) -> AccountPurgeResult:
-        self._check_fail("account_purge", machine.name)
-        self.calls.append(("account_purge", machine.name, username))
-        existed = username in self.machine_accounts.get(machine.name, {})
-        self.machine_accounts.get(machine.name, {}).pop(username, None)
-        self.machine_keys.pop((machine.name, username), None)
-        return AccountPurgeResult(user=username, purged=existed, emitted_seqs=())
-
-    async def accounts(self, machine: Machine) -> list[MachineAccountInfo]:
-        self._check_fail("accounts", machine.name)
-        self.calls.append(("accounts", machine.name, None))
-        return [
-            MachineAccountInfo(user=u, uid=uid)
-            for u, uid in self.machine_accounts.get(machine.name, {}).items()
-        ]
-
-    async def config_set(self, machine: Machine, payload: dict[str, object]) -> None:
-        self._check_fail("config_set", machine.name)
-        self.calls.append(("config_set", machine.name, dict(payload)))
-        self.machine_configs[machine.name] = dict(payload)
-
-    async def request(
-        self,
-        machine: Machine,
-        username: str,
-        duration_s: int,
+        node: Node,
         *,
-        desktop: bool = False,
-    ) -> AgentRequestResult:
-        self._check_fail("request", machine.name)
-        self.calls.append(("request", machine.name, (username, duration_s, desktop)))
-        if self.maintenance_flags.get(machine.name):
-            return AgentRequestResult(
-                ok=False,
-                status="error",
-                error_code="maintenance",
-                message="メンテナンス中です",
+        vmid: int,
+        flavor: FlavorDef,
+        assigned_gpus: Sequence[NodeGpuInfo],
+    ) -> None:
+        self.calls.append(
+            (
+                "start_vm",
+                node.name,
+                {
+                    "vmid": vmid,
+                    "flavor": flavor.name,
+                    "assigned_gpus": [g.gpu_id for g in assigned_gpus],
+                },
             )
-        holder = self.holders.get(machine.name)
-        if holder is not None:
-            if holder[0] == username:
-                return AgentRequestResult(
-                    ok=False,
-                    status="error",
-                    error_code="already_holder",
-                    message="すでに占有中です",
-                )
-            q = self.queues.setdefault(machine.name, [])
-            for idx, item in enumerate(q, start=1):
-                if item[0] == username:
-                    return AgentRequestResult(
-                        ok=False,
-                        status="error",
-                        error_code="already_queued",
-                        position=idx,
-                        message=f"すでに予約済みです（{idx}番目）",
-                    )
-            q.append((username, duration_s, desktop))
-            pos = len(q)
-            seq = self._emit(
-                machine.name,
-                "booked",
-                username,
-                {"holder": holder[0], "user": username, "position": pos},
-            )
-            return AgentRequestResult(
-                ok=True,
-                status="queued",
-                position=pos,
-                emitted_seqs=(seq,),
-            )
-
-        killed = tuple(self.leftovers.pop(machine.name, []))
-        seqs: list[int] = []
-        for k_user in killed:
-            seqs.append(
-                self._emit(
-                    machine.name,
-                    "leftover_killed",
-                    k_user,
-                    {"user": k_user, "by_user": username},
-                )
-            )
-        expires = self._clock.now() + timedelta(seconds=duration_s)
-        self.holders[machine.name] = (username, expires, desktop)
-        creds = (
-            DesktopCredentials(
-                user=username,
-                rdp_port=3389,
-                sunshine_port=47990,
-                password=f"pw-{username}",
-            )
-            if desktop
-            else None
         )
-        return AgentRequestResult(
-            ok=True,
-            status="acquired",
-            expires=expires,
-            leftover_killed=killed,
-            desktop=creds,
-            emitted_seqs=tuple(seqs),
-        )
+        self._maybe_fail("start_vm", node.name, vmid)
+        entry = self.vms.setdefault((node.name, vmid), {})
+        entry["flavor"] = flavor.name
+        entry["gpus"] = [g.gpu_id for g in assigned_gpus]
+        self.vm_statuses[(node.name, vmid)] = "running"
 
-    async def release(
-        self, machine: Machine, username: str, *, admin: bool = False
-    ) -> AgentReleaseResult:
-        self._check_fail("release", machine.name)
-        self.calls.append(("release", machine.name, (username, admin)))
-        holder = self.holders.get(machine.name)
-        if holder is not None and (holder[0] == username or admin):
-            old_user = holder[0]
-            q = self.queues.get(machine.name, [])
-            if q:
-                nxt_user, nxt_dur, nxt_desk = q.pop(0)
-                exp = self._clock.now() + timedelta(seconds=nxt_dur)
-                self.holders[machine.name] = (nxt_user, exp, nxt_desk)
-                creds = (
-                    DesktopCredentials(
-                        user=nxt_user,
-                        rdp_port=3389,
-                        sunshine_port=47990,
-                        password=f"pw-{nxt_user}",
-                    )
-                    if nxt_desk
-                    else None
-                )
-                payload: dict[str, object] = {
-                    "old_user": old_user,
-                    "new_user": nxt_user,
-                    "expires": exp.isoformat(),
-                }
-                if nxt_desk:
-                    payload["desktop_credentials"] = {
-                        "user": nxt_user,
-                        "rdp_port": 3389,
-                        "sunshine_port": 47990,
-                        "password": f"pw-{nxt_user}",
-                    }
-                seq = self._emit(
-                    machine.name,
-                    "handover",
-                    nxt_user,
-                    payload,
-                )
-                return AgentReleaseResult(
-                    status="handover",
-                    previous_holder=old_user,
-                    new_holder=nxt_user,
-                    new_expires=exp,
-                    desktop=creds,
-                    emitted_seqs=(seq,),
-                )
-            self.holders.pop(machine.name, None)
-            seq = self._emit(machine.name, "released", old_user, {"user": old_user})
-            return AgentReleaseResult(
-                status="released",
-                previous_holder=old_user,
-                emitted_seqs=(seq,),
-            )
-        q = self.queues.get(machine.name, [])
-        before = len(q)
-        self.queues[machine.name] = [item for item in q if item[0] != username]
-        if len(self.queues[machine.name]) < before:
-            return AgentReleaseResult(status="unbooked")
-        return AgentReleaseResult(status="noop")
-
-    async def wipe(self, machine: Machine, username: str) -> AgentWipeResult:
-        self._check_fail("wipe", machine.name)
-        self.calls.append(("wipe", machine.name, username))
-        rel = await self.release(machine, username, admin=False)
-        self.machine_accounts.get(machine.name, {}).pop(username, None)
-        self.machine_keys.pop((machine.name, username), None)
-        return AgentWipeResult(user=username, emitted_seqs=rel.emitted_seqs)
-
-    async def maintenance(self, machine: Machine, enabled: bool) -> bool:
-        self._check_fail("maintenance", machine.name)
-        self.calls.append(("maintenance", machine.name, enabled))
-        self.maintenance_flags[machine.name] = enabled
-        return enabled
-
-    async def desktop(
+    async def shutdown_vm(
         self,
-        machine: Machine,
-        action: Literal["on", "off"],
-        username: str,
+        node: Node,
         *,
-        admin: bool = False,
-    ) -> AgentDesktopResult:
-        self._check_fail("desktop", machine.name)
-        self.calls.append(("desktop", machine.name, (action, username, admin)))
-        holder = self.holders.get(machine.name)
-        if holder is None or (holder[0] != username and not admin):
-            raise RuntimeError("占有者ではないためデスクトップを操作できません")
-        if action == "on":
-            self.holders[machine.name] = (holder[0], holder[1], True)
-            creds = DesktopCredentials(
-                user=holder[0],
-                rdp_port=3389,
-                sunshine_port=47990,
-                password=f"pw-{holder[0]}-on",
+        vmid: int,
+        timeout_s: int,
+    ) -> None:
+        self.calls.append(
+            ("shutdown_vm", node.name, {"vmid": vmid, "timeout_s": timeout_s})
+        )
+        self._maybe_fail("shutdown_vm", node.name, vmid)
+        entry = self.vms.get((node.name, vmid))
+        if entry is not None:
+            entry["gpus"] = []
+        self.vm_statuses[(node.name, vmid)] = "stopped"
+
+    async def clone_vm(
+        self,
+        node: Node,
+        *,
+        source_vmid: int,
+        new_vmid: int,
+        new_name: str,
+        ip_cidr: str,
+        gateway: str,
+        username: str,
+        ssh_keys: Sequence[str],
+        extra_pools: Mapping[ExtraPoolName, ExtraPoolDef],
+        firewall_rules: Sequence[dict[str, object]],
+    ) -> None:
+        self.calls.append(
+            (
+                "clone_vm",
+                node.name,
+                {
+                    "source_vmid": source_vmid,
+                    "new_vmid": new_vmid,
+                    "new_name": new_name,
+                    "ip_cidr": ip_cidr,
+                    "gateway": gateway,
+                    "username": username,
+                    "ssh_keys": list(ssh_keys),
+                    "extra_pools": list(extra_pools.keys()),
+                    "firewall_rules_count": len(firewall_rules),
+                },
             )
-            return AgentDesktopResult(state="on", user=holder[0], credentials=creds)
-        self.holders[machine.name] = (holder[0], holder[1], False)
-        return AgentDesktopResult(state="off", user=holder[0], credentials=None)
+        )
+        self._maybe_fail("clone_vm", node.name, new_vmid)
+        self.vms[(node.name, new_vmid)] = {
+            "name": new_name,
+            "ip_cidr": ip_cidr,
+            "ssh_keys": list(ssh_keys),
+            "gpus": [],
+            "cloned_from": source_vmid,
+        }
+        self.vm_statuses[(node.name, new_vmid)] = "stopped"
 
-    async def events(self, machine: Machine, since: int) -> AgentEventsResult:
-        self._check_fail("events", machine.name)
-        evs = [
-            ev for ev in self.events_by_machine.get(machine.name, []) if ev.seq > since
-        ]
-        last_seq = evs[-1].seq if evs else since
-        return AgentEventsResult(events=tuple(evs), last_seq=last_seq)
+    async def destroy_vm(self, node: Node, *, vmid: int) -> None:
+        self.calls.append(("destroy_vm", node.name, {"vmid": vmid}))
+        self._maybe_fail("destroy_vm", node.name, vmid)
+        self.vms.pop((node.name, vmid), None)
+        self.vm_statuses.pop((node.name, vmid), None)
 
-    async def pkg_check(self, machine: Machine, name: str) -> AgentPkgCheckResult:
-        self._check_fail("pkg_check", machine.name)
-        info = self.pkg_catalog.get(name)
-        if info is None:
-            return AgentPkgCheckResult(
-                name=name, found=False, version=None, description=None, is_base=False
+    async def get_vm_status(
+        self, node: Node, *, vmid: int
+    ) -> Literal["running", "stopped", "missing"]:
+        self._maybe_fail("get_vm_status", node.name, vmid)
+        return self.vm_statuses.get((node.name, vmid), "missing")
+
+    async def sync_ssh_keys(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        username: str,
+        ssh_keys: Sequence[str],
+        is_running: bool,
+    ) -> None:
+        self.calls.append(
+            (
+                "sync_ssh_keys",
+                node.name,
+                {
+                    "vmid": vmid,
+                    "username": username,
+                    "ssh_keys": list(ssh_keys),
+                    "is_running": is_running,
+                },
             )
-        return AgentPkgCheckResult(
-            name=name,
-            found=True,
-            version=info[0],
-            description=info[1],
-            is_base=info[2],
+        )
+        self._maybe_fail("sync_ssh_keys", node.name, vmid)
+        entry = self.vms.setdefault((node.name, vmid), {})
+        entry["ssh_keys"] = list(ssh_keys)
+
+    async def configure_guest(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        username: str,
+        uid: int,
+        image: VmImage,
+        smb_ip: str,
+        smb_secret: str | None,
+        regenerate_identity: bool = False,
+    ) -> None:
+        self.calls.append(
+            (
+                "configure_guest",
+                node.name,
+                {
+                    "vmid": vmid,
+                    "username": username,
+                    "uid": uid,
+                    "image": image,
+                    "smb_ip": smb_ip,
+                    "smb_secret": smb_secret,
+                    "regenerate_identity": regenerate_identity,
+                },
+            )
+        )
+        self._maybe_fail("configure_guest", node.name, vmid)
+
+    async def setup_desktop(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        username: str,
+    ) -> DesktopCredentials:
+        self.calls.append(
+            ("setup_desktop", node.name, {"vmid": vmid, "username": username})
+        )
+        self._maybe_fail("setup_desktop", node.name, vmid)
+        ip_cidr = str(
+            self.vms.get((node.name, vmid), {}).get("ip_cidr", "192.168.249.1/22")
+        )
+        ip = ip_cidr.split("/", 1)[0]
+        return DesktopCredentials(
+            username=username,
+            ip=ip,
+            rdp_port=3389,
+            sunshine_port=47989,
+            sunshine_web_port=47990,
+            password=f"pw-{username}-{vmid}",
         )
 
-    async def pkg_check_remove(
-        self, machine: Machine, name: str
-    ) -> AgentPkgCheckRemoveResult:
-        self._check_fail("pkg_check_remove", machine.name)
-        blocked = self.pkg_remove_blocked.get(name, ())
-        return AgentPkgCheckRemoveResult(
-            name=name, safe=len(blocked) == 0, blocked_by_base=blocked
-        )
+    async def get_node_storage(self, node: Node) -> tuple[NodeStorageMetric, ...]:
+        self._maybe_fail("get_node_storage", node.name)
+        return self.node_storage.get(node.name, ())
 
-    async def pkg_apply(
-        self, machine: Machine, base: Sequence[str], extra: Sequence[str]
-    ) -> AgentPkgApplyResult:
-        self._check_fail("pkg_apply", machine.name)
-        self.calls.append(("pkg_apply", machine.name, (list(base), list(extra))))
-        items: list[AgentPkgApplyItem] = []
-        for pkg in extra:
-            fail_msg = self.pkg_apply_failures.get((machine.name, pkg))
-            if fail_msg is not None:
-                items.append(
-                    AgentPkgApplyItem(
-                        name=pkg, state="failed", version=None, message=fail_msg
-                    )
-                )
-            else:
-                ver = self.pkg_catalog.get(pkg, ("1.0", "", False))[0]
-                items.append(
-                    AgentPkgApplyItem(
-                        name=pkg, state="installed", version=ver, message=None
-                    )
-                )
-        return AgentPkgApplyResult(results=tuple(items))
+    async def probe_node_inventory(
+        self,
+        node: Node,
+        *,
+        pci_devices: tuple[str, ...] = (),
+    ) -> NodeInventory:
+        self._maybe_fail("probe_node_inventory", node.name)
+        if node.name in self.probed_inventories:
+            return self.probed_inventories[node.name]
+        return node.inventory or NodeInventory(cpu_cores=16, ram_gb=64, gpus=())
 
-    async def status(self, machine: Machine) -> AgentStatusResult:
-        self._check_fail("status", machine.name)
-        holder = self.holders.get(machine.name)
-        q = tuple(u for u, _, _ in self.queues.get(machine.name, []))
-        return AgentStatusResult(
-            holder=holder[0] if holder else None,
-            holder_expires=holder[1] if holder else None,
-            queue=q,
-            maintenance=self.maintenance_flags.get(machine.name, False),
+
+class FakeSmbGateway:
+    """In-memory ``SmbGateway`` tracking enabled/disabled/deleted accounts."""
+
+    def __init__(self) -> None:
+        self.users: dict[str, SmbAccountCredentials] = {}
+        self.disabled: set[str] = set()
+        self.fail_methods: set[str] = set()
+
+    async def ensure_user(self, username: str, uid: int) -> SmbAccountCredentials:
+        if "ensure_user" in self.fail_methods:
+            raise RuntimeError("SMB ensure_user failure")
+        creds = SmbAccountCredentials(
+            username=username, uid=uid, secret=f"smb-secret-{username}-{uid}"
         )
+        self.users[username] = creds
+        self.disabled.discard(username)
+        return creds
+
+    async def get_user_secret(self, username: str) -> str | None:
+        creds = self.users.get(username)
+        return creds.secret if creds else None
+
+    async def disable_user(self, username: str) -> None:
+        if "disable_user" in self.fail_methods:
+            raise RuntimeError("SMB disable_user failure")
+        self.disabled.add(username)
+
+    async def enable_user(self, username: str) -> None:
+        if "enable_user" in self.fail_methods:
+            raise RuntimeError("SMB enable_user failure")
+        self.disabled.discard(username)
+
+    async def delete_user(self, username: str) -> None:
+        if "delete_user" in self.fail_methods:
+            raise RuntimeError("SMB delete_user failure")
+        self.users.pop(username, None)
+        self.disabled.discard(username)
 
 
 class FakeTailscaleClient:
-    """In-memory ``TailscaleClient`` tracking invites and key-expiry calls."""
+    """In-memory ``TailscaleClient`` tracking invitations and ACL sync snapshots."""
 
     def __init__(self) -> None:
-        self.invites: dict[str, list[TailscaleInvite]] = {}
-        self.key_expiry_disabled: list[str] = []
-        self.deleted_devices: list[str] = []
-        self.deleted_invites: list[str] = []
+        self.invites: list[TailscaleInvite] = []
+        self.acl_syncs: list[dict[str, object]] = []
         self._next_id = 1
 
-    async def list_device_invites(self, device_id: str) -> list[TailscaleInvite]:
-        return list(self.invites.get(device_id, []))
-
-    async def create_device_invite(self, device_id: str, email: str) -> TailscaleInvite:
+    async def invite_user(self, email: str) -> TailscaleInvite:
         inv = TailscaleInvite(
-            id=f"inv-{self._next_id}",
+            id=f"ts-inv-{self._next_id}",
             email=email,
             invite_url=f"https://login.tailscale.com/invite/{self._next_id}",
             accepted=False,
         )
         self._next_id += 1
-        self.invites.setdefault(device_id, []).append(inv)
+        self.invites.append(inv)
         return inv
 
-    async def resend_device_invite(self, invite_id: str) -> TailscaleInvite:
-        for inv_list in self.invites.values():
-            for inv in inv_list:
-                if inv.id == invite_id:
-                    return inv
-        raise KeyError(invite_id)
-
-    async def delete_device_invite(self, invite_id: str) -> None:
-        self.deleted_invites.append(invite_id)
-        for dev_id, inv_list in self.invites.items():
-            self.invites[dev_id] = [i for i in inv_list if i.id != invite_id]
-
-    async def disable_key_expiry(self, device_id: str) -> None:
-        self.key_expiry_disabled.append(device_id)
-
-    async def delete_device(self, device_id: str) -> None:
-        self.deleted_devices.append(device_id)
+    async def sync_acl(
+        self,
+        admin_emails: Sequence[str],
+        user_vm_ips: Mapping[str, Sequence[str]],
+        *,
+        vm_subnet_cidr: str,
+        infra_cidr: str,
+    ) -> None:
+        self.acl_syncs.append(
+            {
+                "admin_emails": list(admin_emails),
+                "user_vm_ips": {k: list(v) for k, v in user_vm_ips.items()},
+                "vm_subnet_cidr": vm_subnet_cidr,
+                "infra_cidr": infra_cidr,
+            }
+        )
 
 
 class FakeMetricsClient:
-    """In-memory ``MetricsClient``."""
+    """In-memory ``MetricsClient`` for Prometheus metrics, targets, alerts, storage."""
 
     def __init__(self, clock: FakeClock) -> None:
         self._clock = clock
-        self.metrics_by_machine: dict[str, MachineMetrics] = {}
-        self.synced_targets: list[list[str]] = []
+        self.node_metrics: dict[str, NodeHostMetrics] = {}
+        self.vm_metrics: dict[str, VmMetrics] = {}
+        self.synced_targets: list[tuple[list[str], list[str]]] = []
         self.synced_alerts: list[list[AlertRuleFile]] = []
+        self.published_storage: list[list[NodeStorageMetric]] = []
+        self.fail_publish_storage = False
 
-    async def query_cluster_status(
-        self, machines: Sequence[Machine]
-    ) -> ClusterSnapshot:
-        return ClusterSnapshot(
+    async def query_cluster_metrics(
+        self,
+        nodes: Sequence[Node],
+        running_vms: Sequence[Vm],
+    ) -> ClusterMetricsSnapshot:
+        return ClusterMetricsSnapshot(
             collected_at=self._clock.now(),
-            machines={
-                m.name: self.metrics_by_machine[m.name]
-                for m in machines
-                if m.name in self.metrics_by_machine
+            nodes={
+                n.name: self.node_metrics[n.name]
+                for n in nodes
+                if n.name in self.node_metrics
+            },
+            vms={
+                v.name: self.vm_metrics[v.name]
+                for v in running_vms
+                if v.name in self.vm_metrics
             },
         )
 
-    async def sync_targets(self, machines: Sequence[Machine]) -> None:
-        self.synced_targets.append([m.name for m in machines])
+    async def sync_targets(
+        self,
+        nodes: Sequence[Node],
+        running_vms: Sequence[Vm],
+    ) -> None:
+        self.synced_targets.append(
+            ([n.name for n in nodes], [v.name for v in running_vms])
+        )
 
     async def sync_alerts(self, alerts: Sequence[AlertRuleFile]) -> None:
         self.synced_alerts.append(list(alerts))
 
+    async def publish_node_storage(self, metrics: Sequence[NodeStorageMetric]) -> None:
+        if self.fail_publish_storage:
+            raise RuntimeError("Storage publish failed")
+        self.published_storage.append(list(metrics))
 
-class MemoryNotifier:
-    """In-memory ``Notifier`` capturing sent and edited messages."""
+
+class FakeNodeProvisioner:
+    """Controllable ``NodeProvisioner`` simulating onboarding steps and inventory."""
+
+    def __init__(self) -> None:
+        self.inventories: dict[str, NodeInventory] = {}
+        self.fail_at_step: str | None = None
+        self.calls: list[tuple[str, tuple[str, ...]]] = []
+
+    async def onboard_node(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        gpu_types: Mapping[str, GpuTypeDef],
+        flavors: Mapping[str, FlavorDef],
+        *,
+        on_step: Callable[[str], None] | None = None,
+    ) -> NodeInventory:
+        self.calls.append((node.name, node_def.pci_devices))
+        for step in (
+            "1_token",
+            "2_storage",
+            "3_vfio",
+            "4_inventory",
+            "5_firewall",
+            "6_templates",
+            "7_smoke",
+        ):
+            if on_step:
+                on_step(step)
+            if self.fail_at_step == step:
+                raise RuntimeError(f"Simulated onboard failure at {step}")
+
+        if node.name in self.inventories:
+            return self.inventories[node.name]
+
+        gpus: list[NodeGpuInfo] = []
+        idx = 0
+        for gt_name, count in sorted(node_def.gpus.items()):
+            vram = gpu_types[gt_name].vram_gb if gt_name in gpu_types else 24
+            for _ in range(count):
+                pci = (
+                    node_def.pci_devices[idx]
+                    if idx < len(node_def.pci_devices)
+                    else f"0000:{idx + 1:02x}:00.0"
+                )
+                gpus.append(
+                    NodeGpuInfo(
+                        gpu_id=f"gpu-{idx}",
+                        gpu_type=gt_name,
+                        pci_address=pci,
+                        iommu_group=10 + idx,
+                        vram_gb=vram,
+                    )
+                )
+                idx += 1
+        return NodeInventory(
+            cpu_cores=32, ram_gb=128, gpus=tuple(gpus), iommu_isolated=True
+        )
+
+
+class FakeNotifier:
+    """In-memory ``Notifier`` with configurable DM-block simulation and `#ml-general` fallback."""
 
     def __init__(self) -> None:
         self.sent: list[Notification] = []
@@ -1195,15 +957,13 @@ class MemoryNotifier:
             target_id = notification.destination.removeprefix("dm:")
             if not self.dm_allowed.get(target_id, True):
                 if notification.fallback_on_dm_block:
+                    fallback_id = notification.fallback_discord_id or target_id
                     self.sent.append(
                         Notification(
                             destination="channel:general",
                             kind="dm_blocked_fallback",
-                            message=DiscordMessage(
-                                content=f"<@{target_id}> DM を受け取れる設定にしてください",
-                                ephemeral=False,
-                            ),
-                            target_user_discord_id=target_id,
+                            message=render_dm_blocked_fallback(fallback_id),
+                            target_user_discord_id=fallback_id,
                         )
                     )
                     self._next_msg_id += 1
@@ -1249,22 +1009,6 @@ class FakeKeyInspector:
         )
 
 
-class FakeNasManager:
-    """In-memory ``NasManager`` tracking created and removed user folders."""
-
-    def __init__(self) -> None:
-        self.dirs: dict[str, int] = {}
-        self.fail_remove = False
-
-    def ensure_user_dir(self, username: str, uid: int) -> None:
-        self.dirs[username] = uid
-
-    def remove_user_dir(self, username: str) -> None:
-        if self.fail_remove:
-            raise RuntimeError("NAS unavailable")
-        self.dirs.pop(username, None)
-
-
 class FakeGitSource:
     """Controllable ``GitSource``."""
 
@@ -1273,60 +1017,6 @@ class FakeGitSource:
 
     def fetch_and_check(self) -> GitSyncState:
         return self.state
-
-
-class FakeProvisionRunner:
-    """Controllable ``ProvisionRunner``."""
-
-    def __init__(self) -> None:
-        self.inventory: dict[str, object] = {"gpu": "nvidia", "gpus": 2}
-        self.ts_login_url: str | None = "https://login.tailscale.com/a/1234"
-        self.os_match = True
-        self.fail_onboard: str | None = None
-        self.deployed_agents: list[list[str]] = []
-
-    async def run_onboard_steps(
-        self,
-        machine: MachineDef,
-        *,
-        admin_user: str,
-        base_packages: BasePackages,
-        nvidia_driver_branch: str,
-        ssh_public_key: str,
-        admins: tuple[str, ...],
-        config_payload: dict[str, object],
-        on_step: Callable[[str], None] | None = None,
-    ) -> OnboardProvisionResult:
-        for step in (
-            "1_connect",
-            "2_os_check",
-            "3_inventory",
-            "4_base",
-            "5_gpu_driver",
-            "6_software",
-            "7_mlgate_agent",
-            "8_tailscale",
-        ):
-            if on_step:
-                on_step(step)
-            if self.fail_onboard == step:
-                raise RuntimeError(f"failed at {step}")
-        return OnboardProvisionResult(
-            inventory=dict(self.inventory),
-            ts_login_url=self.ts_login_url,
-            os_match=self.os_match,
-        )
-
-    async def deploy_agent(
-        self, machines: Sequence[Machine], *, admin_user: str
-    ) -> dict[str, bool]:
-        self.deployed_agents.append([m.name for m in machines])
-        return {m.name: True for m in machines}
-
-    async def upgrade_driver(
-        self, machine: Machine, *, admin_user: str, nvidia_driver_branch: str
-    ) -> bool:
-        return True
 
 
 class FakeBackupRunner:
@@ -1342,56 +1032,171 @@ class FakeBackupRunner:
 
 
 class FakeSelfUpdater:
-    """In-memory ``SelfUpdater`` recording calls."""
+    """In-memory ``SelfUpdater`` recording calls and returning controllable results."""
 
     def __init__(self) -> None:
-        self.calls: list[str] = []
+        self.calls: list[tuple[str, list[str]]] = []
+        self.next_result: UpdateResult | None = None
 
     async def check_and_update(
         self,
         *,
         commit_sha: str,
-        agent_changed: bool,
-        active_machines: Sequence[Machine],
+        active_nodes: Sequence[Node],
     ) -> UpdateResult:
-        self.calls.append(commit_sha)
+        self.calls.append((commit_sha, [n.name for n in active_nodes]))
+        if self.next_result is not None:
+            return self.next_result
         return UpdateResult(updated=True, new_sha=commit_sha)
 
 
-def make_machine(
-    name: str = "gpu-a",
+def make_inventory(
+    gpu_counts: Mapping[str, int] | None = None,
+    *,
+    cpu_cores: int = 32,
+    ram_gb: int = 128,
+    iommu_isolated: bool = True,
+    vram_map: Mapping[str, int] | None = None,
+) -> NodeInventory:
+    """Build a deterministic ``NodeInventory`` from ``{gpu_type: count}``."""
+    counts = gpu_counts if gpu_counts is not None else {"rtx4090": 2}
+    vrams = vram_map or {"rtx4090": 24, "rtx3090": 24, "radeon-pro": 48, "mi100": 32}
+    gpus: list[NodeGpuInfo] = []
+    idx = 0
+    for gt, count in sorted(counts.items()):
+        for _ in range(count):
+            gpus.append(
+                NodeGpuInfo(
+                    gpu_id=f"gpu-{idx}",
+                    gpu_type=gt,
+                    pci_address=f"0000:{idx + 1:02x}:00.0",
+                    iommu_group=10 + idx,
+                    vram_gb=vrams.get(gt, 24),
+                )
+            )
+            idx += 1
+    return NodeInventory(
+        cpu_cores=cpu_cores,
+        ram_gb=ram_gb,
+        gpus=tuple(gpus),
+        pools={"local-zfs": {"used_bytes": 10 * 1024**3, "total_bytes": 200 * 1024**3}},
+        iommu_isolated=iommu_isolated,
+    )
+
+
+def make_node(
+    name: str = "gpu-01",
     *,
     ip: str = "192.168.250.21",
-    ts_device_id: str = "dev-1",
-    tags: tuple[str, ...] = ("nvidia", "debian"),
-    state: MachineState = "active",
-    os_name: str = "debian",
-    gpu: str = "nvidia",
-    gpus: int = 1,
-    shared: bool = True,
-    sort_order: int = 0,
-) -> Machine:
-    """Create a test ``Machine`` record."""
-    return Machine(
+    mac: str | None = "aa:bb:cc:dd:ee:01",
+    state: NodeState = "active",
+    install_locked: bool = True,
+    maintenance: bool = False,
+    install_disk: str = "/dev/nvme0n1",
+    gpus: dict[str, int] | None = None,
+    extra_pools: dict[ExtraPoolName, ExtraPoolDef] | None = None,
+    allow_flavors: tuple[str, ...] = (),
+    pci_devices: tuple[str, ...] = (),
+    cpu_cores: int = 32,
+    ram_gb: int = 128,
+    iommu_isolated: bool = True,
+    with_inventory: bool = True,
+) -> Node:
+    """Build a v2 ``Node`` record with populated inventory by default."""
+    gpu_map = dict(gpus) if gpus is not None else {"rtx4090": 2}
+    inv = (
+        make_inventory(
+            gpu_map,
+            cpu_cores=cpu_cores,
+            ram_gb=ram_gb,
+            iommu_isolated=iommu_isolated,
+        )
+        if with_inventory and state in {"active", "retiring"}
+        else None
+    )
+    return Node(
         name=name,
         ip=ip,
-        ts_device_id=ts_device_id,
-        tags=tags,
+        mac=mac,
         state=state,
-        onboard_step="10_publish" if state == "active" else None,
-        inventory=None,
-        enabled=state == "active",
-        events_seq=0,
-        config_synced=True,
-        packages_synced=True,
-        admins_synced=True,
-        os=os_name,
-        gpu=gpu,
-        gpus=gpus,
-        shared=shared,
-        display="nvidia",
-        sort_order=sort_order,
+        install_locked=install_locked,
+        maintenance=maintenance,
+        onboard_step="completed" if state == "active" else None,
+        inventory=inv,
+        templates_rev="v2" if state == "active" else None,
+        install_disk=install_disk,
+        gpus=gpu_map,
+        extra_pools=dict(extra_pools) if extra_pools else {},
+        allow_flavors=allow_flavors,
+        pci_devices=pci_devices,
     )
+
+
+def sample_machines_config() -> MachinesConfig:
+    """Build a representative v2 ``MachinesConfig`` with NVIDIA and heterogeneous AMD nodes."""
+    gpu_types = {
+        "rtx4090": GpuTypeDef(name="rtx4090", vendor="nvidia", vram_gb=24),
+        "rtx3090": GpuTypeDef(name="rtx3090", vendor="nvidia", vram_gb=24),
+        "radeon-pro": GpuTypeDef(name="radeon-pro", vendor="amd", vram_gb=48),
+        "mi100": GpuTypeDef(name="mi100", vendor="amd", vram_gb=32),
+    }
+    flavors = {
+        "4090-1": FlavorDef(
+            name="4090-1", gpus={"rtx4090": 1}, vcpus=8, ram_gb=32, disk_gb=100
+        ),
+        "4090-2": FlavorDef(
+            name="4090-2", gpus={"rtx4090": 2}, vcpus=16, ram_gb=64, disk_gb=200
+        ),
+        "3090-1": FlavorDef(
+            name="3090-1", gpus={"rtx3090": 1}, vcpus=8, ram_gb=32, disk_gb=100
+        ),
+        "radeon-set": FlavorDef(
+            name="radeon-set",
+            gpus={"radeon-pro": 1, "mi100": 1},
+            vcpus=16,
+            ram_gb=64,
+            disk_gb=200,
+        ),
+    }
+    nodes = {
+        "gpu-01": NodeDef(
+            name="gpu-01",
+            ip="192.168.250.21",
+            mac="aa:bb:cc:dd:ee:01",
+            install_disk="/dev/nvme0n1",
+            gpus={"rtx4090": 2},
+            extra_pools={
+                "fast": ExtraPoolDef(
+                    name="fast", device="/dev/nvme1n1", kind="zfs", vm_quota_gb=200
+                ),
+            },
+        ),
+        "gpu-02": NodeDef(
+            name="gpu-02",
+            ip="192.168.250.22",
+            mac="aa:bb:cc:dd:ee:02",
+            install_disk="/dev/nvme0n1",
+            gpus={"rtx4090": 4},
+        ),
+        "amd-set": NodeDef(
+            name="amd-set",
+            ip="192.168.250.23",
+            mac="aa:bb:cc:dd:ee:03",
+            install_disk="/dev/sda",
+            gpus={"radeon-pro": 1, "mi100": 1},
+            allow_flavors=("radeon-set",),
+        ),
+    }
+    return MachinesConfig(gpu_types=gpu_types, nodes=nodes, flavors=flavors)
+
+
+def seed_machines_config(
+    registry: FakeRegistry, cfg: MachinesConfig | None = None
+) -> MachinesConfig:
+    """Persist ``MachinesConfig`` JSON into ``registry`` ``bot_state``."""
+    resolved = cfg or sample_machines_config()
+    registry.set_bot_state(MACHINES_CONFIG_STATE_KEY, resolved.to_json())
+    return resolved
 
 
 @pytest.fixture
@@ -1400,13 +1205,18 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def registry() -> InMemoryRegistry:
-    return InMemoryRegistry()
+def registry() -> FakeRegistry:
+    return FakeRegistry()
 
 
 @pytest.fixture
-def machine_agent(clock: FakeClock) -> FakeMachineAgent:
-    return FakeMachineAgent(clock)
+def hypervisor() -> FakeHypervisor:
+    return FakeHypervisor()
+
+
+@pytest.fixture
+def smb() -> FakeSmbGateway:
+    return FakeSmbGateway()
 
 
 @pytest.fixture
@@ -1420,8 +1230,13 @@ def metrics(clock: FakeClock) -> FakeMetricsClient:
 
 
 @pytest.fixture
-def notifier() -> MemoryNotifier:
-    return MemoryNotifier()
+def provisioner() -> FakeNodeProvisioner:
+    return FakeNodeProvisioner()
+
+
+@pytest.fixture
+def notifier() -> FakeNotifier:
+    return FakeNotifier()
 
 
 @pytest.fixture
@@ -1430,34 +1245,79 @@ def key_inspector() -> FakeKeyInspector:
 
 
 @pytest.fixture
-def nas() -> FakeNasManager:
-    return FakeNasManager()
-
-
-@pytest.fixture
-def provision() -> FakeProvisionRunner:
-    return FakeProvisionRunner()
-
-
-@pytest.fixture
 def backup() -> FakeBackupRunner:
     return FakeBackupRunner()
+
+
+@pytest.fixture
+def self_updater() -> FakeSelfUpdater:
+    return FakeSelfUpdater()
 
 
 @pytest.fixture
 def core_config() -> CoreConfig:
     return CoreConfig(
         admin_user="gop",
-        tailnet="test.ts.net",
+        tailnet="test.example.ts.net",
         user_guide_url="https://discord.com/channels/1/2/3",
         env_tag="[test]",
         admin_role_id="999",
+        onboard_ssh_public_key="ssh-ed25519 AAAAC3OnboardKey onboard@gate",
+        ml_gate_ip="192.168.250.2",
+        http_install_port=8880,
+        smb_ip="192.168.250.3",
+        gateway_ip="192.168.250.1",
+        vm_subnet_cidr="192.168.248.0/22",
+        corp_subnet_cidr="192.168.100.0/23",
+        vm_ip_range_start="192.168.249.1",
+        vm_ip_range_end="192.168.249.254",
+        host_reserved_ram_gb=4,
     )
 
 
 @pytest.fixture
-def base_packages() -> BasePackages:
-    return BasePackages(
-        all=("git", "tmux"),
-        tags={"remote-desktop": ("obs-studio",)},
-    )
+def machines_config() -> MachinesConfig:
+    return sample_machines_config()
+
+
+@pytest.fixture
+def gpu_types(machines_config: MachinesConfig) -> dict[str, GpuTypeDef]:
+    return machines_config.gpu_types
+
+
+@pytest.fixture
+def flavors(machines_config: MachinesConfig) -> dict[str, FlavorDef]:
+    return machines_config.flavors
+
+
+@pytest.fixture
+def nodes() -> dict[str, Node]:
+    return {
+        "gpu-01": make_node(
+            "gpu-01",
+            ip="192.168.250.21",
+            mac="aa:bb:cc:dd:ee:01",
+            gpus={"rtx4090": 2},
+            extra_pools={
+                "fast": ExtraPoolDef(
+                    name="fast", device="/dev/nvme1n1", kind="zfs", vm_quota_gb=200
+                )
+            },
+        ),
+        "gpu-02": make_node(
+            "gpu-02",
+            ip="192.168.250.22",
+            mac="aa:bb:cc:dd:ee:02",
+            gpus={"rtx4090": 4},
+            cpu_cores=64,
+            ram_gb=256,
+        ),
+        "amd-set": make_node(
+            "amd-set",
+            ip="192.168.250.23",
+            mac="aa:bb:cc:dd:ee:03",
+            install_disk="/dev/sda",
+            gpus={"radeon-pro": 1, "mi100": 1},
+            allow_flavors=("radeon-set",),
+        ),
+    }

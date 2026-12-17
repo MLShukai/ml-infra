@@ -1,18 +1,26 @@
 """In-memory ``Notifier`` implementation for deterministic unit tests."""
 
+from mlgate_core.render import render_dm_blocked_fallback
 from mlgate_core.types import DiscordMessage, Notification
 
 
 class MemoryNotifier:
-    """In-memory ``Notifier`` recording sent and edited notifications."""
+    """In-memory ``Notifier`` recording sent, edited, and deleted notifications."""
 
-    def __init__(self, *, dm_blocked_users: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        blocked_dm_targets: set[str] | None = None,
+        env_tag: str = "",
+    ) -> None:
         self._sent: list[Notification] = []
         self._edited: list[tuple[str, str, DiscordMessage]] = []
-        self._dm_blocked_users: set[str] = (
-            set(dm_blocked_users) if dm_blocked_users is not None else set()
+        self._deleted: list[tuple[str, str]] = []
+        self._blocked_dm_targets: set[str] = (
+            set(blocked_dm_targets) if blocked_dm_targets is not None else set()
         )
-        self._deleted_messages: set[str] = set()
+        self._deleted_message_ids: set[str] = set()
+        self._env_tag = env_tag
         self._next_msg_id = 1
 
     @property
@@ -26,42 +34,50 @@ class MemoryNotifier:
         return tuple(self._edited)
 
     @property
-    def dm_blocked_users(self) -> frozenset[str]:
+    def deleted(self) -> tuple[tuple[str, str], ...]:
+        """Return all recorded deletions as ``(channel, message_id)``."""
+        return tuple(self._deleted)
+
+    @property
+    def blocked_dm_targets(self) -> frozenset[str]:
         """Return Discord user IDs currently configured to reject DMs."""
-        return frozenset(self._dm_blocked_users)
+        return frozenset(self._blocked_dm_targets)
 
     def block_dm(self, discord_id: str) -> None:
         """Simulate a user disabling server-member DMs."""
-        self._dm_blocked_users.add(discord_id)
+        self._blocked_dm_targets.add(discord_id)
 
     def unblock_dm(self, discord_id: str) -> None:
         """Simulate a user allowing server-member DMs."""
-        self._dm_blocked_users.discard(discord_id)
+        self._blocked_dm_targets.discard(discord_id)
 
     def mark_message_deleted(self, message_id: str) -> None:
         """Mark a previously posted message ID as deleted so ``edit`` returns False."""
-        self._deleted_messages.add(message_id)
+        self._deleted_message_ids.add(message_id)
 
     def clear(self) -> None:
-        """Clear recorded sent and edited histories."""
+        """Clear recorded sent, edited, and deleted histories."""
         self._sent.clear()
         self._edited.clear()
+        self._deleted.clear()
 
     async def send(self, notification: Notification) -> str | None:
+        """Record a notification, simulating DM blocks and background fallback."""
         if notification.destination.startswith("dm:"):
             target_id = notification.destination.removeprefix("dm:")
-            if target_id in self._dm_blocked_users:
+            if target_id in self._blocked_dm_targets:
                 if notification.fallback_on_dm_block:
-                    fallback = Notification(
-                        destination="channel:general",
-                        kind="dm_blocked_fallback",
-                        message=DiscordMessage(
-                            content=f"<@{target_id}> DM を受け取れる設定にしてください",
-                            ephemeral=False,
-                        ),
-                        target_user_discord_id=target_id,
+                    fallback_id = notification.fallback_discord_id or target_id
+                    self._sent.append(
+                        Notification(
+                            destination="channel:general",
+                            kind="dm_blocked_fallback",
+                            message=render_dm_blocked_fallback(
+                                fallback_id, env_tag=self._env_tag
+                            ),
+                            target_user_discord_id=fallback_id,
+                        )
                     )
-                    self._sent.append(fallback)
                     self._next_msg_id += 1
                 return None
 
@@ -73,10 +89,20 @@ class MemoryNotifier:
     async def edit(
         self, channel: str, message_id: str, message: DiscordMessage
     ) -> bool:
-        if message_id in self._deleted_messages:
+        """Record a message edit unless the target message was marked deleted."""
+        if message_id in self._deleted_message_ids:
             return False
         self._edited.append((channel, message_id, message))
         return True
 
+    async def delete_message(self, channel: str, message_id: str) -> bool:
+        """Record a message deletion unless the message was already deleted."""
+        if message_id in self._deleted_message_ids:
+            return False
+        self._deleted_message_ids.add(message_id)
+        self._deleted.append((channel, message_id))
+        return True
+
     async def test_dm(self, discord_id: str) -> bool:
-        return discord_id not in self._dm_blocked_users
+        """Return whether DMs to ``discord_id`` are currently allowed."""
+        return discord_id not in self._blocked_dm_targets

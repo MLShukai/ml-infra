@@ -1,1 +1,1 @@
-"""Adapters connecting mlgate_core to Discord, CLI, SQLite, SSH, Tailscale, and Prometheus."""
+"""Adapters connecting mlgate_core to Proxmox, Discord, CLI, SQLite, SMB, Tailscale, and Prometheus."""

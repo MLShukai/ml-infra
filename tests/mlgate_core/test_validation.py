@@ -2,48 +2,45 @@
 
 import pytest
 
-from mlgate_core.errors import ConflictError, StateError, ValidationError
-from mlgate_core.types import (
-    MachineDef,
-    SettingRecord,
-    StorageConfigDef,
-    StorageHomeDef,
-    StorageVolumeDef,
-)
+from mlgate_core.errors import ValidationError
+from mlgate_core.types import SettingRecord
 from mlgate_core.validation import (
-    expand_target_selector,
-    find_config_tag_conflicts,
+    ALLOWED_SSH_KEY_TYPES,
+    CONFIG_SPECS,
+    format_duration,
     normalize_config_scope,
-    parse_config_duration,
-    parse_request_duration,
+    normalize_vm_name,
+    parse_duration,
+    parse_setting_seconds,
     parse_ssh_keys,
-    resolve_machine_config,
-    resolve_setting_for_machine,
-    validate_machine_duration_ranges,
-    validate_package_name,
-    validate_storage_config,
-    validate_storage_device,
-    validate_storage_fstype,
-    validate_storage_mountpoint,
-    validate_storage_volume_name,
-    validate_tag_name,
+    resolve_setting,
+    validate_config_value,
+    validate_duration_ranges,
     validate_ts_email,
     validate_username,
 )
-from tests.mlgate_core.conftest import FakeClock, FakeKeyInspector, make_machine
+from tests.mlgate_core.conftest import FakeClock, FakeKeyInspector
 
 
 class TestUsernameAndIdentifiers:
-    @pytest.mark.parametrize(
-        "name",
-        ["alice", "bob_1", "ml-user01", "ab"],
-    )
+    @pytest.mark.parametrize("name", ["alice", "bob_1", "ml-user01", "ab"])
     def test_valid_usernames(self, name):
         assert validate_username(name) == name
 
     @pytest.mark.parametrize(
         "name",
-        ["a", "Alice", "1bob", "a" * 33, "root", "admin", "mlgate", "gop", "docker"],
+        [
+            "a",
+            "Alice",
+            "1bob",
+            "a" * 22,
+            "root",
+            "admin",
+            "mlgate",
+            "gop",
+            "docker",
+            "mlusers",
+        ],
     )
     def test_invalid_or_reserved_usernames(self, name):
         with pytest.raises(ValidationError):
@@ -58,30 +55,64 @@ class TestUsernameAndIdentifiers:
     def test_valid_ts_email(self, email):
         assert validate_ts_email(f" {email} ") == email
 
-    @pytest.mark.parametrize("email", ["", "not-an-email", "a@localhost", "a b@c.com"])
+    @pytest.mark.parametrize(
+        "email",
+        ["", "not-an-email", "a@localhost", "a b@c.com", "a@.b.com", "a@b..c.com"],
+    )
     def test_invalid_ts_email(self, email):
         with pytest.raises(ValidationError):
             validate_ts_email(email)
 
-    def test_tag_validation_rejects_reserved_and_machine_names(self):
-        assert validate_tag_name("remote-desktop") == "remote-desktop"
-        with pytest.raises(ValidationError):
-            validate_tag_name("all")
-        with pytest.raises(ValidationError):
-            validate_tag_name("gpu-a", machine_names=frozenset({"gpu-a"}))
 
-    def test_package_name_validation(self):
-        assert validate_package_name("ripgrep") == "ripgrep"
-        assert validate_package_name("libstdc++6") == "libstdc++6"
+class TestNormalizeVmName:
+    def test_auto_numbers_when_omitted(self):
+        assert normalize_vm_name("alice", None, set()) == "alice-1"
+        assert normalize_vm_name("alice", " ", {"alice-1", "alice-2"}) == "alice-3"
+
+    @pytest.mark.parametrize(
+        ("raw_name", "expected"),
+        [
+            ("train", "alice-train"),
+            ("alice-train", "alice-train"),
+            ("exp01-gpu", "alice-exp01-gpu"),
+        ],
+    )
+    def test_normalizes_prefixed_and_unprefixed_names(self, raw_name, expected):
+        assert normalize_vm_name("alice", raw_name, set()) == expected
+
+    @pytest.mark.parametrize(
+        "bad_name", ["Train", "-bad", "alice-", "alice-Bad", "a" * 35]
+    )
+    def test_rejects_invalid_vm_names(self, bad_name):
         with pytest.raises(ValidationError):
-            validate_package_name("bad;rm -rf /")
+            normalize_vm_name("alice", bad_name, set())
 
 
 class TestSshKeyParsing:
-    def test_parses_mixed_lines_and_normalizes(self, key_inspector: FakeKeyInspector):
-        raw = '\n# comment\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIaliceKey alice@laptop\nfrom="1.2.3.4" ssh-ed25519 AAAAC3bad\nssh-rsa AAAAB3Nza2048weak weak@old\nssh-rsa AAAAB3Nza4096strong strong@rsa\n'
+    @pytest.mark.parametrize("algo", sorted(ALLOWED_SSH_KEY_TYPES))
+    def test_accepts_all_allowed_algorithms(
+        self, algo, key_inspector: FakeKeyInspector
+    ):
+        line = f"{algo} AAAAB3Nza4096validKeyData user@host"
+        results = parse_ssh_keys(line, key_inspector)
+        assert len(results) == 1
+        assert results[0].ok is True
+        assert results[0].normalized_key == f"{algo} AAAAB3Nza4096validKeyData"
+
+    def test_parses_mixed_lines_rejects_options_and_weak_rsa(
+        self, key_inspector: FakeKeyInspector
+    ):
+        raw = (
+            "\n# comment\n"
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIaliceKey alice@laptop\n"
+            'from="1.2.3.4" ssh-ed25519 AAAAC3bad\n'
+            'command="/bin/false" ssh-ed25519 AAAAC3bad2\n'
+            "ssh-rsa AAAAB3Nza2048weak weak@old\n"
+            "ssh-rsa AAAAB3Nza4096strong strong@rsa\n"
+            "ssh-dss AAAAB3dsa old@dss\n"
+        )
         results = parse_ssh_keys(raw, key_inspector)
-        assert len(results) == 4
+        assert len(results) == 6
         assert results[0].ok is True
         assert (
             results[0].normalized_key == "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIaliceKey"
@@ -90,342 +121,162 @@ class TestSshKeyParsing:
         assert results[1].ok is False
         assert "先頭オプション" in (results[1].error or "")
         assert results[2].ok is False
-        assert "3072" in (results[2].error or "")
-        assert results[3].ok is True
-        assert results[3].normalized_key == "ssh-rsa AAAAB3Nza4096strong"
+        assert "先頭オプション" in (results[2].error or "")
+        assert results[3].ok is False
+        assert "3072" in (results[3].error or "")
+        assert results[4].ok is True
+        assert results[4].normalized_key == "ssh-rsa AAAAB3Nza4096strong"
+        assert results[5].ok is False
 
 
-class TestDurationsAndSelectors:
+class TestDurationsAndConfigSpecs:
     @pytest.mark.parametrize(
         ("raw", "expected"),
         [("1h", 3600), ("2d", 172800), ("1w", 604800)],
     )
     def test_request_duration(self, raw, expected):
-        assert parse_request_duration(raw) == expected
+        assert parse_duration(raw) == expected
 
     @pytest.mark.parametrize("raw", ["0h", "1m", "30m", "10s", "abc"])
     def test_invalid_request_duration(self, raw):
         with pytest.raises(ValidationError):
-            parse_request_duration(raw)
+            parse_duration(raw)
 
-    def test_request_duration_allow_minutes(self):
-        assert parse_request_duration("1m", allow_minutes=True) == 60
+    def test_duration_flags_and_format(self):
+        assert parse_duration("1m", allow_minutes=True) == 60
+        assert parse_duration("10s", allow_seconds=True) == 10
+        assert parse_duration("0", allow_zero=True) == 0
         with pytest.raises(ValidationError):
-            parse_request_duration("1m")
-        with pytest.raises(ValidationError):
-            parse_request_duration("0m", allow_minutes=True)
-        with pytest.raises(ValidationError):
-            parse_request_duration("10s", allow_minutes=True)
+            parse_duration("0", allow_zero=False)
+        assert format_duration(604800) == "1週間"
+        assert format_duration(90000) == "1日1時間"
+        assert format_duration(3660) == "1時間1分"
+        assert format_duration(45) == "45秒"
 
-    def test_config_duration(self):
-        assert parse_config_duration("0", allow_zero=True) == 0
-        assert parse_config_duration("5m") == 300
-        assert parse_config_duration("10s", allow_seconds=True) == 10
+    def test_config_specs_and_value_validation(self):
+        expected_keys = {
+            "request.default_duration",
+            "request.min_duration",
+            "request.max_duration",
+            "vm.max_per_user",
+            "notify.expiring_before",
+            "shutdown.timeout",
+            "delete.grace_days",
+            "keys.max_per_user",
+        }
+        assert set(CONFIG_SPECS.keys()) == expected_keys
+        assert validate_config_value("vm.max_per_user", " 05 ") == "5"
+        assert validate_config_value("notify.expiring_before", "0") == "0"
+        assert parse_setting_seconds("shutdown.timeout", "120s") == 120
         with pytest.raises(ValidationError):
-            parse_config_duration("0", allow_zero=False)
+            validate_config_value("vm.max_per_user", "0")
+        with pytest.raises(ValidationError):
+            validate_config_value("unknown.key", "1")
 
-    def test_expand_target_selector_order_and_dedup(self):
-        m1 = make_machine("gpu-a", tags=("nvidia", "debian"), shared=True, sort_order=1)
-        m2 = make_machine(
-            "gpu-b", tags=("nvidia", "multigpu", "debian"), shared=True, sort_order=2
+
+class TestConfigScopeAndPrecedence:
+    def test_scope_normalization_and_allowed_scopes(self):
+        flavors = frozenset({"4090-1", "radeon-set"})
+        nodes = frozenset({"gpu-01", "amd-set"})
+
+        assert normalize_config_scope(None) == "*"
+        assert normalize_config_scope("global") == "*"
+        assert (
+            normalize_config_scope(
+                "gpu-01", flavor_names=flavors, node_names=nodes, key="shutdown.timeout"
+            )
+            == "node:gpu-01"
         )
-        m3 = make_machine(
-            "ci-box", tags=("cpu-only", "debian"), shared=False, sort_order=3
+        assert (
+            normalize_config_scope(
+                "4090-1",
+                flavor_names=flavors,
+                node_names=nodes,
+                key="request.max_duration",
+            )
+            == "flavor:4090-1"
         )
-        m4 = make_machine(
-            "old-box",
-            tags=("nvidia", "debian"),
-            state="retired",
-            shared=True,
-            sort_order=4,
-        )
-        machines = [m4, m3, m2, m1]
 
-        assert [m.name for m in expand_target_selector("all", machines)] == [
-            "gpu-a",
-            "gpu-b",
-        ]
-        assert [
-            m.name for m in expand_target_selector("tag:nvidia+multigpu", machines)
-        ] == ["gpu-b"]
-        assert [m.name for m in expand_target_selector("gpu-b, all", machines)] == [
-            "gpu-a",
-            "gpu-b",
-        ]
-
+        # Global-only key rejects node/flavor scopes
         with pytest.raises(ValidationError):
-            expand_target_selector("ci-box", machines, require_shared=True)
+            normalize_config_scope(
+                "gpu-01",
+                flavor_names=flavors,
+                node_names=nodes,
+                key="vm.max_per_user",
+            )
+        # shutdown.timeout allows global & node, rejects flavor
         with pytest.raises(ValidationError):
-            expand_target_selector("unknown-host", machines)
-        with pytest.raises(StateError):
-            expand_target_selector("old-box", machines)
+            normalize_config_scope(
+                "flavor:4090-1",
+                flavor_names=flavors,
+                node_names=nodes,
+                key="shutdown.timeout",
+            )
+        with pytest.raises(ValidationError):
+            normalize_config_scope(
+                "node:unknown", flavor_names=flavors, node_names=nodes
+            )
 
-    def test_machine_def_all_tags_deduplicates(self):
-        mdef = MachineDef(
-            name="gpu-1",
-            ip="192.168.250.10",
-            os="debian",
-            gpu="nvidia",
-            gpus=4,
-            shared=True,
-            manual_tags=("nvidia", "remote-desktop"),
-        )
-        assert mdef.all_tags == ("nvidia", "multigpu", "debian", "remote-desktop")
-
-
-class TestConfigScopeResolution:
-    def test_scope_precedence_and_tag_conflict(self, clock: FakeClock):
-        m = make_machine("gpu-a", tags=("nvidia", "multigpu", "remote-desktop"))
+    def test_resolution_precedence_node_over_flavor_over_global_over_default(
+        self, clock: FakeClock
+    ):
         now = clock.now()
         settings = [
-            SettingRecord("notify.expiring_before", "*", "30m", None, now),
-            SettingRecord("notify.expiring_before", "tag:nvidia", "45m", None, now),
-            SettingRecord("kill.term_grace", "tag:nvidia", "20s", None, now),
-            SettingRecord("kill.term_grace", "tag:multigpu", "30s", None, now),
+            SettingRecord("request.max_duration", "*", "10d", None, now),
+            SettingRecord("request.max_duration", "flavor:4090-1", "7d", None, now),
+            SettingRecord("request.max_duration", "node:gpu-01", "3d", None, now),
         ]
-        val, src = resolve_setting_for_machine(m, "notify.expiring_before", settings)
-        assert (val, src) == ("45m", "tag:nvidia")
 
-        with pytest.raises(ConflictError) as exc:
-            resolve_setting_for_machine(
-                m, "kill.term_grace", settings, strict_tag_conflict=True
-            )
-        assert "gpu-a" in str(exc.value)
-        assert "multigpu" in str(exc.value)
+        assert resolve_setting(
+            "request.max_duration", settings, node="gpu-01", flavor="4090-1"
+        ) == ("3d", "node:gpu-01")
+        assert resolve_setting(
+            "request.max_duration", settings, node="gpu-02", flavor="4090-1"
+        ) == ("7d", "flavor:4090-1")
+        assert resolve_setting(
+            "request.max_duration", settings, node="gpu-02", flavor="4090-2"
+        ) == ("10d", "*")
+        assert resolve_setting("request.min_duration", settings) == ("1h", "default")
 
-        # Fallback mode on runtime payload resolution
-        payload = resolve_machine_config(m, settings)
-        assert payload == {
-            "notify_expiring_before_s": 2700,
-            "kill_term_grace_s": 10,  # default fallback on tag conflict
-            "gpu": "nvidia",
-            "remote_desktop": True,
-        }
-        conflicts = find_config_tag_conflicts([m], settings)
-        assert len(conflicts) == 1
-        assert conflicts[0].conflicting_tags == ("multigpu", "nvidia")
-
-    def test_duration_range_validation_and_global_only_scope(self, clock: FakeClock):
-        m = make_machine("gpu-a")
+    def test_validate_duration_ranges_detects_inconsistency(self, clock: FakeClock):
         now = clock.now()
-        with pytest.raises(ValidationError):
-            normalize_config_scope("tag:nvidia", [m], key="delete.grace_days")
-        bad_settings = [
-            SettingRecord("request.min_duration", "*", "2d", None, now),
+        bad_flavor_settings = [
+            SettingRecord("request.min_duration", "flavor:4090-1", "2d", None, now),
             SettingRecord("request.default_duration", "*", "1d", None, now),
         ]
-        with pytest.raises(ValidationError):
-            validate_machine_duration_ranges([m], bad_settings)
+        with pytest.raises(ValidationError) as exc_flavor:
+            validate_duration_ranges(
+                bad_flavor_settings,
+                flavor_names=frozenset({"4090-1"}),
+                node_names=frozenset({"gpu-01"}),
+            )
+        assert "flavor:4090-1" in str(exc_flavor.value)
 
+        bad_node_settings = [
+            SettingRecord("request.default_duration", "*", "1d", None, now),
+            SettingRecord("request.max_duration", "node:gpu-01", "12h", None, now),
+        ]
+        with pytest.raises(ValidationError) as exc_node:
+            validate_duration_ranges(
+                bad_node_settings,
+                flavor_names=frozenset({"4090-1"}),
+                node_names=frozenset({"gpu-01"}),
+            )
+        assert "node:gpu-01" in str(exc_node.value)
 
-class TestStorageValidation:
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "archive",
-            "scratch",
-            "data",
-            "local",
-            "work",
-            "hdd",
-            "ssd",
-            "a",
-            "vol_1-a",
-        ],
-    )
-    def test_valid_storage_volume_names(self, name):
-        assert validate_storage_volume_name(name) == name
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "",
-            ".",
-            "..",
-            ".ssh",
-            ".bashrc",
-            "a/b",
-            "Archive",
-            "-bad",
-            "_bad",
-            "a" * 33,
-            "all",
-            "lost+found",
-            "nas",
-            "datasets",
-        ],
-    )
-    def test_invalid_storage_volume_names(self, name):
-        with pytest.raises(ValidationError):
-            validate_storage_volume_name(name)
-
-    @pytest.mark.parametrize("fstype", ["ext4", "xfs", "btrfs"])
-    def test_valid_storage_fstypes(self, fstype):
-        assert validate_storage_fstype(fstype) == fstype
-
-    @pytest.mark.parametrize("fstype", ["", "ext3", "ntfs", "vfat", "zfs"])
-    def test_invalid_storage_fstypes(self, fstype):
-        with pytest.raises(ValidationError):
-            validate_storage_fstype(fstype)
-
-    @pytest.mark.parametrize(
-        ("raw", "expected"),
-        [
-            ("/dev/sdb", "/dev/sdb"),
-            ("/dev/nvme0n1p1", "/dev/nvme0n1p1"),
-            (
-                "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1+part1",
-                "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1+part1",
+        valid_combined_settings = [
+            SettingRecord("request.min_duration", "flavor:4090-1", "2h", None, now),
+            SettingRecord(
+                "request.default_duration", "flavor:4090-1", "12h", None, now
             ),
-            ("/dev/disk/by-uuid/1234-abcd", "/dev/disk/by-uuid/1234-abcd"),
-            ("/dev/sdb/", "/dev/sdb"),
-        ],
-    )
-    def test_valid_storage_devices(self, raw, expected):
-        assert validate_storage_device(raw) == expected
-
-    @pytest.mark.parametrize(
-        "raw",
-        [
-            "",
-            "/dev",
-            "/dev/",
-            "/dev/.",
-            "/dev/..",
-            "/dev/disk/../sda",
-            "/dev/foo/..",
-            "dev/sdb",
-            "/tmp/fake",
-            "/dev/sd b",
-            "/dev/sdb;rm",
-            "//dev/sdb",
-        ],
-    )
-    def test_invalid_storage_devices(self, raw):
-        with pytest.raises(ValidationError):
-            validate_storage_device(raw)
-
-    @pytest.mark.parametrize(
-        ("raw", "expected"),
-        [
-            ("/mnt/archive", "/mnt/archive"),
-            ("/mnt/archive/", "/mnt/archive"),
-            ("/data/vol_1", "/data/vol_1"),
-            ("/srv/ml+scratch", "/srv/ml+scratch"),
-            ("/var/mnt/archive", "/var/mnt/archive"),
-        ],
-    )
-    def test_valid_storage_mountpoints(self, raw, expected):
-        assert validate_storage_mountpoint(raw) == expected
-
-    @pytest.mark.parametrize(
-        "raw",
-        [
-            "",
-            "mnt/archive",
-            "/",
-            "/.",
-            "/home",
-            "/home/alice",
-            "/boot",
-            "/boot/efi",
-            "/etc",
-            "/etc/mlgate",
-            "/var",
-            "/usr",
-            "/usr/local",
-            "/bin",
-            "/sbin",
-            "/lib",
-            "/lib64",
-            "/dev",
-            "/dev/shm",
-            "/proc",
-            "/sys",
-            "/run",
-            "/tmp",
-            "/tmp/data",
-            "/root",
-            "/nas",
-            "/nas/users",
-            "/nas-admin",
-            "/nas-admin/backup",
-            "/mnt/archive/..",
-            "/mnt/../../etc",
-            "//mnt/archive",
-            "/mnt/with space",
-        ],
-    )
-    def test_invalid_storage_mountpoints(self, raw):
-        with pytest.raises(ValidationError):
-            validate_storage_mountpoint(raw)
-
-    def test_validate_storage_config_normalizes_and_rejects_duplicates(self):
-        normalized = validate_storage_config(
-            StorageConfigDef(
-                home=StorageHomeDef(device="/dev/sdb/", fstype="xfs"),
-                volumes=(
-                    StorageVolumeDef(
-                        name="archive",
-                        device="/dev/sdc/",
-                        mountpoint="/mnt/archive/",
-                        fstype="btrfs",
-                    ),
-                ),
-            )
+            SettingRecord("request.max_duration", "flavor:4090-1", "7d", None, now),
+            SettingRecord("request.min_duration", "node:gpu-01", "4h", None, now),
+            SettingRecord("request.default_duration", "node:gpu-01", "1d", None, now),
+            SettingRecord("request.max_duration", "node:gpu-01", "3d", None, now),
+        ]
+        validate_duration_ranges(
+            valid_combined_settings,
+            flavor_names=frozenset({"4090-1"}),
+            node_names=frozenset({"gpu-01"}),
         )
-        assert normalized.home == StorageHomeDef(device="/dev/sdb", fstype="xfs")
-        assert normalized.volumes == (
-            StorageVolumeDef(
-                name="archive",
-                device="/dev/sdc",
-                mountpoint="/mnt/archive",
-                fstype="btrfs",
-            ),
-        )
-
-        # Duplicate volume name
-        with pytest.raises(ValidationError) as exc_name:
-            validate_storage_config(
-                StorageConfigDef(
-                    volumes=(
-                        StorageVolumeDef("archive", "/dev/sdb", "/mnt/a"),
-                        StorageVolumeDef("archive", "/dev/sdc", "/mnt/b"),
-                    )
-                )
-            )
-        assert "重複" in str(exc_name.value)
-
-        # Duplicate device across home and volumes
-        with pytest.raises(ValidationError) as exc_home_dev:
-            validate_storage_config(
-                StorageConfigDef(
-                    home=StorageHomeDef("/dev/sdb"),
-                    volumes=(StorageVolumeDef("archive", "/dev/sdb/", "/mnt/archive"),),
-                )
-            )
-        assert "重複" in str(exc_home_dev.value)
-
-        # Duplicate device across volumes
-        with pytest.raises(ValidationError) as exc_vol_dev:
-            validate_storage_config(
-                StorageConfigDef(
-                    volumes=(
-                        StorageVolumeDef("a", "/dev/sdb", "/mnt/a"),
-                        StorageVolumeDef("b", "/dev/sdb/", "/mnt/b"),
-                    )
-                )
-            )
-        assert "重複" in str(exc_vol_dev.value)
-
-        # Duplicate mountpoint across volumes
-        with pytest.raises(ValidationError) as exc_mp:
-            validate_storage_config(
-                StorageConfigDef(
-                    volumes=(
-                        StorageVolumeDef("a", "/dev/sdb", "/mnt/shared"),
-                        StorageVolumeDef("b", "/dev/sdc", "/mnt/shared/"),
-                    )
-                )
-            )
-        assert "重複" in str(exc_mp.value)

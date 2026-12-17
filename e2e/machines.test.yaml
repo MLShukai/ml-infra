@@ -1,30 +1,21 @@
-# Isolated E2E test cluster machine definitions (192.168.250.0/24).
-machines:
-  t-ml-1:
-    ip: 192.168.250.21
-    os: debian
-    gpu: nvidia
-    gpus: 2
-    shared: true
-    tags: []
+# Isolated E2E test cluster machine definitions (192.168.248.0/22).
+# Never put production subnet IPs or real hardware secrets here.
 
-  t-ml-2:
-    ip: 192.168.250.22
-    os: debian
-    gpu: nvidia
-    gpus: 1
-    shared: true
-    tags: [remote-desktop]
-    display: nvidia
-    storage:
-      volumes:
-        - name: archive
-          device: /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+gpu_types:
+  rtx-4090: { vendor: nvidia, vram_gb: 24 }
+  rx-9060xt: { vendor: amd, vram_gb: 16 }
 
-  t-ml-3:
-    ip: 192.168.250.23
-    os: debian
-    gpu: amd
-    gpus: 1
-    shared: true
-    tags: []
+nodes:
+  pve-e2e-a:
+    ip: 192.168.250.20
+    mac: "52:54:00:e2:e0:01"
+    install_disk: "/dev/disk/by-id/virtio-mlgate-os"
+    gpus: { rtx-4090: 2 }
+    extra_pools:
+      fast: { device: "/dev/disk/by-id/virtio-mlgate-fast", kind: zfs, vm_quota_gb: 2 }
+      hdd: { device: "/dev/disk/by-id/virtio-mlgate-hdd", kind: lvmthin, vm_quota_gb: 2 }
+
+flavors:
+  4090-1: { gpus: { rtx-4090: 1 }, vcpus: 2, ram_gb: 2, disk_gb: 12 }
+  4090-2: { gpus: { rtx-4090: 2 }, vcpus: 4, ram_gb: 4, disk_gb: 15 }
+  amd-1: { gpus: { rx-9060xt: 1 }, vcpus: 2, ram_gb: 2, disk_gb: 12 }

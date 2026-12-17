@@ -6,6 +6,7 @@ from typing import Protocol, cast
 import discord
 
 from mlgate_adapters.config import DiscordConfig
+from mlgate_core.render import render_dm_blocked_fallback
 from mlgate_core.types import (
     ButtonSpec,
     ButtonStyle,
@@ -36,6 +37,8 @@ class _SentMessage(Protocol):
         view: discord.ui.View | None = ...,
     ) -> object: ...
 
+    async def delete(self) -> None: ...
+
 
 class _MessageTarget(Protocol):
     async def send(
@@ -49,7 +52,7 @@ class _MessageTarget(Protocol):
 
 
 class _FetchableChannel(_MessageTarget, Protocol):
-    async def fetch_message(self, id: int) -> _SentMessage: ...
+    async def fetch_message(self, id: int, /) -> _SentMessage: ...
 
 
 class _DiscordClientLike(Protocol):
@@ -148,20 +151,22 @@ class DiscordNotifier:
 
     def __init__(
         self,
-        client: discord.Client | _DiscordClientLike,
-        discord_config: DiscordConfig,
+        client: _DiscordClientLike,
+        config: DiscordConfig,
         *,
         view_factory: ViewFactory | None = None,
+        env_tag: str = "",
     ) -> None:
         self._client = client
-        self._config = discord_config
+        self._config = config
         self._view_factory = view_factory
+        self._env_tag = env_tag
         self._channel_map: dict[str, int | None] = {
-            "channel:activity": discord_config.channel_activity,
-            "channel:admin": discord_config.channel_admin,
-            "channel:alerts": discord_config.channel_alerts,
-            "channel:general": discord_config.channel_general,
-            "channel:status": discord_config.channel_status,
+            "channel:status": config.channel_status,
+            "channel:activity": config.channel_activity,
+            "channel:general": config.channel_general,
+            "channel:admin": config.channel_admin,
+            "channel:alerts": config.channel_alerts,
         }
 
     def _resolve_channel_id(self, destination: str) -> int | None:
@@ -202,19 +207,28 @@ class DiscordNotifier:
             return self._view_factory(message)
         return build_discord_view(message)
 
+    def _allowed_mentions(
+        self, destination: str, message: DiscordMessage
+    ) -> discord.AllowedMentions:
+        if destination == "channel:activity" or message.suppress_mentions:
+            return discord.AllowedMentions.none()
+        return discord.AllowedMentions.all()
+
     async def _send_dm_blocked_fallback(self, discord_id: str) -> None:
         general_channel = await self._resolve_channel("channel:general")
         if general_channel is None:
             return
+        fallback_msg = render_dm_blocked_fallback(discord_id, env_tag=self._env_tag)
         try:
             await general_channel.send(
-                content=f"<@{discord_id}> DM を受け取れる設定にしてください",
+                content=fallback_msg.content,
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
-        except discord.HTTPException:
+        except (discord.Forbidden, discord.HTTPException):
             return
 
     async def send(self, notification: Notification) -> str | None:
+        """Deliver a ``Notification`` to a Discord DM or logical channel."""
         msg = notification.message
         embeds = build_discord_embeds(msg)
         view = self._make_view(msg)
@@ -225,15 +239,20 @@ class DiscordNotifier:
             user = await self._resolve_user(raw_id)
             if user is None:
                 return None
+            dm_mentions = (
+                discord.AllowedMentions.none() if msg.suppress_mentions else None
+            )
             try:
                 posted = await user.send(
                     content=content,
                     embeds=embeds if embeds else None,
+                    allowed_mentions=dm_mentions,
                     view=view,
                 )
             except discord.Forbidden:
                 if notification.fallback_on_dm_block:
-                    await self._send_dm_blocked_fallback(raw_id)
+                    fallback_id = notification.fallback_discord_id or raw_id
+                    await self._send_dm_blocked_fallback(fallback_id)
                 return None
             except discord.HTTPException:
                 return None
@@ -242,14 +261,7 @@ class DiscordNotifier:
         channel = await self._resolve_channel(notification.destination)
         if channel is None:
             return None
-        suppress = (
-            notification.destination == "channel:activity" or msg.suppress_mentions
-        )
-        allowed_mentions = (
-            discord.AllowedMentions.none()
-            if suppress
-            else discord.AllowedMentions.all()
-        )
+        allowed_mentions = self._allowed_mentions(notification.destination, msg)
         try:
             posted = await channel.send(
                 content=content,
@@ -257,13 +269,14 @@ class DiscordNotifier:
                 allowed_mentions=allowed_mentions,
                 view=view,
             )
-        except discord.HTTPException:
+        except (discord.Forbidden, discord.HTTPException):
             return None
         return str(posted.id)
 
     async def edit(
         self, channel: str, message_id: str, message: DiscordMessage
     ) -> bool:
+        """Edit an existing Discord message on ``channel``."""
         if not message_id.isdigit():
             return False
         resolved = await self._resolve_channel(channel)
@@ -277,11 +290,7 @@ class DiscordNotifier:
 
         embeds = build_discord_embeds(message)
         view = self._make_view(message)
-        allowed_mentions = (
-            discord.AllowedMentions.none()
-            if channel == "channel:activity" or message.suppress_mentions
-            else discord.AllowedMentions.all()
-        )
+        allowed_mentions = self._allowed_mentions(channel, message)
         try:
             await existing.edit(
                 content=message.content if message.content else None,
@@ -293,7 +302,29 @@ class DiscordNotifier:
             return False
         return True
 
+    async def edit_message(
+        self, channel: str, message_id: str, message: DiscordMessage
+    ) -> bool:
+        """Alias for ``edit`` matching message-management terminology."""
+        return await self.edit(channel, message_id, message)
+
+    async def delete_message(self, channel: str, message_id: str) -> bool:
+        """Delete an existing Discord message on ``channel``."""
+        if not message_id.isdigit():
+            return False
+        resolved = await self._resolve_channel(channel)
+        target = _as_fetchable_channel(resolved)
+        if target is None:
+            return False
+        try:
+            existing = await target.fetch_message(int(message_id))
+            await existing.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return False
+        return True
+
     async def test_dm(self, discord_id: str) -> bool:
+        """Send a DM connectivity check message to ``discord_id``."""
         user = await self._resolve_user(discord_id)
         if user is None:
             return False

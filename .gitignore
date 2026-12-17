@@ -27,8 +27,6 @@ build/
 *.db
 *.sqlite
 *.sqlite3
-provision/ventoy/debian-preseed.cfg
-provision/ventoy/*.local*
 
 # E2E / VM / OpenTofu artifacts
 artifacts/

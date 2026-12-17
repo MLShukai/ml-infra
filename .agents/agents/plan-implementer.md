@@ -43,7 +43,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task]
 ## 進行中の判断
 
 - 計画が曖昧な点に直面したら、推測で埋めずに報告へ「確認事項」として上げる
-- **`mlgate_core` に外部 I/O（Discord / SSH / HTTP / SQLite / pyinfra）を混ぜない。`agent/` に非標準ライブラリや `shell=True` を混ぜない。**（hook `posttooluse-boundary-guard.py` と `tests/test_layers.py` も検証する）
+- **`mlgate_core` に外部 I/O（Discord / SSH / HTTP / SQLite / pyinfra / Pydantic / PyYAML）を混ぜない。**（hook `posttooluse-boundary-guard.py` と `tests/test_layers.py` も検証する）
 - 既存テストは原則変更しない。仕様変更を伴う場合のみ更新し、理由を報告に含める
 - spec-test-author 引継ぎ時：テストが実装側のバグを指摘しているなら本番コードを修正する。テストが間違っていそうなら編集せず差し戻す
 - 並列実装時に他 implementer に影響する IF 変更が発生したら、`memory/agents/plan-implementer/<task>-<instance>.md` に「IF 変更通知」を明記する

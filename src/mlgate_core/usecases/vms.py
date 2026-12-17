@@ -1,0 +1,1373 @@
+"""Tenant GPU VM lifecycle, scheduling, and FIFO queue dispatch use cases."""
+
+import ipaddress
+from collections import Counter
+from datetime import timedelta
+
+from mlgate_core.errors import (
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    StateError,
+    ValidationError,
+)
+from mlgate_core.machines import FlavorDef
+from mlgate_core.ports import (
+    Clock,
+    Hypervisor,
+    MetricsClient,
+    Notifier,
+    Registry,
+    SmbGateway,
+    TailscaleClient,
+)
+from mlgate_core.render import (
+    render_activity_vm_destroyed,
+    render_activity_vm_extended,
+    render_activity_vm_queued,
+    render_activity_vm_started,
+    render_activity_vm_stopped,
+    render_admin_queue_dispatch_failed,
+    render_admin_vm_destroyed_by_admin,
+    render_admin_vm_stopped_by_admin,
+    render_desktop_credentials_dm,
+    render_queued_started_dm,
+    render_user_guide_dm,
+)
+from mlgate_core.scheduler import (
+    allocate_vm_ip,
+    allocate_vmid,
+    build_vm_firewall_rules,
+    compute_blocked_gpu_pairs,
+    node_can_ever_host_flavor,
+    plan_queue_dispatch,
+    resolve_template_vmid,
+    select_best_fit_node,
+    select_gpu_slice,
+)
+from mlgate_core.types import (
+    Actor,
+    CloneVmResult,
+    CoreConfig,
+    DesktopCredentials,
+    DesktopInfoResult,
+    DestroyVmResult,
+    ExtendVmResult,
+    Node,
+    Notification,
+    RequestVmResult,
+    ShutdownVmResult,
+    StartVmResult,
+    User,
+    Vm,
+    VmImage,
+)
+from mlgate_core.usecases._common import (
+    actor_display_name,
+    effective_config,
+    get_machines_config,
+    max_vms_per_user,
+    rebuild_tailscale_acl,
+    require_actor_user,
+    require_admin_actor,
+    send_background_dm,
+    send_interactive_dm,
+    sync_prometheus_targets,
+)
+from mlgate_core.validation import (
+    format_duration,
+    normalize_vm_name,
+    parse_duration,
+    parse_setting_seconds,
+    resolve_setting,
+)
+
+
+def _resolve_shutdown_timeout_s(registry: Registry, node_name: str) -> int:
+    timeout_raw, _ = resolve_setting(
+        "shutdown.timeout", registry.list_settings(), node=node_name
+    )
+    return parse_setting_seconds("shutdown.timeout", timeout_raw)
+
+
+def _ip_prefix_len(vm_subnet_cidr: str) -> int:
+    return ipaddress.IPv4Network(vm_subnet_cidr, strict=False).prefixlen
+
+
+def _resolve_duration_bounds(
+    registry: Registry,
+    *,
+    node: str | None = None,
+    flavor: str | None = None,
+) -> tuple[int, int, int]:
+    settings = registry.list_settings()
+    default_raw, _ = resolve_setting(
+        "request.default_duration", settings, node=node, flavor=flavor
+    )
+    min_raw, _ = resolve_setting(
+        "request.min_duration", settings, node=node, flavor=flavor
+    )
+    max_raw, _ = resolve_setting(
+        "request.max_duration", settings, node=node, flavor=flavor
+    )
+    return (
+        parse_setting_seconds("request.default_duration", default_raw),
+        parse_setting_seconds("request.min_duration", min_raw),
+        parse_setting_seconds("request.max_duration", max_raw),
+    )
+
+
+def _node_supports_flavor_in_principle(
+    node: Node, flavor: FlavorDef, *, host_reserved_ram_gb: int
+) -> bool:
+    if node.state == "retired" or node.state == "retiring":
+        return False
+    if node.allow_flavors and flavor.name not in node.allow_flavors:
+        return False
+    if node.inventory is not None:
+        if not node.inventory.iommu_isolated:
+            return False
+        if node.inventory.cpu_cores < flavor.vcpus:
+            return False
+        if (node.inventory.ram_gb - host_reserved_ram_gb) < flavor.ram_gb:
+            return False
+        counts = Counter(g.gpu_type for g in node.inventory.gpus)
+        return all(counts.get(gt, 0) >= cnt for gt, cnt in flavor.gpus.items())
+    return all(node.gpus.get(gt, 0) >= cnt for gt, cnt in flavor.gpus.items())
+
+
+async def _ensure_smb_secret(smb: SmbGateway, user: User, image: VmImage) -> str | None:
+    if image == "raw":
+        return None
+    secret = await smb.get_user_secret(user.username)
+    if secret is None:
+        creds = await smb.ensure_user(user.username, user.uid)
+        return creds.secret
+    return secret
+
+
+def _queue_position(registry: Registry, vm_id: int) -> int:
+    queued = sorted(
+        registry.list_vms(states=frozenset({"create_queued", "start_queued"})),
+        key=lambda v: (v.queued_at or v.created_at, v.id),
+    )
+    for idx, qvm in enumerate(queued, start=1):
+        if qvm.id == vm_id:
+            return idx
+    return len(queued)
+
+
+async def dispatch_queue(
+    *,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    smb: SmbGateway,
+    tailscale: TailscaleClient,
+    metrics: MetricsClient,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> list[Vm]:
+    """Dispatch queued VMs in strict FIFO order with rollback on per-item failure."""
+    cfg = effective_config(config)
+    machines_cfg = get_machines_config(registry)
+    nodes = registry.list_nodes(states=frozenset({"active"}))
+    all_vms = registry.list_vms()
+    running_vms = [v for v in all_vms if v.state == "running"]
+    queued_vms = [v for v in all_vms if v.state in {"create_queued", "start_queued"}]
+
+    actions = plan_queue_dispatch(
+        queued_vms,
+        nodes,
+        running_vms,
+        machines_cfg.flavors,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+    )
+    if not actions:
+        return []
+
+    prefix_len = _ip_prefix_len(cfg.vm_subnet_cidr)
+    firewall_rules = build_vm_firewall_rules(cfg)
+    dispatched: list[Vm] = []
+    failed_nodes: set[str] = set()
+    now = clock.now()
+
+    for action in actions:
+        if action.node.name in failed_nodes:
+            continue
+        vm = action.vm
+        flavor = machines_cfg.flavors.get(vm.flavor)
+        owner = registry.get_user_by_id(vm.user_id)
+        if (
+            flavor is None
+            or owner is None
+            or owner.deleted
+            or owner.delete_at is not None
+        ):
+            continue
+
+        gpu_ids = tuple(g.gpu_id for g in action.assigned_gpus)
+        desktop_creds: DesktopCredentials | None = None
+
+        if action.kind == "create":
+            vmid = allocate_vmid(registry.list_live_vmids(action.node.name))
+            template_vmid = resolve_template_vmid(
+                vm.image, flavor, machines_cfg.gpu_types
+            )
+            ssh_keys = [k.key for k in registry.list_ssh_keys(owner.id)]
+            ip_cidr = f"{vm.ip}/{prefix_len}"
+            try:
+                smb_secret = await _ensure_smb_secret(smb, owner, vm.image)
+                await hypervisor.create_vm(
+                    action.node,
+                    vmid=vmid,
+                    name=vm.name,
+                    template_vmid=template_vmid,
+                    flavor=flavor,
+                    image=vm.image,
+                    ip_cidr=ip_cidr,
+                    gateway=cfg.gateway_ip,
+                    username=owner.username,
+                    ssh_keys=ssh_keys,
+                    assigned_gpus=action.assigned_gpus,
+                    extra_pools=action.node.extra_pools,
+                    firewall_rules=firewall_rules,
+                )
+                await hypervisor.configure_guest(
+                    action.node,
+                    vmid=vmid,
+                    username=owner.username,
+                    uid=owner.uid,
+                    image=vm.image,
+                    smb_ip=cfg.smb_ip,
+                    smb_secret=smb_secret,
+                    regenerate_identity=False,
+                )
+                if vm.image == "desktop":
+                    desktop_creds = await hypervisor.setup_desktop(
+                        action.node, vmid=vmid, username=owner.username
+                    )
+            except Exception as exc:
+                try:
+                    await hypervisor.destroy_vm(action.node, vmid=vmid)
+                except Exception:
+                    pass
+                registry.update_vm(
+                    vm.id,
+                    node=None,
+                    vmid=None,
+                    state="create_queued",
+                    assigned_gpus=None,
+                )
+                failed_nodes.add(action.node.name)
+                await notifier.send(
+                    Notification(
+                        destination="channel:admin",
+                        kind="queue_dispatch_failed",
+                        message=render_admin_queue_dispatch_failed(
+                            vm, str(exc), env_tag=cfg.env_tag
+                        ),
+                    )
+                )
+                continue
+
+            expires_at = now + timedelta(seconds=vm.requested_duration_s)
+            updated_vm = registry.update_vm(
+                vm.id,
+                node=action.node.name,
+                vmid=vmid,
+                state="running",
+                assigned_gpus=gpu_ids,
+                queued_at=None,
+                started_at=now,
+                expires_at=expires_at,
+                expiring_notified=False,
+                needs_identity_regen=False,
+            )
+        else:
+            assert vm.vmid is not None
+            started_on_hypervisor = False
+            try:
+                smb_secret = await _ensure_smb_secret(smb, owner, vm.image)
+                await hypervisor.start_vm(
+                    action.node,
+                    vmid=vm.vmid,
+                    flavor=flavor,
+                    assigned_gpus=action.assigned_gpus,
+                )
+                started_on_hypervisor = True
+                await hypervisor.configure_guest(
+                    action.node,
+                    vmid=vm.vmid,
+                    username=owner.username,
+                    uid=owner.uid,
+                    image=vm.image,
+                    smb_ip=cfg.smb_ip,
+                    smb_secret=smb_secret,
+                    regenerate_identity=vm.needs_identity_regen,
+                )
+                if vm.image == "desktop":
+                    desktop_creds = await hypervisor.setup_desktop(
+                        action.node, vmid=vm.vmid, username=owner.username
+                    )
+            except Exception as exc:
+                if started_on_hypervisor:
+                    try:
+                        timeout_s = _resolve_shutdown_timeout_s(
+                            registry, action.node.name
+                        )
+                        await hypervisor.shutdown_vm(
+                            action.node, vmid=vm.vmid, timeout_s=timeout_s
+                        )
+                    except Exception:
+                        pass
+                registry.update_vm(
+                    vm.id,
+                    state="stopped",
+                    assigned_gpus=None,
+                    queued_at=None,
+                )
+                failed_nodes.add(action.node.name)
+                await notifier.send(
+                    Notification(
+                        destination="channel:admin",
+                        kind="queue_dispatch_failed",
+                        message=render_admin_queue_dispatch_failed(
+                            vm, str(exc), env_tag=cfg.env_tag
+                        ),
+                    )
+                )
+                continue
+
+            expires_at = now + timedelta(seconds=vm.requested_duration_s)
+            updated_vm = registry.update_vm(
+                vm.id,
+                state="running",
+                assigned_gpus=gpu_ids,
+                queued_at=None,
+                started_at=now,
+                expires_at=expires_at,
+                expiring_notified=False,
+                needs_identity_regen=False,
+            )
+
+        dispatched.append(updated_vm)
+        registry.record_event(
+            at=now,
+            kind="vm_queued_started",
+            user_id=owner.id,
+            vm_id=updated_vm.id,
+            node=action.node.name,
+            payload={"flavor": updated_vm.flavor, "ip": updated_vm.ip},
+        )
+        await send_background_dm(
+            notifier,
+            owner,
+            "queued_started",
+            render_queued_started_dm(
+                updated_vm,
+                owner.username,
+                desktop_creds=desktop_creds,
+                env_tag=cfg.env_tag,
+            ),
+        )
+        await notifier.send(
+            Notification(
+                destination="channel:activity",
+                kind="vm_started",
+                message=render_activity_vm_started(
+                    updated_vm, owner.username, updated_vm.flavor, env_tag=cfg.env_tag
+                ),
+            )
+        )
+
+    if dispatched:
+        await rebuild_tailscale_acl(registry, tailscale, cfg)
+        await sync_prometheus_targets(registry, metrics)
+
+    return dispatched
+
+
+async def request_vm(
+    actor: Actor,
+    flavor_name: str,
+    duration: str | None = None,
+    image: VmImage = "default",
+    name: str | None = None,
+    *,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    smb: SmbGateway,
+    tailscale: TailscaleClient,
+    metrics: MetricsClient,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> RequestVmResult:
+    """Provision an on-demand GPU VM or enqueue a ``create_queued`` reservation."""
+    cfg = effective_config(config)
+    user = require_actor_user(actor, registry)
+
+    if image not in {"default", "desktop", "raw"}:
+        raise ValidationError(
+            f"イメージ '{image}' は無効です（default / desktop / raw）"
+        )
+
+    machines_cfg = get_machines_config(registry)
+    flavor = machines_cfg.flavors.get(flavor_name.strip())
+    if flavor is None:
+        raise ValidationError(f"不明な Flavor です: '{flavor_name}'")
+
+    default_s, min_s, max_s = _resolve_duration_bounds(registry, flavor=flavor.name)
+    if duration is None or not duration.strip():
+        duration_s = default_s
+    else:
+        duration_s = parse_duration(duration)
+        if duration_s < min_s or duration_s > max_s:
+            raise ValidationError(
+                f"利用期間は {format_duration(min_s)} 〜 {format_duration(max_s)} の範囲で指定してください"
+            )
+
+    live_user_vms = registry.list_vms(user_id=user.id)
+    max_vms = max_vms_per_user(registry)
+    if len(live_user_vms) >= max_vms:
+        raise ValidationError(f"保有可能な VM の上限（{max_vms} 台）に達しています")
+
+    all_user_vms = registry.list_vms(user_id=user.id, include_destroyed=True)
+    is_first_request = len(all_user_vms) == 0
+
+    all_live_vms = registry.list_vms()
+    existing_names = {v.name for v in all_live_vms}
+    vm_name = normalize_vm_name(user.username, name, existing_names)
+    if vm_name in existing_names:
+        raise ConflictError(f"VM 名 '{vm_name}' はすでに使用されています")
+
+    vm_ip = allocate_vm_ip(
+        registry.list_live_vm_ips(),
+        range_start=cfg.vm_ip_range_start,
+        range_end=cfg.vm_ip_range_end,
+    )
+
+    active_nodes = registry.list_nodes(states=frozenset({"active"}))
+    running_vms = [v for v in all_live_vms if v.state == "running"]
+    queued_vms = [
+        v for v in all_live_vms if v.state in {"create_queued", "start_queued"}
+    ]
+    blocked = compute_blocked_gpu_pairs(
+        queued_vms,
+        active_nodes,
+        running_vms,
+        machines_cfg.flavors,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+    )
+    best = select_best_fit_node(
+        active_nodes,
+        flavor,
+        running_vms,
+        machines_cfg.flavors,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        blocked_pairs=blocked,
+    )
+    now = clock.now()
+
+    if best is not None:
+        node, assigned_gpus = best
+        vmid = allocate_vmid(registry.list_live_vmids(node.name))
+        template_vmid = resolve_template_vmid(image, flavor, machines_cfg.gpu_types)
+        ssh_keys = [k.key for k in registry.list_ssh_keys(user.id)]
+        firewall_rules = build_vm_firewall_rules(cfg)
+        ip_cidr = f"{vm_ip}/{_ip_prefix_len(cfg.vm_subnet_cidr)}"
+        expires_at = now + timedelta(seconds=duration_s)
+
+        vm = registry.create_vm(
+            name=vm_name,
+            user_id=user.id,
+            node=node.name,
+            vmid=vmid,
+            ip=vm_ip,
+            flavor=flavor.name,
+            image=image,
+            state="running",
+            assigned_gpus=tuple(g.gpu_id for g in assigned_gpus),
+            requested_duration_s=duration_s,
+            queued_at=None,
+            started_at=now,
+            expires_at=expires_at,
+            created_at=now,
+            needs_identity_regen=False,
+        )
+
+        desktop_creds: DesktopCredentials | None = None
+        try:
+            smb_secret = await _ensure_smb_secret(smb, user, image)
+            await hypervisor.create_vm(
+                node,
+                vmid=vmid,
+                name=vm.name,
+                template_vmid=template_vmid,
+                flavor=flavor,
+                image=image,
+                ip_cidr=ip_cidr,
+                gateway=cfg.gateway_ip,
+                username=user.username,
+                ssh_keys=ssh_keys,
+                assigned_gpus=assigned_gpus,
+                extra_pools=node.extra_pools,
+                firewall_rules=firewall_rules,
+            )
+            await hypervisor.configure_guest(
+                node,
+                vmid=vmid,
+                username=user.username,
+                uid=user.uid,
+                image=image,
+                smb_ip=cfg.smb_ip,
+                smb_secret=smb_secret,
+                regenerate_identity=False,
+            )
+            if image == "desktop":
+                desktop_creds = await hypervisor.setup_desktop(
+                    node, vmid=vmid, username=user.username
+                )
+        except Exception:
+            try:
+                await hypervisor.destroy_vm(node, vmid=vmid)
+            except Exception:
+                pass
+            registry.delete_vm_record(vm.id)
+            raise
+
+        await rebuild_tailscale_acl(registry, tailscale, cfg)
+        await sync_prometheus_targets(registry, metrics)
+
+        dm_blocked = False
+        if is_first_request:
+            guide_ok = await send_interactive_dm(
+                notifier,
+                user,
+                "user_guide",
+                render_user_guide_dm(cfg.user_guide_url, env_tag=cfg.env_tag),
+            )
+            if not guide_ok:
+                dm_blocked = True
+
+        if desktop_creds is not None:
+            desk_ok = await send_interactive_dm(
+                notifier,
+                user,
+                "desktop_credentials",
+                render_desktop_credentials_dm(
+                    vm.name, desktop_creds, env_tag=cfg.env_tag
+                ),
+            )
+            if not desk_ok:
+                dm_blocked = True
+
+        await notifier.send(
+            Notification(
+                destination="channel:activity",
+                kind="vm_started",
+                message=render_activity_vm_started(
+                    vm, user.username, flavor.name, env_tag=cfg.env_tag
+                ),
+            )
+        )
+        registry.record_event(
+            at=now,
+            kind="vm_created",
+            user_id=user.id,
+            vm_id=vm.id,
+            node=node.name,
+            payload={"flavor": flavor.name, "image": image, "ip": vm.ip},
+        )
+        return RequestVmResult(
+            vm=vm,
+            user=user,
+            status="running",
+            desktop_credentials=desktop_creds,
+            dm_blocked=dm_blocked,
+            user_guide_url=cfg.user_guide_url,
+            is_first_request=is_first_request,
+        )
+
+    all_nodes = registry.list_nodes()
+    if not any(
+        _node_supports_flavor_in_principle(
+            n, flavor, host_reserved_ram_gb=cfg.host_reserved_ram_gb
+        )
+        for n in all_nodes
+    ):
+        raise StateError(
+            f"Flavor '{flavor.name}' を収容できる利用可能ノードが存在しません"
+        )
+
+    queued_vm = registry.create_vm(
+        name=vm_name,
+        user_id=user.id,
+        node=None,
+        vmid=None,
+        ip=vm_ip,
+        flavor=flavor.name,
+        image=image,
+        state="create_queued",
+        assigned_gpus=None,
+        requested_duration_s=duration_s,
+        queued_at=now,
+        started_at=None,
+        expires_at=None,
+        created_at=now,
+        needs_identity_regen=False,
+    )
+    pos = _queue_position(registry, queued_vm.id)
+
+    dm_blocked = False
+    if is_first_request:
+        guide_ok = await send_interactive_dm(
+            notifier,
+            user,
+            "user_guide",
+            render_user_guide_dm(cfg.user_guide_url, env_tag=cfg.env_tag),
+        )
+        if not guide_ok:
+            dm_blocked = True
+
+    await notifier.send(
+        Notification(
+            destination="channel:activity",
+            kind="vm_queued",
+            message=render_activity_vm_queued(
+                queued_vm, user.username, flavor.name, pos, env_tag=cfg.env_tag
+            ),
+        )
+    )
+    registry.record_event(
+        at=now,
+        kind="vm_create_queued",
+        user_id=user.id,
+        vm_id=queued_vm.id,
+        payload={"flavor": flavor.name, "ip": queued_vm.ip, "position": pos},
+    )
+    return RequestVmResult(
+        vm=queued_vm,
+        user=user,
+        status="create_queued",
+        queue_position=pos,
+        dm_blocked=dm_blocked,
+        user_guide_url=cfg.user_guide_url,
+        is_first_request=is_first_request,
+    )
+
+
+async def shutdown_vm(
+    actor: Actor,
+    vm_name: str,
+    *,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    smb: SmbGateway,
+    tailscale: TailscaleClient,
+    metrics: MetricsClient,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> ShutdownVmResult:
+    """Stop a running VM (releasing GPUs) or cancel a ``start_queued`` booking."""
+    cfg = effective_config(config)
+    if actor.has_admin_role:
+        actor_user = require_admin_actor(actor, registry)
+    else:
+        actor_user = require_actor_user(actor, registry)
+
+    vm = registry.get_vm_by_name(vm_name.strip())
+    if vm is None or vm.state == "destroyed":
+        raise NotFoundError(f"VM '{vm_name}' が見つかりません")
+
+    if not actor.has_admin_role and (actor_user is None or actor_user.id != vm.user_id):
+        raise PermissionDeniedError("他の利用者の VM は停止できません")
+
+    owner = registry.get_user_by_id(vm.user_id)
+    owner_name = owner.username if owner else str(vm.user_id)
+    now = clock.now()
+
+    if vm.state == "start_queued":
+        updated = registry.update_vm(vm.id, state="stopped", queued_at=None)
+        registry.record_event(
+            at=now,
+            kind="vm_start_unbooked",
+            user_id=actor_user.id if actor_user else None,
+            vm_id=updated.id,
+            node=updated.node,
+        )
+        return ShutdownVmResult(vm=updated, previous_state="start_queued")
+
+    if vm.state != "running":
+        raise StateError(f"VM '{vm.name}' は稼働中ではありません（state={vm.state}）")
+
+    assert vm.node is not None and vm.vmid is not None
+    node = registry.get_node(vm.node)
+    if node is None:
+        raise StateError(f"ノード '{vm.node}' が見つかりません")
+
+    await rebuild_tailscale_acl(
+        registry, tailscale, cfg, exclude_vm_ids=frozenset({vm.id})
+    )
+    await sync_prometheus_targets(registry, metrics, exclude_vm_ids=frozenset({vm.id}))
+
+    timeout_raw, _ = resolve_setting(
+        "shutdown.timeout", registry.list_settings(), node=node.name
+    )
+    timeout_s = parse_setting_seconds("shutdown.timeout", timeout_raw)
+    await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
+
+    updated = registry.update_vm(
+        vm.id,
+        state="stopped",
+        assigned_gpus=None,
+        started_at=None,
+        expires_at=None,
+        expiring_notified=False,
+    )
+
+    await notifier.send(
+        Notification(
+            destination="channel:activity",
+            kind="vm_stopped",
+            message=render_activity_vm_stopped(
+                updated.name, owner_name, env_tag=cfg.env_tag
+            ),
+        )
+    )
+    if actor.has_admin_role and (actor_user is None or actor_user.id != vm.user_id):
+        await notifier.send(
+            Notification(
+                destination="channel:admin",
+                kind="admin_vm_stopped",
+                message=render_admin_vm_stopped_by_admin(
+                    updated.name,
+                    owner_name,
+                    actor_display_name(actor, actor_user),
+                    env_tag=cfg.env_tag,
+                ),
+            )
+        )
+
+    registry.record_event(
+        at=now,
+        kind="vm_stopped",
+        user_id=actor_user.id if actor_user else None,
+        vm_id=updated.id,
+        node=node.name,
+    )
+
+    dispatched = await dispatch_queue(
+        registry=registry,
+        hypervisor=hypervisor,
+        smb=smb,
+        tailscale=tailscale,
+        metrics=metrics,
+        notifier=notifier,
+        clock=clock,
+        config=cfg,
+    )
+    return ShutdownVmResult(
+        vm=updated,
+        previous_state="running",
+        dispatched=tuple(dispatched),
+    )
+
+
+async def start_vm(
+    actor: Actor,
+    vm_name: str,
+    duration: str | None = None,
+    flavor_name: str | None = None,
+    *,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    smb: SmbGateway,
+    tailscale: TailscaleClient,
+    metrics: MetricsClient,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> StartVmResult:
+    """Start a ``stopped`` VM (with optional in-node flavor change) or enqueue ``start_queued``."""
+    cfg = effective_config(config)
+    user = require_actor_user(actor, registry)
+
+    vm = registry.get_vm_by_name(vm_name.strip())
+    if vm is None or vm.state == "destroyed":
+        raise NotFoundError(f"VM '{vm_name}' が見つかりません")
+    if vm.user_id != user.id:
+        raise PermissionDeniedError("他の利用者の VM は起動できません")
+    if vm.state != "stopped":
+        raise StateError(
+            f"VM '{vm.name}' は停止中（stopped）ではありません（state={vm.state}）"
+        )
+    if vm.node is None or vm.vmid is None:
+        raise StateError(f"VM '{vm.name}' の配置ノードが未設定です")
+
+    node = registry.get_node(vm.node)
+    if node is None:
+        raise StateError(f"ノード '{vm.node}' が見つかりません")
+    if node.state != "active":
+        raise StateError(
+            f"ノード '{node.name}' は現在利用できない状態です（state={node.state}）"
+        )
+    if node.maintenance:
+        raise StateError(f"ノード '{node.name}' はメンテナンス中のため起動できません")
+
+    machines_cfg = get_machines_config(registry)
+    target_flavor_name = flavor_name.strip() if flavor_name else vm.flavor
+    flavor = machines_cfg.flavors.get(target_flavor_name)
+    if flavor is None:
+        raise ValidationError(f"不明な Flavor です: '{target_flavor_name}'")
+
+    if node.allow_flavors and flavor.name not in node.allow_flavors:
+        raise ValidationError(
+            f"ノード '{node.name}' では Flavor '{flavor.name}' は許可されていません"
+        )
+    if not node_can_ever_host_flavor(
+        node, flavor, host_reserved_ram_gb=cfg.host_reserved_ram_gb
+    ):
+        raise ValidationError(
+            f"ノード '{node.name}' のハードウェア構成では Flavor '{flavor.name}' を起動できません"
+        )
+
+    flavor_changed = flavor.name != vm.flavor
+
+    _, min_s, max_s = _resolve_duration_bounds(
+        registry, node=node.name, flavor=flavor.name
+    )
+    if duration is None or not duration.strip():
+        duration_s = max(min_s, min(vm.requested_duration_s, max_s))
+    else:
+        duration_s = parse_duration(duration)
+        if duration_s < min_s or duration_s > max_s:
+            raise ValidationError(
+                f"利用期間は {format_duration(min_s)} 〜 {format_duration(max_s)} の範囲で指定してください"
+            )
+
+    all_live_vms = registry.list_vms()
+    active_nodes = registry.list_nodes(states=frozenset({"active"}))
+    running_vms = [v for v in all_live_vms if v.state == "running"]
+    queued_vms = [
+        v for v in all_live_vms if v.state in {"create_queued", "start_queued"}
+    ]
+    blocked = compute_blocked_gpu_pairs(
+        queued_vms,
+        active_nodes,
+        running_vms,
+        machines_cfg.flavors,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+    )
+    is_blocked = any((node.name, gt) in blocked for gt in flavor.gpus)
+    gpu_slice = (
+        None
+        if is_blocked
+        else select_gpu_slice(
+            node,
+            flavor,
+            running_vms,
+            machines_cfg.flavors,
+            host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        )
+    )
+    now = clock.now()
+
+    if gpu_slice is not None:
+        started_on_hypervisor = False
+        desktop_creds: DesktopCredentials | None = None
+        try:
+            smb_secret = await _ensure_smb_secret(smb, user, vm.image)
+            await hypervisor.start_vm(
+                node,
+                vmid=vm.vmid,
+                flavor=flavor,
+                assigned_gpus=gpu_slice,
+            )
+            started_on_hypervisor = True
+            await hypervisor.configure_guest(
+                node,
+                vmid=vm.vmid,
+                username=user.username,
+                uid=user.uid,
+                image=vm.image,
+                smb_ip=cfg.smb_ip,
+                smb_secret=smb_secret,
+                regenerate_identity=vm.needs_identity_regen,
+            )
+            if vm.image == "desktop":
+                desktop_creds = await hypervisor.setup_desktop(
+                    node, vmid=vm.vmid, username=user.username
+                )
+
+            expires_at = now + timedelta(seconds=duration_s)
+            updated = registry.update_vm(
+                vm.id,
+                flavor=flavor.name,
+                state="running",
+                assigned_gpus=tuple(g.gpu_id for g in gpu_slice),
+                requested_duration_s=duration_s,
+                queued_at=None,
+                started_at=now,
+                expires_at=expires_at,
+                expiring_notified=False,
+                needs_identity_regen=False,
+            )
+        except Exception:
+            if started_on_hypervisor:
+                try:
+                    timeout_s = _resolve_shutdown_timeout_s(registry, node.name)
+                    await hypervisor.shutdown_vm(
+                        node, vmid=vm.vmid, timeout_s=timeout_s
+                    )
+                except Exception:
+                    pass
+            raise
+        await rebuild_tailscale_acl(registry, tailscale, cfg)
+        await sync_prometheus_targets(registry, metrics)
+
+        dm_blocked = False
+        if desktop_creds is not None:
+            desk_ok = await send_interactive_dm(
+                notifier,
+                user,
+                "desktop_credentials",
+                render_desktop_credentials_dm(
+                    updated.name, desktop_creds, env_tag=cfg.env_tag
+                ),
+            )
+            if not desk_ok:
+                dm_blocked = True
+
+        await notifier.send(
+            Notification(
+                destination="channel:activity",
+                kind="vm_started",
+                message=render_activity_vm_started(
+                    updated, user.username, flavor.name, env_tag=cfg.env_tag
+                ),
+            )
+        )
+        registry.record_event(
+            at=now,
+            kind="vm_started",
+            user_id=user.id,
+            vm_id=updated.id,
+            node=node.name,
+            payload={"flavor": flavor.name, "flavor_changed": flavor_changed},
+        )
+        return StartVmResult(
+            vm=updated,
+            status="running",
+            flavor_changed=flavor_changed,
+            desktop_credentials=desktop_creds,
+            dm_blocked=dm_blocked,
+        )
+
+    queued = registry.update_vm(
+        vm.id,
+        flavor=flavor.name,
+        state="start_queued",
+        requested_duration_s=duration_s,
+        queued_at=now,
+    )
+    pos = _queue_position(registry, queued.id)
+    await notifier.send(
+        Notification(
+            destination="channel:activity",
+            kind="vm_queued",
+            message=render_activity_vm_queued(
+                queued, user.username, flavor.name, pos, env_tag=cfg.env_tag
+            ),
+        )
+    )
+    registry.record_event(
+        at=now,
+        kind="vm_start_queued",
+        user_id=user.id,
+        vm_id=queued.id,
+        node=node.name,
+        payload={"flavor": flavor.name, "position": pos},
+    )
+    return StartVmResult(
+        vm=queued,
+        status="start_queued",
+        queue_position=pos,
+        flavor_changed=flavor_changed,
+    )
+
+
+async def extend_vm(
+    actor: Actor,
+    vm_name: str,
+    duration: str,
+    *,
+    registry: Registry,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> ExtendVmResult:
+    """Extend a running VM's lease if within ``max_duration`` and no queue conflicts."""
+    cfg = effective_config(config)
+    user = require_actor_user(actor, registry)
+
+    vm = registry.get_vm_by_name(vm_name.strip())
+    if vm is None or vm.state == "destroyed":
+        raise NotFoundError(f"VM '{vm_name}' が見つかりません")
+    if vm.user_id != user.id:
+        raise PermissionDeniedError("他の利用者の VM は延長できません")
+    if vm.state != "running":
+        raise StateError(f"VM '{vm.name}' は稼働中ではありません（state={vm.state}）")
+
+    extend_s = parse_duration(duration)
+    machines_cfg = get_machines_config(registry)
+    flavor = machines_cfg.flavors.get(vm.flavor)
+
+    _, _, max_s = _resolve_duration_bounds(registry, node=vm.node, flavor=vm.flavor)
+    now = clock.now()
+    baseline = vm.expires_at if vm.expires_at is not None else now
+    new_expires = baseline + timedelta(seconds=extend_s)
+    if (new_expires - now).total_seconds() > max_s:
+        raise ValidationError(
+            f"延長後の残り時間が最大期限（{format_duration(max_s)}）を超えています"
+        )
+
+    if flavor is not None and vm.node is not None:
+        all_live_vms = registry.list_vms()
+        active_nodes = registry.list_nodes(states=frozenset({"active"}))
+        running_vms = [v for v in all_live_vms if v.state == "running"]
+        queued_vms = [
+            v for v in all_live_vms if v.state in {"create_queued", "start_queued"}
+        ]
+        blocked = compute_blocked_gpu_pairs(
+            queued_vms,
+            active_nodes,
+            running_vms,
+            machines_cfg.flavors,
+            host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        )
+        if any((vm.node, gt) in blocked for gt in flavor.gpus):
+            raise ConflictError("競合する予約待ちがあるため延長できません")
+
+    updated = registry.update_vm(
+        vm.id,
+        expires_at=new_expires,
+        expiring_notified=False,
+    )
+    await notifier.send(
+        Notification(
+            destination="channel:activity",
+            kind="vm_extended",
+            message=render_activity_vm_extended(
+                updated.name, user.username, new_expires, env_tag=cfg.env_tag
+            ),
+        )
+    )
+    registry.record_event(
+        at=now,
+        kind="vm_extended",
+        user_id=user.id,
+        vm_id=updated.id,
+        node=updated.node,
+        payload={"new_expires_at": new_expires.isoformat()},
+    )
+    return ExtendVmResult(
+        vm=updated,
+        old_expires_at=vm.expires_at,
+        new_expires_at=new_expires,
+    )
+
+
+async def clone_vm(
+    actor: Actor,
+    source_vm_name: str,
+    new_name: str | None = None,
+    *,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> CloneVmResult:
+    """Clone a ``stopped`` VM's ``scsi0`` root disk on the same node."""
+    cfg = effective_config(config)
+    user = require_actor_user(actor, registry)
+
+    source = registry.get_vm_by_name(source_vm_name.strip())
+    if source is None or source.state == "destroyed":
+        raise NotFoundError(f"VM '{source_vm_name}' が見つかりません")
+    if source.user_id != user.id:
+        raise PermissionDeniedError("他の利用者の VM は複製できません")
+    if source.state != "stopped":
+        raise StateError(
+            f"複製（/clone）は停止中（stopped）の VM のみ実行できます（state={source.state}）"
+        )
+    if source.node is None or source.vmid is None:
+        raise StateError(f"VM '{source.name}' の元ノード情報が不正です")
+
+    node = registry.get_node(source.node)
+    if node is None or node.state in {"retiring", "retired"}:
+        raise StateError(
+            f"ノード '{source.node}' は取り外し中または無効のため複製できません"
+        )
+
+    live_user_vms = registry.list_vms(user_id=user.id)
+    max_vms = max_vms_per_user(registry)
+    if len(live_user_vms) >= max_vms:
+        raise ValidationError(f"保有可能な VM の上限（{max_vms} 台）に達しています")
+
+    existing_names = {v.name for v in registry.list_vms()}
+    cloned_name = normalize_vm_name(user.username, new_name, existing_names)
+    if cloned_name in existing_names:
+        raise ConflictError(f"VM 名 '{cloned_name}' はすでに使用されています")
+
+    new_ip = allocate_vm_ip(
+        registry.list_live_vm_ips(),
+        range_start=cfg.vm_ip_range_start,
+        range_end=cfg.vm_ip_range_end,
+    )
+    new_vmid = allocate_vmid(registry.list_live_vmids(node.name))
+    ssh_keys = [k.key for k in registry.list_ssh_keys(user.id)]
+    firewall_rules = build_vm_firewall_rules(cfg)
+    ip_cidr = f"{new_ip}/{_ip_prefix_len(cfg.vm_subnet_cidr)}"
+
+    try:
+        await hypervisor.clone_vm(
+            node,
+            source_vmid=source.vmid,
+            new_vmid=new_vmid,
+            new_name=cloned_name,
+            ip_cidr=ip_cidr,
+            gateway=cfg.gateway_ip,
+            username=user.username,
+            ssh_keys=ssh_keys,
+            extra_pools=node.extra_pools,
+            firewall_rules=firewall_rules,
+        )
+
+        now = clock.now()
+        cloned_vm = registry.create_vm(
+            name=cloned_name,
+            user_id=user.id,
+            node=node.name,
+            vmid=new_vmid,
+            ip=new_ip,
+            flavor=source.flavor,
+            image=source.image,
+            state="stopped",
+            assigned_gpus=None,
+            requested_duration_s=source.requested_duration_s,
+            queued_at=None,
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+            needs_identity_regen=True,
+        )
+    except Exception:
+        try:
+            await hypervisor.destroy_vm(node, vmid=new_vmid)
+        except Exception:
+            pass
+        raise
+    registry.record_event(
+        at=now,
+        kind="vm_cloned",
+        user_id=user.id,
+        vm_id=cloned_vm.id,
+        node=node.name,
+        payload={"source_vm": source.name, "ip": cloned_vm.ip},
+    )
+    return CloneVmResult(source_vm=source, cloned_vm=cloned_vm)
+
+
+async def destroy_vm(
+    actor: Actor,
+    vm_name: str,
+    *,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    smb: SmbGateway,
+    tailscale: TailscaleClient,
+    metrics: MetricsClient,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> DestroyVmResult:
+    """Destroy a VM and all local disks, release IP, and dispatch freed queue."""
+    cfg = effective_config(config)
+    if actor.has_admin_role:
+        actor_user = require_admin_actor(actor, registry)
+    else:
+        actor_user = require_actor_user(actor, registry)
+
+    vm = registry.get_vm_by_name(vm_name.strip())
+    if vm is None or vm.state == "destroyed":
+        raise NotFoundError(f"VM '{vm_name}' が見つかりません")
+    if not actor.has_admin_role and (actor_user is None or actor_user.id != vm.user_id):
+        raise PermissionDeniedError("他の利用者の VM は破棄できません")
+
+    owner = registry.get_user_by_id(vm.user_id)
+    owner_name = owner.username if owner else str(vm.user_id)
+    prev_state = vm.state
+    now = clock.now()
+
+    if prev_state == "create_queued":
+        updated = registry.update_vm(
+            vm.id,
+            state="destroyed",
+            destroyed_at=now,
+            queued_at=None,
+        )
+        await notifier.send(
+            Notification(
+                destination="channel:activity",
+                kind="vm_destroyed",
+                message=render_activity_vm_destroyed(
+                    updated.name, owner_name, env_tag=cfg.env_tag
+                ),
+            )
+        )
+        if actor.has_admin_role and (actor_user is None or actor_user.id != vm.user_id):
+            await notifier.send(
+                Notification(
+                    destination="channel:admin",
+                    kind="admin_vm_destroyed",
+                    message=render_admin_vm_destroyed_by_admin(
+                        updated.name,
+                        owner_name,
+                        actor_display_name(actor, actor_user),
+                        env_tag=cfg.env_tag,
+                    ),
+                )
+            )
+        registry.record_event(
+            at=now,
+            kind="vm_destroyed",
+            user_id=actor_user.id if actor_user else None,
+            vm_id=updated.id,
+            payload={"previous_state": prev_state, "ip": vm.ip},
+        )
+        return DestroyVmResult(
+            vm=updated,
+            previous_state=prev_state,
+            ip_released=vm.ip,
+        )
+
+    if prev_state == "running":
+        await rebuild_tailscale_acl(
+            registry, tailscale, cfg, exclude_vm_ids=frozenset({vm.id})
+        )
+        await sync_prometheus_targets(
+            registry, metrics, exclude_vm_ids=frozenset({vm.id})
+        )
+
+    node = registry.get_node(vm.node) if vm.node else None
+    if node is not None and vm.vmid is not None:
+        await hypervisor.destroy_vm(node, vmid=vm.vmid)
+
+    updated = registry.update_vm(
+        vm.id,
+        state="destroyed",
+        destroyed_at=now,
+        assigned_gpus=None,
+        queued_at=None,
+        started_at=None,
+        expires_at=None,
+    )
+
+    dispatched: list[Vm] = []
+    if prev_state == "running":
+        await notifier.send(
+            Notification(
+                destination="channel:activity",
+                kind="vm_destroyed",
+                message=render_activity_vm_destroyed(
+                    updated.name, owner_name, env_tag=cfg.env_tag
+                ),
+            )
+        )
+        dispatched = await dispatch_queue(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=cfg,
+        )
+
+    if actor.has_admin_role and (actor_user is None or actor_user.id != vm.user_id):
+        await notifier.send(
+            Notification(
+                destination="channel:admin",
+                kind="admin_vm_destroyed",
+                message=render_admin_vm_destroyed_by_admin(
+                    updated.name,
+                    owner_name,
+                    actor_display_name(actor, actor_user),
+                    env_tag=cfg.env_tag,
+                ),
+            )
+        )
+
+    registry.record_event(
+        at=now,
+        kind="vm_destroyed",
+        user_id=actor_user.id if actor_user else None,
+        vm_id=updated.id,
+        node=vm.node,
+        payload={"previous_state": prev_state, "ip": vm.ip},
+    )
+    return DestroyVmResult(
+        vm=updated,
+        previous_state=prev_state,
+        ip_released=vm.ip,
+        dispatched=tuple(dispatched),
+    )
+
+
+async def desktop_control(
+    actor: Actor,
+    vm_name: str,
+    *,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    notifier: Notifier,
+    config: CoreConfig | None = None,
+) -> DesktopInfoResult:
+    """Re-issue and DM temporary RDP/Sunshine credentials for a running ``desktop`` VM."""
+    cfg = effective_config(config)
+    user = require_actor_user(actor, registry)
+
+    vm = registry.get_vm_by_name(vm_name.strip())
+    if vm is None or vm.state == "destroyed":
+        raise NotFoundError(f"VM '{vm_name}' が見つかりません")
+    if vm.user_id != user.id:
+        raise PermissionDeniedError("他の利用者の VM のデスクトップは操作できません")
+    if vm.image != "desktop":
+        raise ValidationError(
+            f"VM '{vm.name}' は `desktop` イメージではありません（image={vm.image}）"
+        )
+    if vm.state != "running":
+        raise StateError(f"VM '{vm.name}' は稼働中ではありません（state={vm.state}）")
+    if vm.node is None or vm.vmid is None:
+        raise StateError(f"VM '{vm.name}' の配置ノードが未設定です")
+
+    node = registry.get_node(vm.node)
+    if node is None:
+        raise StateError(f"ノード '{vm.node}' が見つかりません")
+
+    creds = await hypervisor.setup_desktop(node, vmid=vm.vmid, username=user.username)
+    dm_ok = await send_interactive_dm(
+        notifier,
+        user,
+        "desktop_credentials",
+        render_desktop_credentials_dm(vm.name, creds, env_tag=cfg.env_tag),
+    )
+    return DesktopInfoResult(
+        vm=vm,
+        credentials=creds,
+        dm_blocked=not dm_ok,
+    )

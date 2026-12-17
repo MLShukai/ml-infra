@@ -1,142 +1,130 @@
-# OS 初期インストールガイド（Ventoy + Debian preseed）
+# Proxmox VE 無人 OS インストールガイド
 
-このガイドは、新規 ML マシンに Debian を初期インストールし、[`specs/10_machine_onboarding.md`](../specs/10_machine_onboarding.md) §2 の受け入れ前提（SSH 接続・管理ユーザー `gop`・`NOPASSWD` sudo・固定 IP）までを再現性高く構築する手順をまとめたものです。
+このガイドは、新規の物理 GPU マシンへ単体 Proxmox VE を共通 USB メモリ 1 本で無人インストールし、[`specs/10_machine_onboarding.md`](../specs/10_machine_onboarding.md) に基づいて `ml-gate` が自動受け入れ（`POST /pve-firstboot` → `active`）まで完了する手順をまとめたものです。
 
-## 目的と自動化の範囲
+## 目的と自動化の仕組み
 
-Ventoy の Auto Installation Plugin と Debian preseed を使い、実機ごとの差異がない初期設定を自動化します。
+Proxmox 公式の `proxmox-auto-install-assistant`（`--fetch-from http`）と、`ml-gate` の無人導入 HTTP サーバー（`POST /pve-install` / `POST /pve-firstboot`、ポート `8880`）を組み合わせます。
 
-- **自動化される項目**:
-  - 管理ユーザー（既定 `gop`、root ログイン無効）とパスワード設定
-  - 管理用 SSH 公開鍵（`~gop/.ssh/authorized_keys`）と `NOPASSWD:ALL` sudoers（`/etc/sudoers.d/90-gop`）
-  - 基本パッケージ（`standard`・`ssh-server`・`sudo`・`curl`）および `non-free-firmware` リポジトリの有効化
-  - ロケール（`en_US.UTF-8`）・キーボード（`jp`）・タイムゾーン（`Asia/Tokyo`）・NTP
-  - `ath12k`（Qualcomm Wi-Fi 7）の事前・永続ブラックリスト化と `initramfs` 再生成
-  - `/etc/dhcpcd.conf` の `duid` → `clientid` 切替（MAC ベースの固定 DHCP リース向け）
-- **毎回手動で入力・確認する項目**:
-  - **ホスト名**: Ventoy 起動時のプロンプト（`$$HOSTNAME$$`）で入力します。
-  - **ディスク分割**: 機種ごとに NVMe/SATA の構成が異なるため、誤消去を防ぐ目的でインストーラーの対話画面を残しています。
-
-## git 管理の方針（秘密情報の分離）
-
-このリポジトリは公開されているため、**パスワードハッシュや運用者個人の SSH 公開鍵ファイルは git にコミットしません**。
-
-| ファイル                                                                                          | git 管理   | 役割                                                                      |
-| ------------------------------------------------------------------------------------------------- | ---------- | ------------------------------------------------------------------------- |
-| [`provision/ventoy/ventoy.json`](../provision/ventoy/ventoy.json)                                 | 管理対象   | Ventoy の ISO と preseed テンプレートの対応定義                           |
-| [`provision/ventoy/debian-preseed.cfg.template`](../provision/ventoy/debian-preseed.cfg.template) | 管理対象   | 秘密情報をプレースホルダ化した Debian preseed テンプレート                |
-| [`provision/ventoy/render_preseed.py`](../provision/ventoy/render_preseed.py)                     | 管理対象   | ローカルのパスワードハッシュと公開鍵一覧を差し込んで USB へ書き出す CLI   |
-| 運用者の `authorized_keys` ファイル / 生成した `debian-preseed.cfg`                               | 管理対象外 | 各運用者のローカル端末または Ventoy USB 内のみに保持（`.gitignore` 対象） |
+- **共通 USB 1 本で全機種に対応**:
+  - インストール ISO には `ml-gate` の URL（`http://192.168.200.2:8880/pve-install`）だけを埋め込みます。パスワードハッシュ・SSH 鍵・静的 IP・マシン名・ディスクパスは ISO に含めないため、**マシンが増えても USB を焼き直す必要はありません**。
+  - モニター／キーボードでのホスト名入力やディスク分割の対話操作、ルーターでの MAC 固定 DHCP 予約は不要です。
+- **自動構成される項目（`answer.toml`）**:
+  - FQDN（`<node>.ml.local`）、キーボード（`en-us`）、タイムゾーン（`Asia/Tokyo`）
+  - `root` のパスワードハッシュと `ml-gate` 管理用 SSH 公開鍵（`/etc/ml-gate/ssh/id_ed25519.pub`）
+  - 静的 IP（`192.168.200.xx/22`、ゲートウェイ `192.168.200.1`、DNS `192.168.200.1`）
+  - **`install_disk` 1 本だけ** を対象とした ZFS（`raid0` / single）設定（セカンダリ SSD や大容量 HDD には一切触れません）
+  - 初回起動時に `http://192.168.200.2:8880/pve-firstboot` を叩く `[first-boot]` フック
 
 ______________________________________________________________________
 
 ## 準備物
 
-1. **Ventoy を導入済みの USB メモリ**
-2. **Debian 13 netinst ISO**
-   - 既定の [`provision/ventoy/ventoy.json`](../provision/ventoy/ventoy.json) は `/debian-13.8.0-amd64-netinst.iso` を参照しています。
-   - ポイントリリースの更新で ISO ファイル名が変わる場合は、`provision/ventoy/ventoy.json` の `image` を合わせて更新します。
-3. **管理用 SSH 公開鍵一覧ファイル（ローカル保管）**
-   - `ml-gates` の管理用公開鍵（`/etc/ml-gates/ssh/id_ed25519.pub`）と、緊急保守を行う管理者の公開鍵を 1 行 1 鍵で記載したファイルを用意します（例: `~/.config/ml-infra/ventoy-authorized_keys`）。`#` 始まりのコメント行と空行は無視されます。
-4. **管理ユーザー `gop` のパスワードハッシュ**
-   - `openssl passwd -6` で SHA-512 ハッシュを生成します（コマンド履歴や git に平文パスワード・ハッシュを残さないよう環境変数または標準入力から渡します）。
+1. **Proxmox VE 公式 ISO**（例: `proxmox-ve_9.3-1.iso`）
+2. **自動インストール ISO 作成ツール（`proxmox-auto-install-assistant`）**
+   - Debian / Proxmox VE 環境に導入済みの状態で [`provision/pve_iso/build_iso.sh`](../provision/pve_iso/build_iso.sh) を実行します。
+3. **USB メモリ**（または BMC / IPMI の Virtual Media 機能）
+4. **稼働中の `ml-gate`（`192.168.200.2:8880`）**
+   - 少なくとも `just gate-bootstrap` 済みで、`ml-gate` デーモン（`ml-gate.service` またはテスト起動）が `:8880` を待ち受けている状態にします。
 
 ______________________________________________________________________
 
-## ステップ 1: Ventoy USB のセットアップ
+## ステップ 1: 共通インストール USB の作成（初回 1 回のみ）
 
-1. **Debian ISO を USB ルートに配置する**
+1. **自動インストール ISO を生成する**
 
-   Ventoy のデータパーティション（例: `/mnt/ventoy`）をマウントし、ISO をルート直下へコピーします。
-
-   ```bash
-   cp ~/Downloads/debian-13.8.0-amd64-netinst.iso /mnt/ventoy/
-   ```
-
-2. **preseed と `ventoy.json` を USB へ書き出す**
-
-   `openssl passwd -6` で対話的にパスワードハッシュを生成し、`provision/ventoy/render_preseed.py` で USB へ直接書き出します。
+   リポジトリ直下で `just pve-iso`（または `build_iso.sh`）を実行します。
 
    ```bash
-   VENTOY_ADMIN_PASSWORD_HASH="$(openssl passwd -6)" \
-     python3 provision/ventoy/render_preseed.py \
-       --authorized-keys ~/.config/ml-infra/ventoy-authorized_keys \
-       --ventoy-dir /mnt/ventoy
+   # 既定値: SOURCE_ISO=artifacts/proxmox-ve-source.iso, OUTPUT_ISO=artifacts/proxmox-ve-auto.iso,
+   # FETCH_URL=http://192.168.200.2:8880/pve-install
+   bash provision/pve_iso/build_iso.sh \
+     --source ~/Downloads/proxmox-ve_9.3-1.iso \
+     --output artifacts/proxmox-ve-auto.iso \
+     --url http://192.168.200.2:8880/pve-install
    ```
 
-   - 出力内容だけを別ファイルへ書き出したい場合は、`--ventoy-dir` の代わりに `--output /path/to/debian-preseed.cfg`（または標準出力の `-`）を使います。
-   - 管理ユーザー名を変更する場合は `--admin-user <name>` を指定します（既定: `gop`）。
-   - ハッシュをファイルから読み込む場合は `--password-hash-file <path>`（または標準入力の `-`）を使えます。
-
-3. **USB 内の配置を確認してアンマウントする**
-
-   書き出し後の USB パーティションは次の構成になります。
-
-   ```text
-   /mnt/ventoy/
-   ├── debian-13.8.0-amd64-netinst.iso
-   └── ventoy/
-       ├── ventoy.json
-       └── script/
-           └── debian-preseed.cfg
-   ```
-
-   書き込みをフラッシュしてから安全に取り外します。
+   `justfile` の既定パス（`artifacts/proxmox-ve-source.iso`）に公式 ISO を置いた場合は次でも作成できます。
 
    ```bash
-   sync
-   sudo umount /mnt/ventoy
+   just pve-iso
+   ```
+
+2. **USB メモリへ書き込む（または BMC Virtual Media にマウントする）**
+
+   ```bash
+   # 例: /dev/sdX が USB メモリの場合（デバイス名を必ず確認してください）
+   sudo dd if=artifacts/proxmox-ve-auto.iso of=/dev/sdX bs=4M status=progress oflag=sync
    ```
 
 ______________________________________________________________________
 
-## ステップ 2: 実機への OS インストール
+## ステップ 2: 対象マシンの BIOS / UEFI 設定
 
-1. 対象マシンの BIOS/UEFI ブートメニューから Ventoy USB を起動します。
-2. Ventoy メニューで `debian-13.8.0-amd64-netinst.iso` を選択します。
-3. Auto Installation 選択画面で **`Boot with auto install template`** を選び、`/ventoy/script/debian-preseed.cfg` を選択します。
-4. Ventoy の変数入力プロンプトが表示されたら、**`HOSTNAME`** に `machines.yaml` へ登録する予定のマシン名（例: `gpu-4090-a`）を入力します。
-5. インストーラーが自動で進み、**ディスク分割（Partition disks）** の画面で止まります。
-   - **OS 用の SSD のみ** を選んでパーティション構成を行ってください。
-   - `/home` 用のサブ SSD やデータ用の追加 HDD/SSD は、後の `machines.yaml`（`storage:` セクション）と `mlgatectl machine onboard` で安全ガード付きにフォーマット・UUID マウントするため、OS インストール時は触れないでください。
-6. インストールが完了すると自動で再起動します。再起動時に USB メモリを抜きます。
+電源投入後、BIOS / UEFI セットアップ画面で次を設定します。
+
+1. **仮想化支援と IOMMU を有効化**:
+   - Intel 機: **Intel VT-x** および **Intel VT-d** を **Enabled**
+   - AMD 機: **AMD SVM** および **IOMMU** を **Enabled**
+2. **PCIe アドレス空間拡張を有効化**:
+   - **Above 4G Decoding** を **Enabled**（マルチ GPU 機や大容量 VRAM GPU のパススルーに必須）
+   - Re-Size BAR Support がある場合は構成に応じて確認（必要に応じ Enabled / Auto）
+3. **ブート優先順位の設定**:
+   - 内蔵システム SSD（`install_disk`）を第 1 ブート優先に設定し、初回導入時だけワンタイムブートメニュー（`F11` / `F12` 等）から共通 USB（または Virtual Media）を起動します。
 
 ______________________________________________________________________
 
-## ステップ 3: 固定 IP 割り当てと疎通確認
+## ステップ 3: 共通 USB による無人インストールフロー
 
-1. **RTX1300 で MAC アドレスに固定 IP を割り当てる**
+単体ノードの導入は「未知 MAC 検出（`404`）→ `machines.yaml` 追記 → 再起動で本インストール（`200`）→ 初回起動で自動受け入れ（`POST /pve-firstboot`）」の流れで進みます。
 
-   - 対象マシンが本番セグメント（`192.168.200.0/24`）へ接続されたら、RTX1300 で MAC アドレスと固定 IP を紐付けます。
-   - `preseed/late_command` で `/etc/dhcpcd.conf` を `duid` から `clientid`（MAC ベース）へ切り替えているため、MAC アドレス固定リースが確実に一致します。
+1. **初回ブート（未知 MAC の検出 → `404`）**
 
-2. **SSH ログインと受け入れ前提の確認**
+   - 対象マシンに LAN ケーブル（`192.168.200.0/22`）を接続し、共通 USB から起動します。
+   - Proxmox 自動インストーラは一時 DHCP（`192.168.200.200–254`）で通信を確立し、全 NIC の MAC アドレス・マザーボード DMI・接続ディスク一覧を JSON で `http://192.168.200.2:8880/pve-install` に `POST` します。
+   - `machines.yaml` に未登録の MAC の場合、`ml-gate` は **誤消去を防ぐため HTTP `404` を返してインストールを停止** し、受け取った **MAC アドレス・DMI 機種名・検出ディスク（`devpath`・モデル・容量）一覧を `#ml-admin` に投稿** します。
 
-   - 管理端末または `ml-gates` から次を実行し、鍵認証・パスワードなし `sudo`・ホスト名・`ath12k` ブラックリストを確認します。
+2. **`machines.yaml` への追記と同期**
+
+   - 管理者は実機を調べ直す必要なく、`#ml-admin` の投稿内容を見て [`machines.yaml`](../machines.yaml) の `nodes:` にノード定義を追記します（`ip`・`mac`・`install_disk`・`gpus`、必要に応じて `extra_pools` の `fast`/`hdd` や `allow_flavors`・`pci_devices`）。
+   - git に commit & push し、`ml-gate` へ反映します（5 分周期の自動同期を待つか、即時に `just ctl node sync` を実行します）。
 
    ```bash
-   ssh gop@<machine-ip> '
-     sudo -n true &&
-     hostname &&
-     cat /etc/modprobe.d/blacklist-ath12k.conf &&
-     grep -E "^#?(duid|clientid)" /etc/dhcpcd.conf || true
-   '
+   vim machines.yaml
+   git commit -am "chore(machines): add <node-name>"
+   git push
+   just ctl node sync
    ```
+
+3. **再起動と本インストール実行（`200` `answer.toml` + `install_locked = 1`）**
+
+   - 対象マシンを再起動し、再度共通 USB から起動します。
+   - `ml-gate` は登録済みかつ未ロックの MAC に対してアトミックに `install_locked = 1`・`state = 'installing'` を記録し、そのノード専用の `answer.toml` を HTTP `200` で返します（`#ml-admin` にも通知されます）。
+   - Proxmox インストーラは `install_disk` のみを ZFS（`local-zfs`）として自動インストールし、完了後に再起動します（内蔵 SSD 優先のブート順にしていれば USB を抜いてもそのまま Proxmox VE が起動します。安全のため作業完了後に USB を抜いてください）。
+
+4. **初回起動後の自動受け入れ（`POST /pve-firstboot`）**
+
+   - Proxmox VE の初回起動時、`[first-boot]` フックが `http://192.168.200.2:8880/pve-firstboot` を呼び出します。
+   - `node.state == "installing"` の場合のみ `ml-gate` が自動受け入れ（`onboard_node`）を開始し、API トークン発行・`fast`/`hdd` プール構築・IOMMU/VFIO 構成・PCIe/IOMMU グループ検証・Proxmox Firewall と `node_exporter` 設定・Ubuntu 24.04 テンプレート（`9000`–`9012`）構築・スモークテストまでを一貫して実行し、完了すると `state = 'active'` で公開されます。
 
 ______________________________________________________________________
 
-## preseed に含まれる主な設定と設計理由
+## ステップ 4: 再インストール保護（`403`）と意図的なロック解除
 
-| 設定箇所                                                       | 目的・背景                                                                                                                                                                                                                 |
-| -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `preseed/early_command` + `late_command` の `blacklist ath12k` | Qualcomm Wi-Fi 7（`ath12k`）搭載機で Debian インストーラーがカーネルパニックする問題を防ぐため、検出前にモジュールを止め、インストール後も `/etc/modprobe.d/blacklist-ath12k.conf` と `update-initramfs -u` で永続化する。 |
-| `netcfg/get_hostname` / `netcfg/hostname` の `$$HOSTNAME$$`    | 1 本の USB で複数台に展開できるよう、ホスト名だけを Ventoy 起動時プロンプトで入力させる。                                                                                                                                  |
-| `apt-setup/non-free-firmware boolean true`                     | NIC や各種ハードウェアのファームウェアを初期インストール時点から利用できるようにする。                                                                                                                                     |
-| `passwd/root-login false` + `/etc/sudoers.d/90-gop`            | `root` 直接ログインを塞ぎつつ、`ml-gates` が `admin_user`（`gop`）経由で `pyinfra` デプロイを非対話実行できる前提を満たす。                                                                                                |
-| `/etc/dhcpcd.conf` の `duid` → `clientid`                      | DHCPv4 クライアント識別子を DUID ではなく MAC アドレス基準にし、RTX1300 の MAC 固定 IP 割り当てを安定させる。                                                                                                              |
+- **誤消去防止（`403 Forbidden`）**:
+
+  - すでに `install_locked = 1` のノードが USB 挿し忘れなどで再度共通 USB から起動すると、`POST /pve-install` は HTTP `403` を返してインストールを即座に中止し、`#ml-admin` へ警告を投稿します。これにより運用中ノードのディスクが上書きされることはありません。
+
+- **意図的な再インストール時のロック解除**:
+
+  - 保守や OS 入れ直しで意図的に再インストールしたい場合だけ、管理者 CLI でロックを解除して `pending_install` に戻してから共通 USB で再起動してください。
+
+  ```bash
+  just ctl node unlock-install <node-name>
+  ```
 
 ______________________________________________________________________
 
 ## 次のステップ
 
-OS インストールと SSH 疎通確認が完了したら、[`docs/operator-setup.md`](operator-setup.md) の **「ステップ 4: 実 ML マシンの調査と受け入れ」** に進み、`provision/inventory_probe.py` でのハードウェア調査・`machines.yaml` への登録・`mlgatectl machine onboard` を実行してください。
+受け入れ進捗と公開通知は `#ml-admin` / `#ml-activity` で確認できます。途中で一時エラーが出た場合や手動で再実行したい場合は、[`docs/operator-setup.md`](operator-setup.md) の **「ステップ 3: Proxmox VE ノードの無人導入と受け入れ・取り外し」**（`just ctl node onboard <node-name>`）を参照してください。

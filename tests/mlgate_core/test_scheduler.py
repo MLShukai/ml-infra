@@ -1,0 +1,388 @@
+"""Tests for ``mlgate_core.scheduler``."""
+
+from datetime import timedelta
+
+import pytest
+
+from mlgate_core.errors import StateError, ValidationError
+from mlgate_core.machines import FlavorDef, GpuTypeDef
+from mlgate_core.scheduler import (
+    allocate_vm_ip,
+    allocate_vmid,
+    build_vm_firewall_rules,
+    compute_blocked_gpu_pairs,
+    plan_queue_dispatch,
+    resolve_template_vmid,
+    select_best_fit_node,
+    select_gpu_slice,
+)
+from mlgate_core.types import CoreConfig, Vm
+from tests.mlgate_core.conftest import FakeClock, make_node
+
+
+def _make_vm(
+    vm_id: int,
+    name: str,
+    *,
+    flavor: str,
+    state: str,
+    clock: FakeClock,
+    node: str | None = None,
+    vmid: int | None = None,
+    assigned_gpus: tuple[str, ...] | None = None,
+    queued_offset_s: int = 0,
+) -> Vm:
+    now = clock.now()
+    return Vm(
+        id=vm_id,
+        name=name,
+        user_id=1,
+        node=node,
+        vmid=vmid,
+        ip=f"192.168.249.{vm_id}",
+        flavor=flavor,
+        image="default",
+        state=state,  # type: ignore[arg-type]
+        assigned_gpus=assigned_gpus,
+        requested_duration_s=3600,
+        queued_at=now + timedelta(seconds=queued_offset_s)
+        if state in {"create_queued", "start_queued"}
+        else None,
+        started_at=now if state == "running" else None,
+        expires_at=now + timedelta(hours=1) if state == "running" else None,
+        expiring_notified=False,
+        created_at=now,
+    )
+
+
+class TestIpAndVmidAllocation:
+    def test_allocate_vm_ip_skips_zero_and_255_exact_762_pool_and_exhaustion(self):
+        used: set[str] = set()
+        allocated: list[str] = []
+        for _ in range(762):
+            ip = allocate_vm_ip(
+                used,
+                range_start="192.168.201.1",
+                range_end="192.168.203.254",
+            )
+            allocated.append(ip)
+            used.add(ip)
+
+        assert len(allocated) == 762
+        assert allocated[0] == "192.168.201.1"
+        assert "192.168.201.254" in allocated
+        assert "192.168.201.255" not in allocated
+        assert "192.168.202.0" not in allocated
+        assert "192.168.202.1" in allocated
+        assert "192.168.202.255" not in allocated
+        assert "192.168.203.0" not in allocated
+        assert allocated[-1] == "192.168.203.254"
+
+        with pytest.raises(StateError):
+            allocate_vm_ip(
+                used,
+                range_start="192.168.201.1",
+                range_end="192.168.203.254",
+            )
+
+    def test_allocate_vm_ip_invalid_range(self):
+        with pytest.raises(ValidationError):
+            allocate_vm_ip(set(), range_start="bad", range_end="192.168.249.10")
+        with pytest.raises(ValidationError):
+            allocate_vm_ip(
+                set(), range_start="192.168.249.20", range_end="192.168.249.10"
+            )
+
+    def test_allocate_vmid_range_and_exhaustion(self):
+        assert allocate_vmid(set()) == 100
+        assert allocate_vmid({100, 101}) == 102
+        with pytest.raises(StateError):
+            allocate_vmid(set(range(100, 9000)))
+
+
+class TestGpuSliceAndBestFit:
+    def test_select_gpu_slice_respects_reserved_ram_allow_flavors_and_iommu(
+        self, flavors: dict[str, FlavorDef], clock: FakeClock
+    ):
+        # Node with 34GB RAM - 4GB host reserved = 30GB < 32GB needed for 4090-1
+        low_ram = make_node("low-ram", gpus={"rtx4090": 1}, cpu_cores=16, ram_gb=34)
+        assert select_gpu_slice(low_ram, flavors["4090-1"], [], flavors) is None
+
+        exact_ram = make_node("exact-ram", gpus={"rtx4090": 1}, cpu_cores=16, ram_gb=36)
+        chosen = select_gpu_slice(exact_ram, flavors["4090-1"], [], flavors)
+        assert chosen is not None and len(chosen) == 1
+
+        # allow_flavors restriction
+        restricted = make_node(
+            "restricted",
+            gpus={"rtx4090": 2},
+            allow_flavors=("4090-2",),
+        )
+        assert select_gpu_slice(restricted, flavors["4090-1"], [], flavors) is None
+        assert select_gpu_slice(restricted, flavors["4090-2"], [], flavors) is not None
+
+        # iommu_isolated=False rejects placement
+        bad_iommu = make_node("bad-iommu", gpus={"rtx4090": 2}, iommu_isolated=False)
+        assert select_gpu_slice(bad_iommu, flavors["4090-1"], [], flavors) is None
+
+        # Heterogeneous GPU slice (radeon-set = radeon-pro + mi100)
+        amd_node = make_node(
+            "amd-set",
+            gpus={"radeon-pro": 1, "mi100": 1},
+            allow_flavors=("radeon-set",),
+        )
+        het_slice = select_gpu_slice(amd_node, flavors["radeon-set"], [], flavors)
+        assert het_slice is not None
+        assert sorted(g.gpu_type for g in het_slice) == ["mi100", "radeon-pro"]
+
+        # Running VM consumes GPU & RAM
+        running = [
+            _make_vm(
+                1,
+                "u-1",
+                flavor="4090-1",
+                state="running",
+                clock=clock,
+                node="exact-ram",
+                vmid=100,
+                assigned_gpus=("gpu-0",),
+            )
+        ]
+        assert select_gpu_slice(exact_ram, flavors["4090-1"], running, flavors) is None
+
+    def test_select_best_fit_node_picks_fewest_remaining_gpus(
+        self, flavors: dict[str, FlavorDef], clock: FakeClock
+    ):
+        n_four = make_node("gpu-01", gpus={"rtx4090": 4}, cpu_cores=64, ram_gb=256)
+        n_two = make_node("gpu-02", gpus={"rtx4090": 2}, cpu_cores=32, ram_gb=128)
+        res = select_best_fit_node([n_four, n_two], flavors["4090-1"], [], flavors)
+        assert res is not None
+        assert res[0].name == "gpu-02"
+
+        # If gpu-01 has 3 GPUs used (1 free -> 0 remaining after 1-GPU fit), it beats gpu-02 (1 remaining)
+        running = [
+            _make_vm(
+                1,
+                "u-1",
+                flavor="4090-2",
+                state="running",
+                clock=clock,
+                node="gpu-01",
+                vmid=100,
+                assigned_gpus=("gpu-0", "gpu-1"),
+            ),
+            _make_vm(
+                2,
+                "u-2",
+                flavor="4090-1",
+                state="running",
+                clock=clock,
+                node="gpu-01",
+                vmid=101,
+                assigned_gpus=("gpu-2",),
+            ),
+        ]
+        res2 = select_best_fit_node(
+            [n_four, n_two], flavors["4090-1"], running, flavors
+        )
+        assert res2 is not None
+        assert res2[0].name == "gpu-01"
+
+
+class TestStrictFifoAntiStarvationQueue:
+    def test_large_head_of_line_blocks_same_gpu_allows_independent_node_and_gpu(
+        self, flavors: dict[str, FlavorDef], clock: FakeClock
+    ):
+        # gpu-01 has 2x rtx4090, 1 is running (1 free) -> cannot fit 4090-2
+        n1 = make_node("gpu-01", gpus={"rtx4090": 2})
+        # amd-set has radeon-pro + mi100 (free)
+        n_amd = make_node(
+            "amd-set",
+            gpus={"radeon-pro": 1, "mi100": 1},
+            allow_flavors=("radeon-set",),
+        )
+        # gpu-3090 has 1x rtx3090 (free)
+        n_3090 = make_node("gpu-3090", gpus={"rtx3090": 1})
+
+        running = [
+            _make_vm(
+                1,
+                "u-run",
+                flavor="4090-1",
+                state="running",
+                clock=clock,
+                node="gpu-01",
+                vmid=100,
+                assigned_gpus=("gpu-0",),
+            )
+        ]
+        # Queue order:
+        # q1: wants 4090-2 (needs 2x rtx4090 -> blocked; blocks (gpu-01, rtx4090))
+        # q2: wants 4090-1 (must be blocked by q1 so q1 is not starved!)
+        # q3: wants 3090-1 (different GPU type -> MUST dispatch!)
+        # q4: wants radeon-set (different node & GPU type -> MUST dispatch!)
+        q1 = _make_vm(
+            2,
+            "q-4090-2",
+            flavor="4090-2",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=1,
+        )
+        q2 = _make_vm(
+            3,
+            "q-4090-1",
+            flavor="4090-1",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=2,
+        )
+        q3 = _make_vm(
+            4,
+            "q-3090-1",
+            flavor="3090-1",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=3,
+        )
+        q4 = _make_vm(
+            5,
+            "q-amd",
+            flavor="radeon-set",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=4,
+        )
+
+        nodes = [n1, n_amd, n_3090]
+        blocked = compute_blocked_gpu_pairs([q1, q2, q3, q4], nodes, running, flavors)
+        assert ("gpu-01", "rtx4090") in blocked
+        assert ("gpu-3090", "rtx3090") not in blocked
+
+        actions = plan_queue_dispatch([q1, q2, q3, q4], nodes, running, flavors)
+        assert [a.vm.name for a in actions] == ["q-3090-1", "q-amd"]
+        assert actions[0].node.name == "gpu-3090"
+        assert actions[1].node.name == "amd-set"
+
+    def test_virtual_running_mutation_prevents_overcommit_across_dispatched_items(
+        self, flavors: dict[str, FlavorDef], clock: FakeClock
+    ):
+        # gpu-01 has 2x rtx4090 free; 3 create_queued 4090-1 VMs arrive -> only first 2 dispatch!
+        n1 = make_node("gpu-01", gpus={"rtx4090": 2})
+        q1 = _make_vm(
+            1,
+            "q1",
+            flavor="4090-1",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=1,
+        )
+        q2 = _make_vm(
+            2,
+            "q2",
+            flavor="4090-1",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=2,
+        )
+        q3 = _make_vm(
+            3,
+            "q3",
+            flavor="4090-1",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=3,
+        )
+
+        actions = plan_queue_dispatch([q1, q2, q3], [n1], [], flavors)
+        assert [a.vm.name for a in actions] == ["q1", "q2"]
+        assert actions[0].assigned_gpus[0].gpu_id != actions[1].assigned_gpus[0].gpu_id
+
+    def test_start_queued_blocks_only_its_fixed_node(
+        self, flavors: dict[str, FlavorDef], clock: FakeClock
+    ):
+        n1 = make_node("gpu-01", gpus={"rtx4090": 2})
+        n2 = make_node("gpu-02", gpus={"rtx4090": 2})
+        running = [
+            _make_vm(
+                1,
+                "r1",
+                flavor="4090-1",
+                state="running",
+                clock=clock,
+                node="gpu-01",
+                vmid=100,
+                assigned_gpus=("gpu-0",),
+            )
+        ]
+        # start_queued pinned to gpu-01 wanting 4090-2 -> blocked on gpu-01 only
+        sq = _make_vm(
+            2,
+            "sq-n1",
+            flavor="4090-2",
+            state="start_queued",
+            clock=clock,
+            node="gpu-01",
+            vmid=101,
+            queued_offset_s=1,
+        )
+        # create_queued wanting 4090-1 can still land on gpu-02
+        cq = _make_vm(
+            3,
+            "cq-n2",
+            flavor="4090-1",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=2,
+        )
+        actions = plan_queue_dispatch([sq, cq], [n1, n2], running, flavors)
+        assert len(actions) == 1
+        assert actions[0].vm.name == "cq-n2"
+        assert actions[0].node.name == "gpu-02"
+
+
+class TestTemplateAndFirewallHelpers:
+    def test_resolve_template_vmid(
+        self, flavors: dict[str, FlavorDef], gpu_types: dict[str, GpuTypeDef]
+    ):
+        assert resolve_template_vmid("raw", flavors["4090-1"], gpu_types) == 9000
+        assert resolve_template_vmid("default", flavors["4090-1"], gpu_types) == 9001
+        assert resolve_template_vmid("desktop", flavors["4090-1"], gpu_types) == 9002
+        assert (
+            resolve_template_vmid("default", flavors["radeon-set"], gpu_types) == 9011
+        )
+        assert (
+            resolve_template_vmid("desktop", flavors["radeon-set"], gpu_types) == 9012
+        )
+
+        mixed = FlavorDef(
+            name="mixed",
+            gpus={"rtx4090": 1, "mi100": 1},
+            vcpus=8,
+            ram_gb=32,
+            disk_gb=100,
+        )
+        with pytest.raises(ValidationError):
+            resolve_template_vmid("default", mixed, gpu_types)
+
+    def test_build_vm_firewall_rules(self, core_config: CoreConfig):
+        rules = build_vm_firewall_rules(core_config)
+        assert any(
+            r["type"] == "out"
+            and r["action"] == "ACCEPT"
+            and r["dest"] == core_config.smb_ip
+            and r.get("dport") == "445"
+            for r in rules
+        )
+        assert any(
+            r["type"] == "out"
+            and r["action"] == "DROP"
+            and r["dest"] == core_config.vm_subnet_cidr
+            for r in rules
+        )
+        assert any(
+            r["type"] == "out"
+            and r["action"] == "DROP"
+            and r["dest"] == core_config.corp_subnet_cidr
+            for r in rules
+        )

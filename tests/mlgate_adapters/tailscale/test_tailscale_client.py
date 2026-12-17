@@ -1,379 +1,337 @@
-"""Tests for ``HttpxTailscaleClient`` using ``httpx.MockTransport``."""
+"""Unit and contract tests for ``HttpxTailscaleClient``."""
 
 import json
-from datetime import UTC, datetime, timedelta
+from collections.abc import Callable
+from typing import cast
 
 import httpx
 import pytest
 
 from mlgate_adapters.tailscale import HttpxTailscaleClient
+from mlgate_core.errors import ExternalServiceError, ValidationError
 from mlgate_core.ports import TailscaleClient
 
 
-class _AdvanceableClock:
-    def __init__(self, initial: datetime) -> None:
-        self._now = initial
+class _FakeClock:
+    def __init__(self, initial: float = 1000.0) -> None:
+        self.now = initial
 
-    def now(self) -> datetime:
-        return self._now
+    def __call__(self) -> float:
+        return self.now
 
-    def advance(self, delta: timedelta) -> None:
-        self._now = self._now + delta
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _build_client(
+    handler: Callable[[httpx.Request], httpx.Response],
+    *,
+    clock: _FakeClock | None = None,
+) -> HttpxTailscaleClient:
+    transport = httpx.MockTransport(handler)
+    return HttpxTailscaleClient(
+        tailnet="test.ts.net",
+        client_id="ts-client-id",
+        client_secret="ts-client-secret",
+        transport=transport,
+        monotonic_clock=clock,
+    )
 
 
 class TestHttpxTailscaleClient:
-    async def test_token_caching_refresh_and_invite_lifecycle(self):
-        clock = _AdvanceableClock(datetime(2026, 12, 14, 12, 0, tzinfo=UTC))
-        oauth_calls = 0
-        seen_requests: list[tuple[str, str, object]] = []
+    async def test_oauth_token_is_fetched_cached_and_refreshed_on_expiry(self):
+        clock = _FakeClock(100.0)
+        token_calls = 0
+        seen_auth_headers: list[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal oauth_calls
-            path = request.url.path
-            if path == "/api/v2/oauth/token":
-                oauth_calls += 1
+            nonlocal token_calls
+            if request.url.path == "/api/v2/oauth/token":
+                token_calls += 1
                 return httpx.Response(
                     200,
-                    json={
-                        "access_token": f"tok-{oauth_calls}",
-                        "expires_in": 300,
-                    },
+                    json={"access_token": f"tok-{token_calls}", "expires_in": 300},
                 )
-
-            assert request.headers.get("Authorization") == f"Bearer tok-{oauth_calls}"
-            body = (
-                json.loads(request.content.decode("utf-8")) if request.content else None
+            seen_auth_headers.append(request.headers.get("Authorization", ""))
+            return httpx.Response(
+                200,
+                json=[{"id": "inv-1", "email": "alice@example.com"}],
             )
-            seen_requests.append((request.method, path, body))
 
-            if (
-                request.method == "GET"
-                and path == "/api/v2/device/dev-1/device-invites"
-            ):
+        async with _build_client(handler, clock=clock) as client:
+            ts: TailscaleClient = client
+            await ts.invite_user("alice@example.com")
+            clock.advance(100.0)
+            await ts.invite_user("bob@example.com")
+            assert token_calls == 1
+            assert seen_auth_headers == ["Bearer tok-1", "Bearer tok-1"]
+
+            # Advance past expiry window (300 - 30 = 270s)
+            clock.advance(200.0)
+            await ts.invite_user("carol@example.com")
+            assert token_calls == 2
+            assert seen_auth_headers[-1] == "Bearer tok-2"
+
+    async def test_invite_user_success_and_idempotent_responses(self):
+        mode = "created"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200, json={"access_token": "tok", "expires_in": 3600}
+                )
+            assert request.url.path == "/api/v2/tailnet/test.ts.net/user-invites"
+            body = cast(list[dict[str, object]], json.loads(request.content))
+            assert body[0]["email"] == "alice@example.com"
+            if mode == "created":
                 return httpx.Response(
                     200,
                     json=[
                         {
-                            "id": "inv-1",
+                            "id": "inv-42",
                             "email": "alice@example.com",
-                            "inviteUrl": "https://login.tailscale.com/admin/invite/inv-1",
-                            "accepted": False,
+                            "inviteUrl": "https://login.tailscale.com/invite/inv-42",
                         }
                     ],
                 )
-            if (
-                request.method == "POST"
-                and path == "/api/v2/device/dev-1/device-invites"
-            ):
+            if mode == "already_invited":
                 return httpx.Response(
-                    200,
-                    json=[
-                        {
-                            "id": "inv-2",
-                            "email": "bob@example.com",
-                            "inviteUrl": "https://login.tailscale.com/admin/invite/inv-2",
-                            "accepted": False,
-                        }
-                    ],
+                    409,
+                    json={"message": "User is already invited to this tailnet"},
                 )
-            if (
-                request.method == "POST"
-                and path == "/api/v2/device-invites/inv-1/resend"
-            ):
+            if mode == "already_member":
                 return httpx.Response(
-                    200,
-                    json={
-                        "id": "inv-1",
-                        "email": "alice@example.com",
-                        "inviteUrl": "https://login.tailscale.com/admin/invite/inv-1",
-                        "accepted": False,
-                    },
+                    400,
+                    json={"message": "User is already a member of this tailnet"},
                 )
-            if request.method == "DELETE" and path == "/api/v2/device-invites/inv-1":
-                return httpx.Response(204)
-            if request.method == "POST" and path == "/api/v2/device/dev-1/key":
-                return httpx.Response(200, json={})
-            if request.method == "DELETE" and path == "/api/v2/device/dev-1":
-                return httpx.Response(200, json={})
-            return httpx.Response(404)
+            return httpx.Response(500, json={"message": "internal error"})
 
-        client: TailscaleClient = HttpxTailscaleClient(
-            tailnet="test.ts.net",
-            client_id="cid",
-            client_secret="csec",
-            transport=httpx.MockTransport(handler),
-            clock=clock,
-        )
+        async with _build_client(handler) as client:
+            res_created = await client.invite_user("alice@example.com")
+            assert res_created.id == "inv-42"
+            assert res_created.email == "alice@example.com"
+            assert res_created.invite_url == "https://login.tailscale.com/invite/inv-42"
+            assert res_created.accepted is False
 
-        invites = await client.list_device_invites("dev-1")
-        assert len(invites) == 1
-        assert invites[0].id == "inv-1"
-        assert invites[0].invite_url == "https://login.tailscale.com/admin/invite/inv-1"
+            mode = "already_invited"
+            res_invited = await client.invite_user("alice@example.com")
+            assert res_invited.email == "alice@example.com"
+            assert res_invited.accepted is False
 
-        created = await client.create_device_invite("dev-1", "bob@example.com")
-        assert created.id == "inv-2"
-        assert created.email == "bob@example.com"
-        assert seen_requests[-1][2] == [
-            {"multiUse": False, "allowExitNode": False, "email": "bob@example.com"}
-        ]
+            mode = "already_member"
+            res_member = await client.invite_user("alice@example.com")
+            assert res_member.email == "alice@example.com"
+            assert res_member.accepted is True
 
-        resent = await client.resend_device_invite("inv-1")
-        assert resent.id == "inv-1"
+            mode = "server_error"
+            with pytest.raises(ExternalServiceError) as exc_info:
+                await client.invite_user("alice@example.com")
+            assert "500" in str(exc_info.value)
 
-        await client.delete_device_invite("inv-1")
-        await client.disable_key_expiry("dev-1")
-        assert seen_requests[-1][2] == {"keyExpiryDisabled": True}
+            with pytest.raises(ValidationError):
+                await client.invite_user("not-an-email")
 
-        await client.delete_device("dev-1")
-        # All 6 calls reused the first OAuth token
-        assert oauth_calls == 1
-
-        # Advancing past expiry triggers a fresh OAuth token request
-        clock.advance(timedelta(minutes=5))
-        await client.disable_key_expiry("dev-1")
-        assert oauth_calls == 2
-
-    async def test_retries_once_on_401_and_raises_on_http_error(self):
-        oauth_calls = 0
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal oauth_calls
-            if request.url.path == "/api/v2/oauth/token":
-                oauth_calls += 1
-                return httpx.Response(
-                    200,
-                    json={"access_token": f"tok-{oauth_calls}", "expires_in": 3600},
-                )
-            if request.url.path == "/api/v2/device/dev-ok/key":
-                if request.headers.get("Authorization") == "Bearer tok-1":
-                    return httpx.Response(401)
-                return httpx.Response(200, json={})
-            return httpx.Response(500, json={"message": "server error"})
-
-        client = HttpxTailscaleClient(
-            tailnet="test.ts.net",
-            client_id="cid",
-            client_secret="csec",
-            transport=httpx.MockTransport(handler),
-        )
-
-        await client.disable_key_expiry("dev-ok")
-        assert oauth_calls == 2
-
-        with pytest.raises(httpx.HTTPStatusError):
-            await client.delete_device("dev-err")
-
-    @pytest.mark.parametrize(
-        "response_factory",
-        [
-            lambda: httpx.Response(200, content=b"null"),
-            lambda: httpx.Response(200, content=b""),
-            lambda: httpx.Response(200, json={"invites": None}),
-            lambda: httpx.Response(200, json={"deviceInvites": None}),
-        ],
-    )
-    async def test_list_device_invites_handles_null_and_empty_responses(
-        self, response_factory
-    ):
-        def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/api/v2/oauth/token":
-                return httpx.Response(
-                    200, json={"access_token": "tok-1", "expires_in": 3600}
-                )
-            if (
-                request.method == "GET"
-                and request.url.path == "/api/v2/device/dev-empty/device-invites"
-            ):
-                return response_factory()
-            return httpx.Response(404)
-
-        client = HttpxTailscaleClient(
-            tailnet="test.ts.net",
-            client_id="cid",
-            client_secret="csec",
-            transport=httpx.MockTransport(handler),
-        )
-        try:
-            assert await client.list_device_invites("dev-empty") == []
-        finally:
-            await client.aclose()
-
-    async def test_check_connectivity_verifies_oauth_devices_and_untagged_invites(self):
-        seen_paths: list[str] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen_paths.append(f"{request.method} {request.url.path}")
-            if request.url.path == "/api/v2/oauth/token":
-                return httpx.Response(
-                    200,
-                    json={
-                        "access_token": "secret-token-value",
-                        "expires_in": 3600,
-                        "scope": "devices:core device_invites",
-                    },
-                )
-            if (
-                request.method == "GET"
-                and request.url.path == "/api/v2/tailnet/tailf96df.ts.net/devices"
-            ):
-                return httpx.Response(
-                    200,
-                    json={
-                        "devices": [
-                            {
-                                "id": "dev-tagged",
-                                "hostname": "ml-gpu-01",
-                                "tags": ["tag:ml"],
-                            },
-                            {
-                                "id": "dev-untagged",
-                                "hostname": "user-macbook",
-                                "tags": [],
-                            },
-                        ]
-                    },
-                )
-            if (
-                request.method == "GET"
-                and request.url.path == "/api/v2/device/dev-untagged/device-invites"
-            ):
-                return httpx.Response(200, content=b"null")
-            return httpx.Response(404)
-
-        client = HttpxTailscaleClient(
-            tailnet="tailf96df.ts.net",
-            client_id="secret-client-id",
-            client_secret="secret-client-secret",
-            transport=httpx.MockTransport(handler),
-        )
-        try:
-            result = await client.check_connectivity()
-        finally:
-            await client.aclose()
-
-        assert result.tailnet == "tailf96df.ts.net"
-        assert result.oauth_ok is True
-        assert result.granted_scopes == ("devices:core", "device_invites")
-        assert result.total_devices == 2
-        assert result.untagged_devices == 1
-        assert result.tagged_devices == 1
-        assert result.device_invites_ok is True
-        assert result.checked_device_hostname == "user-macbook"
-        for secret in (
-            "secret-token-value",
-            "secret-client-id",
-            "secret-client-secret",
-        ):
-            assert secret not in repr(result)
-        assert seen_paths == [
-            "POST /api/v2/oauth/token",
-            "GET /api/v2/tailnet/tailf96df.ts.net/devices",
-            "GET /api/v2/device/dev-untagged/device-invites",
-        ]
-
-    @pytest.mark.parametrize(
-        ("scope", "devices", "expected_invites_ok", "expected_hostname"),
-        [
-            (
-                "devices:core device_invites:read",
-                [{"id": "dev-u", "hostname": "user-box", "tags": []}],
-                False,
-                "user-box",
-            ),
-            (
-                "devices:core device_invites:read",
-                [{"id": "dev-t", "hostname": "ml-01", "tags": ["tag:ml"]}],
-                False,
-                None,
-            ),
-            (
-                "all",
-                [{"id": "dev-t", "hostname": "ml-01", "tags": ["tag:ml"]}],
-                True,
-                None,
-            ),
-            (
-                "all:write",
-                [{"id": "dev-t", "hostname": "ml-01", "tags": ["tag:ml"]}],
-                True,
-                None,
-            ),
-        ],
-    )
-    async def test_check_connectivity_scope_permissions(
+    async def test_sync_acl_preserves_unmanaged_sections_and_replaces_managed_rules(
         self,
-        scope: str,
-        devices: list[dict[str, object]],
-        expected_invites_ok: bool,
-        expected_hostname: str | None,
     ):
+        initial_policy: dict[str, object] = {
+            "tagOwners": {"tag:subnet-router": ["group:ops"]},
+            "autoApprovers": {
+                "routes": {
+                    "192.168.249.0/24": ["tag:subnet-router"],
+                    "192.168.250.0/24": ["tag:subnet-router"],
+                    "192.168.251.0/24": ["tag:subnet-router"],
+                }
+            },
+            "hosts": {"router": "192.168.250.2"},
+            "ssh": [
+                {
+                    "action": "accept",
+                    "src": ["group:ops"],
+                    "dst": ["tag:subnet-router"],
+                    "users": ["autogroup:nonroot"],
+                }
+            ],
+            "nodeAttrs": [{"target": ["*"], "attr": ["funnel"]}],
+            "tests": [{"src": "group:ops", "accept": ["tag:subnet-router:22"]}],
+            "groups": {
+                "group:ops": ["ops@example.com"],
+                "group:mlgate-admins": ["stale-admin@example.com"],
+            },
+            "acls": [
+                {
+                    "action": "accept",
+                    "src": ["group:ops"],
+                    "dst": ["tag:subnet-router:*"],
+                },
+                {
+                    "action": "accept",
+                    "src": ["alice@example.com"],
+                    "dst": ["tag:shared:*"],
+                },
+                {
+                    "action": "accept",
+                    "src": ["group:mlgate-admins"],
+                    "dst": ["192.168.248.0/22:*"],
+                },
+                {
+                    "action": "accept",
+                    "src": ["stale-user@example.com"],
+                    "dst": ["192.168.249.5:*"],
+                },
+            ],
+        }
+        posted_policies: list[dict[str, object]] = []
+        posted_if_match: list[str | None] = []
+
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/api/v2/oauth/token":
                 return httpx.Response(
-                    200,
-                    json={
-                        "access_token": "tok",
-                        "expires_in": 3600,
-                        "scope": scope,
-                    },
+                    200, json={"access_token": "tok", "expires_in": 3600}
                 )
-            if (
-                request.method == "GET"
-                and request.url.path == "/api/v2/tailnet/test.ts.net/devices"
-            ):
-                return httpx.Response(200, json={"devices": devices})
-            if (
-                request.method == "GET"
-                and request.url.path == "/api/v2/device/dev-u/device-invites"
-            ):
-                return httpx.Response(200, content=b"null")
-            return httpx.Response(404)
-
-        client = HttpxTailscaleClient(
-            tailnet="test.ts.net",
-            client_id="cid",
-            client_secret="csec",
-            transport=httpx.MockTransport(handler),
-        )
-        try:
-            result = await client.check_connectivity()
-        finally:
-            await client.aclose()
-
-        assert result.device_invites_ok is expected_invites_ok
-        assert result.checked_device_hostname == expected_hostname
-
-    async def test_check_connectivity_handles_null_devices_response(self):
-        def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/api/v2/oauth/token":
+            assert request.url.path == "/api/v2/tailnet/test.ts.net/acl"
+            if request.method == "GET":
+                assert request.headers.get("Accept") == "application/json"
                 return httpx.Response(
                     200,
-                    json={
-                        "access_token": "tok",
-                        "expires_in": 3600,
-                        "scope": "devices:core device_invites",
-                    },
+                    json=initial_policy,
+                    headers={"ETag": '"etag-v1"'},
                 )
-            if (
-                request.method == "GET"
-                and request.url.path == "/api/v2/tailnet/test.ts.net/devices"
-            ):
-                return httpx.Response(200, content=b"null")
-            return httpx.Response(404)
+            if request.method == "POST":
+                posted_if_match.append(request.headers.get("If-Match"))
+                posted_policies.append(
+                    cast(dict[str, object], json.loads(request.content))
+                )
+                return httpx.Response(200, json={})
+            return httpx.Response(405)
 
-        client = HttpxTailscaleClient(
-            tailnet="test.ts.net",
-            client_id="cid",
-            client_secret="csec",
-            transport=httpx.MockTransport(handler),
-        )
-        try:
-            result = await client.check_connectivity()
-        finally:
-            await client.aclose()
+        async with _build_client(handler) as client:
+            await client.sync_acl(
+                ["admin@example.com"],
+                {
+                    "alice@example.com": ["192.168.249.10", "192.168.249.2"],
+                    "idle@example.com": [],
+                },
+                vm_subnet_cidr="192.168.248.0/22",
+                infra_cidr="192.168.248.0/22",
+            )
 
-        assert result.total_devices == 0
-        assert result.untagged_devices == 0
-        assert result.tagged_devices == 0
-        assert result.device_invites_ok is True
-        assert result.checked_device_hostname is None
+        assert posted_if_match == ['"etag-v1"']
+        assert len(posted_policies) == 1
+        result = posted_policies[0]
+
+        # Non-managed sections are completely preserved.
+        assert result["tagOwners"] == initial_policy["tagOwners"]
+        assert result["autoApprovers"] == initial_policy["autoApprovers"]
+        assert result["hosts"] == initial_policy["hosts"]
+        assert result["ssh"] == initial_policy["ssh"]
+        assert result["nodeAttrs"] == initial_policy["nodeAttrs"]
+        assert result["tests"] == initial_policy["tests"]
+
+        # Groups preserve group:ops and update group:mlgate-admins.
+        assert result["groups"] == {
+            "group:ops": ["ops@example.com"],
+            "group:mlgate-admins": ["admin@example.com"],
+        }
+
+        # Non-managed ACLs remain, stale managed ACLs replaced/removed.
+        assert result["acls"] == [
+            {
+                "action": "accept",
+                "src": ["group:ops"],
+                "dst": ["tag:subnet-router:*"],
+            },
+            {
+                "action": "accept",
+                "src": ["alice@example.com"],
+                "dst": ["tag:shared:*"],
+            },
+            {
+                "action": "accept",
+                "src": ["group:mlgate-admins"],
+                "dst": ["192.168.248.0/22:*"],
+            },
+            {
+                "action": "accept",
+                "src": ["alice@example.com"],
+                "dst": ["192.168.249.10:*", "192.168.249.2:*"],
+            },
+        ]
+
+    @pytest.mark.parametrize("conflicts_before_success", [1, 2, 3])
+    async def test_sync_acl_retries_on_412_up_to_3_times(
+        self, conflicts_before_success: int
+    ):
+        get_count = 0
+        post_count = 0
+        seen_if_match: list[str | None] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal get_count, post_count
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200, json={"access_token": "tok", "expires_in": 3600}
+                )
+            if request.method == "GET":
+                get_count += 1
+                return httpx.Response(
+                    200,
+                    json={"groups": {}, "acls": []},
+                    headers={"ETag": f'"etag-{get_count}"'},
+                )
+            if request.method == "POST":
+                post_count += 1
+                seen_if_match.append(request.headers.get("If-Match"))
+                if post_count <= conflicts_before_success:
+                    return httpx.Response(412, json={"message": "etag mismatch"})
+                return httpx.Response(200, json={})
+            return httpx.Response(405)
+
+        async with _build_client(handler) as client:
+            await client.sync_acl(
+                ["admin@example.com"],
+                {},
+                vm_subnet_cidr="192.168.248.0/22",
+                infra_cidr="192.168.248.0/22",
+            )
+
+        assert get_count == conflicts_before_success + 1
+        assert post_count == conflicts_before_success + 1
+        assert seen_if_match == [
+            f'"etag-{idx}"' for idx in range(1, conflicts_before_success + 2)
+        ]
+
+    async def test_sync_acl_fails_on_4th_412(self):
+        get_count = 0
+        post_count = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal get_count, post_count
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200, json={"access_token": "tok", "expires_in": 3600}
+                )
+            if request.method == "GET":
+                get_count += 1
+                return httpx.Response(
+                    200,
+                    json={"groups": {}, "acls": []},
+                    headers={"ETag": f'"etag-{get_count}"'},
+                )
+            if request.method == "POST":
+                post_count += 1
+                return httpx.Response(412, json={"message": "etag mismatch"})
+            return httpx.Response(405)
+
+        async with _build_client(handler) as client:
+            with pytest.raises(ExternalServiceError) as exc_info:
+                await client.sync_acl(
+                    ["admin@example.com"],
+                    {},
+                    vm_subnet_cidr="192.168.248.0/22",
+                    infra_cidr="192.168.248.0/22",
+                )
+
+        assert "412" in str(exc_info.value)
+        assert get_count == 4
+        assert post_count == 4

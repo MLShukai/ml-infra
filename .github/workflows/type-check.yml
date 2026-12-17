@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths: &paths
       - "src/**/*.py"
-      - "agent/**/*.py"
+      - "provision/**/*.py"
       - "tests/**/*.py"
       - ".agents/hooks/**"
       - "pyproject.toml"

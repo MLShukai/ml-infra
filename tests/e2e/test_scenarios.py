@@ -1,1067 +1,709 @@
-"""End-to-end Proxmox scenarios (1-16) and deterministic E2E contract checks."""
+"""End-to-end Proxmox VE + Samba integration scenarios (specs/07_test_environment.md §3).
 
-from __future__ import annotations
+Executed via ``just e2e-test`` (``ML_GATE_E2E=1 ML_GATE_ENV=test``) against the
+disposable Proxmox VE environment provisioned by ``just pve-base`` and ``just e2e-up``.
+"""
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import time
-from io import StringIO
+import tomllib
 from pathlib import Path
 from typing import cast
 
 import pytest
+import yaml
 
-from agent.metrics import (
-    parse_nvidia_compute_apps_csv,
-    parse_nvidia_gpus_csv,
-    parse_rocm_smi_json,
-)
-from mlgate_adapters.cli import main as cli_main
-from mlgate_adapters.git import YamlConfigParser
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.skipif(
+        os.environ.get("ML_GATE_E2E") != "1",
+        reason="Requires ML_GATE_E2E=1 and provisioned E2E Proxmox cluster",
+    ),
+]
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-CONFIG_DIR = REPO_ROOT / "config"
-E2E_DIR = REPO_ROOT / "e2e"
+ARTIFACTS_DIR = Path(os.environ.get("ARTIFACTS_DIR", "artifacts"))
+E2E_SSH_KEY = Path(os.environ.get("E2E_SSH_KEY", str(ARTIFACTS_DIR / "e2e_id_ed25519")))
+PVE_SSH_PORT = os.environ.get("PVE_SSH_PORT", "2222")
+PVE_JUMP_HOST = os.environ.get("E2E_JUMP_HOST", "root@127.0.0.1")
+ADMIN_USER = os.environ.get("E2E_ADMIN_USER", "gop")
 
-_E2E_ENABLED = os.environ.get("ML_GATES_E2E") == "1"
-_E2E_SKIP_REASON = "Proxmox E2E environment disabled (set ML_GATES_E2E=1)"
+IP_GATE = "192.168.250.10"
+IP_SMB = "192.168.250.11"
+IP_PVE = "192.168.250.20"
+GATEWAY_IP = "192.168.248.1"
 
-_TEST_IPS: dict[str, str] = {
-    "t-gates": "192.168.250.10",
-    "t-nas": "192.168.250.11",
-    "t-ml-1": "192.168.250.21",
-    "t-ml-2": "192.168.250.22",
-    "t-ml-3": "192.168.250.23",
-}
+_STATE: dict[str, object] = {}
 
 
-class _E2eClusterClient:
-    """Thin SSH/CLI helper used only when ``ML_GATES_E2E=1``."""
+def _proxy_cmd() -> str:
+    return (
+        f"ssh -i {E2E_SSH_KEY} -o BatchMode=yes -o StrictHostKeyChecking=no "
+        f"-o UserKnownHostsFile=/dev/null -p {PVE_SSH_PORT} -W %h:%p {PVE_JUMP_HOST}"
+    )
 
-    def __init__(self) -> None:
-        self._ssh_key = os.environ.get(
-            "E2E_SSH_KEY", str(REPO_ROOT / "artifacts" / "e2e_id_ed25519")
+
+def _guest_proxy_cmd() -> str:
+    # Escape %h/%p as %%h/%%p for the outer ssh so the middle ssh expands them to t-gate.
+    inner_proxy = shlex.quote(_proxy_cmd().replace("%", "%%"))
+    return (
+        f"ssh -i {E2E_SSH_KEY} -o BatchMode=yes -o StrictHostKeyChecking=no "
+        f"-o UserKnownHostsFile=/dev/null -o ProxyCommand={inner_proxy} "
+        f"-W %h:%p {ADMIN_USER}@{IP_GATE}"
+    )
+
+
+def _ssh_run(
+    target: str,
+    command: str,
+    *,
+    via_pve_jump: bool = True,
+    proxy_command: str | None = None,
+    timeout: int = 120,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [
+        "ssh",
+        "-i",
+        str(E2E_SSH_KEY),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "ConnectTimeout=10",
+    ]
+    if proxy_command is not None:
+        cmd.extend(["-o", f"ProxyCommand={proxy_command}"])
+    elif via_pve_jump:
+        cmd.extend(["-o", f"ProxyCommand={_proxy_cmd()}"])
+    else:
+        cmd.extend(["-p", PVE_SSH_PORT])
+    cmd.extend([target, command])
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _ssh_pve(command: str, *, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    return _ssh_run(PVE_JUMP_HOST, command, via_pve_jump=False, timeout=timeout)
+
+
+def _ssh_gate(command: str, *, timeout: int = 180) -> subprocess.CompletedProcess[str]:
+    return _ssh_run(f"{ADMIN_USER}@{IP_GATE}", command, timeout=timeout)
+
+
+def _ssh_smb(command: str, *, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    return _ssh_run(f"{ADMIN_USER}@{IP_SMB}", command, timeout=timeout)
+
+
+def _ssh_guest(
+    username: str,
+    vm_ip: str,
+    command: str,
+    *,
+    timeout: int = 60,
+) -> subprocess.CompletedProcess[str]:
+    return _ssh_run(
+        f"{username}@{vm_ip}",
+        command,
+        proxy_command=_guest_proxy_cmd(),
+        timeout=timeout,
+    )
+
+
+def _ctl(
+    args: list[str], *, expect_ok: bool = True, timeout: int = 240
+) -> dict[str, object]:
+    joined = shlex.join(args)
+    script = "sudo bash -eu -c " + shlex.quote(
+        "set -a; source /etc/ml-gate/test.env; set +a; "
+        "cd /opt/ml-gate; "
+        f"/opt/ml-gate/.venv/bin/mlgatectl --env test --json {joined}"
+    )
+    proc = _ssh_gate(script, timeout=timeout)
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+    assert lines, (
+        f"Expected JSON output from mlgatectl {joined}; rc={proc.returncode}, stderr={proc.stderr}"
+    )
+    payload = cast(dict[str, object], json.loads(lines[-1]))
+    if expect_ok:
+        assert proc.returncode == 0 and payload.get("ok") is True, (
+            f"mlgatectl {joined} failed: rc={proc.returncode}, payload={payload}, stderr={proc.stderr}"
         )
-        self._jump_host = os.environ.get("E2E_JUMP_HOST", "root@127.0.0.1")
-        self._jump_port = os.environ.get("E2E_PVE_SSH_PORT", "2222")
-        self._admin_user = os.environ.get("E2E_ADMIN_USER", "gop")
-        self._local_ctl = os.environ.get("E2E_LOCAL_CTL") == "1"
-
-    def ssh(
-        self,
-        host_or_ip: str,
-        command: str,
-        *,
-        user: str | None = None,
-        key_path: str | None = None,
-        check: bool = True,
-        timeout: int = 300,
-    ) -> subprocess.CompletedProcess[str]:
-        target_ip = _TEST_IPS.get(host_or_ip, host_or_ip)
-        ssh_user = user or self._admin_user
-        identity = key_path or self._ssh_key
-        proxy_cmd = (
-            f"ssh -i {shlex.quote(self._ssh_key)} "
-            "-o BatchMode=yes -o StrictHostKeyChecking=no "
-            "-o UserKnownHostsFile=/dev/null "
-            f"-p {shlex.quote(self._jump_port)} -W %h:%p {shlex.quote(self._jump_host)}"
+    else:
+        assert proc.returncode != 0 or payload.get("ok") is False, (
+            f"Expected mlgatectl {joined} to fail, got: {payload}"
         )
-        argv = [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-i",
-            identity,
-            "-o",
-            f"ProxyCommand={proxy_cmd}",
-            f"{ssh_user}@{target_ip}",
-            command,
-        ]
-        completed = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        if check and completed.returncode != 0:
-            raise AssertionError(
-                f"SSH failed ({ssh_user}@{target_ip}: {command}): "
-                f"rc={completed.returncode} stdout={completed.stdout!r} "
-                f"stderr={completed.stderr!r}"
-            )
-        return completed
-
-    @staticmethod
-    def _parse_ctl_json(stdout: str, stderr: str) -> dict[str, object]:
-        for stream in (stdout, stderr):
-            text = stream.strip()
-            if not text:
-                continue
-            try:
-                loaded = json.loads(text)
-                if isinstance(loaded, dict):
-                    return cast(dict[str, object], loaded)
-            except ValueError:
-                pass
-            for line in reversed(text.splitlines()):
-                stripped = line.strip()
-                if not stripped.startswith("{"):
-                    continue
-                try:
-                    loaded = json.loads(stripped)
-                    if isinstance(loaded, dict):
-                        return cast(dict[str, object], loaded)
-                except ValueError:
-                    continue
-        return {}
-
-    def ctl(
-        self,
-        args: list[str],
-        *,
-        as_user: str | None = None,
-        admin: bool = False,
-        expect_ok: bool = True,
-    ) -> dict[str, object]:
-        cmd: list[str] = ["mlgatectl", "--env", "test"]
-        if as_user is not None:
-            cmd.extend(["--as", as_user])
-        if admin:
-            cmd.append("--admin")
-        cmd.extend(["--json", *args])
-
-        if self._local_ctl:
-            proc = subprocess.run(
-                ["uv", "run", *cmd],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                timeout=600,
-                check=False,
-            )
-        else:
-            remote_exec = shlex.join(["/opt/ml-gates/.venv/bin/mlgatectl", *cmd[1:]])
-            inner_script = (
-                "set -a; [ -f /etc/ml-gates/test.env ] && source /etc/ml-gates/test.env; "
-                f"set +a; cd /opt/ml-gates && exec {remote_exec}"
-            )
-            proc = self.ssh(
-                "t-gates",
-                f"sudo -n bash -ceu {shlex.quote(inner_script)}",
-                check=False,
-                timeout=600,
-            )
-
-        payload = self._parse_ctl_json(proc.stdout, proc.stderr)
-        if expect_ok:
-            assert proc.returncode == 0, (
-                f"mlgatectl failed: {proc.stdout} {proc.stderr}"
-            )
-            assert payload.get("ok") is True, f"unexpected response: {payload}"
-        return payload
-
-    def generate_user_keypair(self, tmp_path: Path, name: str) -> tuple[Path, str]:
-        priv = tmp_path / f"{name}_ed25519"
-        subprocess.run(
-            ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(priv), "-C", name],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        pub = priv.with_suffix(".pub").read_text(encoding="utf-8").strip()
-        return priv, pub
+    return payload
 
 
-class TestE2eEnvironmentContracts:
-    """Deterministic checks verifying E2E configs, fake GPUs, and CLI wiring."""
+def _wait_for_guest_ssh(username: str, vm_ip: str, *, timeout_s: int = 120) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            res = _ssh_guest(username, vm_ip, "true", timeout=15)
+        except subprocess.TimeoutExpired:
+            time.sleep(2)
+            continue
+        if res.returncode == 0:
+            return
+        time.sleep(3)
+    raise AssertionError(f"Timed out waiting for SSH on {username}@{vm_ip}")
 
-    def test_justfile_and_e2e_assets_present(self):
-        assert not (REPO_ROOT / "Makefile").exists()
-        justfile_path = REPO_ROOT / "justfile"
-        assert justfile_path.is_file()
-        justfile_text = justfile_path.read_text(encoding="utf-8")
-        for target in ("pve-base:", "e2e-up:", "e2e-test:", "e2e-down:"):
-            assert target in justfile_text
-        assert (REPO_ROOT / "compose.e2e.yaml").is_file()
-        assert (E2E_DIR / "Dockerfile").is_file()
-        assert (E2E_DIR / "answer.toml").is_file()
-        assert (E2E_DIR / "first-boot.sh").is_file()
-        assert (E2E_DIR / "pve-base.sh").is_file()
-        assert (E2E_DIR / "e2e-up.sh").is_file()
-        assert (E2E_DIR / "e2e-down.sh").is_file()
-        assert (E2E_DIR / "provision-cluster.sh").is_file()
-        assert (E2E_DIR / "tofu" / "main.tf").is_file()
-        assert (E2E_DIR / "tofu" / "variables.tf").is_file()
 
-    def test_e2e_machines_yaml_parses_cleanly(self):
-        parser = YamlConfigParser()
-        machines = parser.parse_machines_file(E2E_DIR / "machines.test.yaml")
-        by_name = {m.name: m for m in machines}
-        assert list(by_name) == ["t-ml-1", "t-ml-2", "t-ml-3"]
+def _http_post_on_gate(
+    path: str,
+    body: dict[str, object],
+) -> tuple[int, str, str]:
+    encoded = json.dumps(body)
+    py_script = (
+        "import json, urllib.error, urllib.request\n"
+        f"req = urllib.request.Request('http://127.0.0.1:8880{path}', "
+        f"data={encoded!r}.encode('utf-8'), "
+        "headers={'Content-Type': 'application/json'}, method='POST')\n"
+        "try:\n"
+        "    with urllib.request.urlopen(req, timeout=15) as r:\n"
+        "        print(json.dumps({'status': r.status, 'ct': r.headers.get('Content-Type', ''), 'body': r.read().decode('utf-8')}))\n"
+        "except urllib.error.HTTPError as e:\n"
+        "    print(json.dumps({'status': e.code, 'ct': e.headers.get('Content-Type', ''), 'body': e.read().decode('utf-8')}))\n"
+    )
+    res = _ssh_gate(f"python3 -c {shlex.quote(py_script)}", timeout=30)
+    assert res.returncode == 0, res.stderr
+    parsed = cast(dict[str, object], json.loads(res.stdout.strip()))
+    return (
+        int(cast(int, parsed["status"])),
+        str(parsed["ct"]),
+        str(parsed["body"]),
+    )
 
-        assert by_name["t-ml-1"].gpu == "nvidia"
-        assert by_name["t-ml-1"].gpus == 2
-        assert "multigpu" in by_name["t-ml-1"].all_tags
-        assert by_name["t-ml-1"].storage is None
 
-        assert by_name["t-ml-2"].gpu == "nvidia"
-        assert by_name["t-ml-2"].gpus == 1
-        assert "remote-desktop" in by_name["t-ml-2"].all_tags
-        ml2_storage = by_name["t-ml-2"].storage
-        assert ml2_storage is not None
-        assert ml2_storage.home is None
-        assert len(ml2_storage.volumes) == 1
-        assert ml2_storage.volumes[0].name == "archive"
-        assert (
-            ml2_storage.volumes[0].device
-            == "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
-        )
-        assert ml2_storage.volumes[0].mountpoint == "/mnt/archive"
-        assert ml2_storage.volumes[0].fstype == "ext4"
+def _pub_key_text() -> str:
+    return Path(f"{E2E_SSH_KEY}.pub").read_text(encoding="utf-8").strip()
 
-        assert by_name["t-ml-3"].gpu == "amd"
-        assert by_name["t-ml-3"].gpus == 1
-        assert "amd" in by_name["t-ml-3"].all_tags
-        assert by_name["t-ml-3"].storage is None
 
-        for machine in machines:
-            assert not machine.ip.startswith("192.168.200.")
+def _sql_exec_on_gate(sql: str) -> str:
+    res = _ssh_gate(
+        f"sudo sqlite3 /var/lib/ml-gate/registry.db {shlex.quote(sql)}",
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    return res.stdout.strip()
 
-    def test_base_packages_and_alerts_parse_cleanly(self):
-        parser = YamlConfigParser()
-        base = parser.parse_base_packages_file(REPO_ROOT / "packages" / "base.yaml")
-        assert "git" in base.all
-        assert "obs-studio" in base.tags["remote-desktop"]
 
-        alerts = parser.parse_alerts_dir(REPO_ROOT / "alerts")
-        assert len(alerts) >= 1
-        assert any("MachineDown" in rule.content for rule in alerts)
-
-    def test_fake_nvidia_smi_parses_via_agent_metrics(self, tmp_path: Path):
-        fake_state = tmp_path / "fake-nvidia.json"
-        fake_state.write_text(
-            json.dumps(
-                {
-                    "driver_version": "580.65.06",
-                    "gpus": [
-                        {
-                            "index": 0,
-                            "uuid": "GPU-00000000-0000-0000-0000-000000000000",
-                            "name": "NVIDIA GeForce RTX 4090",
-                            "utilization_gpu": 50,
-                            "memory_used_mib": 2048,
-                            "memory_total_mib": 24576,
-                            "temperature_c": 61,
-                            "power_draw_w": 210.5,
-                        }
-                    ],
-                    "compute_apps": [
-                        {
-                            "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000000",
-                            "pid": 4321,
-                            "used_memory": 1024,
-                        }
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
-        env = dict(os.environ, MLGATE_FAKE_GPU_FILE=str(fake_state))
-        script = str(E2E_DIR / "fake-bin" / "nvidia-smi")
-
-        gpu_proc = subprocess.run(
+class TestE2eScenarios:
+    def test_01_register_request_ssh_uid_sudo_and_home_mounts(self):
+        pub_key = _pub_key_text()
+        reg = _ctl(
             [
-                script,
-                "--query-gpu=index,uuid,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
-                "--format=csv,noheader,nounits",
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        gpus = parse_nvidia_gpus_csv(gpu_proc.stdout)
-        assert len(gpus) == 1
-        assert gpus[0].name == "NVIDIA GeForce RTX 4090"
-        assert gpus[0].utilization_ratio == 0.5
-        assert gpus[0].memory_used_bytes == 2048 * 1024 * 1024
-
-        apps_proc = subprocess.run(
-            [
-                script,
-                "--query-compute-apps=gpu_uuid,pid,used_memory",
-                "--format=csv,noheader,nounits",
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        usages = parse_nvidia_compute_apps_csv(apps_proc.stdout)
-        assert len(usages) == 1
-        assert usages[0].pid == 4321
-        assert usages[0].used_memory_bytes == 1024 * 1024 * 1024
-
-    def test_fake_rocm_smi_parses_via_agent_metrics(self, tmp_path: Path):
-        fake_state = tmp_path / "fake-rocm.json"
-        fake_state.write_text(
-            json.dumps(
-                {
-                    "card0": {
-                        "Card Series": "AMD Radeon Instinct MI210",
-                        "GPU use (%)": "25",
-                        "VRAM Total Memory (B)": "68719476736",
-                        "VRAM Total Used Memory (B)": "4294967296",
-                        "Temperature (Sensor edge) (C)": "52.0",
-                        "Average Graphics Package Power (W)": "95.0",
-                    },
-                    "system": {
-                        "PID9876": {"gpu": "0", "VRAM Used": "1073741824"},
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        env = dict(os.environ, MLGATE_FAKE_ROCM_FILE=str(fake_state))
-        script = str(E2E_DIR / "fake-bin" / "rocm-smi")
-
-        proc = subprocess.run(
-            [
-                script,
-                "--showuse",
-                "--showmeminfo",
-                "vram",
-                "--showtemp",
-                "--showpower",
-                "--showpids",
-                "--json",
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        gpus, usages = parse_rocm_smi_json(proc.stdout)
-        assert len(gpus) == 1
-        assert gpus[0].name == "AMD Radeon Instinct MI210"
-        assert gpus[0].utilization_ratio == 0.25
-        assert len(usages) == 1
-        assert usages[0].pid == 9876
-
-    def test_mlgatectl_check_config_test_env(self):
-        out = StringIO()
-        err = StringIO()
-        code = cli_main(
-            ["check-config", "--env", "test", "--config-dir", str(CONFIG_DIR)],
-            environ={},
-            stdout=out,
-            stderr=err,
-        )
-        assert code == 0
-        summary = json.loads(out.getvalue())
-        assert summary["env"] == "test"
-        assert summary["env_tag"] == "[test]"
-        assert summary["notifier"] == "console"
-
-
-@pytest.mark.e2e
-@pytest.mark.skipif(not _E2E_ENABLED, reason=_E2E_SKIP_REASON)
-class TestE2eProxmoxScenarios:
-    """Live Proxmox E2E suite covering specs/07_test_environment.md §5 (1-16)."""
-
-    def test_scenario_01_register_request_and_ssh(self, tmp_path: Path):
-        cluster = _E2eClusterClient()
-        alice_priv, alice_pub = cluster.generate_user_keypair(tmp_path, "e2e_alice")
-
-        cluster.ctl(
-            [
+                "--as",
+                "e2e-alice",
                 "register",
-                "--ts-email",
-                "e2e-alice@example.com",
+                "--username",
+                "alice",
+                "--email",
+                "alice@example.invalid",
                 "--key",
-                alice_pub,
-            ],
-            as_user="e2e_alice",
+                pub_key,
+            ]
         )
-        req = cluster.ctl(["request", "t-ml-1", "1h"], as_user="e2e_alice")
-        outcomes = cast(list[dict[str, object]], req["result"]["outcomes"])  # type: ignore[index]
-        assert outcomes[0]["status"] == "acquired"
-
-        ssh_res = cluster.ssh(
-            "t-ml-1", "id -un", user="e2e_alice", key_path=str(alice_priv)
+        reg_user = cast(
+            dict[str, object], cast(dict[str, object], reg["result"])["user"]
         )
-        assert ssh_res.stdout.strip() == "e2e_alice"
+        alice_uid = cast(int, reg_user["uid"])
+        assert 20000 <= alice_uid <= 59999
 
-        cluster.ctl(["release", "t-ml-1"], as_user="e2e_alice")
-        cluster.ctl(["wipe", "t-ml-1"], as_user="e2e_alice")
+        smb_uid = _ssh_smb("id -u alice")
+        assert smb_uid.returncode == 0
+        assert int(smb_uid.stdout.strip()) == alice_uid
 
-    def test_scenario_02_non_holder_ssh_denied_with_banner(self, tmp_path: Path):
-        cluster = _E2eClusterClient()
-        _, alice_pub = cluster.generate_user_keypair(tmp_path, "e2e_s2_alice")
-        bob_priv, bob_pub = cluster.generate_user_keypair(tmp_path, "e2e_s2_bob")
+        req = _ctl(["--as", "e2e-alice", "request", "4090-1", "--name", "exp1"])
+        vm = cast(dict[str, object], cast(dict[str, object], req["result"])["vm"])
+        assert vm["state"] == "running"
+        alice_ip = str(vm["ip"])
+        alice_vmid = int(cast(int, vm["vmid"]))
+        assert alice_ip.startswith("192.168.249.")
+        _STATE["alice_vm"] = vm["name"]
+        _STATE["alice_ip"] = alice_ip
+        _STATE["alice_vmid"] = alice_vmid
+        _STATE["alice_uid"] = alice_uid
 
-        cluster.ctl(
-            ["register", "--ts-email", "s2a@example.com", "--key", alice_pub],
-            as_user="e2e_s2_alice",
+        _wait_for_guest_ssh("alice", alice_ip)
+
+        guest_uid = _ssh_guest("alice", alice_ip, "id -u")
+        assert guest_uid.returncode == 0
+        assert int(guest_uid.stdout.strip()) == alice_uid
+
+        sudo_res = _ssh_guest(
+            "alice",
+            alice_ip,
+            (
+                "sudo -n true && "
+                "for _ in $(seq 1 60); do "
+                "sudo fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; "
+                "sleep 1; "
+                "done && "
+                "sudo DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null"
+            ),
+            timeout=120,
         )
-        cluster.ctl(
-            ["register", "--ts-email", "s2b@example.com", "--key", bob_pub],
-            as_user="e2e_s2_bob",
+        assert sudo_res.returncode == 0, sudo_res.stderr
+
+        mount_check = _ssh_guest(
+            "alice",
+            alice_ip,
+            (
+                "set -euo pipefail; "
+                "for d in fast hdd nas datasets; do "
+                'test -d "$HOME/$d" && test ! -L "$HOME/$d" && mountpoint -q "$HOME/$d"; '
+                'echo ok > "$HOME/$d/probe-alice.txt"; '
+                "done; "
+                "nvidia-smi -L >/dev/null; "
+                "for _ in $(seq 1 30); do "
+                "sudo docker image inspect e2e-busybox:latest >/dev/null 2>&1 && break; "
+                "sleep 1; "
+                "done; "
+                "sudo docker run --rm "
+                '-v "$HOME/fast:/m/fast" -v "$HOME/hdd:/m/hdd" '
+                '-v "$HOME/nas:/m/nas" -v "$HOME/datasets:/m/datasets" '
+                "e2e-busybox:latest /bin/sh -c "
+                "'for p in fast hdd nas datasets; do echo docker > /m/$p/docker-alice.txt; done'"
+            ),
+            timeout=120,
         )
-        cluster.ctl(["request", "t-ml-1", "1h"], as_user="e2e_s2_alice")
+        assert mount_check.returncode == 0, mount_check.stderr
 
-        denied = cluster.ssh(
-            "t-ml-1",
-            "id -un",
-            user="e2e_s2_bob",
-            key_path=str(bob_priv),
-            check=False,
+        # Unprivileged gop user on t-smb must be denied (0700 private user dir)
+        assert (
+            _ssh_smb("stat -c '%u' /srv/ml/users/alice/probe-alice.txt").returncode != 0
         )
-        assert denied.returncode != 0
-        banner = cluster.ssh("t-ml-1", "cat /etc/mlgate/banner").stdout
-        assert "e2e_s2_alice" in banner
-
-        cluster.ctl(["release", "t-ml-1"], as_user="e2e_s2_alice")
-
-    def test_scenario_03_queued_request_handover_and_process_stop(self, tmp_path: Path):
-        cluster = _E2eClusterClient()
-        cluster.ctl(["config", "set", "request.min_duration", "1m"], admin=True)
-        alice_priv, alice_pub = cluster.generate_user_keypair(tmp_path, "e2e_s3_a")
-        bob_priv, bob_pub = cluster.generate_user_keypair(tmp_path, "e2e_s3_b")
-
-        cluster.ctl(
-            ["register", "--ts-email", "s3a@example.com", "--key", alice_pub],
-            as_user="e2e_s3_a",
+        smb_owner = _ssh_smb(
+            "sudo stat -c '%u' /srv/ml/users/alice/probe-alice.txt /srv/ml/users/alice/docker-alice.txt"
         )
-        cluster.ctl(
-            ["register", "--ts-email", "s3b@example.com", "--key", bob_pub],
-            as_user="e2e_s3_b",
-        )
-        cluster.ctl(["request", "t-ml-2", "1m"], as_user="e2e_s3_a")
-        cluster.ssh(
-            "t-ml-2",
-            "nohup sleep 600 >/dev/null 2>&1 &",
-            user="e2e_s3_a",
-            key_path=str(alice_priv),
-        )
-        booked = cluster.ctl(["request", "t-ml-2", "1h"], as_user="e2e_s3_b")
-        assert booked["result"]["outcomes"][0]["status"] == "queued"  # type: ignore[index]
+        assert smb_owner.returncode == 0
+        assert all(int(u) == alice_uid for u in smb_owner.stdout.strip().splitlines())
 
-        time.sleep(70)
-        cluster.ssh("t-ml-2", "sudo /usr/local/sbin/mlgate tick")
-        cluster.ctl(["tick", "--which", "1m"], admin=True)
-
-        bob_check = cluster.ssh(
-            "t-ml-2", "id -un", user="e2e_s3_b", key_path=str(bob_priv)
-        )
-        assert bob_check.stdout.strip() == "e2e_s3_b"
-        leftover = cluster.ssh(
-            "t-ml-2", "pgrep -u e2e_s3_a || true", check=False
-        ).stdout.strip()
-        assert leftover == ""
-
-        cluster.ctl(["release", "t-ml-2"], as_user="e2e_s3_b")
-        cluster.ctl(["config", "reset", "request.min_duration"], admin=True)
-
-    def test_scenario_04_idle_expiry_leftover_and_next_request(self, tmp_path: Path):
-        cluster = _E2eClusterClient()
-        cluster.ctl(["config", "set", "request.min_duration", "1m"], admin=True)
-        alice_priv, alice_pub = cluster.generate_user_keypair(tmp_path, "e2e_s4_a")
-        _, bob_pub = cluster.generate_user_keypair(tmp_path, "e2e_s4_b")
-
-        cluster.ctl(
-            ["register", "--ts-email", "s4a@example.com", "--key", alice_pub],
-            as_user="e2e_s4_a",
-        )
-        cluster.ctl(
-            ["register", "--ts-email", "s4b@example.com", "--key", bob_pub],
-            as_user="e2e_s4_b",
-        )
-        cluster.ctl(["request", "t-ml-3", "1m"], as_user="e2e_s4_a")
-        cluster.ssh(
-            "t-ml-3",
-            "nohup sleep 600 >/dev/null 2>&1 &",
-            user="e2e_s4_a",
-            key_path=str(alice_priv),
-        )
-        time.sleep(70)
-        cluster.ssh("t-ml-3", "sudo /usr/local/sbin/mlgate tick")
-
-        # Process stays alive while idle with no queue
-        still_alive = cluster.ssh(
-            "t-ml-3", "pgrep -u e2e_s4_a", check=False
-        ).stdout.strip()
-        assert still_alive != ""
-
-        # Next request cleans up leftover process
-        cluster.ctl(["request", "t-ml-3", "1h"], as_user="e2e_s4_b")
-        after_req = cluster.ssh(
-            "t-ml-3", "pgrep -u e2e_s4_a || true", check=False
-        ).stdout.strip()
-        assert after_req == ""
-
-        cluster.ctl(["release", "t-ml-3"], as_user="e2e_s4_b")
-        cluster.ctl(["config", "reset", "request.min_duration"], admin=True)
-
-    def test_scenario_05_containers_keep_label_and_nas_permissions(
-        self, tmp_path: Path
-    ):
-        cluster = _E2eClusterClient()
-        alice_priv, alice_pub = cluster.generate_user_keypair(tmp_path, "e2e_s5_a")
-        _, bob_pub = cluster.generate_user_keypair(tmp_path, "e2e_s5_b")
-
-        cluster.ctl(
-            ["register", "--ts-email", "s5a@example.com", "--key", alice_pub],
-            as_user="e2e_s5_a",
-        )
-        cluster.ctl(
-            ["register", "--ts-email", "s5b@example.com", "--key", bob_pub],
-            as_user="e2e_s5_b",
-        )
-        cluster.ctl(["request", "t-ml-1", "1h"], as_user="e2e_s5_a")
-
-        # 5b: keep vs non-keep containers
-        cluster.ssh(
-            "t-ml-1",
-            "docker run -d --rm --name e2e-temp alpine sleep 300 && "
-            "docker run -d --rm --name e2e-keep --label mlgate.keep=true alpine sleep 300",
-            user="e2e_s5_a",
-            key_path=str(alice_priv),
-        )
-        # 5c: root container cannot write to personal NAS dir; --user can
-        root_write = cluster.ssh(
-            "t-ml-1",
-            "docker run --rm -v /nas/users/e2e_s5_a:/mnt alpine touch /mnt/root_fail",
-            user="e2e_s5_a",
-            key_path=str(alice_priv),
-            check=False,
-        )
-        assert root_write.returncode != 0
-        user_write = cluster.ssh(
-            "t-ml-1",
-            'docker run --rm --user "$(id -u):$(id -g)" '
-            "-v /nas/users/e2e_s5_a:/mnt alpine touch /mnt/user_ok",
-            user="e2e_s5_a",
-            key_path=str(alice_priv),
-        )
-        assert user_write.returncode == 0
-
-        # Handover stops non-keep container while preserving mlgate.keep=true
-        cluster.ctl(["request", "t-ml-1", "1h"], as_user="e2e_s5_b")
-        cluster.ctl(["release", "t-ml-1"], as_user="e2e_s5_a")
-        ps_out = cluster.ssh("t-ml-1", "sudo -n docker ps --format '{{.Names}}'").stdout
-        assert "e2e-temp" not in ps_out
-        assert "e2e-keep" in ps_out
-
-        cluster.ssh("t-ml-1", "sudo -n docker rm -f e2e-keep", check=False)
-        cluster.ctl(["release", "t-ml-1"], as_user="e2e_s5_b")
-
-    def test_scenario_06_wipe_purges_machine_account(self, tmp_path: Path):
-        cluster = _E2eClusterClient()
-        _, pub = cluster.generate_user_keypair(tmp_path, "e2e_s6")
-        cluster.ctl(
-            ["register", "--ts-email", "s6@example.com", "--key", pub],
-            as_user="e2e_s6",
-        )
-        cluster.ctl(["request", "t-ml-1", "1h"], as_user="e2e_s6")
-        cluster.ctl(["wipe", "t-ml-1"], as_user="e2e_s6")
-        id_check = cluster.ssh("t-ml-1", "id e2e_s6", check=False)
-        assert id_check.returncode != 0
-
-    def test_scenario_07_delete_restore_and_reregister_new_uid(self, tmp_path: Path):
-        cluster = _E2eClusterClient()
-        priv, pub = cluster.generate_user_keypair(tmp_path, "e2e_s7")
-        reg1 = cluster.ctl(
-            ["register", "--ts-email", "s7@example.com", "--key", pub],
-            as_user="e2e_s7",
-        )
-        uid1 = cast(int, reg1["result"]["user"]["uid"])  # type: ignore[index]
-        cluster.ctl(["request", "t-ml-1", "1h"], as_user="e2e_s7")
-
-        cluster.ctl(["delete", "e2e_s7", "--grace-days", "1"], admin=True)
-        denied = cluster.ssh(
-            "t-ml-1", "id -un", user="e2e_s7", key_path=str(priv), check=False
-        )
-        assert denied.returncode != 0
-
-        cluster.ctl(["restore", "e2e_s7"], admin=True)
-        cluster.ctl(["delete", "e2e_s7", "--grace-days", "1"], admin=True)
-        cluster.ssh(
-            "t-gates",
-            "sudo -n python3 -c 'import sqlite3; "
-            'c = sqlite3.connect("/tmp/ml-gates-test/registry.db"); '
-            'c.execute("UPDATE users SET delete_at = ? WHERE username = ?", '
-            '("2000-01-01T00:00:00Z", "e2e_s7")); '
-            "c.commit(); c.close()'",
-        )
-        cluster.ctl(["tick", "--which", "1h"], admin=True)
-
-        reg2 = cluster.ctl(
-            ["register", "--ts-email", "s7@example.com", "--key", pub],
-            as_user="e2e_s7",
-        )
-        uid2 = cast(int, reg2["result"]["user"]["uid"])  # type: ignore[index]
-        assert uid2 > uid1
-
-    def test_scenario_08_package_request_approve_and_tag_scope(self):
-        cluster = _E2eClusterClient()
-        req = cluster.ctl(
+    def test_02_lateral_isolation_and_mgmt_firewall(self):
+        pub_key = _pub_key_text()
+        _ctl(
             [
-                "package",
-                "request",
-                "sl",
-                "--target",
-                "tag:amd",
-                "--reason",
-                "e2e test",
-            ],
-            as_user="e2e_alice",
+                "--as",
+                "e2e-bob",
+                "register",
+                "--username",
+                "bob",
+                "--email",
+                "bob@example.invalid",
+                "--key",
+                pub_key,
+            ]
         )
-        pkg_id = cast(int, req["result"]["package"]["id"])  # type: ignore[index]
-        cluster.ctl(["package", "approve", str(pkg_id)], admin=True)
-
-        on_amd = cluster.ssh("t-ml-3", "dpkg -s sl", check=False)
-        on_nv = cluster.ssh("t-ml-1", "dpkg -s sl", check=False)
-        assert on_amd.returncode == 0
-        assert on_nv.returncode != 0
-        cluster.ctl(["package", "remove", "sl", "--target", "tag:amd"], admin=True)
-
-    def test_scenario_09_base_yaml_git_sync(self):
-        cluster = _E2eClusterClient()
-        committed = False
-        try:
-            add_cowsay_py = (
-                "from pathlib import Path; "
-                'p = Path("/opt/ml-gates/packages/base.yaml"); '
-                'text = p.read_text(encoding="utf-8"); '
-                'assert "  - cowsay\\n" not in text; '
-                'updated = text.replace("all:\\n", "all:\\n  - cowsay\\n", 1); '
-                "assert updated != text; "
-                'p.write_text(updated, encoding="utf-8")'
-            )
-            cluster.ssh(
-                "t-gates",
-                f"sudo -n python3 -c {shlex.quote(add_cowsay_py)} && "
-                "sudo -n git -C /opt/ml-gates add packages/base.yaml && "
-                "sudo -n git -C /opt/ml-gates commit -m 'e2e: add cowsay to base.yaml'",
-            )
-            committed = True
-
-            sync_res = cluster.ctl(["tick", "--which", "5m"], admin=True)
-            assert sync_res.get("ok") is True
-
-            for host in ("t-ml-1", "t-ml-2", "t-ml-3"):
-                pkg_check = cluster.ssh(host, "dpkg -s cowsay", check=False)
-                assert pkg_check.returncode == 0, (
-                    f"cowsay missing on {host}: {pkg_check.stdout} {pkg_check.stderr}"
-                )
-        finally:
-            if committed:
-                cluster.ssh(
-                    "t-gates",
-                    "sudo -n git -C /opt/ml-gates reset --hard HEAD~1",
-                )
-                cluster.ctl(["tick", "--which", "5m"], admin=True)
-
-    def test_scenario_10_machine_down_alert_and_recovery(self):
-        cluster = _E2eClusterClient()
-        committed = False
-        try:
-            # Scenario 10b: modify MachineDown threshold in alerts/ and sync via 5m tick
-            update_rule_py = (
-                "from pathlib import Path; "
-                'p = Path("/opt/ml-gates/alerts/mlgate.rules.yml"); '
-                'text = p.read_text(encoding="utf-8"); '
-                "old = 'expr: up{job=\"node\"} == 0\\n        for: 5m'; "
-                "new = 'expr: up{job=\"node\"} == 0\\n        for: 5s'; "
-                "assert old in text; "
-                'p.write_text(text.replace(old, new, 1), encoding="utf-8")'
-            )
-            cluster.ssh(
-                "t-gates",
-                f"sudo -n python3 -c {shlex.quote(update_rule_py)} && "
-                "sudo -n git -C /opt/ml-gates add alerts/mlgate.rules.yml && "
-                "sudo -n git -C /opt/ml-gates commit -m 'e2e: lower MachineDown for to 5s'",
-            )
-            committed = True
-
-            sync_res = cluster.ctl(["tick", "--which", "5m"], admin=True)
-            assert sync_res.get("ok") is True
-
-            synced_rules = cluster.ssh(
-                "t-gates", "cat /etc/prometheus/rules/mlgate.rules.yml"
-            ).stdout
-            assert "for: 5s" in synced_rules
-
-            rule_loaded = False
-            for _ in range(15):
-                rules_json = json.loads(
-                    cluster.ssh(
-                        "t-gates", "curl -fsS http://127.0.0.1:9090/api/v1/rules"
-                    ).stdout
-                )
-                groups = cast(
-                    list[dict[str, object]],
-                    cast(dict[str, object], rules_json.get("data", {})).get(
-                        "groups", []
-                    ),
-                )
-                for group in groups:
-                    for rule in cast(list[dict[str, object]], group.get("rules", [])):
-                        if (
-                            rule.get("name") == "MachineDown"
-                            and rule.get("duration") == 5
-                        ):
-                            rule_loaded = True
-                            break
-                    if rule_loaded:
-                        break
-                if rule_loaded:
-                    break
-                time.sleep(1)
-            assert rule_loaded, "Prometheus did not load MachineDown for: 5s rule"
-
-            # Scenario 10: stop t-ml-2 exporter -> status down & firing alert -> recover
-            baseline_lines = int(
-                cluster.ssh(
-                    "t-gates",
-                    "wc -l < /var/log/mlgate-alert-webhook.jsonl 2>/dev/null || echo 0",
-                ).stdout.strip()
-                or "0"
-            )
-            cluster.ssh("t-ml-2", "sudo systemctl stop prometheus-node-exporter")
-
-            status_down = False
-            for _ in range(30):
-                st = cluster.ctl(["status", "t-ml-2"], admin=True)
-                result_map = cast(dict[str, object], st["result"])
-                if result_map.get("visual_status") == "down":
-                    status_down = True
-                    break
-                time.sleep(2)
-            assert status_down, "t-ml-2 visual_status did not become 'down'"
-
-            firing_seen = False
-            for _ in range(45):
-                raw_log = cluster.ssh(
-                    "t-gates",
-                    f"tail -n +{baseline_lines + 1} /var/log/mlgate-alert-webhook.jsonl 2>/dev/null || true",
-                ).stdout
-                for line in raw_log.splitlines():
-                    if not line.strip():
-                        continue
-                    event = json.loads(line)
-                    for alert in cast(list[dict[str, object]], event.get("alerts", [])):
-                        labels = cast(dict[str, object], alert.get("labels", {}))
-                        if (
-                            alert.get("status") == "firing"
-                            and labels.get("alertname") == "MachineDown"
-                            and (
-                                labels.get("instance") == "t-ml-2"
-                                or labels.get("machine") == "t-ml-2"
-                            )
-                        ):
-                            firing_seen = True
-                            break
-                    if firing_seen:
-                        break
-                if firing_seen:
-                    break
-                time.sleep(2)
-            assert firing_seen, "MachineDown firing webhook was not received"
-
-            cluster.ssh("t-ml-2", "sudo systemctl start prometheus-node-exporter")
-
-            status_recovered = False
-            for _ in range(30):
-                st = cluster.ctl(["status", "t-ml-2"], admin=True)
-                result_map = cast(dict[str, object], st["result"])
-                if result_map.get("visual_status") != "down":
-                    status_recovered = True
-                    break
-                time.sleep(2)
-            assert status_recovered, "t-ml-2 visual_status did not recover from 'down'"
-
-            resolved_seen = False
-            for _ in range(45):
-                raw_log = cluster.ssh(
-                    "t-gates",
-                    f"tail -n +{baseline_lines + 1} /var/log/mlgate-alert-webhook.jsonl 2>/dev/null || true",
-                ).stdout
-                for line in raw_log.splitlines():
-                    if not line.strip():
-                        continue
-                    event = json.loads(line)
-                    for alert in cast(list[dict[str, object]], event.get("alerts", [])):
-                        labels = cast(dict[str, object], alert.get("labels", {}))
-                        if (
-                            alert.get("status") == "resolved"
-                            and labels.get("alertname") == "MachineDown"
-                            and (
-                                labels.get("instance") == "t-ml-2"
-                                or labels.get("machine") == "t-ml-2"
-                            )
-                        ):
-                            resolved_seen = True
-                            break
-                    if resolved_seen:
-                        break
-                if resolved_seen:
-                    break
-                time.sleep(2)
-            assert resolved_seen, "MachineDown resolved webhook was not received"
-        finally:
-            cluster.ssh(
-                "t-ml-2",
-                "sudo systemctl start prometheus-node-exporter",
-                check=False,
-            )
-            if committed:
-                cluster.ssh(
-                    "t-gates",
-                    "sudo -n git -C /opt/ml-gates reset --hard HEAD~1",
-                )
-                cluster.ctl(["tick", "--which", "5m"], admin=True)
-
-    def test_scenario_11_backup_and_reconcile_accounts(self):
-        cluster = _E2eClusterClient()
-        backup_res = cluster.ctl(["backup"], admin=True)
-        backup_result = cast(dict[str, object], backup_res["result"])
-        assert backup_result["local_ok"] is True
-        assert backup_result["remote_ok"] is True
-        rec = cluster.ctl(["machine", "reconcile-accounts"], admin=True)
-        assert rec.get("ok") is True
-
-    def test_scenario_12_autonomous_expiry_while_gates_down(self, tmp_path: Path):
-        cluster = _E2eClusterClient()
-        cluster.ctl(["config", "set", "request.min_duration", "1m"], admin=True)
-        _, pub1 = cluster.generate_user_keypair(tmp_path, "e2e_s12_a")
-        _, pub2 = cluster.generate_user_keypair(tmp_path, "e2e_s12_b")
-        cluster.ctl(
-            ["register", "--ts-email", "s12a@example.com", "--key", pub1],
-            as_user="e2e_s12_a",
+        req_bob = _ctl(["--as", "e2e-bob", "request", "4090-1", "--name", "one"])
+        bob_vm = cast(
+            dict[str, object], cast(dict[str, object], req_bob["result"])["vm"]
         )
-        cluster.ctl(
-            ["register", "--ts-email", "s12b@example.com", "--key", pub2],
-            as_user="e2e_s12_b",
+        assert bob_vm["state"] == "running"
+        bob_ip = str(bob_vm["ip"])
+        _STATE["bob_vm"] = bob_vm["name"]
+        _STATE["bob_ip"] = bob_ip
+        _STATE["bob_vmid"] = int(cast(int, bob_vm["vmid"]))
+        _wait_for_guest_ssh("bob", bob_ip)
+
+        alice_ip = str(_STATE["alice_ip"])
+        fw_probe = _ssh_guest(
+            "alice",
+            alice_ip,
+            f"""python3 - <<'PY'
+import socket
+
+def can_connect(host: str, port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(2.5)
+    try:
+        s.connect((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+assert not can_connect({bob_ip!r}, 22), 'Lateral SSH to bob VM must be blocked'
+assert not can_connect({IP_PVE!r}, 8006), 'PVE API :8006 must be blocked'
+assert not can_connect({IP_GATE!r}, 8880), 't-gate :8880 must be blocked'
+assert not can_connect({IP_SMB!r}, 22), 't-smb SSH :22 must be blocked'
+assert can_connect({IP_SMB!r}, 445), 't-smb SMB :445 must be allowed'
+assert can_connect({GATEWAY_IP!r}, 53), 'Gateway DNS :53 must be allowed'
+print('FIREWALL_OK')
+PY""",
+            timeout=60,
         )
-        cluster.ctl(["request", "t-ml-1", "1m"], as_user="e2e_s12_a")
-        cluster.ctl(["request", "t-ml-1", "1h"], as_user="e2e_s12_b")
-
-        cluster.ssh("t-gates", "sudo -n systemctl stop ml-gates.service")
-        try:
-            time.sleep(70)
-            cluster.ssh("t-ml-1", "sudo /usr/local/sbin/mlgate tick")
-            state_json = json.loads(
-                cluster.ssh("t-ml-1", "cat /etc/mlgate/state.json").stdout
-            )
-            assert state_json["holder"]["user"] == "e2e_s12_b"
-        finally:
-            cluster.ssh("t-gates", "sudo -n systemctl start ml-gates.service")
-
-        tick_res = cluster.ctl(["tick", "--which", "1m"], admin=True)
-        assert tick_res.get("ok") is True
-        cluster.ctl(["release", "t-ml-1"], as_user="e2e_s12_b")
-        cluster.ctl(["config", "reset", "request.min_duration"], admin=True)
-
-    def test_scenario_13_config_tag_override_multigpu(self):
-        cluster = _E2eClusterClient()
-        cluster.ctl(
-            ["config", "set", "request.max_duration", "3d", "tag:multigpu"],
-            admin=True,
+        assert fw_probe.returncode == 0 and "FIREWALL_OK" in fw_probe.stdout, (
+            f"stdout={fw_probe.stdout} stderr={fw_probe.stderr}"
         )
-        try:
-            bad = cluster.ctl(
-                ["request", "t-ml-1", "7d"],
-                as_user="e2e_alice",
-                expect_ok=False,
-            )
-            if bad.get("ok") is True:
-                outcomes = cast(
-                    list[dict[str, object]],
-                    cast(dict[str, object], bad["result"])["outcomes"],
-                )
-                assert outcomes[0]["ok"] is False
-                assert outcomes[0]["status"] == "error"
-            else:
-                assert bad.get("ok") is False
 
-            ok_other = cluster.ctl(["request", "t-ml-2", "7d"], as_user="e2e_alice")
-            other_outcomes = cast(
-                list[dict[str, object]],
-                cast(dict[str, object], ok_other["result"])["outcomes"],
-            )
-            assert other_outcomes[0]["ok"] is True
-            assert other_outcomes[0]["status"] == "acquired"
-            cluster.ctl(["release", "t-ml-2"], as_user="e2e_alice")
-        finally:
-            cluster.ctl(
-                ["config", "reset", "request.max_duration", "tag:multigpu"],
-                admin=True,
-            )
+    def test_03_shared_datasets_sticky_bit_and_owner_protection(self):
+        alice_ip = str(_STATE["alice_ip"])
+        bob_ip = str(_STATE["bob_ip"])
 
-    def test_scenario_14_onboarding_is_idempotent(self):
-        cluster = _E2eClusterClient()
-        res = cluster.ctl(["machine", "onboard", "t-ml-1"], admin=True)
-        assert res.get("ok") is True
-
-    def test_scenario_15_machine_retire(self):
-        cluster = _E2eClusterClient()
-        res = cluster.ctl(["machine", "retire", "t-ml-3"], admin=True)
-        assert res.get("ok") is True
-        machine_info = cast(
-            dict[str, object],
-            cast(dict[str, object], res["result"])["machine"],
+        mk = _ssh_guest(
+            "alice",
+            alice_ip,
+            "mkdir -p ~/datasets/ds1 && echo shared-data > ~/datasets/ds1/data.txt",
         )
-        assert machine_info["state"] == "retired"
-        rejected = cluster.ctl(
-            ["request", "t-ml-3", "1h"],
-            as_user="e2e_alice",
+        assert mk.returncode == 0, mk.stderr
+
+        rd = _ssh_guest("bob", bob_ip, "cat ~/datasets/ds1/data.txt")
+        assert rd.returncode == 0 and rd.stdout.strip() == "shared-data", rd.stderr
+
+        rm_bob = _ssh_guest(
+            "bob",
+            bob_ip,
+            "sudo rm -rf ~/datasets/ds1/data.txt ~/datasets/ds1",
+        )
+        assert rm_bob.returncode != 0, "bob must not be able to delete alice's dataset"
+
+        still_there = _ssh_guest("alice", alice_ip, "cat ~/datasets/ds1/data.txt")
+        assert still_there.returncode == 0 and "shared-data" in still_there.stdout
+
+        rm_alice = _ssh_guest("alice", alice_ip, "rm -rf ~/datasets/ds1")
+        assert rm_alice.returncode == 0, rm_alice.stderr
+
+    def test_04_shutdown_and_start_preserve_ip_and_all_disks(self):
+        alice_vm = str(_STATE["alice_vm"])
+        alice_ip = str(_STATE["alice_ip"])
+
+        write_res = _ssh_guest(
+            "alice",
+            alice_ip,
+            (
+                "echo persist-root > ~/root-sentinel.txt && "
+                "echo persist-fast > ~/fast/fast-sentinel.txt && "
+                "echo persist-hdd > ~/hdd/hdd-sentinel.txt && sync"
+            ),
+        )
+        assert write_res.returncode == 0, write_res.stderr
+
+        shut = _ctl(["--as", "e2e-alice", "shutdown", alice_vm])
+        shut_vm = cast(dict[str, object], cast(dict[str, object], shut["result"])["vm"])
+        assert shut_vm["state"] == "stopped"
+        assert shut_vm["ip"] == alice_ip
+        assert not shut_vm["assigned_gpus"]
+
+        start = _ctl(["--as", "e2e-alice", "start", alice_vm])
+        start_vm = cast(
+            dict[str, object], cast(dict[str, object], start["result"])["vm"]
+        )
+        assert start_vm["state"] == "running"
+        assert start_vm["ip"] == alice_ip
+        _wait_for_guest_ssh("alice", alice_ip)
+
+        verify_res = _ssh_guest(
+            "alice",
+            alice_ip,
+            (
+                "test \"$(cat ~/root-sentinel.txt)\" = 'persist-root' && "
+                "test \"$(cat ~/fast/fast-sentinel.txt)\" = 'persist-fast' && "
+                "test \"$(cat ~/hdd/hdd-sentinel.txt)\" = 'persist-hdd'"
+            ),
+        )
+        assert verify_res.returncode == 0, verify_res.stderr
+
+    def test_05_queue_dispatch_and_expired_auto_shutdown(self):
+        pub_key = _pub_key_text()
+        _ctl(
+            [
+                "--as",
+                "e2e-charlie",
+                "register",
+                "--username",
+                "charlie",
+                "--email",
+                "charlie@example.invalid",
+                "--key",
+                pub_key,
+            ]
+        )
+        # Both GPUs on pve-e2e-a are occupied by alice-exp1 and bob-one.
+        queued = _ctl(["--as", "e2e-charlie", "request", "4090-1", "--name", "queued"])
+        q_res = cast(dict[str, object], queued["result"])
+        assert q_res["status"] == "create_queued"
+        q_vm = cast(dict[str, object], q_res["vm"])
+        charlie_ip = str(q_vm["ip"])
+        assert charlie_ip.startswith("192.168.249.")
+        _STATE["charlie_vm"] = q_vm["name"]
+        _STATE["charlie_ip"] = charlie_ip
+
+        bob_vm = str(_STATE["bob_vm"])
+        sql_bob_vm = bob_vm.replace("'", "''")
+        _sql_exec_on_gate(
+            f"UPDATE vms SET expires_at = '2020-01-01T00:00:00+00:00' WHERE name = '{sql_bob_vm}';"
+        )
+        tick = _ctl(["tick", "1m"])
+        tick_res = cast(dict[str, object], tick["result"])
+        # Either this explicit `tick 1m` or the live `ml-gate.service` 1m loop
+        # (serialized via CrossProcessMutationLock) processed the expiry & dispatch.
+        exp_cnt = int(cast(int, tick_res["expired_shutdown"]))
+        disp_cnt = int(cast(int, tick_res["dispatched"]))
+        if exp_cnt < 1 or disp_cnt < 1:
+            ev_counts = _sql_exec_on_gate(
+                "SELECT COUNT(*) FROM events WHERE kind = 'vm_expired_shutdown';"
+            )
+            qd_counts = _sql_exec_on_gate(
+                "SELECT COUNT(*) FROM events WHERE kind = 'vm_queued_started';"
+            )
+            assert int(ev_counts) >= 1 and int(qd_counts) >= 1, tick_res
+
+        bob_status = _ctl(["--as", "e2e-bob", "status", "mine"])
+        bob_entries = cast(
+            list[dict[str, object]],
+            cast(dict[str, object], bob_status["result"])["my_vms"],
+        )
+        bob_vms = [cast(dict[str, object], entry["vm"]) for entry in bob_entries]
+        assert any(v["name"] == bob_vm and v["state"] == "stopped" for v in bob_vms)
+
+        charlie_status = _ctl(["--as", "e2e-charlie", "status", "mine"])
+        c_entries = cast(
+            list[dict[str, object]],
+            cast(dict[str, object], charlie_status["result"])["my_vms"],
+        )
+        c_vms = [cast(dict[str, object], entry["vm"]) for entry in c_entries]
+        c_entry = next(v for v in c_vms if v["name"] == _STATE["charlie_vm"])
+        assert c_entry["state"] == "running"
+        assert c_entry["ip"] == charlie_ip
+        _wait_for_guest_ssh("charlie", charlie_ip)
+
+    def test_06_extend_conflict_check(self):
+        alice_vm = str(_STATE["alice_vm"])
+        bob_vm = str(_STATE["bob_vm"])
+
+        # Start bob-one while both GPUs are busy -> enters start_queued and blocks GPU.
+        queued_start = _ctl(["--as", "e2e-bob", "start", bob_vm])
+        assert (
+            cast(dict[str, object], queued_start["result"])["status"] == "start_queued"
+        )
+
+        conflict = _ctl(
+            ["--as", "e2e-alice", "extend", alice_vm, "1h"],
             expect_ok=False,
         )
-        assert rejected.get("ok") is False
+        assert conflict["ok"] is False
 
-    def test_scenario_16_per_machine_storage_volume(self, tmp_path: Path):
-        cluster = _E2eClusterClient()
+        # Cancel bob-one's start_queued reservation; now 0 conflicting queue items exist.
+        _ctl(["--as", "e2e-bob", "shutdown", bob_vm])
+        extended = _ctl(["--as", "e2e-alice", "extend", alice_vm, "1h"])
+        assert extended["ok"] is True
 
-        # 1. Verify t-ml-2 has /mnt/archive mounted by UUID and unified storage.json
-        # (nas + datasets with managed_local=false, archive with managed_local=true),
-        # while t-ml-1 (without storage:) has nas + datasets in storage.json and no /mnt/archive mount.
-        cluster.ssh("t-ml-2", "mountpoint -q /mnt/archive")
-        fstab = cluster.ssh("t-ml-2", "cat /etc/fstab").stdout
-        assert any(
-            "UUID=" in line
-            and "/mnt/archive" in line
-            and not line.lstrip().startswith("#")
-            for line in fstab.splitlines()
-        ), f"Expected UUID= /mnt/archive entry in t-ml-2 /etc/fstab: {fstab!r}"
+    def test_07_clone_system_disk_only_with_fresh_extra_pools(self):
+        alice_vm = str(_STATE["alice_vm"])
+        alice_ip = str(_STATE["alice_ip"])
 
-        expected_nas_entries = [
-            {
-                "name": "nas",
-                "target": "/nas/users/{user}",
-                "managed_local": False,
-            },
-            {
-                "name": "datasets",
-                "target": "/nas/datasets",
-                "managed_local": False,
-            },
-        ]
-
-        ml2_storage = json.loads(
-            cluster.ssh("t-ml-2", "cat /etc/mlgate/storage.json").stdout
+        _ctl(["--as", "e2e-alice", "shutdown", alice_vm])
+        cloned = _ctl(["--as", "e2e-alice", "clone", alice_vm, "cloned"])
+        cloned_vm = cast(
+            dict[str, object], cast(dict[str, object], cloned["result"])["cloned_vm"]
         )
-        assert ml2_storage == {
-            "volumes": [
-                *expected_nas_entries,
-                {
-                    "name": "archive",
-                    "target": "/mnt/archive/users/{user}",
-                    "managed_local": True,
-                },
-            ]
-        }
+        assert cloned_vm["state"] == "stopped"
+        cloned_ip = str(cloned_vm["ip"])
+        assert cloned_ip != alice_ip
+        assert cloned_vm["needs_identity_regen"] is True
+        _STATE["alice_cloned"] = cloned_vm["name"]
+        _STATE["alice_cloned_ip"] = cloned_ip
 
-        ml1_storage = json.loads(
-            cluster.ssh("t-ml-1", "cat /etc/mlgate/storage.json").stdout
-        )
-        assert ml1_storage == {"volumes": expected_nas_entries}
-        assert (
-            cluster.ssh("t-ml-1", "mountpoint -q /mnt/archive", check=False).returncode
-            != 0
-        )
+        _ctl(["--as", "e2e-alice", "start", str(cloned_vm["name"])])
+        _wait_for_guest_ssh("alice", cloned_ip)
 
-        # 2. Register e2e_s16, request t-ml-2, and verify ~/nas, ~/datasets, and ~/archive links.
-        priv, pub = cluster.generate_user_keypair(tmp_path, "e2e_s16")
-        reg = cluster.ctl(
-            ["register", "--ts-email", "s16@example.com", "--key", pub],
-            as_user="e2e_s16",
+        check_clone = _ssh_guest(
+            "alice",
+            cloned_ip,
+            (
+                "test \"$(cat ~/root-sentinel.txt)\" = 'persist-root' && "
+                "test ! -e ~/fast/fast-sentinel.txt && "
+                "test ! -e ~/hdd/hdd-sentinel.txt"
+            ),
         )
-        if cast(dict[str, object], reg["result"]).get("is_update") is True:
-            cluster.ctl(["key", "add", "--key", pub], as_user="e2e_s16")
-            cluster.ctl(["wipe", "t-ml-2"], as_user="e2e_s16", expect_ok=False)
+        assert check_clone.returncode == 0, check_clone.stderr
 
-        wiped = False
+        # Destroy source VM and confirm clone keeps working independently.
+        _ctl(["--as", "e2e-alice", "destroy", alice_vm, "--yes"])
+        after_destroy = _ssh_guest(
+            "alice", cloned_ip, "test \"$(cat ~/root-sentinel.txt)\" = 'persist-root'"
+        )
+        assert after_destroy.returncode == 0, after_destroy.stderr
+
+    def test_08_multi_gpu_flavor_change_on_start_and_allow_flavors(self):
+        alice_cloned = str(_STATE["alice_cloned"])
+        charlie_vm = str(_STATE["charlie_vm"])
+        bob_vm = str(_STATE["bob_vm"])
+
+        # Free both GPUs on pve-e2e-a so 4090-2 (2 GPUs) can start.
+        _ctl(["--as", "e2e-alice", "shutdown", alice_cloned])
+        _ctl(["--as", "e2e-charlie", "shutdown", charlie_vm])
+
+        up2 = _ctl(["--as", "e2e-alice", "start", alice_cloned, "--flavor", "4090-2"])
+        up2_res = cast(dict[str, object], up2["result"])
+        up2_vm = cast(dict[str, object], up2_res["vm"])
+        assert up2_vm["flavor"] == "4090-2"
+        assert len(cast(list[object], up2_vm["assigned_gpus"])) == 2
+        assert up2_res["flavor_changed"] is True
+        _ctl(["--as", "e2e-alice", "shutdown", alice_cloned])
+
+        # Enforce allow_flavors: [4090-2] on pve-e2e-a and verify 4090-1 is rejected.
+        orig_yaml = Path("e2e/machines.test.yaml").read_text(encoding="utf-8")
+        parsed = cast(dict[str, object], yaml.safe_load(orig_yaml))
+        nodes = cast(dict[str, dict[str, object]], parsed["nodes"])
+        nodes["pve-e2e-a"]["allow_flavors"] = ["4090-2"]
+        restricted_yaml = yaml.safe_dump(parsed, sort_keys=False)
+
         try:
-            req = cluster.ctl(["request", "t-ml-2", "1h"], as_user="e2e_s16")
-            outcomes = cast(
-                list[dict[str, object]],
-                cast(dict[str, object], req["result"])["outcomes"],
+            _ssh_gate(
+                "sudo tee /opt/ml-gate/e2e/machines.test.yaml >/dev/null <<'YAML'\n"
+                + restricted_yaml
+                + "\nYAML"
             )
-            assert outcomes[0]["status"] == "acquired"
-
-            stat_out = cluster.ssh(
-                "t-ml-2", "stat -c '%a:%U:%G' /mnt/archive/users/e2e_s16"
-            ).stdout.strip()
-            assert stat_out == "700:e2e_s16:e2e_s16"
-
-            nas_target = cluster.ssh(
-                "t-ml-2",
-                "sudo -n test -L /home/e2e_s16/nas && sudo -n readlink /home/e2e_s16/nas",
-            ).stdout.strip()
-            assert nas_target == "/nas/users/e2e_s16"
-
-            datasets_target = cluster.ssh(
-                "t-ml-2",
-                "sudo -n test -L /home/e2e_s16/datasets && sudo -n readlink /home/e2e_s16/datasets",
-            ).stdout.strip()
-            assert datasets_target == "/nas/datasets"
-            cluster.ssh("t-ml-2", "sudo -n -u e2e_s16 test -d /home/e2e_s16/datasets")
-
-            archive_target = cluster.ssh(
-                "t-ml-2",
-                "sudo -n test -L /home/e2e_s16/archive && sudo -n readlink /home/e2e_s16/archive",
-            ).stdout.strip()
-            assert archive_target == "/mnt/archive/users/e2e_s16"
-
-            # 3. Write probe files through ~/nas/keep.txt (via sudo -n -u e2e_s16) and ~/archive/probe.txt.
-            cluster.ssh(
-                "t-gates",
-                "sudo -n rm -f /nas-admin/users/e2e_s16/keep.txt",
+            _ctl(["node", "sync"])
+            _ctl(
+                ["--as", "e2e-bob", "request", "4090-1", "--name", "denied"],
+                expect_ok=False,
             )
-            cluster.ssh(
-                "t-ml-2",
-                "sudo -n -u e2e_s16 sh -c 'printf \"nas-keep-ok\\n\" > /home/e2e_s16/nas/keep.txt'",
-            )
-            cluster.ssh(
-                "t-ml-2",
-                "printf 'storage-probe-ok\\n' > ~/archive/probe.txt",
-                user="e2e_s16",
-                key_path=str(priv),
-            )
-            probe_out = cluster.ssh(
-                "t-ml-2", "sudo -n cat /mnt/archive/users/e2e_s16/probe.txt"
-            ).stdout.strip()
-            assert probe_out == "storage-probe-ok"
-            nas_keep_before = cluster.ssh(
-                "t-gates", "sudo -n cat /nas-admin/users/e2e_s16/keep.txt"
-            ).stdout.strip()
-            assert nas_keep_before == "nas-keep-ok"
-
-            # 4. Wipe e2e_s16 on t-ml-2 and verify /mnt/archive/users/e2e_s16 and /home/e2e_s16 are deleted
-            # while /nas-admin/users/e2e_s16/keep.txt and /nas-admin/datasets survive /wipe intact.
-            cluster.ctl(["wipe", "t-ml-2"], as_user="e2e_s16")
-            wiped = True
-            cleanup_check = cluster.ssh(
-                "t-ml-2",
-                "sudo -n test ! -e /mnt/archive/users/e2e_s16 && sudo -n test ! -e /home/e2e_s16 && ! id e2e_s16 >/dev/null 2>&1",
-                check=False,
-            )
-            assert cleanup_check.returncode == 0
-
-            nas_keep_after = cluster.ssh(
-                "t-gates", "sudo -n cat /nas-admin/users/e2e_s16/keep.txt"
-            ).stdout.strip()
-            assert nas_keep_after == "nas-keep-ok"
-            cluster.ssh("t-gates", "sudo -n test -d /nas-admin/datasets")
+            _ctl(["--as", "e2e-bob", "start", bob_vm], expect_ok=False)
         finally:
-            if not wiped:
-                cluster.ctl(["wipe", "t-ml-2"], as_user="e2e_s16", expect_ok=False)
+            _ssh_gate("sudo git -C /opt/ml-gate checkout -- e2e/machines.test.yaml")
+            _ctl(["node", "sync"])
+
+    def test_09_pve_install_http_endpoint(self):
+        orig_yaml = Path("e2e/machines.test.yaml").read_text(encoding="utf-8")
+        parsed = cast(dict[str, object], yaml.safe_load(orig_yaml))
+        nodes = cast(dict[str, dict[str, object]], parsed["nodes"])
+        test_mac = "52:54:00:e2:e0:99"
+        nodes["pve-e2e-install-test"] = {
+            "ip": "192.168.250.29",
+            "mac": test_mac,
+            "install_disk": "/dev/nvme0n1",
+            "gpus": {"rtx-4090": 1},
+        }
+        added_yaml = yaml.safe_dump(parsed, sort_keys=False)
+
+        try:
+            _ssh_gate(
+                "sudo tee /opt/ml-gate/e2e/machines.test.yaml >/dev/null <<'YAML'\n"
+                + added_yaml
+                + "\nYAML"
+            )
+            _ctl(["node", "sync"])
+
+            # 1) First POST for unlocked registered MAC -> 200 answer.toml
+            status1, ct1, body1 = _http_post_on_gate(
+                "/pve-install",
+                {
+                    "macs": [test_mac],
+                    "disks": [{"devpath": "/dev/nvme0n1", "size_bytes": 1000000000000}],
+                },
+            )
+            assert status1 == 200
+            assert "toml" in ct1
+            answer_doc = tomllib.loads(body1)
+            disk_setup = cast(dict[str, object], answer_doc["disk-setup"])
+            assert disk_setup["disk-list"] == ["/dev/nvme0n1"]
+            assert disk_setup["filesystem"] == "zfs"
+
+            # 2) Second POST for now-locked MAC -> 403
+            status2, _, body2 = _http_post_on_gate("/pve-install", {"macs": [test_mac]})
+            assert status2 == 403
+            assert json.loads(body2)["error"] == "install_locked"
+
+            # 3) Unknown MAC -> 404 + admin notification logged
+            unknown_mac = "52:54:00:ff:ff:ff"
+            status3, _, body3 = _http_post_on_gate(
+                "/pve-install", {"macs": [unknown_mac]}
+            )
+            assert status3 == 404
+            assert json.loads(body3)["error"] == "unknown_mac"
+            journal = _ssh_gate("sudo journalctl -u ml-gate -n 50 --no-pager")
+            assert unknown_mac in journal.stdout
+        finally:
+            _ssh_gate("sudo git -C /opt/ml-gate checkout -- e2e/machines.test.yaml")
+            _ctl(["node", "sync"])
+
+    def test_10_destroy_and_user_delete_restore_purge(self):
+        alice_cloned = str(_STATE["alice_cloned"])
+        bob_vm = str(_STATE["bob_vm"])
+        charlie_vm = str(_STATE["charlie_vm"])
+
+        # Clean up bob & charlie VMs first so GPU slot is free for alice's final test.
+        _ctl(["--as", "e2e-bob", "destroy", bob_vm, "--yes"])
+        _ctl(["--as", "e2e-charlie", "destroy", charlie_vm, "--yes"])
+
+        # Destroy alice-cloned and verify ~/nas persists while VM & IP are freed.
+        dest = _ctl(["--as", "e2e-alice", "destroy", alice_cloned, "--yes"])
+        assert (
+            cast(dict[str, object], dest["result"])["ip_released"]
+            == _STATE["alice_cloned_ip"]
+        )
+        assert _ssh_smb("sudo test -d /srv/ml/users/alice").returncode == 0
+
+        # Request a fresh VM for alice, write to ~/nas & ~/datasets, then schedule deletion.
+        req_final = _ctl(["--as", "e2e-alice", "request", "4090-1", "--name", "final"])
+        final_vm = cast(
+            dict[str, object], cast(dict[str, object], req_final["result"])["vm"]
+        )
+        final_ip = str(final_vm["ip"])
+        final_vmid = int(cast(int, final_vm["vmid"]))
+        _wait_for_guest_ssh("alice", final_ip)
+
+        _ssh_guest(
+            "alice",
+            final_ip,
+            "echo keep-ds > ~/datasets/alice-purge-keep.txt && echo drop-nas > ~/nas/alice-purge-drop.txt",
+        )
+
+        del_res = _ctl(["delete", "alice", "--days", "30", "--yes"])
+        assert cast(dict[str, object], del_res["result"])["stopped_vms"] == [
+            "alice-final"
+        ]
+        smb_disabled = _ssh_smb("sudo pdbedit -L -v alice")
+        assert smb_disabled.returncode == 0
+        assert re.search(r"Account Flags:.*\[[^\]]*D", smb_disabled.stdout), (
+            smb_disabled.stdout
+        )
+
+        # Restore alice, re-enable SMB, and confirm VM can be started again.
+        _ctl(["restore", "alice"])
+        started = _ctl(["--as", "e2e-alice", "start", "alice-final"])
+        assert cast(dict[str, object], started["result"])["status"] == "running"
+
+        # Now delete with past due date and execute 1h purge tick.
+        _ctl(["delete", "alice", "--days", "1", "--yes"])
+        _sql_exec_on_gate(
+            "UPDATE users SET delete_at = '2020-01-01T00:00:00+00:00' WHERE username = 'alice';"
+        )
+        tick_1h = _ctl(["tick", "1h"])
+        due = cast(
+            dict[str, object],
+            cast(dict[str, object], tick_1h["result"])["due_deletions"],
+        )
+        processed = cast(list[dict[str, object]], due["processed"])
+        assert any(
+            cast(dict[str, object], entry["user"])["username"] == "alice"
+            for entry in processed
+        )
+
+        assert _ssh_pve(f"qm status {final_vmid}").returncode != 0
+        assert _ssh_smb("sudo test ! -e /srv/ml/users/alice").returncode == 0
+        assert (
+            _ssh_smb("sudo test -f /srv/ml/datasets/alice-purge-keep.txt").returncode
+            == 0
+        )
+        _ssh_smb("sudo rm -f /srv/ml/datasets/alice-purge-keep.txt")
+        assert (
+            _sql_exec_on_gate("SELECT deleted FROM users WHERE username = 'alice';")
+            == "1"
+        )

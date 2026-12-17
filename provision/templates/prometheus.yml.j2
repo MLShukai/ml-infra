@@ -12,16 +12,22 @@ alerting:
             - "{{ alertmanager_target | default('127.0.0.1:9093') }}"
 
 scrape_configs:
-  - job_name: "node"
+  - job_name: "pve_node"
     file_sd_configs:
       - files:
-          - "{{ targets_path | default('/etc/prometheus/targets/mlgate.json') }}"
+          - "{{ node_targets_path | default('/etc/prometheus/targets/pve_nodes.json') }}"
+        refresh_interval: 30s
+  - job_name: "ml_vm"
+    file_sd_configs:
+      - files:
+          - "{{ vm_targets_path | default('/etc/prometheus/targets/ml_vms.json') }}"
         refresh_interval: 30s
 {% if include_self_node_exporter | default(true) %}
-  - job_name: "ml-gates"
+  - job_name: "ml-gate"
+    honor_labels: true
     static_configs:
       - targets:
           - "127.0.0.1:9100"
         labels:
-          machine: "ml-gates"
+          node: "ml-gate"
 {% endif %}

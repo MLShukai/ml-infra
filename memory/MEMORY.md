@@ -10,8 +10,8 @@
 
 ## project
 
-- [プロジェクトの目的](project_purpose.md) — 共用 ML マシンを Discord から占有・予約・管理するインフラソフトウェア（`ml-gates`・`mlgate`・構成管理・監視・試験環境）
-- [ソフトウェア構成と設計境界](project_architecture.md) — `mlgate_core` は外部 I/O 非依存、`agent/` は標準ライブラリのみ・占有状態の正本はマシン側・`flock`・冪等・`shell=True` 禁止
+- [プロジェクトの目的](project_purpose.md) — 共用 GPU クラスタ（Proxmox VE）から Discord で独立 VM を確保・停止・複製・破棄するインフラソフトウェア
+- [ソフトウェア構成と設計境界](project_architecture.md) — `mlgate_core` は外部 I/O 非依存、`Hypervisor`（Proxmox API）等の差し替え口分離、ゲスト外での境界防御
 - [仕様書（specs/）の索引](project_specs_overview.md) — `specs/` 配下の各仕様書ファイルと担当範囲の一覧
 
 ## feedback
@@ -20,4 +20,4 @@
 - [質問は最後にまとめる](feedback_questions_at_end.md) — 確認事項は推奨案で進め、質問は報告の最後に一覧で出す（破壊的操作・`main` 直接変更・本番適用は事前確認）
 - [良いセンスのコード](feedback_good_taste.md) — 特別扱いはデータ構造の見直しで消す、短い関数、浅いネスト、使用者のいない抽象化を作らない
 - [ガードは提供シナリオの中だけ](feedback_guards_within_scenarios.md) — 入力検証・状態の検査は境界で起こりうる誤りに止め、重複する防御コードは書かない
-- [0.x の間は互換を残さない](feedback_no_compat_in_0x.md) — 0.x の破壊的変更に互換シムを残さず `CHANGELOG.md` に書く（自動更新中の `agent/` の `state.json` 読み込みのみ例外）
+- [0.x の間は互換を残さない](feedback_no_compat_in_0x.md) — 0.x の破壊的変更に互換シムを残さず `CHANGELOG.md` に書く

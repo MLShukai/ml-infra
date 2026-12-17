@@ -17,6 +17,8 @@ services:
       UV_PROJECT_ENVIRONMENT: /opt/venv
       UV_LINK_MODE: copy
       E2E_IN_CONTAINER: "1"
+      ML_GATE_ENV: test
+      ML_GATE_E2E: "${ML_GATE_E2E:-0}"
     command: sleep infinity
 
 volumes:

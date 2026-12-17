@@ -1,50 +1,43 @@
 """Port protocols decoupling ``mlgate_core`` from external infrastructure."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Literal, Protocol
 
+from mlgate_core.machines import (
+    ExtraPoolDef,
+    ExtraPoolName,
+    FlavorDef,
+    GpuTypeDef,
+    NodeDef,
+)
 from mlgate_core.types import (
-    Account,
-    AccountCreateResult,
-    AccountDisableResult,
-    AccountPurgeResult,
-    AccountState,
-    AdminsSetResult,
-    AgentDesktopResult,
-    AgentEventsResult,
-    AgentPkgApplyResult,
-    AgentPkgCheckRemoveResult,
-    AgentPkgCheckResult,
-    AgentReleaseResult,
-    AgentRequestResult,
-    AgentStatusResult,
-    AgentWipeResult,
+    UNSET,
     AlertRuleFile,
     AuditEvent,
     BackupResult,
-    BasePackages,
-    ClusterSnapshot,
+    ClusterMetricsSnapshot,
+    DesktopCredentials,
     DiscordMessage,
     GitSyncState,
     InspectedKey,
-    KeysSetResult,
-    Machine,
-    MachineAccountInfo,
-    MachineDef,
-    MachineState,
+    Node,
+    NodeGpuInfo,
+    NodeInventory,
+    NodeState,
+    NodeStorageMetric,
     Notification,
-    OnboardProvisionResult,
-    PackageInstallState,
-    PackageRecord,
-    PackageState,
-    PackageStatusRecord,
     SettingRecord,
+    SmbAccountCredentials,
     SshKey,
     StatusMessageRecord,
     TailscaleInvite,
+    UnsetType,
     UpdateResult,
     User,
+    Vm,
+    VmImage,
+    VmState,
 )
 
 
@@ -55,7 +48,7 @@ class Clock(Protocol):
 
 
 class Registry(Protocol):
-    """Persistent state repository for users, keys, machines, packages, and settings."""
+    """Persistent state repository for users, keys, nodes, VMs, and settings."""
 
     # Users
     def get_user_by_discord_id(self, discord_id: str) -> User | None: ...
@@ -110,70 +103,94 @@ class Registry(Protocol):
 
     def delete_user_ssh_keys(self, user_id: int) -> None: ...
 
-    # Machine accounts
-    def get_account(self, user_id: int, machine: str) -> Account | None: ...
+    # Nodes
+    def get_node(self, name: str) -> Node | None: ...
 
-    def list_accounts_for_user(self, user_id: int) -> list[Account]: ...
+    def get_node_by_mac(self, mac: str) -> Node | None: ...
 
-    def list_accounts_for_machine(self, machine: str) -> list[Account]: ...
+    def list_nodes(
+        self, *, states: frozenset[NodeState] | None = None
+    ) -> list[Node]: ...
 
-    def list_unsynced_key_accounts(self) -> list[Account]: ...
+    def upsert_node(self, node: Node) -> Node: ...
 
-    def upsert_account(
-        self,
-        *,
-        user_id: int,
-        machine: str,
-        state: AccountState,
-        keys_synced: bool,
-        ts_invite_id: str | None,
-        created_at: datetime,
-    ) -> Account: ...
-
-    def set_account_keys_synced(
-        self, user_id: int, machine: str, synced: bool
-    ) -> None: ...
-
-    def set_account_ts_invite_id(
-        self, user_id: int, machine: str, ts_invite_id: str | None
-    ) -> None: ...
-
-    def delete_account(self, user_id: int, machine: str) -> None: ...
-
-    # Machines
-    def get_machine(self, name: str) -> Machine | None: ...
-
-    def list_machines(
-        self, *, states: frozenset[MachineState] | None = None
-    ) -> list[Machine]: ...
-
-    def upsert_machine(self, machine: Machine) -> Machine: ...
-
-    def update_machine_state(
+    def update_node_state(
         self,
         name: str,
-        state: MachineState,
+        state: NodeState,
         *,
         onboard_step: str | None = None,
-        enabled: bool | None = None,
-    ) -> Machine: ...
+    ) -> Node: ...
 
-    def update_machine_inventory(
-        self, name: str, inventory: dict[str, object]
-    ) -> None: ...
+    def set_node_install_locked(self, name: str, locked: bool) -> Node: ...
 
-    def update_machine_ts_device_id(self, name: str, ts_device_id: str) -> None: ...
+    def set_node_maintenance(self, name: str, maintenance: bool) -> Node: ...
 
-    def update_machine_events_seq(self, name: str, seq: int) -> None: ...
+    def update_node_inventory(self, name: str, inventory: NodeInventory) -> Node: ...
 
-    def set_machine_sync_flags(
+    def update_node_templates_rev(self, name: str, templates_rev: str) -> Node: ...
+
+    def atomic_lock_node_for_install(
+        self, mac: str
+    ) -> tuple[Literal["ok", "locked", "unknown"], Node | None]: ...
+
+    # VMs
+    def get_vm_by_id(self, vm_id: int) -> Vm | None: ...
+
+    def get_vm_by_name(self, name: str) -> Vm | None: ...
+
+    def list_vms(
         self,
-        name: str,
         *,
-        config_synced: bool | None = None,
-        packages_synced: bool | None = None,
-        admins_synced: bool | None = None,
-    ) -> None: ...
+        user_id: int | None = None,
+        node: str | None = None,
+        states: frozenset[VmState] | None = None,
+        include_destroyed: bool = False,
+    ) -> list[Vm]: ...
+
+    def list_live_vm_ips(self) -> set[str]: ...
+
+    def list_live_vmids(self, node: str) -> set[int]: ...
+
+    def create_vm(
+        self,
+        *,
+        name: str,
+        user_id: int,
+        node: str | None,
+        vmid: int | None,
+        ip: str,
+        flavor: str,
+        image: VmImage,
+        state: VmState,
+        assigned_gpus: tuple[str, ...] | None,
+        requested_duration_s: int,
+        queued_at: datetime | None,
+        started_at: datetime | None,
+        expires_at: datetime | None,
+        created_at: datetime,
+        needs_identity_regen: bool = False,
+    ) -> Vm: ...
+
+    def update_vm(
+        self,
+        vm_id: int,
+        *,
+        node: str | None | UnsetType = UNSET,
+        vmid: int | None | UnsetType = UNSET,
+        flavor: str | UnsetType = UNSET,
+        state: VmState | UnsetType = UNSET,
+        assigned_gpus: tuple[str, ...] | None | UnsetType = UNSET,
+        requested_duration_s: int | UnsetType = UNSET,
+        queued_at: datetime | None | UnsetType = UNSET,
+        started_at: datetime | None | UnsetType = UNSET,
+        expires_at: datetime | None | UnsetType = UNSET,
+        expiring_notified: bool | UnsetType = UNSET,
+        destroyed_at: datetime | None | UnsetType = UNSET,
+        needs_identity_regen: bool | UnsetType = UNSET,
+    ) -> Vm: ...
+
+    def delete_vm_record(self, vm_id: int) -> None: ...
 
     # Settings
     def list_settings(
@@ -197,75 +214,14 @@ class Registry(Protocol):
         self,
         *,
         at: datetime,
-        machine: str | None,
-        seq: int | None,
         kind: str,
-        user_id: int | None,
-        payload: dict[str, object] | None,
-        notified: bool,
-    ) -> tuple[AuditEvent, bool]: ...
+        user_id: int | None = None,
+        vm_id: int | None = None,
+        node: str | None = None,
+        payload: dict[str, object] | None = None,
+    ) -> AuditEvent: ...
 
-    def has_machine_event(self, machine: str, seq: int) -> bool: ...
-
-    def mark_event_notified(self, event_id: int) -> None: ...
-
-    # Packages
-    def get_package_by_id(self, package_id: int) -> PackageRecord | None: ...
-
-    def get_live_package_by_name(self, name: str) -> PackageRecord | None: ...
-
-    def list_packages(
-        self, *, states: frozenset[PackageState] | None = None
-    ) -> list[PackageRecord]: ...
-
-    def create_package(
-        self,
-        *,
-        name: str,
-        target: str,
-        state: PackageState,
-        reason: str | None,
-        requested_by: int | None,
-        requested_at: datetime,
-        decided_by: int | None = None,
-        decided_at: datetime | None = None,
-    ) -> PackageRecord: ...
-
-    def update_package(
-        self,
-        package_id: int,
-        *,
-        target: str | None = None,
-        state: PackageState | None = None,
-        decided_by: int | None = None,
-        decided_at: datetime | None = None,
-        reject_reason: str | None = None,
-        admin_message_id: str | None = None,
-        reminded_at: datetime | None = None,
-    ) -> PackageRecord: ...
-
-    def add_package_requester(self, package_id: int, user_id: int) -> None: ...
-
-    def list_package_requesters(self, package_id: int) -> list[int]: ...
-
-    def upsert_package_status(
-        self,
-        *,
-        package_id: int,
-        machine: str,
-        state: PackageInstallState,
-        version: str | None,
-        message: str | None,
-        updated_at: datetime,
-    ) -> PackageStatusRecord: ...
-
-    def list_package_statuses(
-        self, *, package_id: int | None = None, machine: str | None = None
-    ) -> list[PackageStatusRecord]: ...
-
-    def delete_package_statuses_for_machine(
-        self, package_id: int, machine: str
-    ) -> None: ...
+    def list_events(self, *, limit: int = 100) -> list[AuditEvent]: ...
 
     # Status messages & bot state
     def get_status_message(
@@ -283,108 +239,169 @@ class Registry(Protocol):
     def set_bot_state(self, key: str, value: str | None) -> None: ...
 
 
-class MachineAgent(Protocol):
-    """Remote ``mlgate`` CLI operations executed over SSH."""
+class Hypervisor(Protocol):
+    """Standalone Proxmox VE node REST API and QEMU Guest Agent operations."""
 
-    async def account_create(
-        self, machine: Machine, username: str, uid: int, keys: Sequence[str]
-    ) -> AccountCreateResult: ...
-
-    async def keys_set(
-        self, machine: Machine, username: str, keys: Sequence[str]
-    ) -> KeysSetResult: ...
-
-    async def admins_set(
-        self, machine: Machine, admins: Sequence[str]
-    ) -> AdminsSetResult: ...
-
-    async def account_disable(
-        self, machine: Machine, username: str
-    ) -> AccountDisableResult: ...
-
-    async def account_enable(
-        self, machine: Machine, username: str, keys: Sequence[str]
-    ) -> KeysSetResult: ...
-
-    async def account_purge(
-        self, machine: Machine, username: str
-    ) -> AccountPurgeResult: ...
-
-    async def accounts(self, machine: Machine) -> list[MachineAccountInfo]: ...
-
-    async def config_set(
-        self, machine: Machine, payload: dict[str, object]
+    async def create_vm(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        name: str,
+        template_vmid: int,
+        flavor: FlavorDef,
+        image: VmImage,
+        ip_cidr: str,
+        gateway: str,
+        username: str,
+        ssh_keys: Sequence[str],
+        assigned_gpus: Sequence[NodeGpuInfo],
+        extra_pools: Mapping[ExtraPoolName, ExtraPoolDef],
+        firewall_rules: Sequence[dict[str, object]],
     ) -> None: ...
 
-    async def request(
+    async def start_vm(
         self,
-        machine: Machine,
-        username: str,
-        duration_s: int,
+        node: Node,
         *,
-        desktop: bool = False,
-    ) -> AgentRequestResult: ...
+        vmid: int,
+        flavor: FlavorDef,
+        assigned_gpus: Sequence[NodeGpuInfo],
+    ) -> None: ...
 
-    async def release(
-        self, machine: Machine, username: str, *, admin: bool = False
-    ) -> AgentReleaseResult: ...
-
-    async def wipe(self, machine: Machine, username: str) -> AgentWipeResult: ...
-
-    async def maintenance(self, machine: Machine, enabled: bool) -> bool: ...
-
-    async def desktop(
+    async def shutdown_vm(
         self,
-        machine: Machine,
-        action: Literal["on", "off"],
-        username: str,
+        node: Node,
         *,
-        admin: bool = False,
-    ) -> AgentDesktopResult: ...
+        vmid: int,
+        timeout_s: int,
+    ) -> None: ...
 
-    async def events(self, machine: Machine, since: int) -> AgentEventsResult: ...
+    async def clone_vm(
+        self,
+        node: Node,
+        *,
+        source_vmid: int,
+        new_vmid: int,
+        new_name: str,
+        ip_cidr: str,
+        gateway: str,
+        username: str,
+        ssh_keys: Sequence[str],
+        extra_pools: Mapping[ExtraPoolName, ExtraPoolDef],
+        firewall_rules: Sequence[dict[str, object]],
+    ) -> None: ...
 
-    async def pkg_check(self, machine: Machine, name: str) -> AgentPkgCheckResult: ...
+    async def destroy_vm(self, node: Node, *, vmid: int) -> None: ...
 
-    async def pkg_check_remove(
-        self, machine: Machine, name: str
-    ) -> AgentPkgCheckRemoveResult: ...
+    async def get_vm_status(
+        self, node: Node, *, vmid: int
+    ) -> Literal["running", "stopped", "missing"]: ...
 
-    async def pkg_apply(
-        self, machine: Machine, base: Sequence[str], extra: Sequence[str]
-    ) -> AgentPkgApplyResult: ...
+    async def sync_ssh_keys(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        username: str,
+        ssh_keys: Sequence[str],
+        is_running: bool,
+    ) -> None: ...
 
-    async def status(self, machine: Machine) -> AgentStatusResult: ...
+    async def configure_guest(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        username: str,
+        uid: int,
+        image: VmImage,
+        smb_ip: str,
+        smb_secret: str | None,
+        regenerate_identity: bool = False,
+    ) -> None: ...
+
+    async def setup_desktop(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        username: str,
+    ) -> DesktopCredentials: ...
+
+    async def get_node_storage(self, node: Node) -> tuple[NodeStorageMetric, ...]: ...
+
+    async def probe_node_inventory(
+        self,
+        node: Node,
+        *,
+        pci_devices: tuple[str, ...] = (),
+    ) -> NodeInventory: ...
+
+
+class SmbGateway(Protocol):
+    """Samba gateway (``ml-smb``) user account and home directory manager."""
+
+    async def ensure_user(self, username: str, uid: int) -> SmbAccountCredentials: ...
+
+    async def get_user_secret(self, username: str) -> str | None: ...
+
+    async def disable_user(self, username: str) -> None: ...
+
+    async def enable_user(self, username: str) -> None: ...
+
+    async def delete_user(self, username: str) -> None: ...
 
 
 class TailscaleClient(Protocol):
-    """Tailscale device-invite and device management API."""
+    """Tailscale tailnet membership invitation and ACL policy API."""
 
-    async def list_device_invites(self, device_id: str) -> list[TailscaleInvite]: ...
+    async def invite_user(self, email: str) -> TailscaleInvite: ...
 
-    async def create_device_invite(
-        self, device_id: str, email: str
-    ) -> TailscaleInvite: ...
-
-    async def resend_device_invite(self, invite_id: str) -> TailscaleInvite: ...
-
-    async def delete_device_invite(self, invite_id: str) -> None: ...
-
-    async def disable_key_expiry(self, device_id: str) -> None: ...
-
-    async def delete_device(self, device_id: str) -> None: ...
+    async def sync_acl(
+        self,
+        admin_emails: Sequence[str],
+        user_vm_ips: Mapping[str, Sequence[str]],
+        *,
+        vm_subnet_cidr: str,
+        infra_cidr: str,
+    ) -> None: ...
 
 
 class MetricsClient(Protocol):
-    """Prometheus query and file_sd / rules management."""
+    """Prometheus query, separated node/VM file_sd targets, and rules sync."""
 
-    async def query_cluster_status(
-        self, machines: Sequence[Machine]
-    ) -> ClusterSnapshot: ...
+    async def query_cluster_metrics(
+        self,
+        nodes: Sequence[Node],
+        running_vms: Sequence[Vm],
+    ) -> ClusterMetricsSnapshot: ...
 
-    async def sync_targets(self, machines: Sequence[Machine]) -> None: ...
+    async def sync_targets(
+        self,
+        nodes: Sequence[Node],
+        running_vms: Sequence[Vm],
+    ) -> None: ...
 
     async def sync_alerts(self, alerts: Sequence[AlertRuleFile]) -> None: ...
+
+    async def publish_node_storage(
+        self, metrics: Sequence[NodeStorageMetric]
+    ) -> None: ...
+
+
+class NodeProvisioner(Protocol):
+    """Automated Proxmox node onboarding runner."""
+
+    async def onboard_node(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        gpu_types: Mapping[str, GpuTypeDef],
+        flavors: Mapping[str, FlavorDef],
+        *,
+        on_step: Callable[[str], None] | None = None,
+    ) -> NodeInventory: ...
 
 
 class Notifier(Protocol):
@@ -405,47 +422,10 @@ class KeyInspector(Protocol):
     def inspect(self, key_line: str) -> InspectedKey: ...
 
 
-class NasManager(Protocol):
-    """NAS personal directory lifecycle manager."""
-
-    def ensure_user_dir(self, username: str, uid: int) -> None: ...
-
-    def remove_user_dir(self, username: str) -> None: ...
-
-
 class GitSource(Protocol):
-    """Git repository synchronization and YAML loader."""
+    """Git repository synchronization and ``machines.yaml`` loader."""
 
     def fetch_and_check(self) -> GitSyncState: ...
-
-
-class ProvisionRunner(Protocol):
-    """Provisioning and agent deployment runner (pyinfra / inventory_probe)."""
-
-    async def run_onboard_steps(
-        self,
-        machine: MachineDef,
-        *,
-        admin_user: str,
-        base_packages: BasePackages,
-        nvidia_driver_branch: str,
-        ssh_public_key: str,
-        admins: tuple[str, ...],
-        config_payload: dict[str, object],
-        on_step: Callable[[str], None] | None = None,
-    ) -> OnboardProvisionResult: ...
-
-    async def deploy_agent(
-        self, machines: Sequence[Machine], *, admin_user: str
-    ) -> dict[str, bool]: ...
-
-    async def upgrade_driver(
-        self,
-        machine: Machine,
-        *,
-        admin_user: str,
-        nvidia_driver_branch: str,
-    ) -> bool: ...
 
 
 class BackupRunner(Protocol):
@@ -461,6 +441,5 @@ class SelfUpdater(Protocol):
         self,
         *,
         commit_sha: str,
-        agent_changed: bool,
-        active_machines: Sequence[Machine],
+        active_nodes: Sequence[Node],
     ) -> UpdateResult: ...

@@ -59,7 +59,7 @@ test:
 test-fast:
     uv run pytest -v -m "not slow and not e2e"
 
-# Run pyright: strict over src/ and agent/, standard over tests/ and hooks
+# Run pyright: strict over src/, standard over tests/ and hooks
 type:
     uv run pyright
 
@@ -72,38 +72,42 @@ clean:
     find . -type d -name "__pycache__" -prune -exec rm -r {} +
     find . -type d -name ".pytest_cache" -prune -exec rm -r {} +
 
-# Bootstrap ml-gates control-plane host prerequisites, venv, SSH keys, and env template
-gates-bootstrap:
+# Bootstrap ml-gate control-plane host prerequisites, venv, SSH keys, and env template
+gate-bootstrap:
     ./install.sh bootstrap
 
 # Mount and verify no_root_squash on /nas-admin and initialize NAS directories
-gates-nas:
+gate-nas:
     ./install.sh nas
 
 # Verify SFTP access and initialize local & remote restic backup repositories
-gates-backup-init:
+gate-backup-init:
     ./install.sh backup-init
 
 # Configure and restart Prometheus, Node Exporter, and Alertmanager
-gates-monitoring:
+gate-monitoring:
     ./install.sh monitoring
 
 # Validate config, Tailscale OAuth, NAS mount, restic backup, and Discord readiness
-gates-check:
+gate-check:
     ./install.sh check
 
-# Enable and start ml-gates.service (requires real DISCORD_TOKEN)
-gates-enable:
+# Enable and start ml-gate.service (requires real DISCORD_TOKEN)
+gate-enable:
     ./install.sh services
 
-# Run mlgatectl with /etc/ml-gates/env loaded under sudo
+# Build unattended Proxmox VE installer ISO via proxmox-auto-install-assistant
+pve-iso:
+    bash provision/pve_iso/build_iso.sh
+
+# Run mlgatectl with /etc/ml-gate/env loaded under sudo
 [positional-arguments]
 ctl *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
     sudo_cmd="${SUDO-sudo}"
-    etc_dir="${MLGATES_ETC_DIR:-/etc/ml-gates}"
-    opt_dir="${MLGATES_OPT_DIR:-/opt/ml-gates}"
+    etc_dir="${MLGATE_ETC_DIR:-/etc/ml-gate}"
+    opt_dir="${MLGATE_OPT_DIR:-/opt/ml-gate}"
     env_file="${etc_dir}/env"
     bin="${opt_dir}/.venv/bin/mlgatectl"
 
@@ -113,11 +117,11 @@ ctl *ARGS:
         bin="$2"
         shift 2
         if [[ ! -x "${bin}" ]]; then
-            printf "ERROR: %s not found. Run ./install.sh python (or just gates-bootstrap) first.\n" "${bin}" >&2
+            printf "ERROR: %s not found. Run ./install.sh python (or just gate-bootstrap) first.\n" "${bin}" >&2
             exit 1
         fi
         if [[ ! -f "${env_file}" ]]; then
-            printf "ERROR: %s not found. Run ./install.sh env (or just gates-bootstrap) first.\n" "${env_file}" >&2
+            printf "ERROR: %s not found. Run ./install.sh env (or just gate-bootstrap) first.\n" "${env_file}" >&2
             exit 1
         fi
         printf -v sq "\047"
@@ -139,8 +143,8 @@ ctl *ARGS:
                 export "${key}=${val}"
             fi
         done < "${env_file}"
-        unset MLGATES_ETC_DIR MLGATES_OPT_DIR MLGATES_VAR_DIR
-        export ML_GATES_ENV="${ML_GATES_ENV:-prod}"
+        unset MLGATE_ETC_DIR MLGATE_OPT_DIR MLGATE_VAR_DIR
+        export ML_GATE_ENV="${ML_GATE_ENV:-prod}"
         exec "${bin}" "$@"
     '
 
@@ -178,7 +182,7 @@ pve-base:
         E2E_SSH_KEY="{{ e2e_ssh_key }}" \
         bash e2e/pve-base.sh
 
-# Boot PVE overlay, create 5-VM cluster via OpenTofu, and provision/onboard it
+# Boot PVE overlay, create E2E infra VMs (t-gate, t-smb) via OpenTofu, and provision/onboard it
 e2e-up:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -208,17 +212,17 @@ e2e-up:
         TOFU_DIR="{{ tofu_dir }}" \
         bash e2e/e2e-up.sh
 
-# Execute all 15 Proxmox E2E tests
+# Execute all 10 Proxmox E2E tests
 e2e-test:
     #!/usr/bin/env bash
     set -euo pipefail
     if [ "{{ e2e_in_container }}" = "1" ]; then
-        exec env ML_GATES_E2E=1 ML_GATES_ENV=test uv run pytest tests/e2e -v -m e2e
+        exec env ML_GATE_E2E=1 ML_GATE_ENV=test uv run pytest tests/e2e -v -m e2e
     fi
     {{ _docker_fn }}
     _docker docker compose -f "{{ compose_e2e }}" exec -T e2e env \
-        ML_GATES_E2E=1 \
-        ML_GATES_ENV=test \
+        ML_GATE_E2E=1 \
+        ML_GATE_ENV=test \
         uv run pytest tests/e2e -v -m e2e
 
 # Collect E2E logs, stop QEMU, remove overlay qcow2, and tear down e2e container

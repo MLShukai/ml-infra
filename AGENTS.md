@@ -13,9 +13,8 @@ Google Antigravity（Gemini）がこのリポジトリを扱う際の常駐ル�
 
 `ml-infra` は共用 ML マシン群を安全かつ自律的に運用するためのインフラソフトウェアおよび構成管理リポジトリ。
 
-- **コントロールプレーン（`ml-gates`）**：Discord Bot・CLI アダプタ（`mlgatectl`）・定期処理・SQLite レジストリ・Prometheus/Alertmanager 連携を担う。コア（`src/mlgate_core/`）とアダプタ（`src/mlgate_adapters/`）を分離する
-- **マシン側エージェント（`agent/`）**：各 ML マシンに配置する `mlgate` CLI と `mlgate-keys`（sshd `AuthorizedKeysCommand`）。占有状態の正本はマシン側（`/etc/mlgate/state.json`）に置き、`ml-gates` 停止中もログイン制御・期限切れ・明け渡しが単独で動き続ける
-- **構成管理・監視・試験環境**：マシン定義（`machines.yaml`）、基本パッケージ（`packages/base.yaml`）、アラートルール（`alerts/`）、pyinfra 構成管理（`provision/`）、Proxmox VE 上の結合試験環境（`e2e/`）
+- **コントロールプレーン（`ml-gate`）**：Discord Bot・CLI アダプタ（`mlgatectl`）・無人導入 HTTP サーバー（`POST /pve-install`）・定期処理・SQLite レジストリ・Prometheus/Alertmanager 連携を担う。コア（`src/mlgate_core/`）とアダプタ（`src/mlgate_adapters/`）を分離する
+- **構成管理・監視・試験環境**：マシン定義（`machines.yaml`）、アラートルール（`alerts/`）、Proxmox VE オンボード・SMB コンテナ構成管理（`provision/`）、Proxmox VE 上の結合試験環境（`e2e/`）
 - **設計仕様**：`specs/` にまとまっている（一覧は [memory/project_specs_overview.md](memory/project_specs_overview.md) を参照）
 
 ## 開発原則
@@ -23,25 +22,24 @@ Google Antigravity（Gemini）がこのリポジトリを扱う際の常駐ル�
 慎重さを速度に優先する。確認事項は推奨案で進め、質問は作業の区切りにまとめて提示する（[memory/feedback_questions_at_end.md](memory/feedback_questions_at_end.md)）。ただし破壊的操作・`main` への直接変更・本番環境への適用は事前に確認する。
 
 1. **実装前に根拠を確かめる**：推測でコードや仕様を補完しない。対象コード・`specs/`・`memory/MEMORY.md` を読んでから着手し、解釈が分かれる点とトレードオフを明示する
-2. **最小限・シンプルに保つ**：要求されていない機能・柔軟性・将来のための抽象化を足さない。起こり得ない内部状態の防御コードを書かない（0.x の間は不要な互換シムを残さず消す。例外は自動更新中の `agent/` の `state.json` 後方互換のみ）
+2. **最小限・シンプルに保つ**：要求されていない機能・柔軟性・将来のための抽象化を足さない。起こり得ない内部状態の防御コードを書かない（0.x の間は不要な互換シムを残さず消す）
 3. **diff を要求範囲に絞る**：周辺コードをついでに整形・リファクタしない。片付けるのは自分の変更で生じた未使用コードだけ。diff の全行をユーザー要求にトレースできる状態を保つ
 4. **ゴール駆動で検証する**：検証可能な成功条件を先に置き、`just run` が通るまで修正と検証を繰り返す
 
 ## 不変の原則
 
-### コアとアダプタの分離・マシン側エージェントの独立性
+### コアとアダプタの分離
 
 `ml-infra` の信頼性とテスト容易性の基盤。破る必要がある場合は必ずユーザーに確認し、理由を `memory/` に残す。
 
-- **コアの独立性**：`src/mlgate_core/` は `discord`・`asyncssh`・`httpx`・`sqlite3`・`pyinfra`・`mlgate_adapters` を import しない。外部 I/O（Registry / MachineAgent / Tailscale / Metrics / Notifier / Clock / GitSource）はすべて差し替え口経由で注入する
+- **コアの独立性**：`src/mlgate_core/` は `discord`・`asyncssh`・`httpx`・`sqlite3`・`pyinfra`・`pydantic`・`pydantic_settings`・`yaml`・`mlgate_adapters` を import しない。外部 I/O（Registry / Hypervisor / SmbGateway / Tailscale / Metrics / NodeProvisioner / Notifier / Clock / GitSource）はすべて差し替え口経由で注入する
 - **表示の純粋関数化**：コアの結果を Discord メッセージへ変換する処理は純粋関数（`render(result) -> DiscordMessage`）とし、Discord なしでスナップショットテストできるようにする
-- **マシン側 `agent/` は標準ライブラリのみ**：`agent/` 配下は Python 標準ライブラリ以外のサードパーティ依存を持たない。`mlgate` の全サブコマンドは冪等・JSON 出力・`flock` 排他とし、外部コマンドは配列渡し（`shell=True` 禁止）にする
-- **秘密情報と本番隔離**：トークン・OAuth 認証情報・パスワード・SSH 秘密鍵は git にも設定ファイルにも書かず環境変数のみ。開発・テストから本番セグメント（`192.168.200.0/24`）・本番 Discord・本番 Tailnet・本番 NAS に触れない
+- **秘密情報と本番隔離**：トークン・OAuth 認証情報・パスワード・SSH 秘密鍵・PVE API トークンは git にも設定ファイルにも書かず環境変数または `/etc/ml-gate/` 配下の `0600` ファイルのみ。開発・テストから本番セグメント（`192.168.200.0/22`）・本番 Discord・本番 Tailnet・本番 NAS に触れない
 - **詳細**：skill `architecture-boundaries` を参照。違反疑いはフック（`posttooluse-boundary-guard.py`）と `tests/test_layers.py` が検出する
 
 ### テスト・ドキュメント・カプセル化
 
-- **テスト**：外部 I/O は差し替え口（偽物・進められる `Clock`・一時 SQLite）で決定的に検証し、本番リソースや実 Discord に依存しない。`class TestXxx` 集約、`tests/` は `src/`・`agent/` の構造に対応する（skill `testing-strategy`）
+- **テスト**：外部 I/O は差し替え口（偽物・進められる `Clock`・一時 SQLite）で決定的に検証し、本番リソースや実 Discord に依存しない。`class TestXxx` 集約、`tests/` は `src/` の構造に対応する（skill `testing-strategy`）
 - **ドキュメント**：`specs/` は設計仕様（日本語）、`README.md` / `CONTRIBUTING.md` は運用・開発ガイド、docstring とコメントは英語
 - **カプセル化**：内部実装と `__init__` 属性は原則 `_` prefix。外部から必要な名前だけ公開する（skill `refactor-conventions`）
 
@@ -49,8 +47,8 @@ Google Antigravity（Gemini）がこのリポジトリを扱う際の常駐ル�
 
 - **パッケージ管理**：`uv`（`uv.lock` をコミット）。**`pip install` は禁止**（hook がブロック）。依存追加は `uv add` / `uv add --dev`
 - **Python**：3.12 以上（`.python-version` は `3.12`）。CI で 3.12 / 3.13 を検証
-- **品質ツール**：`just`、`pyright`（`src/` と `agent/` は strict、他は standard）、`ruff`（line-length 88）、`pre-commit`（ruff / pyupgrade / mdformat / codespell / uv-lock / pygrep-hooks）
-- **設定**：`ML_GATES_ENV`（`dev` / `test` / `prod`）で `config/<env>.toml` を読み込み、`pydantic-settings` で起動時検証。秘密情報は環境変数（`.env` / `/etc/ml-gates/env`）のみ
+- **品質ツール**：`just`、`pyright`（`src/` は strict、他は standard）、`ruff`（line-length 88）、`pre-commit`（ruff / pyupgrade / mdformat / codespell / uv-lock / pygrep-hooks）
+- **設定**：`ML_GATE_ENV`（`dev` / `test` / `prod`）で `config/<env>.toml` を読み込み、`pydantic-settings` で起動時検証。秘密情報は環境変数（`.env` / `/etc/ml-gate/env`）のみ
 
 ## コマンド
 
@@ -60,7 +58,7 @@ Google Antigravity（Gemini）がこのリポジトリを扱う際の常駐ル�
 | `just format`    | pre-commit フックを全ファイルに実行                             |
 | `just test`      | pytest（coverage 付き）                                         |
 | `just test-fast` | `slow`・`e2e` を除いた pytest（反復用）                         |
-| `just type`      | `pyright`（`src/`・`agent/` は strict、他は standard）          |
+| `just type`      | `pyright`（`src/` は strict、他は standard）                    |
 | `just run`       | format → test → type。**コミット前の必須ゲート**                |
 | `just clean`     | 生成物・キャッシュの削除                                        |
 
@@ -88,10 +86,10 @@ Google Antigravity（Gemini）がこのリポジトリを扱う際の常駐ル�
 
 ## Hooks（`.agents/hooks.json`）
 
-| hook                            | 発火タイミング                                               | 役割                                                                               |
-| ------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| `pretooluse-guard-command.py`   | `PreToolUse`（`run_command`）                                | `pip install` 系と `git commit --no-verify` をブロック                             |
-| `posttooluse-boundary-guard.py` | `PostToolUse`（`edit_file` / `write_file`）→ `PreInvocation` | `mlgate_core` の外部 I/O 混入、`agent/` の非標準依存・`shell=True` を 1 回警告する |
+| hook                            | 発火タイミング                                               | 役割                                                   |
+| ------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------ |
+| `pretooluse-guard-command.py`   | `PreToolUse`（`run_command`）                                | `pip install` 系と `git commit --no-verify` をブロック |
+| `posttooluse-boundary-guard.py` | `PostToolUse`（`edit_file` / `write_file`）→ `PreInvocation` | `mlgate_core` の外部 I/O 混入を 1 回警告する           |
 
 純 Python（標準ライブラリのみ）・fail-open。テストは `tests/test_agent_hooks.py`。
 

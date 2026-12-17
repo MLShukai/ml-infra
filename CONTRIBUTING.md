@@ -20,19 +20,19 @@ just setup   # uv venv --clear, uv sync, pre-commit install
 
 ## Commands
 
-| Recipe           | What it does                                                                   |
-| ---------------- | ------------------------------------------------------------------------------ |
-| `just setup`     | Recreate `.venv/`, install dependencies and pre-commit                         |
-| `just format`    | Run every pre-commit hook on all files                                         |
-| `just test`      | Run pytest with coverage                                                       |
-| `just test-fast` | Run pytest excluding `slow` and `e2e` tests                                    |
-| `just type`      | Run pyright (strict on `src/` and `agent/`, standard else)                     |
-| `just run`       | Run `format`, `test`, and `type` in order                                      |
-| `just clean`     | Remove build, coverage, and cache artifacts                                    |
-| `just pve-base`  | Build the disposable Proxmox VE base image inside `compose.e2e.yaml`           |
-| `just e2e-up`    | Start `compose.e2e.yaml`, boot disposable PVE, create 5 VMs, and provision     |
-| `just e2e-test`  | Run `@pytest.mark.e2e` scenarios inside the `e2e` container                    |
-| `just e2e-down`  | Collect E2E logs, stop the disposable PVE VM, and tear down `compose.e2e.yaml` |
+| Recipe           | What it does                                                                                           |
+| ---------------- | ------------------------------------------------------------------------------------------------------ |
+| `just setup`     | Recreate `.venv/`, install dependencies and pre-commit                                                 |
+| `just format`    | Run every pre-commit hook on all files                                                                 |
+| `just test`      | Run pytest with coverage                                                                               |
+| `just test-fast` | Run pytest excluding `slow` and `e2e` tests                                                            |
+| `just type`      | Run pyright (strict on `src/`, standard elsewhere)                                                     |
+| `just run`       | Run `format`, `test`, and `type` in order                                                              |
+| `just clean`     | Remove build, coverage, and cache artifacts                                                            |
+| `just pve-base`  | Build the disposable Proxmox VE base image inside `compose.e2e.yaml`                                   |
+| `just e2e-up`    | Start `compose.e2e.yaml`, boot disposable PVE, create E2E infra VMs (`t-gate`, `t-smb`), and provision |
+| `just e2e-test`  | Run `@pytest.mark.e2e` scenarios inside the `e2e` container                                            |
+| `just e2e-down`  | Collect E2E logs, stop the disposable PVE VM, and tear down `compose.e2e.yaml`                         |
 
 Run a single test file with `uv run pytest tests/test_agent_hooks.py -v`, or filter with `uv run pytest -k "<expr>"`.
 
@@ -44,20 +44,19 @@ On a host with `just`, the E2E recipes (`pve-base`, `e2e-up`, `e2e-test`, `e2e-d
 
 | Path                   | Contents                                                                      |
 | ---------------------- | ----------------------------------------------------------------------------- |
-| `src/mlgate_core/`     | Pure domain use cases, state transitions, validation, authorization, ports    |
-| `src/mlgate_adapters/` | Discord, CLI (`mlgatectl`), SQLite, SSH, Tailscale, Prometheus, notifications |
-| `agent/`               | Machine-side `mlgate` CLI and `mlgate-keys` (Python standard library only)    |
+| `src/mlgate_core/`     | Pure domain use cases, scheduler, validation, authorization, ports            |
+| `src/mlgate_adapters/` | Discord, CLI (`mlgatectl`), SQLite, Proxmox, SMB, Tailscale, Prometheus       |
+| `provision/`           | Unattended Proxmox ISO builder, node onboarding, and `ml-smb` setup           |
 | `tests/`               | Unit tests, render snapshot tests, adapter contract tests, hook & layer tests |
 | `specs/`               | Design specifications in Japanese                                             |
 | `memory/`              | Project decisions, feedback, and agent working notes                          |
 
 ## Design rules
 
-- **Core / adapter separation**: `src/mlgate_core/` never imports `discord`, `asyncssh`, `httpx`, `sqlite3`, `pyinfra`, or `mlgate_adapters`. External boundaries are injected via abstractions.
-- **Machine-side agent independence**: `agent/` uses only Python's standard library, keeps occupancy state authoritative on the machine with `flock`, makes every subcommand idempotent with JSON output, and passes external command arguments as lists (never `shell=True`).
-- **Secrets out of git**: Never commit tokens, OAuth credentials, passwords, or private keys. Pass secrets via environment variables only (`.env` locally, `/etc/ml-gates/env` in production).
+- **Core / adapter separation**: `src/mlgate_core/` never imports `discord`, `asyncssh`, `httpx`, `sqlite3`, `pyinfra`, `pydantic`, `pydantic_settings`, `yaml`, or `mlgate_adapters`. External boundaries are injected via abstractions.
+- **Secrets out of git**: Never commit tokens, OAuth credentials, passwords, or private keys. Pass secrets via environment variables only (`.env` locally, `/etc/ml-gate/env` in production).
 - **Encapsulation**: Prefix internals, including attributes set in `__init__`, with `_`. Expose only what callers need.
-- **Typing & style**: pyright strict on `src/` and `agent/`, standard elsewhere. ruff formats and lints with line length 88.
+- **Typing & style**: pyright strict on `src/`, standard elsewhere. ruff formats and lints with line length 88.
 - **Docstrings and comments**: Write in English. Specifications (`specs/`), plans, and `memory/` are written in Japanese.
 - **Dependencies**: Add dependencies with `uv add` / `uv add --dev` and commit `uv.lock`. Do not use `pip install`.
 

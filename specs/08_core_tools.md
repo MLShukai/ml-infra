@@ -1,66 +1,32 @@
-# 既存ソフトと基本ツールの使い分け
+# 既存ソフトと基本ツールの使い分け（v2.2）
 
-最終更新: 2026-12-12
-関連: `02_user_management_spec.md`、`04_status_spec.md`
+最終更新: 2026-12-16
+関連: `01_resources.md`、`02_user_management_spec.md`、`03_vm_templates.md`、`10_machine_onboarding.md`
 
 ---
 
 ## 1. 結論
 
-- 方針（占有・予約・期限の扱い、Discord の画面、Tailscale の共有）は自前の小さなコードで持つ
-- その下の仕組みは、OS や定番の基本ツールに任せる
-- Slurm のような「方針ごと持ち込む」ソフトは使わない
+- **各物理マシンは独立した単体 Proxmox VE ノードとして立て、Corosync クラスタは組まずに `ml-gate` が API で統合管理する**
+- **機器導入は Proxmox 公式の自動インストーラ（`--fetch-from http`）＋ 共通 USB 1 本に統一し、現場の手作業をなくす**
+- **NAS 配信は UGREEN NAS 上で標準 Debian の Samba Docker コンテナ（`ml-smb`、macvlan 10GbE 直結）を 1 つ動かして担い、UGOS 本体への依存を排除する**
 
-## 2. Slurm を使わない理由
+## 2. 他の構成を採用しない理由
 
-| 合わない点 | 内容 |
+| 比較対象 | 採用しない理由 |
 |---|---|
-| 期限後のプロセス | `pam_slurm_adopt` は SSH で起動したプロセスもジョブとして追跡し、ジョブが終わると片付ける。「期限後も、予約者がいなければ止めない」という決定と合わない |
-| 使い方の前提 | Slurm はジョブを投入する仕組みで、「マシンを期限付きで借りて SSH で直接使う」場合はダミーのジョブが必要になる |
-| 運用の重さ | slurmctld、munge、アカウント管理などを、数台の規模で抱えることになる |
+| **Proxmox 標準クラスタ（Corosync / pmxcfs）** | 過半数のノードが稼働していないと Quorum を失って残りのノードでも VM 操作ができなくなる。別マシンへのライブ／オフライン移動を行わない本システムでは単体ノード群にする方が、使わないマルチ GPU 機の電源断や 1 台ずつの段階導入が圧倒的に安全で自由になる |
+| **UGREEN NAS（UGOS Pro）本体での直接 SMB ユーザー自動生成** | NAS 独自 OS のユーザー管理に依存するとファームウェア更新で壊れやすい。UGREEN 上の Docker で標準 Debian の Samba コンテナ（`ml-smb`）を動かしてボリュームをバインドマウントすれば、全 GPU ノードを電源断しても動き、かつ 10GbE フルスピードと標準 Debian の堅牢さを両立できる |
+| **物理マシン相乗り（旧 v1）・Slurm・Incus 単体・OpenStack** | マルチ GPU 切り分け、完全な `sudo`、Wayland ＋ Sunshine リモートデスクトップ、数台規模での保守性のバランスにおいて、単体 Proxmox VE（KVM + VFIO + ZFS/LVM-thin）＋ `ml-gate` が最もシンプルに要件を満たす |
 
-- 「占有していない人は SSH で入れない」という考え方は `pam_slurm_adopt` と同じ。実装は自前の `AuthorizedKeysCommand` で行う
+## 3. 採用する基本ツールと役割分担
 
-## 3. 使う基本ツール
-
-| 必要な機能 | 基本ツール | 状態 |
+| 必要な機能 | 使うツール | 役割 |
 |---|---|---|
-| ログインの可否 | sshd の `AuthorizedKeysCommand` | 採用 |
-| アカウント | Debian 標準の `useradd` | 採用（userdb は使わない。§4） |
-| プロセスの停止 | systemd のユーザーごとの cgroup（`systemctl stop user-<uid>.slice`）と `docker stop` | 採用 |
-| GPU を使っている人の判定 | `/proc/<pid>/cgroup`（`user-<uid>.slice` / `docker-<id>.scope`） | 採用 |
-| コンテナ | Docker（rootful）、nvidia-container-toolkit | 採用 |
-| パッケージ | pyinfra（または Ansible）、git | 採用 |
-| バックアップ | restic | 採用 |
-| アラートのしきい値 | git のアラートルール | 採用 |
-| 状態の収集とアラートの判定・通知 | node_exporter（textfile collector）、Prometheus、Alertmanager（Discord に直接通知できる） | 採用（§5） |
-
-## 4. systemd userdb を使わない理由
-
-- userdb は、`/etc/userdb/` に JSON のユーザー定義ファイルを置くだけでアカウントを作れる。SSH 鍵も同じファイルに書け、`userdbctl ssh-authorized-keys` で sshd に渡せる
-- ただし Debian では標準の使い方ではない。`systemd-userdbd` などのパッケージの追加と、nsswitch の設定変更が必要になる。`adduser` などの Debian の道具や、多くの手順書は `/etc/passwd` を前提にしている
-- Docker を主にしたので、rootless podman 用の subuid も不要になった。`useradd` の手順は3行で済み、userdb を使う利点は小さい
-- そのため v1 は `useradd` にする。アカウントの作成と削除は `mlgate` の中に閉じているので、あとで userdb に替えても他の部分には影響しない
-
-## 5. Prometheus と Alertmanager（採用）
-
-詳細は `04_status_spec.md`。
-
-- `mlgate` は占有状態と GPU の情報を `mlgate.prom` に書き出すだけにする。node_exporter がそれを読んで公開する。GPU 専用の exporter は入れない
-- `/status` と `#ml-status` の常設メッセージは、Prometheus への問い合わせで作る。自前の状態収集は作らない
-- アラートは Alertmanager に任せる。同じアラートをまとめる、繰り返し送らない、回復したら知らせる、という今の仕様どおりの動きが標準機能で賄える。しきい値は Prometheus のアラートルールとして git で管理する
-- グラフは要らないので Grafana は入れない。データの保持期間も短くする（例: 2日）
-
-**気になる点**
-
-- ml-gates（Raspberry Pi）で Prometheus を動かしたときの負荷（台数が少ないので問題ないと見込む。試験環境で確かめる）
-- イベント（明け渡し、期限切れなど）は、確実に届けたいので今まで通り Bot が `mlgate events` で受け取る。状態とイベントの経路は2つになる
-- Alertmanager の Webhook は元の投稿を書き換えられないので、解消は新しい投稿として届く
-
-## 6. Docker を主にすることの影響
-
-- 利用者は docker グループに入り、実質 root を持つ。利用者を身元のわかる研究チームに限り、善意を前提にする（`02` §16）
-- Docker はコンテナを誰が起動したかを記録しない。マシンを1人で占有する方式なので、コンテナは「占有者（いなければ最後の占有者）」のものとみなす（`02` §7.3、`04` §3）
-- 明け渡しのときは、`mlgate.keep=true` ラベルのないコンテナをすべて止める。管理者・システムのコンテナにはこのラベルを付ける
-- NAS は root_squash なので、root のコンテナは個人フォルダに書けない。NAS に書くときは `docker run --user "$(id -u):$(id -g)"` を使ってもらう
-- 誰が docker を使ったかを後から追えるよう、auditd で `/var/run/docker.sock` への接続を記録する（提案）
+| 物理マシン無人導入 | **`proxmox-auto-install-assistant`（`--fetch-from http`）** | 共通 USB 1 本から起動し、`ml-gate` が MAC アドレスを見て静的 IP・`install_disk`・SSH 鍵入りの `answer.toml` を返す |
+| 仮想化と GPU 切り分け | **単体 Proxmox VE（KVM + VFIO PCIe パススルー）** | 指定 Flavor の GPU を VM に直接渡し、完全な `sudo` とネイティブ同等の GPU・デスクトップ性能を提供する |
+| 3 階層ローカルストレージ | **ZFS（システム `local-zfs`・高速 `fast`）＋ LVM-thin（大容量 `hdd`）** | SSD では Linked Clone / Full Clone と圧縮が効く ZFS を使い、大容量 HDD では RAM を圧迫しない LVM-thin を使って Thin 仮想ディスクを切り出す |
+| ゲスト初期設定とホーム直下マウント | **Cloud-Init ＋ QEMU Guest Agent** | 固定 IP（`192.168.201〜203.*`）、アカウント、SSH 鍵、および `~/fast`・`~/hdd`・`~/nas`・`~/datasets` のホーム直下マウントを構成する |
+| ネットワーク隔離 | **Tailscale（Subnet Router ＋ ACL API）＋ Proxmox Firewall** | 外部からの直通アクセス（SSH・RDP・Sunshine UDP）と、他人の VM・管理網・UGREEN 本体へのアクセス遮断を担う |
+| 共有データセットと個人永続領域 | **`ml-smb`（UGREEN 上の Debian Samba コンテナ）＋ Btrfs スナップショット** | ローカルボリューム直結の 10GbE 配信、利用者別 SMB 認証と Sticky Bit による誤削除防止、スナップショット保護を担う |
+| 監視・アラート・バックアップ | **node_exporter ＋ Prometheus ＋ Alertmanager ／ restic** | ノード死活・全ストレージプール容量・GPU 温度・バックアップ鮮度の監視と、2 拠点暗号化バックアップを担う |

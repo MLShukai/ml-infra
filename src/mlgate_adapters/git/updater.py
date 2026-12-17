@@ -7,17 +7,17 @@ from typing import cast
 
 import httpx
 
-from mlgate_adapters.git.source import CommandRunner, SubprocessCommandRunner
+from mlgate_adapters.git.backup import CommandRunner, SubprocessCommandRunner
 from mlgate_adapters.sqlite.registry import SqliteRegistry
-from mlgate_core.ports import MachineAgent, Notifier, ProvisionRunner
-from mlgate_core.types import DiscordMessage, Machine, Notification, UpdateResult
+from mlgate_core.ports import Notifier
+from mlgate_core.types import DiscordMessage, Node, Notification, UpdateResult
 
 _LAST_FAILED_COMMIT_KEY = "last_failed_commit"
-type HealthCheckFn = Callable[[], Awaitable[bool]]
+type SmokeCheckFn = Callable[[], Awaitable[bool]]
 
 
 class GitSelfUpdater:
-    """``SelfUpdater`` pulling verified commits with backup, deploy, and rollback."""
+    """``SelfUpdater`` deploying verified commits for ``ml-gate`` with rollback."""
 
     def __init__(
         self,
@@ -25,32 +25,28 @@ class GitSelfUpdater:
         repo_dir: Path,
         registry: SqliteRegistry,
         snapshot_dir: Path,
-        machine_agent: MachineAgent,
-        provision: ProvisionRunner | None = None,
         notifier: Notifier | None = None,
         github_repo: str | None = None,
         enabled: bool = True,
-        agent_deploy_enabled: bool = False,
-        admin_user: str = "gop",
+        restart_service: bool = True,
+        service_name: str = "ml-gate.service",
         env_tag: str = "",
         http_client: httpx.AsyncClient | None = None,
         cmd_runner: CommandRunner | None = None,
-        discord_health_check: HealthCheckFn | None = None,
+        smoke_check: SmokeCheckFn | None = None,
     ) -> None:
         self._repo_dir = repo_dir
         self._registry = registry
         self._snapshot_dir = snapshot_dir
-        self._machine_agent = machine_agent
-        self._provision = provision
         self._notifier = notifier
         self._github_repo = github_repo
         self._enabled = enabled
-        self._agent_deploy_enabled = agent_deploy_enabled
-        self._admin_user = admin_user
+        self._restart_service = restart_service
+        self._service_name = service_name
         self._env_tag = env_tag
         self._http_client = http_client
         self._cmd = cmd_runner if cmd_runner is not None else SubprocessCommandRunner()
-        self._discord_health_check = discord_health_check
+        self._smoke_check = smoke_check
 
     def _current_sha(self) -> str | None:
         res = self._cmd.run(["git", "-C", str(self._repo_dir), "rev-parse", "HEAD"])
@@ -85,8 +81,7 @@ class GitSelfUpdater:
         runs = data_dict.get("check_runs")
         if not isinstance(runs, list) or not runs:
             return False
-        run_items = cast(list[object], runs)
-        for item in run_items:
+        for item in cast(list[object], runs):
             if not isinstance(item, dict):
                 return False
             run = cast(dict[str, object], item)
@@ -112,10 +107,10 @@ class GitSelfUpdater:
         self,
         *,
         commit_sha: str,
-        agent_changed: bool,
-        active_machines: Sequence[Machine],
+        active_nodes: Sequence[Node],
     ) -> UpdateResult:
-        """Check CI & failed-commit guard, update safely, and rollback on failure."""
+        """Deploy verified commit for ``ml-gate`` or roll back on smoke/service failure."""
+        _ = active_nodes
         if not self._enabled:
             return UpdateResult(updated=False, skipped=True, new_sha=commit_sha)
 
@@ -150,7 +145,6 @@ class GitSelfUpdater:
         backup_path = self._snapshot_dir / f"pre-update-{commit_sha[:12]}.db"
         await asyncio.to_thread(self._registry.backup_to, backup_path)
 
-        agent_deployed = False
         try:
             checkout_res = await asyncio.to_thread(
                 self._cmd.run,
@@ -162,39 +156,29 @@ class GitSelfUpdater:
 
             sync_res = await asyncio.to_thread(
                 self._cmd.run,
-                ["uv", "sync"],
+                ["uv", "sync", "--frozen"],
                 cwd=self._repo_dir,
             )
             if sync_res.returncode != 0:
                 err = sync_res.stderr.strip() or sync_res.stdout.strip()
-                raise RuntimeError(f"uv sync failed: {err}")
+                raise RuntimeError(f"uv sync --frozen failed: {err}")
 
             self._registry.run_migrations()
 
-            if (
-                agent_changed
-                and self._agent_deploy_enabled
-                and self._provision is not None
-                and active_machines
-            ):
-                deploy_outcomes = await self._provision.deploy_agent(
-                    active_machines, admin_user=self._admin_user
+            if self._smoke_check is not None:
+                if not await self._smoke_check():
+                    raise RuntimeError("ml-gate smoke check failed")
+
+            if self._restart_service:
+                restart_res = await asyncio.to_thread(
+                    self._cmd.run,
+                    ["systemctl", "restart", self._service_name],
                 )
-                failed_deploys = [
-                    name for name, ok in deploy_outcomes.items() if not ok
-                ]
-                if failed_deploys:
+                if restart_res.returncode != 0:
+                    err = restart_res.stderr.strip() or restart_res.stdout.strip()
                     raise RuntimeError(
-                        f"agent deploy failed on: {', '.join(failed_deploys)}"
+                        f"systemctl restart {self._service_name} failed: {err}"
                     )
-                agent_deployed = True
-
-            if self._discord_health_check is not None:
-                if not await self._discord_health_check():
-                    raise RuntimeError("Discord connectivity health check failed")
-
-            for machine in active_machines:
-                await self._machine_agent.status(machine)
 
         except Exception as exc:
             if old_sha is not None:
@@ -202,12 +186,17 @@ class GitSelfUpdater:
                     self._cmd.run,
                     ["git", "-C", str(self._repo_dir), "checkout", old_sha],
                 )
+                await asyncio.to_thread(
+                    self._cmd.run,
+                    ["uv", "sync", "--frozen"],
+                    cwd=self._repo_dir,
+                )
             await asyncio.to_thread(self._registry.restore_from, backup_path)
             self._registry.set_bot_state(_LAST_FAILED_COMMIT_KEY, commit_sha)
             await self._notify(
                 "channel:alerts",
                 "self_update_failed",
-                f"❌ ml-gates 自動更新に失敗しロールバックしました "
+                f"❌ ml-gate 自動更新に失敗しロールバックしました "
                 f"(`{old_sha or 'unknown'}` -> `{commit_sha}`): {exc}",
             )
             return UpdateResult(
@@ -215,19 +204,16 @@ class GitSelfUpdater:
                 rolled_back=True,
                 old_sha=old_sha,
                 new_sha=commit_sha,
-                agent_deployed=agent_deployed,
                 error=str(exc),
             )
 
         await self._notify(
             "channel:admin",
             "self_update_succeeded",
-            f"🔄 ml-gates を更新しました (`{old_sha or 'unknown'}` -> `{commit_sha}`)"
-            + (" [agent 更新あり]" if agent_deployed else ""),
+            f"🔄 ml-gate を更新しました (`{old_sha or 'unknown'}` -> `{commit_sha}`)",
         )
         return UpdateResult(
             updated=True,
             old_sha=old_sha,
             new_sha=commit_sha,
-            agent_deployed=agent_deployed,
         )

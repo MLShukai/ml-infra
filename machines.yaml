@@ -1,20 +1,48 @@
-# Declarative ML machine definitions and group tags (see specs/01_resources.md).
-# Example entry:
-#   gpu-4090-a:
-#     ip: <machine-lan-ip>
-#     os: debian
-#     gpu: nvidia
-#     gpus: 4
-#     shared: true
-#     tags: [remote-desktop]
-#     display: nvidia
-#     storage:
-#       home:
-#         device: /dev/disk/by-id/<sub-ssd-id>
-#         fstype: ext4
-#       volumes:
-#         - name: archive
-#           device: /dev/disk/by-id/<hdd-id>
-#           mountpoint: /mnt/archive
-#           fstype: ext4
-machines: {}
+# Declarative Proxmox VE node, GPU type, and VM flavor definitions (see specs/01_resources.md §5.2).
+
+gpu_types:
+  rtx-4060: { vendor: nvidia, vram_gb: 8 }
+  rtx-5070ti: { vendor: nvidia, vram_gb: 16 }
+  rtx-4090: { vendor: nvidia, vram_gb: 24 }
+  rtx-3070: { vendor: nvidia, vram_gb: 8 }
+  radeon-pro-r9700: { vendor: amd, vram_gb: 32 }
+  rx-9060xt: { vendor: amd, vram_gb: 16 }
+
+nodes: {}
+  # Example node entries (uncomment and fill real MAC / disk IDs when onboarding):
+  # pve-4060-a:
+  #   ip: 192.168.200.21
+  #   mac: "aa:bb:cc:dd:ee:01"
+  #   install_disk: "/dev/disk/by-id/nvme-..."
+  #   gpus: { rtx-4060: 1 }
+  #
+  # pve-4060-dual:
+  #   ip: 192.168.200.23
+  #   mac: "aa:bb:cc:dd:ee:03"
+  #   install_disk: "/dev/disk/by-id/nvme-1tb-..."
+  #   extra_pools:
+  #     fast: { device: "/dev/disk/by-id/nvme-2tb-...", kind: zfs, vm_quota_gb: 500 }
+  #     hdd: { device: "/dev/disk/by-id/ata-10tb-...", kind: lvmthin, vm_quota_gb: 2000 }
+  #   allow_flavors: [4060-2]
+  #   gpus: { rtx-4060: 2 }
+  #
+  # pve-radeon-a:
+  #   ip: 192.168.200.24
+  #   mac: "aa:bb:cc:dd:ee:04"
+  #   install_disk: "/dev/disk/by-id/nvme-..."
+  #   allow_flavors: [radeon-set]
+  #   gpus: { radeon-pro-r9700: 1, rx-9060xt: 1 }
+
+flavors:
+  4060-1: { gpus: { rtx-4060: 1 }, vcpus: 12, ram_gb: 48, disk_gb: 120 }
+  4060-2: { gpus: { rtx-4060: 2 }, vcpus: 20, ram_gb: 96, disk_gb: 150 }
+  radeon-set: { gpus: { radeon-pro-r9700: 1, rx-9060xt: 1 }, vcpus: 20, ram_gb: 96, disk_gb: 150 }
+  5070ti-1: { gpus: { rtx-5070ti: 1 }, vcpus: 12, ram_gb: 48, disk_gb: 120 }
+  4090-1: { gpus: { rtx-4090: 1 }, vcpus: 8, ram_gb: 64, disk_gb: 150 }
+  4090-2: { gpus: { rtx-4090: 2 }, vcpus: 16, ram_gb: 128, disk_gb: 200 }
+  4090-4: { gpus: { rtx-4090: 4 }, vcpus: 32, ram_gb: 256, disk_gb: 300 }
+  4090-6: { gpus: { rtx-4090: 6 }, vcpus: 48, ram_gb: 384, disk_gb: 400 }
+  3070-1: { gpus: { rtx-3070: 1 }, vcpus: 4, ram_gb: 24, disk_gb: 100 }
+  3070-2: { gpus: { rtx-3070: 2 }, vcpus: 8, ram_gb: 48, disk_gb: 120 }
+  3070-4: { gpus: { rtx-3070: 4 }, vcpus: 16, ram_gb: 96, disk_gb: 180 }
+  3070-8: { gpus: { rtx-3070: 8 }, vcpus: 32, ram_gb: 192, disk_gb: 300 }

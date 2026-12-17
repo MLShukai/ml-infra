@@ -3,46 +3,58 @@
 from datetime import timedelta
 
 from mlgate_core.types import (
-    AgentEvent,
-    BasePackages,
+    AlertRuleFile,
+    BackupResult,
     CoreConfig,
     GitSyncState,
-    MachineDef,
+    NodeStorageMetric,
+    UpdateResult,
 )
-from mlgate_core.usecases.periodic import (
-    poll_events_1m,
-    run_1h_tasks,
-    run_5m_tasks,
-    run_7d_reminders,
-)
+from mlgate_core.usecases.periodic import run_1h_tasks, run_1m_tasks, run_5m_tasks
 from tests.mlgate_core.conftest import (
     FakeBackupRunner,
     FakeClock,
     FakeGitSource,
-    FakeMachineAgent,
+    FakeHypervisor,
     FakeMetricsClient,
-    FakeNasManager,
+    FakeNotifier,
+    FakeRegistry,
     FakeSelfUpdater,
+    FakeSmbGateway,
     FakeTailscaleClient,
-    InMemoryRegistry,
-    MemoryNotifier,
-    make_machine,
+    make_node,
+    sample_machines_config,
+    seed_machines_config,
 )
 
 
-class TestPeriodicUseCases:
-    async def test_poll_events_dispatches_all_async_event_kinds_once(
+class TestPeriodic1mTasks:
+    async def test_1m_per_node_error_isolation_missing_poweroff_expiry_and_dm_fallback(
         self,
-        registry: InMemoryRegistry,
-        machine_agent: FakeMachineAgent,
-        notifier: MemoryNotifier,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
         clock: FakeClock,
         core_config: CoreConfig,
     ):
+        seed_machines_config(registry)
         now = clock.now()
-        m = make_machine("gpu-a")
-        registry.upsert_machine(m)
-        registry.create_user(
+
+        # Three active nodes: gpu-01 (healthy), gpu-02 (unreachable), amd-set (healthy)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        registry.upsert_node(make_node("gpu-02", gpus={"rtx4090": 2}))
+        registry.upsert_node(
+            make_node(
+                "amd-set",
+                gpus={"radeon-pro": 1, "mi100": 1},
+                allow_flavors=("radeon-set",),
+            )
+        )
+
+        alice = registry.create_user(
             discord_id="d-alice",
             username="alice",
             uid=20000,
@@ -50,7 +62,7 @@ class TestPeriodicUseCases:
             is_admin=False,
             created_at=now,
         )
-        registry.create_user(
+        bob = registry.create_user(
             discord_id="d-bob",
             username="bob",
             uid=20001,
@@ -58,212 +70,302 @@ class TestPeriodicUseCases:
             is_admin=False,
             created_at=now,
         )
+        # Bob blocks DMs -> background notifications must fall back to #ml-general with no IP/secret
+        notifier.dm_allowed["d-bob"] = False
 
-        # Pre-record seq=1 as inline-notified so poll skips it cleanly
-        registry.record_event(
-            at=now,
-            machine="gpu-a",
-            seq=1,
-            kind="booked",
-            user_id=2,
-            payload={},
-            notified=True,
+        # VM1 on gpu-01: expired -> auto-shutdown
+        vm_expired = registry.create_vm(
+            name="bob-exp",
+            user_id=bob.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now - timedelta(hours=2),
+            expires_at=now - timedelta(minutes=1),
+            created_at=now - timedelta(hours=2),
+        )
+        hypervisor.vm_statuses[("gpu-01", 100)] = "running"
+
+        # VM2 on gpu-01: expiring in 30m (< 1h default) -> expiring DM
+        vm_expiring = registry.create_vm(
+            name="alice-expiring",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=101,
+            ip="192.168.249.11",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-1",),
+            requested_duration_s=7200,
+            queued_at=None,
+            started_at=now - timedelta(minutes=90),
+            expires_at=now + timedelta(minutes=30),
+            created_at=now - timedelta(minutes=90),
+        )
+        hypervisor.vm_statuses[("gpu-01", 101)] = "running"
+
+        # VM3 on amd-set: disappeared from Proxmox -> "missing" sync
+        vm_missing = registry.create_vm(
+            name="alice-missing",
+            user_id=alice.id,
+            node="amd-set",
+            vmid=102,
+            ip="192.168.249.12",
+            flavor="radeon-set",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0", "gpu-1"),
+            requested_duration_s=10800,
+            queued_at=None,
+            started_at=now - timedelta(minutes=10),
+            expires_at=now + timedelta(hours=3),
+            created_at=now - timedelta(minutes=10),
+        )
+        # Intentionally not in hypervisor.vm_statuses -> returns "missing"
+
+        # VM4 on gpu-02: gpu-02 throws error -> MUST remain running!
+        vm_unreachable = registry.create_vm(
+            name="alice-unreach",
+            user_id=alice.id,
+            node="gpu-02",
+            vmid=103,
+            ip="192.168.249.13",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=10800,
+            queued_at=None,
+            started_at=now - timedelta(minutes=10),
+            expires_at=now + timedelta(hours=3),
+            created_at=now - timedelta(minutes=10),
+        )
+        hypervisor.fail_methods.add(("get_vm_status", "gpu-02"))
+        hypervisor.fail_methods.add(("get_node_storage", "gpu-02"))
+
+        # VM5 on gpu-01: guest sudo poweroff -> status == "stopped"
+        vm_poweroff = registry.create_vm(
+            name="alice-off",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=104,
+            ip="192.168.249.14",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=(),
+            requested_duration_s=10800,
+            queued_at=None,
+            started_at=now - timedelta(minutes=10),
+            expires_at=now + timedelta(hours=3),
+            created_at=now - timedelta(minutes=10),
+        )
+        hypervisor.vm_statuses[("gpu-01", 104)] = "stopped"
+
+        # Storage on gpu-01 succeeds despite gpu-02 failing
+        hypervisor.node_storage["gpu-01"] = (
+            NodeStorageMetric("gpu-01", "fast", 10 * 1024**3, 100 * 1024**3),
         )
 
-        machine_agent.events_by_machine["gpu-a"] = [
-            AgentEvent(
-                seq=1, at=now, kind="booked", user="bob", payload={"holder": "alice"}
-            ),
-            AgentEvent(
-                seq=2,
-                at=now,
-                kind="expiring",
-                user="alice",
-                payload={"has_queue": True},
-            ),
-            AgentEvent(seq=3, at=now, kind="expired", user="alice", payload={}),
-            AgentEvent(
-                seq=4,
-                at=now,
-                kind="handover",
-                user="bob",
-                payload={
-                    "old_user": "alice",
-                    "new_user": "bob",
-                    "desktop_credentials": {
-                        "user": "bob",
-                        "rdp_port": 3389,
-                        "sunshine_port": 47990,
-                        "password": "pw",
-                    },
-                },
-            ),
-            AgentEvent(
-                seq=5,
-                at=now,
-                kind="reboot",
-                user=None,
-                payload={"reason": "unattended_upgrade"},
-            ),
-            AgentEvent(
-                seq=6,
-                at=now,
-                kind="reboot",
-                user="alice",
-                payload={"reason": "user_sudo"},
-            ),
-            AgentEvent(
-                seq=7,
-                at=now,
-                kind="desktop_recovered",
-                user="bob",
-                payload={
-                    "user": "bob",
-                    "rdp_port": 3389,
-                    "sunshine_port": 47990,
-                    "password": "pw2",
-                },
-            ),
-            AgentEvent(
-                seq=8,
-                at=now,
-                kind="desktop_recover_failed",
-                user="bob",
-                payload={"user": "bob", "error": "gdm error"},
-            ),
-            AgentEvent(seq=9, at=now, kind="state_corrupted", user=None, payload={}),
+        res = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        assert res.expiring_notified == 1
+        assert res.expired_shutdown == 1
+        assert res.missing_synced == 1
+        assert res.poweroff_synced == 1
+        assert res.storage_published == 1
+        assert any(node == "gpu-02" for node, _ in res.errors)
+
+        assert registry.get_vm_by_id(vm_expired.id).state == "stopped"  # type: ignore[union-attr]
+        assert registry.get_vm_by_id(vm_expiring.id).expiring_notified is True  # type: ignore[union-attr]
+        assert registry.get_vm_by_id(vm_missing.id).state == "stopped"  # type: ignore[union-attr]
+        assert registry.get_vm_by_id(vm_poweroff.id).state == "stopped"  # type: ignore[union-attr]
+        # Unreachable node's VM must NOT be falsely stopped!
+        assert registry.get_vm_by_id(vm_unreachable.id).state == "running"  # type: ignore[union-attr]
+
+        assert any(
+            n.destination == "channel:admin" and n.kind == "vm_missing"
+            for n in notifier.sent
+        )
+        # Bob's DM block produced #ml-general fallback without IP
+        general_fallbacks = [
+            n
+            for n in notifier.sent
+            if n.destination == "channel:general" and n.kind == "dm_blocked_fallback"
         ]
+        assert len(general_fallbacks) == 1
+        assert "<@d-bob>" in general_fallbacks[0].message.content
+        assert "192.168.249.10" not in general_fallbacks[0].message.content
 
-        res = await poll_events_1m(
+
+class TestPeriodic5mAnd1hTasks:
+    async def test_5m_git_sync_error_dedup_and_ci_gated_self_update(
+        self,
+        registry: FakeRegistry,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        self_updater: FakeSelfUpdater,
+        core_config: CoreConfig,
+    ):
+        cfg = sample_machines_config()
+        # Error on sha-err notifies once, not twice
+        git_src = FakeGitSource(
+            GitSyncState(
+                commit_sha="sha-err",
+                machines_config=None,
+                alerts=(),
+                machines_yaml_hash="",
+                alerts_hash="",
+                error="yaml parse error",
+            )
+        )
+        r_err1 = await run_5m_tasks(
+            git_source=git_src,
             registry=registry,
-            machine_agent=machine_agent,
+            metrics=metrics,
             notifier=notifier,
+            clock=clock,
+            self_updater=self_updater,
             config=core_config,
         )
-        assert res.events_processed == 8
-        assert registry.get_machine("gpu-a").events_seq == 9  # type: ignore[union-attr]
-        assert any(
-            n.kind == "expiring" and "予約者" in n.message.content
-            for n in notifier.sent
-        )
-        assert any(
-            n.kind == "unattended_reboot" and n.destination == "channel:admin"
-            for n in notifier.sent
-        )
-        assert any(
-            n.kind == "user_reboot" and n.destination == "channel:activity"
-            for n in notifier.sent
-        )
-        assert any(
-            n.kind == "desktop_recovered" and n.destination == "dm:d-bob"
-            for n in notifier.sent
-        )
-        assert any(
-            n.kind == "desktop_recover_failed" and n.destination == "dm:d-bob"
-            for n in notifier.sent
-        )
-        assert any(
-            n.kind == "state_corrupted" and n.destination == "channel:alerts"
-            for n in notifier.sent
-        )
+        assert r_err1.git_synced is False
+        assert sum(1 for n in notifier.sent if n.kind == "git_sync_failed") == 2
 
-        # Second poll produces zero duplicates
         notifier.sent.clear()
-        res2 = await poll_events_1m(
+        await run_5m_tasks(
+            git_source=git_src,
             registry=registry,
-            machine_agent=machine_agent,
+            metrics=metrics,
             notifier=notifier,
+            clock=clock,
+            self_updater=self_updater,
             config=core_config,
         )
-        assert res2.events_processed == 0
         assert notifier.sent == []
 
-    async def test_5m_1h_and_7d_periodic_tasks(
+        # Valid commit with ci_passed=False syncs machines/alerts but skips self_updater
+        git_src.state = GitSyncState(
+            commit_sha="sha-ok",
+            machines_config=cfg,
+            alerts=(AlertRuleFile("mlgate.rules.yml", "groups: []"),),
+            machines_yaml_hash="mh1",
+            alerts_hash="ah1",
+            ci_passed=False,
+        )
+        r_ci_false = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            self_updater=self_updater,
+            config=core_config,
+        )
+        assert r_ci_false.git_synced is True
+        assert r_ci_false.self_update is None
+        assert self_updater.calls == []
+
+        # CI flips to True -> self_updater runs once, then skipped on subsequent ticks
+        git_src.state = GitSyncState(
+            commit_sha="sha-ok",
+            machines_config=cfg,
+            alerts=(AlertRuleFile("mlgate.rules.yml", "groups: []"),),
+            machines_yaml_hash="mh1",
+            alerts_hash="ah1",
+            ci_passed=True,
+        )
+        r_ci_true = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            self_updater=self_updater,
+            config=core_config,
+        )
+        assert r_ci_true.git_synced is False
+        assert (
+            r_ci_true.self_update is not None and r_ci_true.self_update.updated is True
+        )
+        assert len(self_updater.calls) == 1
+
+        # New commit with rollback sends alerts
+        self_updater.next_result = UpdateResult(
+            updated=False, rolled_back=True, error="service failed"
+        )
+        git_src.state = GitSyncState(
+            commit_sha="sha-rb",
+            machines_config=cfg,
+            alerts=(AlertRuleFile("mlgate.rules.yml", "groups: []"),),
+            machines_yaml_hash="mh1",
+            alerts_hash="ah1",
+            ci_passed=True,
+        )
+        notifier.sent.clear()
+        await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            self_updater=self_updater,
+            config=core_config,
+        )
+        assert any(
+            n.destination == "channel:alerts" and n.kind == "self_update_failed"
+            for n in notifier.sent
+        )
+
+    async def test_1h_due_deletions_retire_reconcile_and_backup_alert(
         self,
-        registry: InMemoryRegistry,
-        machine_agent: FakeMachineAgent,
-        nas: FakeNasManager,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
         tailscale: FakeTailscaleClient,
         metrics: FakeMetricsClient,
-        notifier: MemoryNotifier,
+        notifier: FakeNotifier,
         backup: FakeBackupRunner,
         clock: FakeClock,
-        base_packages: BasePackages,
         core_config: CoreConfig,
     ):
         now = clock.now()
-        m = make_machine("gpu-a")
-        m_unsynced = make_machine("gpu-b")
-        registry.upsert_machine(m)
-        registry.upsert_machine(m_unsynced)
-        registry.set_machine_sync_flags(
-            "gpu-b", config_synced=False, packages_synced=False, admins_synced=False
-        )
-
+        registry.upsert_node(make_node("gpu-ret", state="retiring"))
+        registry.upsert_node(make_node("gpu-01", state="active"))
         u = registry.create_user(
             discord_id="d-alice",
             username="alice",
             uid=20000,
             ts_email="alice@example.com",
-            is_admin=True,
-            created_at=now,
+            is_admin=False,
+            created_at=now - timedelta(days=5),
         )
-        registry.add_ssh_key(
-            user_id=u.id,
-            key="ssh-ed25519 AAAAC3Alice",
-            comment=None,
-            fingerprint="SHA256:alice",
-            added_at=now,
-        )
-        registry.upsert_account(
-            user_id=u.id,
-            machine="gpu-a",
-            state="active",
-            keys_synced=False,
-            ts_invite_id=None,
-            created_at=now,
-        )
+        registry.schedule_user_deletion(u.id, now - timedelta(minutes=1))
+        await smb.ensure_user("alice", 20000)
 
-        # 5m git sync + self-update
-        git_src = FakeGitSource(
-            GitSyncState(
-                commit_sha="sha-2",
-                machines=(
-                    MachineDef("gpu-a", "192.168.250.21", "debian", "nvidia", 1, True),
-                    MachineDef("gpu-b", "192.168.250.22", "debian", "nvidia", 1, True),
-                ),
-                base_packages=base_packages,
-                alerts=(),
-                machines_yaml_hash="mh1",
-                base_packages_hash="bh1",
-                alerts_hash="ah1",
-                ci_passed=True,
-            )
+        backup.next_result = BackupResult(
+            local_ok=True, remote_ok=False, remote_error="sftp timeout"
         )
-        updater = FakeSelfUpdater()
-        res5 = await run_5m_tasks(
-            git_source=git_src,
+        res = await run_1h_tasks(
             registry=registry,
-            machine_agent=machine_agent,
-            tailscale=tailscale,
-            metrics=metrics,
-            notifier=notifier,
-            clock=clock,
-            self_updater=updater,
-            config=core_config,
-        )
-        assert res5.git_synced is True
-        assert updater.calls == ["sha-2"]
-
-        # 1h retry + backup
-        registry.set_machine_sync_flags(
-            "gpu-b", config_synced=False, packages_synced=False, admins_synced=False
-        )
-        res1h = await run_1h_tasks(
-            base_packages=base_packages,
-            registry=registry,
-            machine_agent=machine_agent,
-            nas=nas,
+            hypervisor=hypervisor,
+            smb=smb,
             tailscale=tailscale,
             metrics=metrics,
             notifier=notifier,
@@ -271,128 +373,12 @@ class TestPeriodicUseCases:
             clock=clock,
             config=core_config,
         )
-        assert res1h.retried_keys == 1
-        assert res1h.retried_admins >= 1
-        assert res1h.retried_config == 1
-        assert res1h.retried_packages == 1
+
+        assert len(res.due_deletions.processed) == 1
+        assert res.retried_retired_nodes == 1
+        assert registry.get_node("gpu-ret").state == "retired"  # type: ignore[union-attr]
         assert backup.runs == 1
-
-        # 7d pending package reminder
-        pkg = registry.create_package(
-            name="ripgrep",
-            target="all",
-            state="pending",
-            reason="fast grep",
-            requested_by=u.id,
-            requested_at=now,
+        assert any(
+            n.destination == "channel:alerts" and n.kind == "backup_failed"
+            for n in notifier.sent
         )
-        assert (
-            await run_7d_reminders(
-                registry=registry,
-                notifier=notifier,
-                clock=clock,
-                config=core_config,
-            )
-        ).reminded_packages == ()
-
-        clock.advance(timedelta(days=7))
-        rem1 = await run_7d_reminders(
-            registry=registry,
-            notifier=notifier,
-            clock=clock,
-            config=core_config,
-        )
-        assert rem1.reminded_packages == (pkg.name,)
-
-        # Does not repeat before another 7d passes
-        rem2 = await run_7d_reminders(
-            registry=registry,
-            notifier=notifier,
-            clock=clock,
-            config=core_config,
-        )
-        assert rem2.reminded_packages == ()
-
-    async def test_5m_self_updater_runs_after_ci_transitions_to_passed(
-        self,
-        registry: InMemoryRegistry,
-        machine_agent: FakeMachineAgent,
-        tailscale: FakeTailscaleClient,
-        metrics: FakeMetricsClient,
-        notifier: MemoryNotifier,
-        clock: FakeClock,
-        base_packages: BasePackages,
-        core_config: CoreConfig,
-    ):
-        registry.upsert_machine(make_machine("gpu-a"))
-        git_src = FakeGitSource(
-            GitSyncState(
-                commit_sha="sha-ci",
-                machines=(
-                    MachineDef("gpu-a", "192.168.250.21", "debian", "nvidia", 1, True),
-                ),
-                base_packages=base_packages,
-                alerts=(),
-                machines_yaml_hash="mh1",
-                base_packages_hash="bh1",
-                alerts_hash="ah1",
-                ci_passed=False,
-            )
-        )
-        updater = FakeSelfUpdater()
-
-        res1 = await run_5m_tasks(
-            git_source=git_src,
-            registry=registry,
-            machine_agent=machine_agent,
-            tailscale=tailscale,
-            metrics=metrics,
-            notifier=notifier,
-            clock=clock,
-            self_updater=updater,
-            config=core_config,
-        )
-        assert res1.git_synced is True
-        assert res1.self_update is None
-        assert updater.calls == []
-
-        # CI passes on subsequent 5m tick for same commit -> self_updater runs once
-        git_src.state = GitSyncState(
-            commit_sha="sha-ci",
-            machines=git_src.state.machines,
-            base_packages=base_packages,
-            alerts=(),
-            machines_yaml_hash="mh1",
-            base_packages_hash="bh1",
-            alerts_hash="ah1",
-            ci_passed=True,
-        )
-        res2 = await run_5m_tasks(
-            git_source=git_src,
-            registry=registry,
-            machine_agent=machine_agent,
-            tailscale=tailscale,
-            metrics=metrics,
-            notifier=notifier,
-            clock=clock,
-            self_updater=updater,
-            config=core_config,
-        )
-        assert res2.git_synced is False
-        assert res2.self_update is not None
-        assert updater.calls == ["sha-ci"]
-
-        # Next 5m tick does not re-run updater for same commit
-        res3 = await run_5m_tasks(
-            git_source=git_src,
-            registry=registry,
-            machine_agent=machine_agent,
-            tailscale=tailscale,
-            metrics=metrics,
-            notifier=notifier,
-            clock=clock,
-            self_updater=updater,
-            config=core_config,
-        )
-        assert res3.self_update is None
-        assert updater.calls == ["sha-ci"]
