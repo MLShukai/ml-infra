@@ -65,8 +65,9 @@ Stages (omitting <stage> runs 'bootstrap'):
   monitoring                  Configure and restart Prometheus, Node Exporter, Alertmanager
   check                       Validate config, Tailscale, NAS mount, backup, Discord state
   services                    Enable and start ml-gate.service (requires DISCORD_TOKEN)
+  discord [dev|prod|status]   Show or hot-switch active Discord profile (dev <-> prod)
   render <target>             Print rendered config to stdout without modifying system
-                              Targets: env | unit | prometheus | alertmanager
+                              Targets: env | discord-env | unit | prometheus | alertmanager
 EOF
 }
 
@@ -111,17 +112,38 @@ load_env_from_content() {
     done <<<"${content}"
 }
 
-read_env_priv() {
-    local env_file="${MLGATE_ETC_DIR}/env"
-    if [[ -r "${env_file}" ]]; then
-        cat "${env_file}"
+read_single_env_priv() {
+    local target="$1"
+    if [[ -r "${target}" ]]; then
+        cat "${target}"
         return 0
     fi
-    if run_priv test -f "${env_file}"; then
-        run_priv cat "${env_file}"
+    if run_priv test -f "${target}"; then
+        run_priv cat "${target}"
         return 0
     fi
     return 1
+}
+
+read_env_priv() {
+    local base_content=""
+    local discord_content=""
+    if ! base_content="$(read_single_env_priv "${MLGATE_ETC_DIR}/env")"; then
+        return 1
+    fi
+    printf '%s\n' "${base_content}"
+    if discord_content="$(read_single_env_priv "${MLGATE_ETC_DIR}/discord.env")"; then
+        printf '%s\n' "${discord_content}"
+    fi
+    return 0
+}
+
+unset_discord_env_vars() {
+    unset DISCORD_TOKEN DISCORD_ALERT_WEBHOOK_URL \
+        MLGATE_DISCORD__GUILD_ID MLGATE_DISCORD__ROLE_USER MLGATE_DISCORD__ROLE_ADMIN \
+        MLGATE_DISCORD__CHANNEL_STATUS MLGATE_DISCORD__CHANNEL_ACTIVITY \
+        MLGATE_DISCORD__CHANNEL_GENERAL MLGATE_DISCORD__CHANNEL_ADMIN \
+        MLGATE_DISCORD__CHANNEL_ALERTS MLGATE_DOCS__USER_GUIDE_URL
 }
 
 load_env_file() {
@@ -135,33 +157,38 @@ load_env_file() {
 
 run_with_env_priv() {
     local env_file="${MLGATE_ETC_DIR}/env"
+    local discord_env_file="${MLGATE_ETC_DIR}/discord.env"
     if run_priv test -f "${env_file}"; then
         run_priv bash -c '
             set -euo pipefail
             env_file="$1"
-            shift
+            discord_env_file="$2"
+            shift 2
             printf -v sq "\047"
             printf -v cr "\r"
-            while IFS= read -r line || [[ -n "${line}" ]]; do
-                line="${line%"${cr}"}"
-                [[ "${line}" =~ ^[[:space:]]*(#.*)?$ ]] && continue
-                if [[ "${line}" =~ ^[[:space:]]*export[[:space:]]+(.*)$ ]]; then
-                    line="${BASH_REMATCH[1]}"
-                fi
-                if [[ "${line}" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
-                    key="${BASH_REMATCH[1]}"
-                    val="${BASH_REMATCH[2]}"
-                    if [[ ${#val} -ge 2 && "${val:0:1}" == "\"" && "${val: -1}" == "\"" ]]; then
-                        val="${val:1:${#val}-2}"
-                    elif [[ ${#val} -ge 2 && "${val:0:1}" == "${sq}" && "${val: -1}" == "${sq}" ]]; then
-                        val="${val:1:${#val}-2}"
+            for f in "${env_file}" "${discord_env_file}"; do
+                [[ -f "${f}" ]] || continue
+                while IFS= read -r line || [[ -n "${line}" ]]; do
+                    line="${line%"${cr}"}"
+                    [[ "${line}" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+                    if [[ "${line}" =~ ^[[:space:]]*export[[:space:]]+(.*)$ ]]; then
+                        line="${BASH_REMATCH[1]}"
                     fi
-                    export "${key}=${val}"
-                fi
-            done < "${env_file}"
+                    if [[ "${line}" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+                        key="${BASH_REMATCH[1]}"
+                        val="${BASH_REMATCH[2]}"
+                        if [[ ${#val} -ge 2 && "${val:0:1}" == "\"" && "${val: -1}" == "\"" ]]; then
+                            val="${val:1:${#val}-2}"
+                        elif [[ ${#val} -ge 2 && "${val:0:1}" == "${sq}" && "${val: -1}" == "${sq}" ]]; then
+                            val="${val:1:${#val}-2}"
+                        fi
+                        export "${key}=${val}"
+                    fi
+                done < "${f}"
+            done
             unset MLGATE_ETC_DIR MLGATE_OPT_DIR MLGATE_VAR_DIR
             exec "$@"
-        ' _ "${env_file}" "$@"
+        ' _ "${env_file}" "${discord_env_file}" "$@"
     else
         run_priv env -u MLGATE_ETC_DIR -u MLGATE_OPT_DIR -u MLGATE_VAR_DIR "$@"
     fi
@@ -264,6 +291,30 @@ PVE_ADMIN_PASSWORD=
 EOF
 }
 
+render_discord_env() {
+    local profile_label="${1:-dev/prod}"
+    cat <<EOF
+# Discord connection profile (${profile_label}) for ml-gate (mode 0600)
+# Switch active profile via: just gate-discord dev   or   just gate-discord prod
+# Secrets live ONLY in /etc/ml-gate/*.env (never in git or config/*.toml).
+DISCORD_TOKEN=pending-discord-setup
+
+# Discord guild, role, and channel IDs
+# MLGATE_DISCORD__GUILD_ID=
+# MLGATE_DISCORD__ROLE_USER=
+# MLGATE_DISCORD__ROLE_ADMIN=
+# MLGATE_DISCORD__CHANNEL_STATUS=
+# MLGATE_DISCORD__CHANNEL_ACTIVITY=
+# MLGATE_DISCORD__CHANNEL_GENERAL=
+# MLGATE_DISCORD__CHANNEL_ADMIN=
+# MLGATE_DISCORD__CHANNEL_ALERTS=
+# MLGATE_DOCS__USER_GUIDE_URL=
+
+# Alertmanager Discord webhook URL for #ml-alerts
+# DISCORD_ALERT_WEBHOOK_URL=
+EOF
+}
+
 render_unit() {
     local unit_path="${UV_INSTALL_DIR}"
     if [[ ":${unit_path}:" != *":/usr/local/bin:"* ]]; then
@@ -284,6 +335,7 @@ Environment=ML_GATE_ENV=prod
 Environment=UV_PROJECT_ENVIRONMENT=${MLGATE_OPT_DIR}/.venv
 Environment=UV_PYTHON_INSTALL_DIR=${MLGATE_OPT_DIR}/python
 EnvironmentFile=${MLGATE_ETC_DIR}/env
+EnvironmentFile=-${MLGATE_ETC_DIR}/discord.env
 ExecStart=${MLGATE_OPT_DIR}/.venv/bin/ml-gate
 Restart=on-failure
 RestartSec=5s
@@ -339,9 +391,7 @@ render_alertmanager() {
 
     local env_file="${MLGATE_ETC_DIR}/env"
     local env_content=""
-    if [[ -r "${env_file}" ]]; then
-        env_content="$(cat "${env_file}")"
-    elif [[ -z "${webhook_set}" || -z "${role_set}" ]] && [[ -e "${env_file}" || ( -n "${SUDO}" && "${EUID}" -ne 0 ) ]]; then
+    if [[ -r "${env_file}" ]] || { [[ -z "${webhook_set}" || -z "${role_set}" ]] && [[ -e "${env_file}" || ( -n "${SUDO}" && "${EUID}" -ne 0 ) ]]; }; then
         if ! env_content="$(read_env_priv 2>/dev/null)"; then
             env_content=""
         fi
@@ -424,15 +474,26 @@ EOF
     fi
 }
 
+_write_alertmanager_config() {
+    local am_owner="root:root"
+    local am_mode="0644"
+    if getent group prometheus >/dev/null 2>&1; then
+        am_owner="root:prometheus"
+        am_mode="0640"
+    fi
+    write_file_priv "${PROMETHEUS_ETC_DIR}/alertmanager.yml" "${am_mode}" "$(render_alertmanager)"$'\n' "${am_owner}"
+}
+
 stage_render() {
     local target="${1:-}"
     case "${target}" in
         env) render_env ;;
+        discord-env) render_discord_env ;;
         unit) render_unit ;;
         prometheus) render_prometheus ;;
         alertmanager) render_alertmanager ;;
         *)
-            die "Unknown render target '${target}'. Expected: env | unit | prometheus | alertmanager"
+            die "Unknown render target '${target}'. Expected: env | discord-env | unit | prometheus | alertmanager"
             ;;
     esac
 }
@@ -647,13 +708,24 @@ stage_env() {
 
     if run_priv test -e "${env_file}"; then
         log "${env_file} already exists; leaving untouched."
-        return 0
+    else
+        local content
+        content="$(render_env)"
+        write_file_priv "${env_file}" "0600" "${content}"$'\n' "root:root"
+        log "Created ${env_file} (mode 0600)."
     fi
 
-    local content
-    content="$(render_env)"
-    write_file_priv "${env_file}" "0600" "${content}"$'\n' "root:root"
-    log "Created ${env_file} (mode 0600)."
+    local prof prof_file prof_content
+    for prof in dev prod; do
+        prof_file="${MLGATE_ETC_DIR}/discord.${prof}.env"
+        if run_priv test -e "${prof_file}"; then
+            log "${prof_file} already exists; leaving untouched."
+        else
+            prof_content="$(render_discord_env "${prof}")"
+            write_file_priv "${prof_file}" "0600" "${prof_content}"$'\n' "root:root"
+            log "Created ${prof_file} (mode 0600)."
+        fi
+    done
 }
 
 stage_bootstrap() {
@@ -680,9 +752,12 @@ Bootstrap complete. Next steps:
        vim ${PROJECT_ROOT}/machines.yaml
        just ctl node sync
        just ctl node onboard <node-name>
-  7. Once Discord Bot/channels/webhook are configured in ${MLGATE_ETC_DIR}/env:
+  7. Configure dev/prod Discord profiles (${MLGATE_ETC_DIR}/discord.dev.env, discord.prod.env),
+     select active profile, update Alertmanager, and start ml-gate.service:
+       just gate-discord dev
        just gate-monitoring
        just gate-enable
+     (Hot-switch to production Discord anytime via: just gate-discord prod)
 EOF
 }
 
@@ -944,13 +1019,7 @@ stage_monitoring() {
     write_file_priv "${DEFAULT_ETC_DIR}/prometheus" "0644" "ARGS=\"${prom_args}\""$'\n' "root:root"
     write_file_priv "${DEFAULT_ETC_DIR}/prometheus-node-exporter" "0644" "ARGS=\"--collector.textfile.directory=${NODE_EXPORTER_TEXTFILE_DIR}\""$'\n' "root:root"
 
-    local am_owner="root:root"
-    local am_mode="0644"
-    if getent group prometheus >/dev/null 2>&1; then
-        am_owner="root:prometheus"
-        am_mode="0640"
-    fi
-    write_file_priv "${PROMETHEUS_ETC_DIR}/alertmanager.yml" "${am_mode}" "$(render_alertmanager)"$'\n' "${am_owner}"
+    _write_alertmanager_config
 
     run_priv systemctl daemon-reload
     run_priv systemctl enable prometheus-node-exporter prometheus prometheus-alertmanager
@@ -1027,6 +1096,109 @@ stage_services() {
     log "ml-gate.service is enabled and active."
 }
 
+stage_discord() {
+    local action="${1:-status}"
+    local active_link="${MLGATE_ETC_DIR}/discord.env"
+
+    case "${action}" in
+        status)
+            local active_profile="none"
+            if [[ -L "${active_link}" ]] || run_priv test -L "${active_link}"; then
+                local link_target=""
+                link_target="$(readlink "${active_link}" 2>/dev/null || run_priv readlink "${active_link}" 2>/dev/null || true)"
+                case "${link_target}" in
+                    discord.dev.env|*/discord.dev.env) active_profile="dev" ;;
+                    discord.prod.env|*/discord.prod.env) active_profile="prod" ;;
+                    *) [[ -n "${link_target}" ]] && active_profile="custom (${link_target})" ;;
+                esac
+            fi
+            unset_discord_env_vars
+            load_env_file || true
+            local tok_status="READY"
+            if [[ -z "${DISCORD_TOKEN:-}" || "${DISCORD_TOKEN}" == "pending-discord-setup" ]]; then
+                tok_status="PENDING"
+            fi
+            printf 'Active Discord profile: %s\nDiscord token status: %s\n' "${active_profile}" "${tok_status}"
+            ;;
+        dev|prod)
+            require_non_root
+            local base_env="${MLGATE_ETC_DIR}/env"
+            local profile_file="${MLGATE_ETC_DIR}/discord.${action}.env"
+            if ! run_priv test -f "${base_env}"; then
+                die "Missing ${base_env}. Run './install.sh env' first."
+            fi
+            if ! run_priv test -f "${profile_file}"; then
+                die "Missing ${profile_file}. Run './install.sh env' first."
+            fi
+
+            local base_content prof_content merged_token
+            base_content="$(read_single_env_priv "${base_env}")"
+            prof_content="$(read_single_env_priv "${profile_file}")"
+            merged_token="$(
+                unset_discord_env_vars
+                load_env_from_content "${base_content}"$'\n'"${prof_content}"
+                printf '%s' "${DISCORD_TOKEN:-}"
+            )"
+            if [[ -z "${merged_token}" || "${merged_token}" == "pending-discord-setup" ]]; then
+                die "Refusing to switch to Discord profile '${action}': DISCORD_TOKEN in ${profile_file} is '${merged_token:-<empty>}'. Set a real Discord Bot token in ${profile_file} first."
+            fi
+
+            local tmp_link="${MLGATE_ETC_DIR}/.discord.env.tmp.$$"
+            run_priv ln -sfn "discord.${action}.env" "${tmp_link}"
+            run_priv mv -Tf "${tmp_link}" "${active_link}"
+
+            unset_discord_env_vars
+            load_env_file
+
+            local db_path="${MLGATE_VAR_DIR}/registry.db"
+            if run_priv test -f "${db_path}"; then
+                local py_exe
+                py_exe="$(python_bin)"
+                run_priv "${py_exe}" -c '
+import fcntl, os, sqlite3, sys
+
+db_path = sys.argv[1]
+lock_fd = os.open(f"{db_path}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    with sqlite3.connect(db_path) as conn:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?",
+            ("table", "status_messages"),
+        ).fetchone()
+        if has_tbl is not None:
+            conn.execute("DELETE FROM status_messages")
+            conn.commit()
+finally:
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    os.close(lock_fd)
+' "${db_path}"
+                log "Cleared cached status_messages in ${db_path} for immediate #ml-status repost."
+            fi
+
+            if run_priv test -f "${PROMETHEUS_ETC_DIR}/alertmanager.yml"; then
+                _write_alertmanager_config
+                run_priv systemctl restart prometheus-alertmanager
+                log "Updated Alertmanager configuration and restarted prometheus-alertmanager."
+            fi
+
+            local unit_path="${SYSTEMD_UNIT_DIR}/ml-gate.service"
+            if run_priv test -f "${unit_path}"; then
+                write_file_priv "${unit_path}" "0644" "$(render_unit)"$'\n' "root:root"
+                run_priv systemctl daemon-reload
+                run_priv systemctl restart ml-gate.service
+                run_priv systemctl is-active --quiet ml-gate.service
+                log "Switched active Discord profile to '${action}' and restarted ml-gate.service."
+            else
+                log "Switched active Discord profile to '${action}'. Run 'just gate-enable' when ready to start ml-gate.service."
+            fi
+            ;;
+        *)
+            die "Unknown discord action '${action}'. Expected: dev | prod | status"
+            ;;
+    esac
+}
+
 main() {
     local stage="${1:-bootstrap}"
     case "${stage}" in
@@ -1066,6 +1238,10 @@ main() {
             ;;
         services)
             stage_services
+            ;;
+        discord)
+            shift || true
+            stage_discord "${1:-status}"
             ;;
         render)
             shift || true

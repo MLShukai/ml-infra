@@ -2,6 +2,7 @@
 
 import os
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -25,6 +26,7 @@ ALL_STAGES = (
     "monitoring",
     "check",
     "services",
+    "discord",
     "render",
 )
 
@@ -179,7 +181,24 @@ class TestInstallScript:
         )
         assert f"Environment=PATH={env['UV_INSTALL_DIR']}:" in out
         assert f"EnvironmentFile={env['MLGATE_ETC_DIR']}/env" in out
+        assert f"EnvironmentFile=-{env['MLGATE_ETC_DIR']}/discord.env" in out
         assert f"ExecStart={env['MLGATE_OPT_DIR']}/.venv/bin/ml-gate\n" in out
+
+    def test_render_discord_env(self, tmp_path: Path):
+        res = _run_install(["render", "discord-env"], env=_base_env(tmp_path))
+        assert res.returncode == 0
+        out = res.stdout
+        assert "DISCORD_TOKEN=pending-discord-setup" in out
+        assert "# MLGATE_DISCORD__GUILD_ID=" in out
+        assert "# MLGATE_DISCORD__ROLE_USER=" in out
+        assert "# MLGATE_DISCORD__ROLE_ADMIN=" in out
+        assert "# MLGATE_DISCORD__CHANNEL_STATUS=" in out
+        assert "# MLGATE_DISCORD__CHANNEL_ACTIVITY=" in out
+        assert "# MLGATE_DISCORD__CHANNEL_GENERAL=" in out
+        assert "# MLGATE_DISCORD__CHANNEL_ADMIN=" in out
+        assert "# MLGATE_DISCORD__CHANNEL_ALERTS=" in out
+        assert "# MLGATE_DOCS__USER_GUIDE_URL=" in out
+        assert "# DISCORD_ALERT_WEBHOOK_URL=" in out
 
     def test_render_prometheus_valid_yaml(self, tmp_path: Path):
         env = _base_env(tmp_path)
@@ -443,14 +462,23 @@ class TestInstallScript:
         assert backup_key.read_bytes() == orig_backup
 
         env_file = Path(env["MLGATE_ETC_DIR"]) / "env"
+        dev_profile = Path(env["MLGATE_ETC_DIR"]) / "discord.dev.env"
+        prod_profile = Path(env["MLGATE_ETC_DIR"]) / "discord.prod.env"
         assert _run_install(["env"], env=env).returncode == 0
         assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(dev_profile.stat().st_mode) == 0o600
+        assert stat.S_IMODE(prod_profile.stat().st_mode) == 0o600
         assert "DISCORD_TOKEN=pending-discord-setup" in env_file.read_text("utf-8")
+        assert "DISCORD_TOKEN=pending-discord-setup" in dev_profile.read_text("utf-8")
+        assert "DISCORD_TOKEN=pending-discord-setup" in prod_profile.read_text("utf-8")
 
         custom = "ML_GATE_ENV=prod\nDISCORD_TOKEN=custom-token\n"
+        custom_dev = "DISCORD_TOKEN=dev-custom-token\n"
         env_file.write_text(custom, encoding="utf-8")
+        dev_profile.write_text(custom_dev, encoding="utf-8")
         assert _run_install(["env"], env=env).returncode == 0
         assert env_file.read_text("utf-8") == custom
+        assert dev_profile.read_text("utf-8") == custom_dev
 
     def test_nas_stage_v2_cleanup_idempotent_fstab_and_squash_check(
         self, tmp_path: Path
@@ -757,6 +785,150 @@ class TestInstallScript:
         assert "enable --now ml-gate.service" in calls
         assert "restart ml-gate.service" in calls
         assert "is-active --quiet ml-gate.service" in calls
+
+    def test_discord_profile_switch_updates_symlink_alertmanager_db_and_services(
+        self, tmp_path: Path
+    ):
+        env = _base_env(tmp_path)
+        etc_dir = Path(env["MLGATE_ETC_DIR"])
+        var_dir = Path(env["MLGATE_VAR_DIR"])
+        prom_dir = Path(env["PROMETHEUS_ETC_DIR"])
+        unit_dir = Path(env["SYSTEMD_UNIT_DIR"])
+        opt_dir = Path(env["MLGATE_OPT_DIR"])
+
+        assert _run_install(["env"], env=env).returncode == 0
+        systemctl_log = tmp_path / "systemctl.log"
+        _write_fake_bin(
+            tmp_path / "fake-bin",
+            "systemctl",
+            f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {str(systemctl_log)!r}\nexit 0\n",
+        )
+
+        # Initial status before selecting any profile
+        st_none = _run_install(["discord", "status"], env=env)
+        assert st_none.returncode == 0
+        assert "none" in st_none.stdout.lower()
+
+        # Unknown profile rejected
+        bad_prof = _run_install(["discord", "staging"], env=env)
+        assert bad_prof.returncode != 0
+
+        # Pending token in discord.dev.env rejected without creating symlink
+        refused = _run_install(["discord", "dev"], env=env)
+        assert refused.returncode != 0
+        assert "pending-discord-setup" in refused.stderr
+        assert not (etc_dir / "discord.env").exists()
+
+        # Populate dev and prod profiles with distinct tokens, roles, and webhooks
+        (etc_dir / "discord.dev.env").write_text(
+            "DISCORD_TOKEN=dev-bot-token\n"
+            "MLGATE_DISCORD__GUILD_ID=111111\n"
+            "MLGATE_DISCORD__ROLE_ADMIN=111999\n"
+            "DISCORD_ALERT_WEBHOOK_URL=https://discord.invalid/api/webhooks/111/dev\n",
+            encoding="utf-8",
+        )
+        (etc_dir / "discord.prod.env").write_text(
+            "DISCORD_TOKEN=prod-bot-token\n"
+            "MLGATE_DISCORD__GUILD_ID=222222\n"
+            "MLGATE_DISCORD__ROLE_ADMIN=222999\n"
+            "DISCORD_ALERT_WEBHOOK_URL=https://discord.invalid/api/webhooks/222/prod\n",
+            encoding="utf-8",
+        )
+
+        # Select dev before monitoring/services are installed -> succeeds cleanly
+        sw_dev_pre = _run_install(["discord", "dev"], env=env)
+        assert sw_dev_pre.returncode == 0
+        active_link = etc_dir / "discord.env"
+        assert active_link.is_symlink()
+        assert os.readlink(active_link) == "discord.dev.env"
+
+        # Install monitoring & services; verify dev profile is picked up via discord.env
+        assert _run_install(["monitoring"], env=env).returncode == 0
+        assert _run_install(["services"], env=env).returncode == 0
+        assert (unit_dir / "ml-gate.service").is_file()
+        am_dev = yaml.safe_load((prom_dir / "alertmanager.yml").read_text("utf-8"))
+        dev_receivers = {r["name"]: r for r in am_dev["receivers"]}
+        assert (
+            dev_receivers["discord-alerts"]["discord_configs"][0]["webhook_url"]
+            == "https://discord.invalid/api/webhooks/111/dev"
+        )
+        assert (
+            "<@&111999>"
+            in dev_receivers["discord-alerts-admin"]["discord_configs"][0]["message"]
+        )
+
+        # Seed SQLite registry.db with a status_messages row and a users row
+        var_dir.mkdir(parents=True, exist_ok=True)
+        db_path = var_dir / "registry.db"
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "CREATE TABLE status_messages (channel_id TEXT, page_index INTEGER, message_id TEXT)"
+            )
+            conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT)")
+            conn.execute(
+                "INSERT INTO status_messages VALUES ('channel:status', 0, 'dev-msg-1')"
+            )
+            conn.execute("INSERT INTO users VALUES (1, 'alice')")
+            conn.commit()
+
+        systemctl_log.write_text("", encoding="utf-8")
+
+        # Hot-switch from dev -> prod
+        sw_prod = _run_install(["discord", "prod"], env=env)
+        assert sw_prod.returncode == 0
+        assert os.readlink(active_link) == "discord.prod.env"
+
+        st_prod = _run_install(["discord"], env=env)
+        assert st_prod.returncode == 0
+        assert "prod" in st_prod.stdout
+
+        # status_messages cleared for immediate repost, users table preserved
+        with sqlite3.connect(db_path) as conn:
+            rem_msgs = conn.execute("SELECT COUNT(*) FROM status_messages").fetchone()
+            rem_users = conn.execute("SELECT username FROM users").fetchall()
+        assert rem_msgs == (0,)
+        assert rem_users == [("alice",)]
+
+        # Alertmanager webhook & admin role updated to prod and both services restarted
+        am_prod = yaml.safe_load((prom_dir / "alertmanager.yml").read_text("utf-8"))
+        prod_receivers = {r["name"]: r for r in am_prod["receivers"]}
+        assert (
+            prod_receivers["discord-alerts"]["discord_configs"][0]["webhook_url"]
+            == "https://discord.invalid/api/webhooks/222/prod"
+        )
+        assert (
+            "<@&222999>"
+            in prod_receivers["discord-alerts-admin"]["discord_configs"][0]["message"]
+        )
+        prod_calls = systemctl_log.read_text(encoding="utf-8").splitlines()
+        assert "restart prometheus-alertmanager" in prod_calls
+        assert "restart ml-gate.service" in prod_calls
+
+        # Verify `check` stage under SUDO env-reset receives prod-bot-token from discord.env
+        nas_dir = Path(env["NAS_ADMIN_DIR"])
+        (nas_dir / "backup" / "ml-gate").mkdir(parents=True, exist_ok=True)
+        _write_fake_bin(
+            tmp_path / "fake-bin", "mountpoint", "#!/usr/bin/env bash\nexit 0\n"
+        )
+        _setup_fake_venv_python(opt_dir)
+        ctl_log = tmp_path / "check-ctl.log"
+        fake_ctl = opt_dir / ".venv" / "bin" / "mlgatectl"
+        fake_ctl.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf \'TOK=%s|GUILD=%s\\n\' "${{DISCORD_TOKEN:-}}" "${{MLGATE_DISCORD__GUILD_ID:-}}" >> {str(ctl_log)!r}\n'
+            'if [[ "$*" == *"backup --json"* ]]; then\n'
+            '    echo \'{"ok": true, "result": {"local_ok": true, "remote_ok": true}}\'\n'
+            "fi\n",
+            encoding="utf-8",
+        )
+        fake_ctl.chmod(0o755)
+
+        sudo_shim = _write_sudo_shim(tmp_path)
+        sudo_env = _base_env(tmp_path, extra={"SUDO": str(sudo_shim)})
+        chk = _run_install(["check"], env=sudo_env)
+        assert chk.returncode == 0
+        assert "Discord status: READY" in chk.stdout
+        assert "TOK=prod-bot-token|GUILD=222222" in ctl_log.read_text("utf-8")
 
 
 class TestProvisionTemplates:
