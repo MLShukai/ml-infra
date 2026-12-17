@@ -46,11 +46,22 @@ def _proxy_cmd() -> str:
     )
 
 
+def _guest_proxy_cmd() -> str:
+    # Escape %h/%p as %%h/%%p for the outer ssh so the middle ssh expands them to t-gate.
+    inner_proxy = shlex.quote(_proxy_cmd().replace("%", "%%"))
+    return (
+        f"ssh -i {E2E_SSH_KEY} -o BatchMode=yes -o StrictHostKeyChecking=no "
+        f"-o UserKnownHostsFile=/dev/null -o ProxyCommand={inner_proxy} "
+        f"-W %h:%p {ADMIN_USER}@{IP_GATE}"
+    )
+
+
 def _ssh_run(
     target: str,
     command: str,
     *,
     via_pve_jump: bool = True,
+    proxy_command: str | None = None,
     timeout: int = 120,
 ) -> subprocess.CompletedProcess[str]:
     cmd = [
@@ -66,7 +77,9 @@ def _ssh_run(
         "-o",
         "ConnectTimeout=10",
     ]
-    if via_pve_jump:
+    if proxy_command is not None:
+        cmd.extend(["-o", f"ProxyCommand={proxy_command}"])
+    elif via_pve_jump:
         cmd.extend(["-o", f"ProxyCommand={_proxy_cmd()}"])
     else:
         cmd.extend(["-p", PVE_SSH_PORT])
@@ -100,7 +113,12 @@ def _ssh_guest(
     *,
     timeout: int = 60,
 ) -> subprocess.CompletedProcess[str]:
-    return _ssh_run(f"{username}@{vm_ip}", command, timeout=timeout)
+    return _ssh_run(
+        f"{username}@{vm_ip}",
+        command,
+        proxy_command=_guest_proxy_cmd(),
+        timeout=timeout,
+    )
 
 
 def _ctl(
@@ -132,7 +150,11 @@ def _ctl(
 def _wait_for_guest_ssh(username: str, vm_ip: str, *, timeout_s: int = 120) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        res = _ssh_guest(username, vm_ip, "true", timeout=15)
+        try:
+            res = _ssh_guest(username, vm_ip, "true", timeout=15)
+        except subprocess.TimeoutExpired:
+            time.sleep(2)
+            continue
         if res.returncode == 0:
             return
         time.sleep(3)
@@ -224,7 +246,14 @@ class TestE2eScenarios:
         sudo_res = _ssh_guest(
             "alice",
             alice_ip,
-            "sudo -n true && sudo DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null",
+            (
+                "sudo -n true && "
+                "for _ in $(seq 1 60); do "
+                "sudo fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; "
+                "sleep 1; "
+                "done && "
+                "sudo DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null"
+            ),
             timeout=120,
         )
         assert sudo_res.returncode == 0, sudo_res.stderr
@@ -253,8 +282,12 @@ class TestE2eScenarios:
         )
         assert mount_check.returncode == 0, mount_check.stderr
 
+        # Unprivileged gop user on t-smb must be denied (0700 private user dir)
+        assert (
+            _ssh_smb("stat -c '%u' /srv/ml/users/alice/probe-alice.txt").returncode != 0
+        )
         smb_owner = _ssh_smb(
-            "stat -c '%u' /srv/ml/users/alice/probe-alice.txt /srv/ml/users/alice/docker-alice.txt"
+            "sudo stat -c '%u' /srv/ml/users/alice/probe-alice.txt /srv/ml/users/alice/docker-alice.txt"
         )
         assert smb_owner.returncode == 0
         assert all(int(u) == alice_uid for u in smb_owner.stdout.strip().splitlines())
@@ -410,26 +443,39 @@ PY""",
         _STATE["charlie_ip"] = charlie_ip
 
         bob_vm = str(_STATE["bob_vm"])
+        sql_bob_vm = bob_vm.replace("'", "''")
         _sql_exec_on_gate(
-            f"UPDATE vms SET expires_at = '2020-01-01T00:00:00+00:00' WHERE name = {shlex.quote(bob_vm)};"
+            f"UPDATE vms SET expires_at = '2020-01-01T00:00:00+00:00' WHERE name = '{sql_bob_vm}';"
         )
         tick = _ctl(["tick", "1m"])
         tick_res = cast(dict[str, object], tick["result"])
-        assert int(cast(int, tick_res["expired_shutdown"])) >= 1
-        assert int(cast(int, tick_res["dispatched"])) >= 1
+        # Either this explicit `tick 1m` or the live `ml-gate.service` 1m loop
+        # (serialized via CrossProcessMutationLock) processed the expiry & dispatch.
+        exp_cnt = int(cast(int, tick_res["expired_shutdown"]))
+        disp_cnt = int(cast(int, tick_res["dispatched"]))
+        if exp_cnt < 1 or disp_cnt < 1:
+            ev_counts = _sql_exec_on_gate(
+                "SELECT COUNT(*) FROM events WHERE kind = 'vm_expired_shutdown';"
+            )
+            qd_counts = _sql_exec_on_gate(
+                "SELECT COUNT(*) FROM events WHERE kind = 'vm_queued_started';"
+            )
+            assert int(ev_counts) >= 1 and int(qd_counts) >= 1, tick_res
 
         bob_status = _ctl(["--as", "e2e-bob", "status", "mine"])
-        bob_vms = cast(
+        bob_entries = cast(
             list[dict[str, object]],
-            cast(dict[str, object], bob_status["result"])["vms"],
+            cast(dict[str, object], bob_status["result"])["my_vms"],
         )
+        bob_vms = [cast(dict[str, object], entry["vm"]) for entry in bob_entries]
         assert any(v["name"] == bob_vm and v["state"] == "stopped" for v in bob_vms)
 
         charlie_status = _ctl(["--as", "e2e-charlie", "status", "mine"])
-        c_vms = cast(
+        c_entries = cast(
             list[dict[str, object]],
-            cast(dict[str, object], charlie_status["result"])["vms"],
+            cast(dict[str, object], charlie_status["result"])["my_vms"],
         )
+        c_vms = [cast(dict[str, object], entry["vm"]) for entry in c_entries]
         c_entry = next(v for v in c_vms if v["name"] == _STATE["charlie_vm"])
         assert c_entry["state"] == "running"
         assert c_entry["ip"] == charlie_ip
@@ -620,7 +666,9 @@ PY""",
         )
 
         del_res = _ctl(["delete", "alice", "--days", "30", "--yes"])
-        assert cast(dict[str, object], del_res["result"])["stopped_vms"] == 1
+        assert cast(dict[str, object], del_res["result"])["stopped_vms"] == [
+            "alice-final"
+        ]
         smb_disabled = _ssh_smb("sudo pdbedit -L -v alice")
         assert smb_disabled.returncode == 0
         assert re.search(r"Account Flags:.*\[[^\]]*D", smb_disabled.stdout), (

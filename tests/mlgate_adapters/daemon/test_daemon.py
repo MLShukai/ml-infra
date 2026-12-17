@@ -813,3 +813,31 @@ class TestDaemonMainCli:
             stderr=StringIO(),
         )
         assert code == 0
+
+    async def test_cross_process_mutation_lock_serializes_distinct_instances(
+        self, tmp_path: Path
+    ):
+        from mlgate_adapters.runtime import CrossProcessMutationLock
+
+        lock_path = tmp_path / "registry.db.lock"
+        lock_a = CrossProcessMutationLock(lock_path)
+        lock_b = CrossProcessMutationLock(lock_path)
+        events: list[str] = []
+
+        async with lock_a:
+            assert lock_a.locked()
+            events.append("a_acquired")
+
+            async def _acquire_b() -> None:
+                async with lock_b:
+                    events.append("b_acquired")
+
+            task_b = asyncio.create_task(_acquire_b())
+            await asyncio.sleep(0.05)
+            assert events == ["a_acquired"]
+            events.append("a_releasing")
+
+        await task_b
+        assert events == ["a_acquired", "a_releasing", "b_acquired"]
+        assert not lock_a.locked()
+        assert not lock_b.locked()

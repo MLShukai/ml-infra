@@ -232,7 +232,10 @@ class TestHttpxProxmoxHypervisor:
             b for m, p, b in calls if m == "POST" and p.endswith("/firewall/rules")
         ]
         assert len(fw_posted) == len(fw_rules)
-        assert [r["pos"] for r in fw_posted] == list(range(len(fw_rules)))
+        assert all(r["pos"] == 0 for r in fw_posted)
+        assert [r["comment"] for r in fw_posted] == [
+            r["comment"] for r in reversed(fw_rules)
+        ]
 
     async def test_create_vm_upid_failure_and_qga_timeout(self, tmp_path: Path):
         def failed_task_handler(request: httpx.Request) -> httpx.Response:
@@ -661,7 +664,10 @@ class TestHttpxProxmoxHypervisor:
             is_running=True,
         )
         exec_body = next(b for m, p, b in calls if p.endswith("/agent/exec"))
-        assert exec_body["command"] == "/bin/sh"
+        assert "extra-args" not in exec_body
+        exec_cmd = cast(list[str], exec_body["command"])
+        assert exec_cmd[0] == "/bin/sh"
+        assert exec_cmd[-1] == "alice"
         assert "ssh-ed25519 AAAA2" in str(exec_body["input-data"])
 
         calls.clear()
@@ -676,7 +682,11 @@ class TestHttpxProxmoxHypervisor:
             regenerate_identity=True,
         )
         guest_exec = next(b for m, p, b in calls if p.endswith("/agent/exec"))
-        assert guest_exec["command"] == "/usr/local/sbin/mlgate-guest-init"
+        assert "extra-args" not in guest_exec
+        assert guest_exec["command"] == [
+            "/usr/local/sbin/mlgate-guest-init",
+            "--json-stdin",
+        ]
         parsed_stdin = cast(
             dict[str, object], json.loads(str(guest_exec["input-data"]))
         )
@@ -692,7 +702,11 @@ class TestHttpxProxmoxHypervisor:
         calls.clear()
         creds = await hv.setup_desktop(node, vmid=105, username="alice")
         desk_exec = next(b for m, p, b in calls if p.endswith("/agent/exec"))
-        assert desk_exec["command"] == "/usr/local/sbin/mlgate-desktop-init"
+        assert "extra-args" not in desk_exec
+        assert desk_exec["command"] == [
+            "/usr/local/sbin/mlgate-desktop-init",
+            "--json-stdin",
+        ]
         desk_stdin = cast(dict[str, object], json.loads(str(desk_exec["input-data"])))
         assert desk_stdin["username"] == "alice"
         assert (

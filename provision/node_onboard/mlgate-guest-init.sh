@@ -16,6 +16,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+exec 3<&0
 python3 - "$TMP_ENV" <<'PYEOF'
 import ipaddress
 import json
@@ -27,7 +28,8 @@ import tempfile
 from pathlib import Path
 
 env_out = Path(sys.argv[1])
-raw = sys.stdin.read()
+with os.fdopen(3, "r", encoding="utf-8") as stdin_fh:
+    raw = stdin_fh.read()
 data = json.loads(raw)
 
 username = str(data.get("username", "")).strip()
@@ -218,6 +220,10 @@ mount_extra_ext4 1 "fast"
 mount_extra_ext4 2 "hdd"
 
 if [[ "$HAS_SMB_SECRET" == "1" && -n "$SMB_IP" ]]; then
+    cifs_nls=""
+    if modprobe nls_utf8 >/dev/null 2>&1; then
+        cifs_nls=",iocharset=utf8"
+    fi
     for share in nas datasets; do
         mnt="${HOME_DIR}/${share}"
         if ! mountpoint -q "$mnt"; then
@@ -225,11 +231,16 @@ if [[ "$HAS_SMB_SECRET" == "1" && -n "$SMB_IP" ]]; then
             chown root:root "$mnt"
             chmod 0555 "$mnt"
         fi
-        upsert_fstab "$mnt" "//${SMB_IP}/${share} ${mnt} cifs credentials=/root/.nas-credentials,uid=${TARGET_UID},gid=${TARGET_UID},iocharset=utf8,_netdev,nofail,x-systemd.automount 0 0"
+        upsert_fstab "$mnt" "//${SMB_IP}/${share} ${mnt} cifs credentials=/root/.nas-credentials,uid=${TARGET_UID},gid=${TARGET_UID}${cifs_nls},_netdev,nofail,x-systemd.automount 0 0"
     done
     systemctl daemon-reload || true
     for share in nas datasets; do
         mnt="${HOME_DIR}/${share}"
-        mount "$mnt" || true
+        for _ in 1 2 3; do
+            if mountpoint -q "$mnt" || mount "$mnt"; then
+                break
+            fi
+            sleep 1
+        done
     done
 fi

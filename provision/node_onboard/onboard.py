@@ -354,6 +354,14 @@ class ProxmoxNodeProvisioner:
     async def _configure_firewall_and_monitoring(
         self, runner: SshRunner, node: Node
     ) -> None:
+        # Write host.fw before enabling cluster.fw so pve-firewall never sees
+        # cluster enable=1 without ml-gate's SSH/API allowlist in place.
+        await write_remote_file(
+            runner,
+            f"/etc/pve/nodes/{node.name}/host.fw",
+            _render_host_fw(self._core_config),
+            mode="0644",
+        )
         cluster_fw_res = await runner.run(
             "test -f /etc/pve/firewall/cluster.fw && cat /etc/pve/firewall/cluster.fw"
         )
@@ -364,12 +372,6 @@ class ProxmoxNodeProvisioner:
             runner,
             "/etc/pve/firewall/cluster.fw",
             _merge_cluster_fw(existing_cluster_fw),
-            mode="0644",
-        )
-        await write_remote_file(
-            runner,
-            f"/etc/pve/nodes/{node.name}/host.fw",
-            _render_host_fw(self._core_config),
             mode="0644",
         )
         await run_checked(

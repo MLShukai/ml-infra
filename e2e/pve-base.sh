@@ -87,13 +87,17 @@ qemu-system-x86_64 \
     -no-reboot \
     -drive "file=${PVE_BASE_IMAGE},if=none,id=drive-os,format=qcow2" \
     -device virtio-blk-pci,drive=drive-os,serial=mlgate-os \
+    -drive "file=${PVE_FAST_BASE_IMAGE},if=none,id=drive-fast,format=qcow2" \
+    -device virtio-blk-pci,drive=drive-fast,serial=mlgate-fast \
+    -drive "file=${PVE_HDD_BASE_IMAGE},if=none,id=drive-hdd,format=qcow2" \
+    -device virtio-blk-pci,drive=drive-hdd,serial=mlgate-hdd \
     -cdrom "${PVE_ISO}" -boot d \
     -netdev user,id=net0 \
     -device virtio-net-pci,netdev=net0 \
     -display none -serial mon:stdio </dev/null
 
 echo "==> Phase 2: Booting pve-base for first-boot provisioning (fast + hdd + templates)..."
-rm -f "${PVE_FIRSTBOOT_PID}"
+rm -f "${PVE_FIRSTBOOT_PID}" "${ARTIFACTS_DIR}/pve-firstboot-serial.log"
 qemu-system-x86_64 \
     -enable-kvm -cpu host -smp 8 -m 12288 \
     -drive "file=${PVE_BASE_IMAGE},if=none,id=drive-os,format=qcow2" \
@@ -104,6 +108,7 @@ qemu-system-x86_64 \
     -device virtio-blk-pci,drive=drive-hdd,serial=mlgate-hdd \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${PVE_SSH_PORT}-:22" \
     -device virtio-net-pci,netdev=net0 \
+    -serial "file:${ARTIFACTS_DIR}/pve-firstboot-serial.log" \
     -display none -daemonize -pidfile "${PVE_FIRSTBOOT_PID}" </dev/null
 
 QEMU_PID=$(cat "${PVE_FIRSTBOOT_PID}")

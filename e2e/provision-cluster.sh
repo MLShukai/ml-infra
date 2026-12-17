@@ -83,40 +83,40 @@ done
 
 echo "==> Configuring apt-cacher-ng HTTP proxy on t-gate and t-smb..."
 for ip in "${INFRA_VM_IPS[@]}"; do
-    ssh_vm "${ip}" "sudo tee /etc/apt/apt.conf.d/02proxy >/dev/null <<'EOF'
-Acquire::http::Proxy \"http://10.0.2.2:3142\";
-Acquire::https::Proxy \"DIRECT\";
-EOF"
+    ssh_vm "${ip}" "sudo tee /etc/apt/apt.conf.d/02proxy >/dev/null" <<'EOF'
+Acquire::http::Proxy "http://10.0.2.2:3142";
+Acquire::https::Proxy "DIRECT";
+EOF
 done
 
 echo "==> Provisioning t-smb (${IP_SMB})..."
 scp_to_vm "${E2E_SSH_KEY}.pub" "${IP_SMB}" "/tmp/e2e_root_ed25519.pub"
 scp_to_vm "${BACKUP_SFTP_KEY}.pub" "${IP_SMB}" "/tmp/backup_sftp_ed25519.pub"
-ssh_vm "${IP_SMB}" "bash -ceu '
-    sudo hostnamectl set-hostname t-smb
-    sudo DEBIAN_FRONTEND=noninteractive apt-get update
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        openssh-server python3 restic samba
+ssh_vm "${IP_SMB}" "bash -eu -s" <<'REMOTE_SMB_EOF'
+sudo hostnamectl set-hostname t-smb
+sudo DEBIAN_FRONTEND=noninteractive apt-get update
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    openssh-server python3 restic samba
 
-    sudo install -d -o root -g root -m 0755 /srv/ml/users /var/lib/ml-smb /etc/ml-smb
-    sudo install -d -o root -g root -m 1777 /srv/ml/datasets
-    if ! getent group mlusers >/dev/null 2>&1; then
-        sudo groupadd -g 19999 mlusers
-    fi
+sudo install -d -o root -g root -m 0755 /srv/ml/users /var/lib/ml-smb /etc/ml-smb
+sudo install -d -o root -g root -m 1777 /srv/ml/datasets
+if ! getent group mlusers >/dev/null 2>&1; then
+    sudo groupadd -g 19999 mlusers
+fi
 
-    sudo install -d -o root -g root -m 0700 /root/.ssh
-    sudo install -o root -g root -m 0600 /tmp/e2e_root_ed25519.pub /root/.ssh/authorized_keys
-    rm -f /tmp/e2e_root_ed25519.pub
+sudo install -d -o root -g root -m 0700 /root/.ssh
+sudo install -o root -g root -m 0600 /tmp/e2e_root_ed25519.pub /root/.ssh/authorized_keys
+rm -f /tmp/e2e_root_ed25519.pub
 
-    if ! id mlgate-backup >/dev/null 2>&1; then
-        sudo useradd -m -s /bin/bash mlgate-backup
-    fi
-    sudo install -d -o mlgate-backup -g mlgate-backup -m 0700 /srv/restic-remote /home/mlgate-backup/.ssh
-    sudo chown -R mlgate-backup:mlgate-backup /srv/restic-remote
-    sudo install -o mlgate-backup -g mlgate-backup -m 0600 /tmp/backup_sftp_ed25519.pub /home/mlgate-backup/.ssh/authorized_keys
-    rm -f /tmp/backup_sftp_ed25519.pub
+if ! id mlgate-backup >/dev/null 2>&1; then
+    sudo useradd -m -s /bin/bash mlgate-backup
+fi
+sudo install -d -o mlgate-backup -g mlgate-backup -m 0700 /srv/restic-remote /home/mlgate-backup/.ssh
+sudo chown -R mlgate-backup:mlgate-backup /srv/restic-remote
+sudo install -o mlgate-backup -g mlgate-backup -m 0600 /tmp/backup_sftp_ed25519.pub /home/mlgate-backup/.ssh/authorized_keys
+rm -f /tmp/backup_sftp_ed25519.pub
 
-    sudo tee /etc/samba/smb.conf >/dev/null <<\"SMBCONF\"
+sudo tee /etc/samba/smb.conf >/dev/null <<'SMBCONF'
 [global]
     workgroup = WORKGROUP
     server string = t-smb
@@ -153,13 +153,28 @@ ssh_vm "${IP_SMB}" "bash -ceu '
     force directory mode = 0755
 SMBCONF
 
-    sudo systemctl enable --now smbd
-    sudo systemctl restart smbd
+sudo systemctl enable --now smbd
+sudo systemctl restart smbd
 
-    if ! sudo test -f /srv/restic-remote/config; then
-        sudo -u mlgate-backup RESTIC_PASSWORD=e2e-restic-password restic -r /srv/restic-remote init
-    fi
-'"
+if ! sudo test -f /srv/restic-remote/config; then
+    sudo -u mlgate-backup RESTIC_PASSWORD=e2e-restic-password restic -r /srv/restic-remote init
+fi
+REMOTE_SMB_EOF
+
+echo "==> Pre-seeding E2E datacenter firewall allowlist (SLIRP + virtual gateway DNS)..."
+ssh_pve "bash -eu -s" <<'REMOTE_PVE_FW_EOF'
+mkdir -p /etc/pve/firewall
+cat > /etc/pve/firewall/cluster.fw <<'FW'
+[OPTIONS]
+enable: 0
+
+[RULES]
+IN ACCEPT -source 10.0.2.0/24 -p tcp -dport 22 -log nolog # E2E QEMU SLIRP SSH
+IN ACCEPT -source 10.0.2.0/24 -p tcp -dport 8006 -log nolog # E2E QEMU SLIRP API
+IN ACCEPT -source 192.168.248.0/22 -dest 192.168.248.1 -p udp -dport 53 -log nolog # E2E gateway DNS
+IN ACCEPT -source 192.168.248.0/22 -dest 192.168.248.1 -p tcp -dport 53 -log nolog # E2E gateway DNS
+FW
+REMOTE_PVE_FW_EOF
 
 echo "==> Building Proxmox VM templates (9000, 9001, 9011, 9002) on pve-e2e-a..."
 ssh_pve "mkdir -p /var/lib/mlgate-templates"
@@ -169,32 +184,32 @@ scp_to_pve "provision/node_onboard/mlgate-gpu-metrics.sh" "/var/lib/mlgate-templ
 scp_to_pve "e2e/fake-bin/nvidia-smi" "/var/lib/mlgate-templates/nvidia-smi"
 scp_to_pve "e2e/fake-bin/rocm-smi" "/var/lib/mlgate-templates/rocm-smi"
 
-ssh_pve "bash -ceu '
-    STAGE=/var/lib/mlgate-templates
-    BASE_IMG=/var/lib/vz/template/iso/noble-server-cloudimg-amd64.img
-    chmod 0755 \"\${STAGE}/mlgate-guest-init\" \"\${STAGE}/mlgate-desktop-init\" \
-        \"\${STAGE}/mlgate-gpu-metrics\" \"\${STAGE}/nvidia-smi\" \"\${STAGE}/rocm-smi\"
+ssh_pve "bash -eu -s" <<'REMOTE_PVE_TPL_EOF'
+STAGE=/var/lib/mlgate-templates
+BASE_IMG=/var/lib/vz/template/iso/noble-server-cloudimg-amd64.img
+chmod 0755 "${STAGE}/mlgate-guest-init" "${STAGE}/mlgate-desktop-init" \
+    "${STAGE}/mlgate-gpu-metrics" "${STAGE}/nvidia-smi" "${STAGE}/rocm-smi"
 
-    cat > \"\${STAGE}/99-mlgate-sshd.conf\" <<\"EOF\"
+cat > "${STAGE}/99-mlgate-sshd.conf" <<'EOF'
 # Managed by ml-gate node onboarding
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 EOF
 
-    cat > \"\${STAGE}/99-mlgate-cloud.cfg\" <<\"EOF\"
+cat > "${STAGE}/99-mlgate-cloud.cfg" <<'EOF'
 #cloud-config
 # Managed by ml-gate: cloud-init uses ciuser from Proxmox API instead
 users: []
 disable_root: true
 EOF
 
-    cat > \"\${STAGE}/02proxy\" <<\"EOF\"
-Acquire::http::Proxy \"http://10.0.2.2:3142\";
-Acquire::https::Proxy \"DIRECT\";
+cat > "${STAGE}/02proxy" <<'EOF'
+Acquire::http::Proxy "http://10.0.2.2:3142";
+Acquire::https::Proxy "DIRECT";
 EOF
 
-    cat > \"\${STAGE}/mlgate-gpu-metrics.service\" <<\"EOF\"
+cat > "${STAGE}/mlgate-gpu-metrics.service" <<'EOF'
 [Unit]
 Description=ml-gate VM GPU metrics exporter
 After=network.target
@@ -204,7 +219,7 @@ Type=oneshot
 ExecStart=/usr/local/sbin/mlgate-gpu-metrics
 EOF
 
-    cat > \"\${STAGE}/mlgate-gpu-metrics.timer\" <<\"EOF\"
+cat > "${STAGE}/mlgate-gpu-metrics.timer" <<'EOF'
 [Unit]
 Description=Run ml-gate VM GPU metrics exporter every minute
 
@@ -217,131 +232,143 @@ AccuracySec=5s
 WantedBy=timers.target
 EOF
 
-    cat > \"\${STAGE}/nvidia-mlgate.conf\" <<\"EOF\"
+cat > "${STAGE}/nvidia-mlgate.conf" <<'EOF'
 # Managed by ml-gate: allow non-admin GPU profiling inside tenant VMs
 options nvidia NVreg_RestrictProfilingToAdminUsers=0
 EOF
 
-    build_tpl() {
-        local vmid=\"\$1\"
-        local name=\"\$2\"
-        local kind=\"\$3\"
-        local work_img=\"\${STAGE}/work-\${vmid}.img\"
-        local custom_sh=\"\${STAGE}/customize-\${vmid}.sh\"
+build_tpl() {
+    local vmid="$1"
+    local name="$2"
+    local kind="$3"
+    local work_img="${STAGE}/work-${vmid}.img"
+    local custom_sh="${STAGE}/customize-${vmid}.sh"
 
-        if /usr/sbin/qm config \"\${vmid}\" >/dev/null 2>&1; then
-            /usr/sbin/qm stop \"\${vmid}\" >/dev/null 2>&1 || true
-            /usr/sbin/qm destroy \"\${vmid}\" --purge 1 --destroy-unreferenced-disks 1
-        fi
+    if /usr/sbin/qm config "${vmid}" >/dev/null 2>&1; then
+        /usr/sbin/qm stop "${vmid}" >/dev/null 2>&1 || true
+        /usr/sbin/qm destroy "${vmid}" --purge 1 --destroy-unreferenced-disks 1
+    fi
 
-        cp -f \"\${BASE_IMG}\" \"\${work_img}\"
+    cp -f "${BASE_IMG}" "${work_img}"
 
-        {
-            echo \"#!/usr/bin/env bash\"
-            echo \"set -euo pipefail\"
-            echo \"export DEBIAN_FRONTEND=noninteractive\"
-            echo \"apt-get update\"
-            echo \"apt-get install -y --no-install-recommends qemu-guest-agent openssh-server cloud-init\"
-            echo \"systemctl enable qemu-guest-agent\"
-            echo \"systemctl enable ssh || systemctl enable sshd || true\"
-            if [ \"\${kind}\" != \"raw\" ]; then
-                echo \"apt-get install -y --no-install-recommends ca-certificates curl git jq cifs-utils prometheus-node-exporter python3 docker.io busybox-static\"
-                echo \"install -d -m 0755 /var/lib/prometheus/node-exporter\"
-                echo \"mkdir -p /tmp/bb-rootfs/bin\"
-                echo \"cp /bin/busybox /tmp/bb-rootfs/bin/busybox\"
-                echo \"for applet in sh echo cat touch ls test stat rm mkdir; do ln -s busybox /tmp/bb-rootfs/bin/\\\${applet}; done\"
-                echo \"tar -C /tmp/bb-rootfs -cf /opt/mlgate-e2e-sh.tar .\"
-                echo \"rm -rf /tmp/bb-rootfs\"
-                echo \"cat > /etc/systemd/system/mlgate-e2e-docker-preload.service <<'DOCKERPRELOAD'\"
-                echo \"[Unit]\"
-                echo \"Description=Preload local e2e-busybox image into Docker\"
-                echo \"After=docker.service\"
-                echo \"Requires=docker.service\"
-                echo \"\"
-                echo \"[Service]\"
-                echo \"Type=oneshot\"
-                echo \"RemainAfterExit=yes\"
-                echo \"ExecStart=/bin/sh -c 'docker image inspect e2e-busybox:latest >/dev/null 2>&1 || docker import /opt/mlgate-e2e-sh.tar e2e-busybox:latest'\"
-                echo \"\"
-                echo \"[Install]\"
-                echo \"WantedBy=multi-user.target\"
-                echo \"DOCKERPRELOAD\"
-                echo \"systemctl enable docker prometheus-node-exporter mlgate-gpu-metrics.timer mlgate-e2e-docker-preload.service\"
-            fi
-            if [ \"\${kind}\" = \"desktop-nvidia\" ]; then
-                echo \"apt-get install -y --no-install-recommends openssl\"
-            fi
-            echo \"cloud-init clean --logs || true\"
-            echo \"truncate -s 0 /etc/machine-id\"
-            echo \"rm -f /etc/ssh/ssh_host_*\"
-        } > \"\${custom_sh}\"
-        chmod 0755 \"\${custom_sh}\"
+    cat > "${custom_sh}" <<'CUSTOM_COMMON_HEAD'
+#!/bin/sh
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y --no-install-recommends qemu-guest-agent openssh-server cloud-init
+systemctl enable qemu-guest-agent
+systemctl enable ssh || systemctl enable sshd || true
+CUSTOM_COMMON_HEAD
 
-        local vc_args=(
-            -a \"\${work_img}\"
-            --copy-in \"\${STAGE}/02proxy:/etc/apt/apt.conf.d\"
-            --copy-in \"\${STAGE}/mlgate-guest-init:/usr/local/sbin\"
-            --copy-in \"\${STAGE}/99-mlgate-cloud.cfg:/etc/cloud/cloud.cfg.d\"
-            --copy-in \"\${STAGE}/99-mlgate-sshd.conf:/etc/ssh/sshd_config.d\"
+    if [ "${kind}" != "raw" ]; then
+        cat >> "${custom_sh}" <<'CUSTOM_NONRAW'
+apt-get install -y --no-install-recommends ca-certificates curl git jq cifs-utils prometheus-node-exporter python3 docker.io busybox-static
+install -d -m 0755 /var/lib/prometheus/node-exporter /opt
+mkdir -p /tmp/bb-rootfs/bin
+cp /bin/busybox /tmp/bb-rootfs/bin/busybox
+for applet in sh echo cat touch ls test stat rm mkdir; do
+    ln -s busybox "/tmp/bb-rootfs/bin/${applet}"
+done
+tar -C /tmp/bb-rootfs -cf /opt/mlgate-e2e-sh.tar .
+rm -rf /tmp/bb-rootfs
+cat > /etc/systemd/system/mlgate-e2e-docker-preload.service <<'DOCKERPRELOAD'
+[Unit]
+Description=Preload local e2e-busybox image into Docker
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'docker image inspect e2e-busybox:latest >/dev/null 2>&1 || docker import /opt/mlgate-e2e-sh.tar e2e-busybox:latest'
+
+[Install]
+WantedBy=multi-user.target
+DOCKERPRELOAD
+systemctl enable docker prometheus-node-exporter mlgate-gpu-metrics.timer mlgate-e2e-docker-preload.service
+CUSTOM_NONRAW
+    fi
+
+    if [ "${kind}" = "desktop-nvidia" ]; then
+        cat >> "${custom_sh}" <<'CUSTOM_DESKTOP'
+apt-get install -y --no-install-recommends openssl
+CUSTOM_DESKTOP
+    fi
+
+    cat >> "${custom_sh}" <<'CUSTOM_TAIL'
+rm -f /etc/apt/apt.conf.d/02proxy
+cloud-init clean --logs || true
+truncate -s 0 /etc/machine-id
+rm -f /etc/ssh/ssh_host_*
+CUSTOM_TAIL
+    chmod 0755 "${custom_sh}"
+
+    local vc_args=(
+        -a "${work_img}"
+        --copy-in "${STAGE}/02proxy:/etc/apt/apt.conf.d"
+        --copy-in "${STAGE}/mlgate-guest-init:/usr/local/sbin"
+        --copy-in "${STAGE}/99-mlgate-cloud.cfg:/etc/cloud/cloud.cfg.d"
+        --copy-in "${STAGE}/99-mlgate-sshd.conf:/etc/ssh/sshd_config.d"
+    )
+    if [ "${kind}" != "raw" ]; then
+        vc_args+=(
+            --copy-in "${STAGE}/mlgate-gpu-metrics:/usr/local/sbin"
+            --copy-in "${STAGE}/mlgate-gpu-metrics.service:/etc/systemd/system"
+            --copy-in "${STAGE}/mlgate-gpu-metrics.timer:/etc/systemd/system"
         )
-        if [ \"\${kind}\" != \"raw\" ]; then
+    fi
+    case "${kind}" in
+        default-nvidia)
             vc_args+=(
-                --copy-in \"\${STAGE}/mlgate-gpu-metrics:/usr/local/sbin\"
-                --copy-in \"\${STAGE}/mlgate-gpu-metrics.service:/etc/systemd/system\"
-                --copy-in \"\${STAGE}/mlgate-gpu-metrics.timer:/etc/systemd/system\"
+                --copy-in "${STAGE}/nvidia-smi:/usr/local/bin"
+                --copy-in "${STAGE}/nvidia-mlgate.conf:/etc/modprobe.d"
             )
-        fi
-        case \"\${kind}\" in
-            default-nvidia)
-                vc_args+=(
-                    --copy-in \"\${STAGE}/nvidia-smi:/usr/local/bin\"
-                    --copy-in \"\${STAGE}/nvidia-mlgate.conf:/etc/modprobe.d\"
-                )
-                ;;
-            default-amd)
-                vc_args+=(--copy-in \"\${STAGE}/rocm-smi:/usr/local/bin\")
-                ;;
-            desktop-nvidia)
-                vc_args+=(
-                    --copy-in \"\${STAGE}/nvidia-smi:/usr/local/bin\"
-                    --copy-in \"\${STAGE}/nvidia-mlgate.conf:/etc/modprobe.d\"
-                    --copy-in \"\${STAGE}/mlgate-desktop-init:/usr/local/sbin\"
-                )
-                ;;
-        esac
-        vc_args+=(--run \"\${custom_sh}\")
+            ;;
+        default-amd)
+            vc_args+=(--copy-in "${STAGE}/rocm-smi:/usr/local/bin")
+            ;;
+        desktop-nvidia)
+            vc_args+=(
+                --copy-in "${STAGE}/nvidia-smi:/usr/local/bin"
+                --copy-in "${STAGE}/nvidia-mlgate.conf:/etc/modprobe.d"
+                --copy-in "${STAGE}/mlgate-desktop-init:/usr/local/sbin"
+            )
+            ;;
+    esac
+    vc_args+=(--run "${custom_sh}")
 
-        virt-customize \"\${vc_args[@]}\"
-        /usr/sbin/qm create \"\${vmid}\" --name \"\${name}\" \
-            --memory 2048 --cores 2 --machine q35 --bios ovmf \
-            --scsihw virtio-scsi-single \
-            --net0 virtio,bridge=vmbr1,firewall=1 \
-            --serial0 socket --vga serial0 --agent enabled=1
-        /usr/sbin/qm importdisk \"\${vmid}\" \"\${work_img}\" local-zfs
-        /usr/sbin/qm set \"\${vmid}\" \
-            --scsi0 \"local-zfs:vm-\${vmid}-disk-0,discard=on,iothread=1\" \
-            --efidisk0 local-zfs:1,efitype=4m,pre-enrolled-keys=0 \
-            --ide2 local-zfs:cloudinit \
-            --boot order=scsi0
-        /usr/sbin/qm template \"\${vmid}\"
-        rm -f \"\${work_img}\" \"\${custom_sh}\"
-    }
+    virt-customize "${vc_args[@]}"
+    /usr/sbin/qm create "${vmid}" --name "${name}" \
+        --memory 2048 --cores 2 --machine q35 --bios ovmf \
+        --scsihw virtio-scsi-single \
+        --net0 virtio,bridge=vmbr1,firewall=1 \
+        --serial0 socket --vga serial0 --agent enabled=1
+    /usr/sbin/qm importdisk "${vmid}" "${work_img}" local-zfs
+    /usr/sbin/qm set "${vmid}" \
+        --scsi0 "local-zfs:vm-${vmid}-disk-0,discard=on,iothread=1" \
+        --efidisk0 local-zfs:1,efitype=4m,pre-enrolled-keys=0 \
+        --ide2 local-zfs:cloudinit \
+        --boot order=scsi0
+    /usr/sbin/qm template "${vmid}"
+    rm -f "${work_img}" "${custom_sh}"
+}
 
-    build_tpl 9000 tpl-ubuntu-raw raw
-    build_tpl 9001 tpl-ubuntu-default-nvidia default-nvidia
-    build_tpl 9011 tpl-ubuntu-default-amd default-amd
-    build_tpl 9002 tpl-ubuntu-desktop-nvidia desktop-nvidia
-'"
+build_tpl 9000 tpl-ubuntu-raw raw
+build_tpl 9001 tpl-ubuntu-default-nvidia default-nvidia
+build_tpl 9011 tpl-ubuntu-default-amd default-amd
+build_tpl 9002 tpl-ubuntu-desktop-nvidia desktop-nvidia
+REMOTE_PVE_TPL_EOF
 
 echo "==> Provisioning t-gate (${IP_GATE})..."
-ssh_vm "${IP_GATE}" "bash -ceu '
-    sudo hostnamectl set-hostname t-gate
-    sudo DEBIAN_FRONTEND=noninteractive apt-get update
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates curl git iptables openssh-client openssl \
-        prometheus prometheus-alertmanager prometheus-node-exporter python3 restic rsync
-    sudo mkdir -p /opt/ml-gate
-'"
+ssh_vm "${IP_GATE}" "bash -eu -s" <<'REMOTE_GATE_PKG_EOF'
+sudo hostnamectl set-hostname t-gate
+sudo DEBIAN_FRONTEND=noninteractive apt-get update
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl git iptables openssh-client openssl \
+    prometheus prometheus-alertmanager prometheus-node-exporter python3 restic rsync sqlite3
+sudo mkdir -p /opt/ml-gate
+REMOTE_GATE_PKG_EOF
 
 rsync -a --delete \
     --rsync-path="sudo rsync" \
@@ -352,6 +379,7 @@ rsync -a --delete \
     --exclude=".ruff_cache/" \
     --exclude="__pycache__/" \
     --exclude="e2e/.tofu/" \
+    --exclude="e2e/tofu/.terraform/" \
     --exclude=".coverage" \
     --exclude="htmlcov/" \
     /workspace/ "${ADMIN_USER}@${IP_GATE}:/opt/ml-gate/"
@@ -360,53 +388,53 @@ scp_to_vm "${E2E_SSH_KEY}" "${IP_GATE}" "/tmp/e2e_id_ed25519"
 scp_to_vm "${E2E_SSH_KEY}.pub" "${IP_GATE}" "/tmp/e2e_id_ed25519.pub"
 scp_to_vm "${BACKUP_SFTP_KEY}" "${IP_GATE}" "/tmp/backup_sftp_ed25519"
 
-ssh_vm "${IP_GATE}" "bash -ceu '
-    sudo git config --system --add safe.directory /opt/ml-gate
-    sudo git -C /opt/ml-gate config user.name \"E2E Test\"
-    sudo git -C /opt/ml-gate config user.email \"e2e@example.invalid\"
-    if [ -n \"\$(sudo git -C /opt/ml-gate status --porcelain)\" ]; then
-        sudo git -C /opt/ml-gate add -A
-        sudo git -C /opt/ml-gate commit -m \"e2e: snapshot synced workspace\"
-    fi
+ssh_vm "${IP_GATE}" "bash -eu -s" <<'REMOTE_GATE_CFG_EOF'
+sudo git config --system --add safe.directory /opt/ml-gate
+sudo git -C /opt/ml-gate config user.name "E2E Test"
+sudo git -C /opt/ml-gate config user.email "e2e@example.invalid"
+if [ -n "$(sudo git -C /opt/ml-gate status --porcelain)" ]; then
+    sudo git -C /opt/ml-gate add -A
+    sudo git -C /opt/ml-gate commit -m "e2e: snapshot synced workspace"
+fi
 
-    if ! command -v uv >/dev/null 2>&1; then
-        curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR=/usr/local/bin sh
-    fi
-    sudo UV_PROJECT_ENVIRONMENT=/opt/ml-gate/.venv UV_LINK_MODE=copy \
-        uv sync --project /opt/ml-gate --frozen
+if ! command -v uv >/dev/null 2>&1; then
+    curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR=/usr/local/bin sh
+fi
+sudo UV_PROJECT_ENVIRONMENT=/opt/ml-gate/.venv UV_LINK_MODE=copy \
+    /usr/local/bin/uv sync --project /opt/ml-gate --frozen
 
-    sudo install -d -o root -g root -m 0700 /etc/ml-gate /etc/ml-gate/ssh /root/.ssh
-    sudo install -d -o root -g root -m 0755 /var/lib/ml-gate /var/lib/ml-gate/snapshot /var/lib/ml-gate/backup
-    sudo install -o root -g root -m 0600 /tmp/e2e_id_ed25519 /etc/ml-gate/ssh/id_ed25519
-    sudo install -o root -g root -m 0644 /tmp/e2e_id_ed25519.pub /etc/ml-gate/ssh/id_ed25519.pub
-    sudo install -o root -g root -m 0600 /tmp/backup_sftp_ed25519 /etc/ml-gate/ssh/backup_sftp_ed25519
-    rm -f /tmp/e2e_id_ed25519 /tmp/e2e_id_ed25519.pub /tmp/backup_sftp_ed25519
+sudo install -d -o root -g root -m 0700 /etc/ml-gate /etc/ml-gate/ssh /root/.ssh
+sudo install -d -o root -g root -m 0755 /var/lib/ml-gate /var/lib/ml-gate/snapshot /var/lib/ml-gate/backup
+sudo install -o root -g root -m 0600 /tmp/e2e_id_ed25519 /etc/ml-gate/ssh/id_ed25519
+sudo install -o root -g root -m 0644 /tmp/e2e_id_ed25519.pub /etc/ml-gate/ssh/id_ed25519.pub
+sudo install -o root -g root -m 0600 /tmp/backup_sftp_ed25519 /etc/ml-gate/ssh/backup_sftp_ed25519
+rm -f /tmp/e2e_id_ed25519 /tmp/e2e_id_ed25519.pub /tmp/backup_sftp_ed25519
 
-    if ! sudo test -f /var/lib/ml-gate/backup/config; then
-        sudo RESTIC_PASSWORD=e2e-restic-password restic -r /var/lib/ml-gate/backup init
-    fi
+if ! sudo test -f /var/lib/ml-gate/backup/config; then
+    sudo RESTIC_PASSWORD=e2e-restic-password restic -r /var/lib/ml-gate/backup init
+fi
 
-    ssh-keyscan -H 192.168.250.11 192.168.250.20 > /tmp/e2e_known_hosts
-    sudo install -o root -g root -m 0644 /tmp/e2e_known_hosts /etc/ml-gate/ssh/known_hosts
-    sudo install -o root -g root -m 0644 /tmp/e2e_known_hosts /root/.ssh/known_hosts
-    rm -f /tmp/e2e_known_hosts
+ssh-keyscan -H 192.168.250.11 192.168.250.20 > /tmp/e2e_known_hosts
+sudo install -o root -g root -m 0644 /tmp/e2e_known_hosts /etc/ml-gate/ssh/known_hosts
+sudo install -o root -g root -m 0644 /tmp/e2e_known_hosts /root/.ssh/known_hosts
+rm -f /tmp/e2e_known_hosts
 
-    # E2E PVE API shim: expose 2 virtual RTX 4090 GPUs on /hardware/pci and virtualize hostpci*
-    # while forwarding all Proxmox REST calls to real pveproxy on 192.168.250.20:8006.
-    if ! id pve-shim >/dev/null 2>&1; then
-        sudo useradd -r -s /usr/sbin/nologin pve-shim
-    fi
-    sudo install -d -o pve-shim -g pve-shim -m 0700 /run/pve-e2e-shim
-    if [ ! -f /etc/ml-gate/pve-shim.key ]; then
-        sudo openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
-            -subj \"/CN=192.168.250.20\" \
-            -keyout /etc/ml-gate/pve-shim.key \
-            -out /etc/ml-gate/pve-shim.crt >/dev/null 2>&1
-        sudo chown pve-shim:pve-shim /etc/ml-gate/pve-shim.key /etc/ml-gate/pve-shim.crt
-        sudo chmod 0600 /etc/ml-gate/pve-shim.key
-    fi
+# E2E PVE API shim: expose 2 virtual RTX 4090 GPUs on /hardware/pci and virtualize hostpci*
+# while forwarding all Proxmox REST calls to real pveproxy on 192.168.250.20:8006.
+if ! id pve-shim >/dev/null 2>&1; then
+    sudo useradd -r -s /usr/sbin/nologin pve-shim
+fi
+sudo install -d -o pve-shim -g pve-shim -m 0700 /etc/pve-e2e-shim /run/pve-e2e-shim
+if [ ! -f /etc/pve-e2e-shim/pve-shim.key ]; then
+    sudo openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+        -subj "/CN=192.168.250.20" \
+        -keyout /etc/pve-e2e-shim/pve-shim.key \
+        -out /etc/pve-e2e-shim/pve-shim.crt >/dev/null 2>&1
+    sudo chown pve-shim:pve-shim /etc/pve-e2e-shim/pve-shim.key /etc/pve-e2e-shim/pve-shim.crt
+    sudo chmod 0600 /etc/pve-e2e-shim/pve-shim.key
+fi
 
-    sudo tee /usr/local/bin/pve-e2e-api-shim.py >/dev/null <<\"SHIM\"
+sudo tee /usr/local/bin/pve-e2e-api-shim.py >/dev/null <<'SHIM'
 #!/usr/bin/env python3
 import http.server
 import json
@@ -417,44 +445,44 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-UPSTREAM = \"https://192.168.250.20:8006\"
-STATE_FILE = Path(\"/run/pve-e2e-shim/hostpci.json\")
+UPSTREAM = "https://192.168.250.20:8006"
+STATE_FILE = Path("/run/pve-e2e-shim/hostpci.json")
 LOCK = threading.Lock()
 VIRTUAL_GPUS = [
     {
-        \"id\": \"0000:81:00.0\",
-        \"class\": \"0x030000\",
-        \"vendor\": \"0x10de\",
-        \"vendor_name\": \"NVIDIA Corporation\",
-        \"device\": \"0x2684\",
-        \"device_name\": \"AD102 [GeForce RTX 4090]\",
-        \"iommugroup\": 81,
+        "id": "0000:81:00.0",
+        "class": "0x030000",
+        "vendor": "0x10de",
+        "vendor_name": "NVIDIA Corporation",
+        "device": "0x2684",
+        "device_name": "AD102 [GeForce RTX 4090]",
+        "iommugroup": 81,
     },
     {
-        \"id\": \"0000:82:00.0\",
-        \"class\": \"0x030000\",
-        \"vendor\": \"0x10de\",
-        \"vendor_name\": \"NVIDIA Corporation\",
-        \"device\": \"0x2684\",
-        \"device_name\": \"AD102 [GeForce RTX 4090]\",
-        \"iommugroup\": 82,
+        "id": "0000:82:00.0",
+        "class": "0x030000",
+        "vendor": "0x10de",
+        "vendor_name": "NVIDIA Corporation",
+        "device": "0x2684",
+        "device_name": "AD102 [GeForce RTX 4090]",
+        "iommugroup": 82,
     },
 ]
-HOSTPCI_KEY_RE = re.compile(r\"^hostpci\\d+$\")
-CONFIG_PATH_RE = re.compile(r\"^/api2/json/nodes/([^/]+)/qemu/(\\d+)/config$\")
-VM_PATH_RE = re.compile(r\"^/api2/json/nodes/([^/]+)/qemu/(\\d+)$\")
-PCI_PATH_RE = re.compile(r\"^/api2/json/nodes/([^/]+)/hardware/pci$\")
+HOSTPCI_KEY_RE = re.compile(r"^hostpci\d+$")
+CONFIG_PATH_RE = re.compile(r"^/api2/json/nodes/([^/]+)/qemu/(\d+)/config$")
+VM_PATH_RE = re.compile(r"^/api2/json/nodes/([^/]+)/qemu/(\d+)$")
+PCI_PATH_RE = re.compile(r"^/api2/json/nodes/([^/]+)/hardware/pci$")
 
 
 def _load_state() -> dict[str, dict[str, str]]:
     if STATE_FILE.is_file():
-        return json.loads(STATE_FILE.read_text(encoding=\"utf-8\"))
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
     return {}
 
 
 def _save_state(state: dict[str, dict[str, str]]) -> None:
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(state), encoding=\"utf-8\")
+    STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
 
 
 class ProxyHandler(http.server.BaseHTTPRequestHandler):
@@ -463,10 +491,18 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         headers = {
             k: v
             for k, v in self.headers.items()
-            if k.lower() not in {\"host\", \"content-length\", \"transfer-encoding\", \"connection\"}
+            if k.lower()
+            not in {
+                "host",
+                "content-length",
+                "transfer-encoding",
+                "connection",
+                "accept-encoding",
+            }
         }
+        headers["Accept-Encoding"] = "identity"
         if body is not None:
-            headers[\"Content-Length\"] = str(len(body))
+            headers["Content-Length"] = str(len(body))
         req = urllib.request.Request(UPSTREAM + self.path, data=body, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, context=ctx, timeout=60) as resp:
@@ -476,48 +512,48 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def _send(self, status: int, resp_headers: dict[str, str], payload: bytes) -> None:
         self.send_response(status)
-        self.send_header(\"Content-Type\", resp_headers.get(\"Content-Type\", \"application/json\"))
-        self.send_header(\"Content-Length\", str(len(payload)))
+        self.send_header("Content-Type", resp_headers.get("Content-Type", "application/json"))
+        self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
 
     def _handle(self, method: str) -> None:
-        length = int(self.headers.get(\"Content-Length\", \"0\") or \"0\")
+        length = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(length) if length > 0 else None
-        path_only = self.path.split(\"?\", 1)[0]
+        path_only = self.path.split("?", 1)[0]
 
-        if method == \"GET\" and PCI_PATH_RE.match(path_only):
+        if method == "GET" and PCI_PATH_RE.match(path_only):
             status, headers, raw = self._forward(method, body)
             if status == 200:
-                doc = json.loads(raw.decode(\"utf-8\"))
-                data = doc.get(\"data\", [])
-                existing_ids = {d.get(\"id\") for d in data if isinstance(d, dict)}
+                doc = json.loads(raw.decode("utf-8"))
+                data = doc.get("data", [])
+                existing_ids = {d.get("id") for d in data if isinstance(d, dict)}
                 for gpu in VIRTUAL_GPUS:
-                    if gpu[\"id\"] not in existing_ids:
+                    if gpu["id"] not in existing_ids:
                         data.append(gpu)
-                doc[\"data\"] = data
-                raw = json.dumps(doc).encode(\"utf-8\")
+                doc["data"] = data
+                raw = json.dumps(doc).encode("utf-8")
             self._send(status, headers, raw)
             return
 
         cfg_match = CONFIG_PATH_RE.match(path_only)
         if cfg_match:
             vmid = cfg_match.group(2)
-            if method == \"GET\":
+            if method == "GET":
                 status, headers, raw = self._forward(method, body)
                 if status == 200:
-                    doc = json.loads(raw.decode(\"utf-8\"))
-                    data = doc.get(\"data\")
+                    doc = json.loads(raw.decode("utf-8"))
+                    data = doc.get("data")
                     if isinstance(data, dict):
                         with LOCK:
                             saved = _load_state().get(vmid, {})
                         data.update(saved)
-                        raw = json.dumps(doc).encode(\"utf-8\")
+                        raw = json.dumps(doc).encode("utf-8")
                 self._send(status, headers, raw)
                 return
 
-            if method in {\"PUT\", \"POST\"} and body:
-                parsed = json.loads(body.decode(\"utf-8\"))
+            if method in {"PUT", "POST"} and body:
+                parsed = json.loads(body.decode("utf-8"))
                 if isinstance(parsed, dict):
                     with LOCK:
                         state = _load_state()
@@ -525,30 +561,30 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                         for key in list(parsed.keys()):
                             if HOSTPCI_KEY_RE.match(key):
                                 vm_entry[key] = str(parsed.pop(key))
-                        if \"delete\" in parsed and isinstance(parsed[\"delete\"], str):
+                        if "delete" in parsed and isinstance(parsed["delete"], str):
                             kept = []
-                            for tok in parsed[\"delete\"].split(\",\"):
+                            for tok in parsed["delete"].split(","):
                                 t = tok.strip()
                                 if HOSTPCI_KEY_RE.match(t):
                                     vm_entry.pop(t, None)
                                 elif t:
                                     kept.append(t)
                             if kept:
-                                parsed[\"delete\"] = \",\".join(kept)
+                                parsed["delete"] = ",".join(kept)
                             else:
-                                parsed.pop(\"delete\")
+                                parsed.pop("delete")
                         if vm_entry:
                             state[vmid] = vm_entry
                         else:
                             state.pop(vmid, None)
                         _save_state(state)
                     if not parsed:
-                        self._send(200, {\"Content-Type\": \"application/json\"}, b\"{\\\"data\\\": null}\")
+                        self._send(200, {"Content-Type": "application/json"}, b'{"data": null}')
                         return
-                    body = json.dumps(parsed).encode(\"utf-8\")
+                    body = json.dumps(parsed).encode("utf-8")
 
         vm_match = VM_PATH_RE.match(path_only)
-        if vm_match and method == \"DELETE\":
+        if vm_match and method == "DELETE":
             vmid = vm_match.group(2)
             status, headers, raw = self._forward(method, body)
             if 200 <= status < 300:
@@ -562,27 +598,36 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         status, headers, raw = self._forward(method, body)
         self._send(status, headers, raw)
 
-    def do_GET(self) -> None: self._handle(\"GET\")
-    def do_POST(self) -> None: self._handle(\"POST\")
-    def do_PUT(self) -> None: self._handle(\"PUT\")
-    def do_DELETE(self) -> None: self._handle(\"DELETE\")
-    def log_message(self, format: str, *args: object) -> None: pass
+    def do_GET(self) -> None:
+        self._handle("GET")
+
+    def do_POST(self) -> None:
+        self._handle("POST")
+
+    def do_PUT(self) -> None:
+        self._handle("PUT")
+
+    def do_DELETE(self) -> None:
+        self._handle("DELETE")
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
 
 
 class Server(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-if __name__ == \"__main__\":
-    httpd = Server((\"127.0.0.1\", 18006), ProxyHandler)
+if __name__ == "__main__":
+    httpd = Server(("0.0.0.0", 18006), ProxyHandler)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(certfile=\"/etc/ml-gate/pve-shim.crt\", keyfile=\"/etc/ml-gate/pve-shim.key\")
+    ctx.load_cert_chain(certfile="/etc/pve-e2e-shim/pve-shim.crt", keyfile="/etc/pve-e2e-shim/pve-shim.key")
     httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
     httpd.serve_forever()
 SHIM
-    sudo chmod 0755 /usr/local/bin/pve-e2e-api-shim.py
+sudo chmod 0755 /usr/local/bin/pve-e2e-api-shim.py
 
-    sudo tee /etc/systemd/system/pve-e2e-api-shim.service >/dev/null <<\"SHIMUNIT\"
+sudo tee /etc/systemd/system/pve-e2e-api-shim.service >/dev/null <<'SHIMUNIT'
 [Unit]
 Description=ml-gate E2E Proxmox virtual GPU API shim
 After=network.target
@@ -590,6 +635,8 @@ After=network.target
 [Service]
 Type=simple
 User=pve-shim
+RuntimeDirectory=pve-e2e-shim
+RuntimeDirectoryMode=0700
 ExecStart=/usr/bin/python3 /usr/local/bin/pve-e2e-api-shim.py
 Restart=always
 RestartSec=2s
@@ -597,101 +644,101 @@ RestartSec=2s
 [Install]
 WantedBy=multi-user.target
 SHIMUNIT
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now pve-e2e-api-shim.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now pve-e2e-api-shim.service
 
-    if ! sudo iptables -t nat -C OUTPUT -d 192.168.250.20 -p tcp --dport 8006 -m owner ! --uid-owner pve-shim -j REDIRECT --to-ports 18006 2>/dev/null; then
-        sudo iptables -t nat -A OUTPUT -d 192.168.250.20 -p tcp --dport 8006 -m owner ! --uid-owner pve-shim -j REDIRECT --to-ports 18006
-    fi
+if ! sudo iptables -t nat -C OUTPUT -d 192.168.250.20 -p tcp --dport 8006 -m owner ! --uid-owner pve-shim -j REDIRECT --to-ports 18006 2>/dev/null; then
+    sudo iptables -t nat -A OUTPUT -d 192.168.250.20 -p tcp --dport 8006 -m owner ! --uid-owner pve-shim -j REDIRECT --to-ports 18006
+fi
 
-    sudo install -d -o root -g root -m 0755 /etc/prometheus/targets /etc/prometheus/rules /var/lib/prometheus/node-exporter
-    if [ ! -f /etc/prometheus/targets/pve_nodes.json ]; then
-        echo \"[]\" | sudo tee /etc/prometheus/targets/pve_nodes.json >/dev/null
-    fi
-    if [ ! -f /etc/prometheus/targets/ml_vms.json ]; then
-        echo \"[]\" | sudo tee /etc/prometheus/targets/ml_vms.json >/dev/null
-    fi
+sudo install -d -o root -g root -m 0755 /etc/prometheus/targets /etc/prometheus/rules /var/lib/prometheus/node-exporter
+if [ ! -f /etc/prometheus/targets/pve_nodes.json ]; then
+    echo "[]" | sudo tee /etc/prometheus/targets/pve_nodes.json >/dev/null
+fi
+if [ ! -f /etc/prometheus/targets/ml_vms.json ]; then
+    echo "[]" | sudo tee /etc/prometheus/targets/ml_vms.json >/dev/null
+fi
 
-    sudo tee /etc/prometheus/prometheus.yml >/dev/null <<\"PROM\"
+sudo tee /etc/prometheus/prometheus.yml >/dev/null <<'PROM'
 global:
   scrape_interval: 5s
   evaluation_interval: 5s
 
 rule_files:
-  - \"/etc/prometheus/rules/*.yml\"
+  - "/etc/prometheus/rules/*.yml"
 
 alerting:
   alertmanagers:
     - static_configs:
         - targets:
-            - \"127.0.0.1:9093\"
+            - "127.0.0.1:9093"
 
 scrape_configs:
-  - job_name: \"pve_node\"
+  - job_name: "pve_node"
     file_sd_configs:
       - files:
-          - \"/etc/prometheus/targets/pve_nodes.json\"
+          - "/etc/prometheus/targets/pve_nodes.json"
         refresh_interval: 5s
-  - job_name: \"ml_vm\"
+  - job_name: "ml_vm"
     file_sd_configs:
       - files:
-          - \"/etc/prometheus/targets/ml_vms.json\"
+          - "/etc/prometheus/targets/ml_vms.json"
         refresh_interval: 5s
-  - job_name: \"ml-gate\"
+  - job_name: "ml-gate"
     honor_labels: true
     static_configs:
       - targets:
-          - \"127.0.0.1:9100\"
+          - "127.0.0.1:9100"
         labels:
-          node: \"ml-gate\"
+          node: "ml-gate"
 PROM
 
-    sudo python3 - <<\"PY\"
+sudo python3 - <<'PY'
 from pathlib import Path
 import re
 
-p = Path(\"/etc/default/prometheus\")
-text = p.read_text(encoding=\"utf-8\") if p.exists() else \"\"
-m = re.search(r\"^ARGS=\\\"([^\\\"]*)\\\"\", text, flags=re.MULTILINE)
-existing = m.group(1) if m else \"\"
-if \"--web.enable-lifecycle\" not in existing:
-    new_args = (existing + \" --web.enable-lifecycle\").strip()
+p = Path("/etc/default/prometheus")
+text = p.read_text(encoding="utf-8") if p.exists() else ""
+m = re.search(r'^ARGS="([^"]*)"', text, flags=re.MULTILINE)
+existing = m.group(1) if m else ""
+if "--web.enable-lifecycle" not in existing:
+    new_args = (existing + " --web.enable-lifecycle").strip()
     if m:
-        text = re.sub(r\"^ARGS=\\\"[^\\\"]*\\\"\", f\"ARGS=\\\"{new_args}\\\"\", text, flags=re.MULTILINE)
+        text = re.sub(r'^ARGS="[^"]*"', f'ARGS="{new_args}"', text, flags=re.MULTILINE)
     else:
-        text = text.rstrip() + (\"\n\" if text else \"\") + f\"ARGS=\\\"{new_args}\\\"\n\"
-    p.write_text(text, encoding=\"utf-8\")
+        text = text.rstrip() + ("\n" if text else "") + f'ARGS="{new_args}"\n'
+    p.write_text(text, encoding="utf-8")
 PY
 
-    sudo tee /etc/default/prometheus-node-exporter >/dev/null <<\"NE\"
-ARGS=\"--collector.textfile.directory=/var/lib/prometheus/node-exporter\"
+sudo tee /etc/default/prometheus-node-exporter >/dev/null <<'NE'
+ARGS="--collector.textfile.directory=/var/lib/prometheus/node-exporter"
 NE
 
-    sudo systemctl enable --now prometheus-node-exporter prometheus
-    sudo systemctl restart prometheus-node-exporter prometheus
+sudo systemctl enable --now prometheus-node-exporter prometheus
+sudo systemctl restart prometheus-node-exporter prometheus
 
-    sudo tee /usr/local/bin/mlgate-alert-webhook.py >/dev/null <<\"WEBHOOK\"
+sudo tee /usr/local/bin/mlgate-alert-webhook.py >/dev/null <<'WEBHOOK'
 #!/usr/bin/env python3
 import http.server
 import json
 from pathlib import Path
 
-LOG_PATH = Path(\"/var/log/mlgate-alert-webhook.jsonl\")
+LOG_PATH = Path("/var/log/mlgate-alert-webhook.jsonl")
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
-        length = int(self.headers.get(\"Content-Length\", \"0\"))
-        body = self.rfile.read(length).decode(\"utf-8\", errors=\"replace\")
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8", errors="replace")
         try:
             line = json.dumps(json.loads(body), ensure_ascii=False)
         except ValueError:
-            line = json.dumps({\"raw\": body})
-        with LOG_PATH.open(\"a\", encoding=\"utf-8\") as fh:
-            fh.write(line + \"\n\")
+            line = json.dumps({"raw": body})
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b\"{}\")
+        self.wfile.write(b"{}")
 
     def log_message(self, format: str, *args: object) -> None:
         pass
@@ -701,14 +748,14 @@ class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-if __name__ == \"__main__\":
+if __name__ == "__main__":
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     LOG_PATH.touch(exist_ok=True)
-    ReusableThreadingHTTPServer((\"127.0.0.1\", 19094), Handler).serve_forever()
+    ReusableThreadingHTTPServer(("127.0.0.1", 19094), Handler).serve_forever()
 WEBHOOK
-    sudo chmod 0755 /usr/local/bin/mlgate-alert-webhook.py
+sudo chmod 0755 /usr/local/bin/mlgate-alert-webhook.py
 
-    sudo tee /etc/systemd/system/mlgate-alert-webhook.service >/dev/null <<\"UNIT\"
+sudo tee /etc/systemd/system/mlgate-alert-webhook.service >/dev/null <<'UNIT'
 [Unit]
 Description=ml-gate E2E Alertmanager webhook capture receiver
 After=network.target
@@ -723,30 +770,30 @@ RestartSec=2s
 WantedBy=multi-user.target
 UNIT
 
-    sudo tee /etc/prometheus/alertmanager.yml >/dev/null <<\"AM\"
+sudo tee /etc/prometheus/alertmanager.yml >/dev/null <<'AM'
 global:
   resolve_timeout: 30s
 
 route:
-  group_by: [\"alertname\", \"instance\"]
+  group_by: ["alertname", "instance"]
   group_wait: 5s
   group_interval: 10s
   repeat_interval: 1h
-  receiver: \"e2e-webhook\"
+  receiver: "e2e-webhook"
 
 receivers:
-  - name: \"e2e-webhook\"
+  - name: "e2e-webhook"
     webhook_configs:
-      - url: \"http://127.0.0.1:19094/alerts\"
+      - url: "http://127.0.0.1:19094/alerts"
         send_resolved: true
 AM
 
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now mlgate-alert-webhook.service prometheus-alertmanager
-    sudo systemctl restart prometheus-alertmanager
+sudo systemctl daemon-reload
+sudo systemctl enable --now mlgate-alert-webhook.service prometheus-alertmanager
+sudo systemctl restart prometheus-alertmanager
 
-    # Local Tailscale API v2 stub for isolated E2E (OAuth token, user-invites, ACL ETag CAS)
-    sudo tee /usr/local/bin/tailscale-e2e-stub.py >/dev/null <<\"TSSTUB\"
+# Local Tailscale API v2 stub for isolated E2E (OAuth token, user-invites, ACL ETag CAS)
+sudo tee /usr/local/bin/tailscale-e2e-stub.py >/dev/null <<'TSSTUB'
 #!/usr/bin/env python3
 import http.server
 import json
@@ -755,20 +802,20 @@ import threading
 import urllib.parse
 
 LOCK = threading.Lock()
-EXPECTED_TOKEN = \"e2e-ts-token\"
-EXPECTED_CLIENT_ID = \"e2e-client\"
-EXPECTED_CLIENT_SECRET = \"e2e-secret\"
+EXPECTED_TOKEN = "e2e-ts-token"
+EXPECTED_CLIENT_ID = "e2e-client"
+EXPECTED_CLIENT_SECRET = "e2e-secret"
 STATE: dict[str, object] = {
-    \"etag_seq\": 1,
-    \"policy\": {
-        \"groups\": {},
-        \"acls\": [],
+    "etag_seq": 1,
+    "policy": {
+        "groups": {},
+        "acls": [],
     },
-    \"invites\": [],
+    "invites": [],
 }
 
-INVITE_RE = re.compile(r\"^/api/v2/tailnet/([^/]+)/user-invites$\")
-ACL_RE = re.compile(r\"^/api/v2/tailnet/([^/]+)/acl$\")
+INVITE_RE = re.compile(r"^/api/v2/tailnet/([^/]+)/user-invites$")
+ACL_RE = re.compile(r"^/api/v2/tailnet/([^/]+)/acl$")
 
 
 class TailscaleHandler(http.server.BaseHTTPRequestHandler):
@@ -779,10 +826,10 @@ class TailscaleHandler(http.server.BaseHTTPRequestHandler):
         *,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
-        raw = json.dumps(payload).encode(\"utf-8\")
+        raw = json.dumps(payload).encode("utf-8")
         self.send_response(status)
-        self.send_header(\"Content-Type\", \"application/json\")
-        self.send_header(\"Content-Length\", str(len(raw)))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -790,43 +837,43 @@ class TailscaleHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _check_auth(self) -> bool:
-        auth = self.headers.get(\"Authorization\", \"\")
-        if auth != f\"Bearer {EXPECTED_TOKEN}\":
-            self._send_json(401, {\"message\": \"invalid bearer token\"})
+        auth = self.headers.get("Authorization", "")
+        if auth != f"Bearer {EXPECTED_TOKEN}":
+            self._send_json(401, {"message": "invalid bearer token"})
             return False
         return True
 
     def do_GET(self) -> None:
-        path = self.path.split(\"?\", 1)[0]
+        path = self.path.split("?", 1)[0]
         if ACL_RE.match(path):
             if not self._check_auth():
                 return
             with LOCK:
-                etag = f'\"e2e-{STATE[\"etag_seq\"]}\"'
-                policy = json.loads(json.dumps(STATE[\"policy\"]))
-            self._send_json(200, policy, extra_headers={\"ETag\": etag})
+                etag = f'"e2e-{STATE["etag_seq"]}"'
+                policy = json.loads(json.dumps(STATE["policy"]))
+            self._send_json(200, policy, extra_headers={"ETag": etag})
             return
-        self._send_json(404, {\"message\": \"not found\"})
+        self._send_json(404, {"message": "not found"})
 
     def do_POST(self) -> None:
-        path = self.path.split(\"?\", 1)[0]
-        length = int(self.headers.get(\"Content-Length\", \"0\") or \"0\")
-        raw_body = self.rfile.read(length) if length > 0 else b\"\"
+        path = self.path.split("?", 1)[0]
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw_body = self.rfile.read(length) if length > 0 else b""
 
-        if path == \"/api/v2/oauth/token\":
-            form = urllib.parse.parse_qs(raw_body.decode(\"utf-8\"))
-            cid = (form.get(\"client_id\") or [\"\"])[0]
-            csec = (form.get(\"client_secret\") or [\"\"])[0]
+        if path == "/api/v2/oauth/token":
+            form = urllib.parse.parse_qs(raw_body.decode("utf-8"))
+            cid = (form.get("client_id") or [""])[0]
+            csec = (form.get("client_secret") or [""])[0]
             if cid != EXPECTED_CLIENT_ID or csec != EXPECTED_CLIENT_SECRET:
-                self._send_json(401, {\"message\": \"invalid client credentials\"})
+                self._send_json(401, {"message": "invalid client credentials"})
                 return
             self._send_json(
                 200,
                 {
-                    \"access_token\": EXPECTED_TOKEN,
-                    \"token_type\": \"Bearer\",
-                    \"expires_in\": 3600,
-                    \"scope\": \"all\",
+                    "access_token": EXPECTED_TOKEN,
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "scope": "all",
                 },
             )
             return
@@ -834,18 +881,18 @@ class TailscaleHandler(http.server.BaseHTTPRequestHandler):
         if INVITE_RE.match(path):
             if not self._check_auth():
                 return
-            items = json.loads(raw_body.decode(\"utf-8\") or \"[]\")
+            items = json.loads(raw_body.decode("utf-8") or "[]")
             out = []
             with LOCK:
-                invites = STATE[\"invites\"]
+                invites = STATE["invites"]
                 assert isinstance(invites, list)
                 for idx, entry in enumerate(items if isinstance(items, list) else []):
-                    email = entry.get(\"email\", \"\") if isinstance(entry, dict) else \"\"
+                    email = entry.get("email", "") if isinstance(entry, dict) else ""
                     rec = {
-                        \"id\": f\"inv-{len(invites) + idx + 1}\",
-                        \"email\": email,
-                        \"inviteUrl\": f\"https://login.tailscale.com/invite/e2e-{len(invites) + idx + 1}\",
-                        \"accepted\": False,
+                        "id": f"inv-{len(invites) + idx + 1}",
+                        "email": email,
+                        "inviteUrl": f"https://login.tailscale.com/invite/e2e-{len(invites) + idx + 1}",
+                        "accepted": False,
                     }
                     invites.append(rec)
                     out.append(rec)
@@ -855,23 +902,23 @@ class TailscaleHandler(http.server.BaseHTTPRequestHandler):
         if ACL_RE.match(path):
             if not self._check_auth():
                 return
-            new_policy = json.loads(raw_body.decode(\"utf-8\") or \"{}\")
+            new_policy = json.loads(raw_body.decode("utf-8") or "{}")
             if not isinstance(new_policy, dict):
-                self._send_json(400, {\"message\": \"ACL body must be object\"})
+                self._send_json(400, {"message": "ACL body must be object"})
                 return
-            if_match = self.headers.get(\"If-Match\")
+            if_match = self.headers.get("If-Match")
             with LOCK:
-                cur_etag = f'\"e2e-{STATE[\"etag_seq\"]}\"'
+                cur_etag = f'"e2e-{STATE["etag_seq"]}"'
                 if if_match and if_match != cur_etag:
-                    self._send_json(412, {\"message\": \"Precondition Failed\"})
+                    self._send_json(412, {"message": "Precondition Failed"})
                     return
-                STATE[\"policy\"] = new_policy
-                STATE[\"etag_seq\"] = int(STATE[\"etag_seq\"]) + 1  # type: ignore[arg-type]
-                next_etag = f'\"e2e-{STATE[\"etag_seq\"]}\"'
-            self._send_json(200, new_policy, extra_headers={\"ETag\": next_etag})
+                STATE["policy"] = new_policy
+                STATE["etag_seq"] = int(STATE["etag_seq"]) + 1  # type: ignore[arg-type]
+                next_etag = f'"e2e-{STATE["etag_seq"]}"'
+            self._send_json(200, new_policy, extra_headers={"ETag": next_etag})
             return
 
-        self._send_json(404, {\"message\": \"not found\"})
+        self._send_json(404, {"message": "not found"})
 
     def log_message(self, format: str, *args: object) -> None:
         pass
@@ -881,12 +928,12 @@ class ReusableServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-if __name__ == \"__main__\":
-    ReusableServer((\"127.0.0.1\", 8890), TailscaleHandler).serve_forever()
+if __name__ == "__main__":
+    ReusableServer(("127.0.0.1", 8890), TailscaleHandler).serve_forever()
 TSSTUB
-    sudo chmod 0755 /usr/local/bin/tailscale-e2e-stub.py
+sudo chmod 0755 /usr/local/bin/tailscale-e2e-stub.py
 
-    sudo tee /etc/systemd/system/tailscale-e2e-stub.service >/dev/null <<\"TSUNIT\"
+sudo tee /etc/systemd/system/tailscale-e2e-stub.service >/dev/null <<'TSUNIT'
 [Unit]
 Description=ml-gate E2E Tailscale API v2 stub
 After=network.target
@@ -900,10 +947,10 @@ RestartSec=2s
 [Install]
 WantedBy=multi-user.target
 TSUNIT
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now tailscale-e2e-stub.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now tailscale-e2e-stub.service
 
-    sudo tee /etc/ml-gate/test.env >/dev/null <<\"ENVFILE\"
+sudo tee /etc/ml-gate/test.env >/dev/null <<'ENVFILE'
 ML_GATE_ENV=test
 MLGATE_PATHS__REGISTRY_DB=/var/lib/ml-gate/registry.db
 MLGATE_PATHS__MACHINES_YAML=/opt/ml-gate/e2e/machines.test.yaml
@@ -936,9 +983,9 @@ TS_OAUTH_CLIENT_ID=e2e-client
 TS_OAUTH_CLIENT_SECRET=e2e-secret
 RESTIC_PASSWORD=e2e-restic-password
 ENVFILE
-    sudo chmod 0600 /etc/ml-gate/test.env
+sudo chmod 0600 /etc/ml-gate/test.env
 
-    sudo tee /etc/systemd/system/ml-gate.service >/dev/null <<\"SVC\"
+sudo tee /etc/systemd/system/ml-gate.service >/dev/null <<'SVC'
 [Unit]
 Description=ml-gate control plane (E2E test mode)
 After=network-online.target prometheus.service pve-e2e-api-shim.service tailscale-e2e-stub.service
@@ -959,8 +1006,8 @@ StandardError=journal
 [Install]
 WantedBy=multi-user.target
 SVC
-    sudo systemctl daemon-reload
-'"
+sudo systemctl daemon-reload
+REMOTE_GATE_CFG_EOF
 
 echo "==> Running mlgatectl node sync & onboarding pve-e2e-a..."
 ssh_vm "${IP_GATE}" "sudo bash -eu -s" <<'EOF'
@@ -969,7 +1016,7 @@ source /etc/ml-gate/test.env
 set +a
 cd /opt/ml-gate
 /opt/ml-gate/.venv/bin/mlgatectl --env test --json node sync
-out=$(/opt/ml-gate/.venv/bin/mlgatectl --env test --json node onboard pve-e2e-a)
+out=$(/opt/ml-gate/.venv/bin/mlgatectl --env test --json node onboard pve-e2e-a || true)
 echo "${out}"
 python3 -c 'import json, sys; payload = next(json.loads(line) for line in reversed(sys.argv[1].splitlines()) if line.strip().startswith("{")); assert payload.get("ok") is True and payload["result"]["node"]["state"] == "active", payload' "${out}"
 EOF

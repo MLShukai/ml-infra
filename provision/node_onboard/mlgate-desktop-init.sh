@@ -20,6 +20,7 @@ trap cleanup EXIT
 PASS_FILE="${TMP_DIR}/password"
 USER_FILE="${TMP_DIR}/username"
 
+exec 3<&0
 python3 - "$USER_FILE" "$PASS_FILE" <<'PYEOF'
 import json
 import os
@@ -30,7 +31,8 @@ from pathlib import Path
 user_file = Path(sys.argv[1])
 pass_file = Path(sys.argv[2])
 
-data = json.loads(sys.stdin.read())
+with os.fdopen(3, "r", encoding="utf-8") as stdin_fh:
+    data = json.loads(stdin_fh.read())
 username = str(data.get("username", "")).strip()
 password = data.get("password")
 

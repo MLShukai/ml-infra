@@ -312,9 +312,7 @@ class HttpxProxmoxHypervisor:
         extra_args: Sequence[str] = (),
         input_data: str | None = None,
     ) -> tuple[str, str]:
-        body: dict[str, object] = {"command": command}
-        if extra_args:
-            body["extra-args"] = list(extra_args)
+        body: dict[str, object] = {"command": [command, *extra_args]}
         if input_data is not None:
             body["input-data"] = input_data
 
@@ -431,9 +429,11 @@ class HttpxProxmoxHypervisor:
             f"/nodes/{node_name}/qemu/{vmid}/firewall/options",
             json_body={"enable": 1},
         )
-        for idx, rule in enumerate(firewall_rules):
+        # Proxmox VE `POST .../firewall/rules` inserts at `pos` and shifts existing
+        # rules down; insert in reverse at `pos=0` to preserve exact rule evaluation order.
+        for rule in reversed(firewall_rules):
             rule_payload = dict(rule)
-            rule_payload["pos"] = idx
+            rule_payload["pos"] = 0
             await self._request_data(
                 client,
                 "POST",

@@ -112,8 +112,8 @@ def _is_matching_template(qm_config_stdout: str, spec: TemplateSpec) -> bool:
 def _render_customize_script(spec: TemplateSpec) -> str:
     """Build inside-image customization shell script run via ``virt-customize``."""
     lines = [
-        "#!/usr/bin/env bash",
-        "set -euo pipefail",
+        "#!/bin/sh",
+        "set -eu",
         "export DEBIAN_FRONTEND=noninteractive",
         "apt-get update",
         "apt-get install -y qemu-guest-agent openssh-server cloud-init",
@@ -128,10 +128,13 @@ def _render_customize_script(spec: TemplateSpec) -> str:
                 "tmux vim htop nvtop jq rsync unzip build-essential "
                 "cifs-utils prometheus-node-exporter python3",
                 "install -d -m 0755 /var/lib/prometheus/node-exporter",
-                "curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+                "curl -fsSL -o /tmp/uv-install.sh https://astral.sh/uv/install.sh "
+                "&& env UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh "
+                "&& rm -f /tmp/uv-install.sh",
                 "install -d -m 0755 /etc/apt/keyrings",
-                "curl -fsSL https://download.docker.com/linux/ubuntu/gpg "
-                "| gpg --dearmor -o /etc/apt/keyrings/docker.gpg",
+                "curl -fsSL -o /tmp/docker.asc https://download.docker.com/linux/ubuntu/gpg "
+                "&& gpg --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc "
+                "&& rm -f /tmp/docker.asc",
                 'echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] '
                 'https://download.docker.com/linux/ubuntu noble stable" '
                 "> /etc/apt/sources.list.d/docker.list",
@@ -145,11 +148,13 @@ def _render_customize_script(spec: TemplateSpec) -> str:
                 [
                     "apt-get install -y nvidia-driver-580-open nvidia-utils-580 || "
                     "apt-get install -y nvidia-driver-570-open",
-                    "curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey "
-                    "| gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg",
-                    "curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list "
-                    "| sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' "
-                    "> /etc/apt/sources.list.d/nvidia-container-toolkit.list",
+                    "curl -fsSL -o /tmp/nvctk.asc https://nvidia.github.io/libnvidia-container/gpgkey "
+                    "&& gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg /tmp/nvctk.asc "
+                    "&& rm -f /tmp/nvctk.asc",
+                    "curl -fsSL -o /tmp/nvctk.list https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list "
+                    "&& sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' /tmp/nvctk.list "
+                    "> /etc/apt/sources.list.d/nvidia-container-toolkit.list "
+                    "&& rm -f /tmp/nvctk.list",
                     "apt-get update",
                     "apt-get install -y nvidia-container-toolkit",
                     "nvidia-ctk runtime configure --runtime=docker",

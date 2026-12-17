@@ -112,11 +112,17 @@ async def write_remote_file(
     q_dest = shlex.quote(remote_path)
     q_mode = shlex.quote(mode)
     q_prefix = shlex.quote(f"{parent}/.{base}.XXXXXX")
+    # Proxmox pmxcfs (/etc/pve) enforces fixed FUSE permissions and rejects chmod.
+    is_pmxcfs = remote_path == "/etc/pve" or remote_path.startswith("/etc/pve/")
+    mkdir_step = (
+        f"mkdir -p {q_parent}" if is_pmxcfs else f"install -d -m 0755 {q_parent}"
+    )
+    chmod_step = "" if is_pmxcfs else f' && chmod {q_mode} "$tmp"'
     cmd = (
-        f"install -d -m 0755 {q_parent}"
+        f"{mkdir_step}"
         f" && tmp=$(mktemp {q_prefix})"
         f' && cat > "$tmp"'
-        f' && chmod {q_mode} "$tmp"'
+        f"{chmod_step}"
         f' && mv -f "$tmp" {q_dest}'
     )
     await run_checked(

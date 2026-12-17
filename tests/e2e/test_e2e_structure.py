@@ -120,7 +120,10 @@ class TestE2eStructure:
             *(
                 p
                 for p in E2E_DIR.rglob("*")
-                if p.is_file() and ".tofu" not in p.parts and "terraform" not in p.name
+                if p.is_file()
+                and ".tofu" not in p.parts
+                and ".terraform" not in p.parts
+                and "terraform" not in p.name
             ),
         ]
         for path in files:

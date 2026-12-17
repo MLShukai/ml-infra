@@ -1,11 +1,13 @@
 """Runtime dependency container and composition root for ``mlgate_adapters``."""
 
 import asyncio
+import fcntl
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, override, runtime_checkable
 
 from mlgate_adapters.config import AppSettings
 from mlgate_adapters.git import GitSelfUpdater, LocalGitSource, ResticBackupRunner
@@ -42,11 +44,53 @@ from mlgate_core.types import (
 from provision.node_onboard import ProxmoxNodeProvisioner
 
 __all__ = [
+    "CrossProcessMutationLock",
     "RuntimeContainer",
     "SystemClock",
     "build_core_config",
     "build_runtime",
 ]
+
+
+class CrossProcessMutationLock(asyncio.Lock):
+    """``asyncio.Lock`` extended with ``fcntl.flock`` exclusion across OS processes."""
+
+    def __init__(self, lock_path: Path) -> None:
+        super().__init__()
+        self._lock_path = lock_path
+        self._fd: int | None = None
+
+    @override
+    async def acquire(self) -> Literal[True]:
+        """Acquire both the in-process coroutine lock and OS-level ``flock``."""
+        await super().acquire()
+        try:
+            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
+            except BaseException:
+                os.close(fd)
+                raise
+            self._fd = fd
+        except BaseException:
+            super().release()
+            raise
+        return True
+
+    @override
+    def release(self) -> None:
+        """Release the OS-level ``flock`` and in-process coroutine lock."""
+        fd = self._fd
+        self._fd = None
+        try:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+        finally:
+            super().release()
 
 
 class SystemClock:
@@ -414,7 +458,14 @@ def build_runtime(
     else:
         resolved_self_updater = _UnconfiguredSelfUpdater()
 
-    resolved_lock = asyncio.Lock() if mutation_lock is None else mutation_lock
+    if mutation_lock is not None:
+        resolved_lock: asyncio.Lock = mutation_lock
+    elif str(settings.paths.registry_db) != ":memory:":
+        resolved_lock = CrossProcessMutationLock(
+            Path(f"{settings.paths.registry_db}.lock")
+        )
+    else:
+        resolved_lock = asyncio.Lock()
 
     return RuntimeContainer(
         settings=settings,

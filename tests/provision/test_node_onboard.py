@@ -1065,3 +1065,67 @@ class TestShellHelpers:
             "mlgate_gpu_power_watts",
         ):
             assert metric in content
+
+    def test_json_stdin_heredoc_preserves_outer_stdin(self, tmp_path: Path):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+
+        # Extract the exact exec 3<&0 ... PYEOF block from both scripts and run via bash
+        guest_content = load_guest_init_script()
+        guest_block = guest_content[
+            guest_content.index("exec 3<&0") : guest_content.index("\nPYEOF\n")
+            + len("\nPYEOF\n")
+        ]
+        env_out = tmp_path / "guest.env"
+        guest_runner = tmp_path / "run_guest_parse.sh"
+        guest_runner.write_text(
+            f"#!/usr/bin/env bash\nset -euo pipefail\nTMP_ENV={shlex.quote(str(env_out))}\n{guest_block}",
+            encoding="utf-8",
+        )
+        proc1 = subprocess.run(
+            [bash_bin, str(guest_runner)],
+            input=json.dumps(
+                {
+                    "username": "alice",
+                    "uid": 20001,
+                    "image": "raw",
+                    "smb_ip": "192.168.250.11",
+                    "smb_secret": None,
+                    "regenerate_identity": True,
+                }
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc1.returncode == 0, proc1.stderr
+        parsed_env = env_out.read_text(encoding="utf-8")
+        assert "USERNAME=alice" in parsed_env
+        assert "TARGET_UID=20001" in parsed_env
+        assert "REGENERATE_IDENTITY=1" in parsed_env
+
+        desk_content = load_desktop_init_script()
+        desk_block = desk_content[
+            desk_content.index("exec 3<&0") : desk_content.index("\nPYEOF\n")
+            + len("\nPYEOF\n")
+        ]
+        user_file = tmp_path / "user"
+        pass_file = tmp_path / "pass"
+        desk_runner = tmp_path / "run_desk_parse.sh"
+        desk_runner.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"USER_FILE={shlex.quote(str(user_file))}\n"
+            f"PASS_FILE={shlex.quote(str(pass_file))}\n"
+            f"{desk_block}",
+            encoding="utf-8",
+        )
+        proc2 = subprocess.run(
+            [bash_bin, str(desk_runner)],
+            input=json.dumps({"username": "alice", "password": "temp-password-1234"}),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        assert user_file.read_text(encoding="utf-8") == "alice"
+        assert pass_file.read_text(encoding="utf-8") == "temp-password-1234"
