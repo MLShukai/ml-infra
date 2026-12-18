@@ -641,6 +641,23 @@ class TestInstallScript:
         assert second.returncode == 0
         assert " init" not in restic_log.read_text(encoding="utf-8")
 
+        # Portless sftp:user@host:/path syntax (empty sftp_port) must not fail on read EOF.
+        (etc_dir / "env").write_text(
+            "ML_GATE_ENV=prod\n"
+            "DISCORD_TOKEN=pending-discord-setup\n"
+            f"RESTIC_PASSWORD={special_pw}\n"
+            f"MLGATE_BACKUP__LOCAL_REPO={local_repo}\n"
+            "MLGATE_BACKUP__REMOTE_REPO=sftp:backup@192.0.2.50:/srv/mlgate-backup\n"
+            f"MLGATE_SSH__BACKUP_SFTP_KEY_PATH={backup_key}\n",
+            encoding="utf-8",
+        )
+        sftp_log.write_text("", encoding="utf-8")
+        third = _run_install(["backup-init"], env=env)
+        assert third.returncode == 0, third.stderr
+        portless_sftp = sftp_log.read_text(encoding="utf-8")
+        assert "backup@192.0.2.50" in portless_sftp
+        assert "-P " not in portless_sftp
+
     def test_monitoring_stage_separated_targets_and_tsdb_path(self, tmp_path: Path):
         tsdb_dir = tmp_path / "mnt" / "ssd" / "prometheus-tsdb"
         env = _base_env(

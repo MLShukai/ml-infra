@@ -891,13 +891,13 @@ print(sftp_target)
 print(sftp_port)
 ' "${env_name}" "${PROJECT_ROOT}")"
 
-    local local_repo remote_repo backup_sftp_key_path sftp_target sftp_port
+    local local_repo="" remote_repo="" backup_sftp_key_path="" sftp_target="" sftp_port=""
     {
-        IFS= read -r local_repo
-        IFS= read -r remote_repo
-        IFS= read -r backup_sftp_key_path
-        IFS= read -r sftp_target
-        IFS= read -r sftp_port
+        IFS= read -r local_repo || true
+        IFS= read -r remote_repo || true
+        IFS= read -r backup_sftp_key_path || true
+        IFS= read -r sftp_target || true
+        IFS= read -r sftp_port || true
     } <<<"${resolved_lines}"
 
     if [[ -z "${local_repo}" && -z "${remote_repo}" ]]; then
