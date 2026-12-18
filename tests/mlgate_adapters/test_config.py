@@ -176,7 +176,7 @@ class TestAppSettings:
         assert settings.env == "prod"
         assert settings.notifier == "discord"
         assert settings.env_tag == ""
-        assert settings.tailscale.tailnet == "tailf96df.ts.net"
+        assert settings.tailscale.tailnet == "tail070ef0.ts.net"
         assert settings.paths.registry_db == Path("/var/lib/ml-gate/registry.db")
         assert settings.paths.git_repo_dir == Path("/etc/ml-gate/ml-infra")
         assert settings.paths.prometheus_node_targets_path == Path(

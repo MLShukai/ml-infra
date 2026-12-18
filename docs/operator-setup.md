@@ -41,7 +41,7 @@ ______________________________________________________________________
 
 2. **Tailscale `tailnet` 名・OAuth クライアント・Subnet Router の設定**
 
-   - **Tailnet 名の確認**: [Tailscale Admin Console の DNS ページ](https://login.tailscale.com/admin/dns) 上部に表示される **Tailnet name**（例: `tailf96df.ts.net`）を確認し、`config/prod.toml` の `[tailscale] tailnet`（または環境変数 `MLGATE_TAILSCALE__TAILNET`）と一致させます。
+   - **Tailnet 名の確認**: [Tailscale Admin Console の DNS ページ](https://login.tailscale.com/admin/dns) 上部に表示される **Tailnet name**（例: `tail070ef0.ts.net`）を確認し、`config/prod.toml` の `[tailscale] tailnet`（または環境変数 `MLGATE_TAILSCALE__TAILNET`）と一致させます。
 
      ```bash
      tailscale status --json | jq -r .MagicDNSSuffix

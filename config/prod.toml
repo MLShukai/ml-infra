@@ -38,7 +38,7 @@ url = "http://127.0.0.1:9090"
 reload_url = "http://127.0.0.1:9090/-/reload"
 
 [tailscale]
-tailnet = "tailf96df.ts.net"
+tailnet = "tail070ef0.ts.net"
 
 [ssh]
 admin_user = "gop"
