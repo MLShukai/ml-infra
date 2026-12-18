@@ -35,7 +35,7 @@ ______________________________________________________________________
      2. `packages`: `apt-get` で `just`・`jq`・`nfs-common`・`prometheus`・`prometheus-alertmanager`・`prometheus-node-exporter`・`restic`・`sqlite3`・`vim` 等を導入
      3. `python`: `uv` 導入、`/opt/ml-gate/.venv`（Python 3.12）同期、`/etc/ml-gate/ml-infra` シンボリックリンク作成、`/var/lib/ml-gate/snapshot` 等の作成
      4. `keys`: `/etc/ml-gate/ssh/id_ed25519`（Proxmox ノード・`ml-smb` 制御用）および `/etc/ml-gate/ssh/backup_sftp_ed25519`（バックアップ専用）を生成して公開鍵を表示
-     5. `env`: `/etc/ml-gate/env`（権限 `0600`）のテンプレートを未作成時のみ生成（既存ファイルは上書きしません）
+     5. `env`: `/etc/ml-gate/env`（共通設定）および Discord 切替用プロファイル `/etc/ml-gate/discord.dev.env`・`/etc/ml-gate/discord.prod.env`（いずれも権限 `0600`）のテンプレートを未作成時のみ生成（既存ファイルは上書きしません）
 
    - **重要（鍵とパスワードの外部退避）**: `RESTIC_PASSWORD`、SSH 秘密鍵 `/etc/ml-gate/ssh/backup_sftp_ed25519`、および `/etc/ml-gate/env` を紛失すると、全バックアップから復号・復旧できなくなります。必ずパスワードマネージャーや安全なオフライン媒体にも控えを保管してください。
 
@@ -231,25 +231,19 @@ ______________________________________________________________________
    - [`specs/12_user_guide.md`](../specs/12_user_guide.md) の案内本文を `#ml-general` に投稿し、投稿メニューから **メッセージをピン留め** します。
    - その投稿を右クリック → **メッセージリンクをコピー** で URL（`https://discord.com/channels/<guild_id>/<channel_id>/<message_id>`）を取得し、`MLGATE_DOCS__USER_GUIDE_URL`（または `config/prod.toml` の `[docs] user_guide_url`）に設定します。設定すると、初回 `/request` 時の DM に案内リンクが自動で添えられます。
 
-8. **`/etc/ml-gate/env` への Discord 情報反映・監視更新・サービス有効化**
+8. **Discord プロファイル（開発 `dev` / 本番 `prod`）の設定・サービス有効化・ワンコマンド切替**
 
-   - `sudo vim /etc/ml-gate/env` で `DISCORD_TOKEN`（`pending-discord-setup` から実際の Bot トークンへ置換）・`MLGATE_DISCORD__*`・`MLGATE_DOCS__USER_GUIDE_URL`・`DISCORD_ALERT_WEBHOOK_URL` を設定します。
+   - `ml-gate` は共通設定 `/etc/ml-gate/env` の上に、アクティブな Discord プロファイル（`/etc/ml-gate/discord.env` シンボリックリンク → `discord.dev.env` または `discord.prod.env`）を重ねて読み込みます。これにより、同じ `ml-gate`・Proxmox ノード・`ml-smb`・SQLite DB を維持したまま、開発用 Discord サーバーと本番 Discord サーバーを 1 コマンドで行き来できます。
+   - 開発用・本番用それぞれのファイル（`0600`）に Bot トークン・各 ID・Webhook URL を記入します（片方だけ先に記入してテストを始められます）。
 
    ```bash
-   sudo vim /etc/ml-gate/env
+   sudo vim /etc/ml-gate/discord.dev.env
+   sudo vim /etc/ml-gate/discord.prod.env
    ```
 
    ```bash
-   ML_GATE_ENV=prod
-
-   # Secrets (never commit to git or config/*.toml)
    DISCORD_TOKEN=<bot-token>
-   TS_OAUTH_CLIENT_ID=<tailscale-oauth-client-id>
-   TS_OAUTH_CLIENT_SECRET=<tailscale-oauth-client-secret>
-   RESTIC_PASSWORD=<restic-repo-password>
-   PVE_ADMIN_PASSWORD=<pve-root-password>
 
-   # Discord IDs (or set in deployed config/prod.toml [discord])
    MLGATE_DISCORD__GUILD_ID=<guild-id>
    MLGATE_DISCORD__ROLE_USER=<ml-user-role-id>
    MLGATE_DISCORD__ROLE_ADMIN=<ml-admin-role-id>
@@ -260,17 +254,27 @@ ______________________________________________________________________
    MLGATE_DISCORD__CHANNEL_ALERTS=<ml-alerts-channel-id>
    MLGATE_DOCS__USER_GUIDE_URL=<pinned-guide-message-url>
 
-   # Alertmanager Discord webhook
    DISCORD_ALERT_WEBHOOK_URL=<alerts-webhook-url>
    ```
 
-   - Alertmanager へ Webhook を反映し、全体確認のうえで `ml-gate.service` を有効化・起動します（`just gate-enable` は `DISCORD_TOKEN` が未設定または `pending-discord-setup` のままだと起動を拒否します）。
+   - 初回起動時は使用するプロファイル（例: `dev`）を選択し、Alertmanager 設定反映・全体確認のうえで `ml-gate.service` を有効化します。
 
    ```bash
+   just gate-discord dev
    just gate-monitoring
    just gate-check
    just gate-enable
    ```
+
+   - 稼働中に開発用 Discord と本番 Discord を切り替えるときは、次の 1 コマンドだけで完結します（トークン検証、`discord.env` リンク更新、切替先 `#ml-status` 即時再投稿のための `status_messages` キャッシュクリア、`alertmanager.yml` 再生成と `prometheus-alertmanager` 再起動、`ml-gate.service` 再起動を一括実行します）。
+
+   ```bash
+   just gate-discord prod    # 本番 Discord へ切替
+   just gate-discord dev     # 開発 Discord へ切替
+   just gate-discord status  # 現在の接続先プロファイルを確認
+   ```
+
+   （プロファイル機能を使わず `/etc/ml-gate/env` 1 ファイルに直接 `DISCORD_TOKEN` 等を書く単一ファイル構成もそのまま動作します。）
 
    `ml-gate.service` は Discord Bot と並行して、Proxmox 無人導入 HTTP サーバー（`:8880`）および 1 分・5 分・1 時間の定期ループを実行します。
 

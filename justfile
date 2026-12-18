@@ -96,6 +96,10 @@ gate-check:
 gate-enable:
     ./install.sh services
 
+# Show or hot-switch active Discord profile (dev | prod | status)
+gate-discord TARGET="status":
+    ./install.sh discord "{{ TARGET }}"
+
 # Build unattended Proxmox VE installer ISO via proxmox-auto-install-assistant
 pve-iso:
     bash provision/pve_iso/build_iso.sh
@@ -109,13 +113,15 @@ ctl *ARGS:
     etc_dir="${MLGATE_ETC_DIR:-/etc/ml-gate}"
     opt_dir="${MLGATE_OPT_DIR:-/opt/ml-gate}"
     env_file="${etc_dir}/env"
+    discord_env_file="${etc_dir}/discord.env"
     bin="${opt_dir}/.venv/bin/mlgatectl"
 
     run_ctl='
         set -euo pipefail
         env_file="$1"
-        bin="$2"
-        shift 2
+        discord_env_file="$2"
+        bin="$3"
+        shift 3
         if [[ ! -x "${bin}" ]]; then
             printf "ERROR: %s not found. Run ./install.sh python (or just gate-bootstrap) first.\n" "${bin}" >&2
             exit 1
@@ -126,32 +132,35 @@ ctl *ARGS:
         fi
         printf -v sq "\047"
         printf -v cr "\r"
-        while IFS= read -r line || [[ -n "${line}" ]]; do
-            line="${line%"${cr}"}"
-            [[ "${line}" =~ ^[[:space:]]*(#.*)?$ ]] && continue
-            if [[ "${line}" =~ ^[[:space:]]*export[[:space:]]+(.*)$ ]]; then
-                line="${BASH_REMATCH[1]}"
-            fi
-            if [[ "${line}" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
-                key="${BASH_REMATCH[1]}"
-                val="${BASH_REMATCH[2]}"
-                if [[ ${#val} -ge 2 && "${val:0:1}" == "\"" && "${val: -1}" == "\"" ]]; then
-                    val="${val:1:${#val}-2}"
-                elif [[ ${#val} -ge 2 && "${val:0:1}" == "${sq}" && "${val: -1}" == "${sq}" ]]; then
-                    val="${val:1:${#val}-2}"
+        for f in "${env_file}" "${discord_env_file}"; do
+            [[ -f "${f}" ]] || continue
+            while IFS= read -r line || [[ -n "${line}" ]]; do
+                line="${line%"${cr}"}"
+                [[ "${line}" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+                if [[ "${line}" =~ ^[[:space:]]*export[[:space:]]+(.*)$ ]]; then
+                    line="${BASH_REMATCH[1]}"
                 fi
-                export "${key}=${val}"
-            fi
-        done < "${env_file}"
+                if [[ "${line}" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+                    key="${BASH_REMATCH[1]}"
+                    val="${BASH_REMATCH[2]}"
+                    if [[ ${#val} -ge 2 && "${val:0:1}" == "\"" && "${val: -1}" == "\"" ]]; then
+                        val="${val:1:${#val}-2}"
+                    elif [[ ${#val} -ge 2 && "${val:0:1}" == "${sq}" && "${val: -1}" == "${sq}" ]]; then
+                        val="${val:1:${#val}-2}"
+                    fi
+                    export "${key}=${val}"
+                fi
+            done < "${f}"
+        done
         unset MLGATE_ETC_DIR MLGATE_OPT_DIR MLGATE_VAR_DIR
         export ML_GATE_ENV="${ML_GATE_ENV:-prod}"
         exec "${bin}" "$@"
     '
 
     if [[ -n "${sudo_cmd}" ]]; then
-        exec "${sudo_cmd}" bash -c "${run_ctl}" _ "${env_file}" "${bin}" "$@"
+        exec "${sudo_cmd}" bash -c "${run_ctl}" _ "${env_file}" "${discord_env_file}" "${bin}" "$@"
     else
-        exec bash -c "${run_ctl}" _ "${env_file}" "${bin}" "$@"
+        exec bash -c "${run_ctl}" _ "${env_file}" "${discord_env_file}" "${bin}" "$@"
     fi
 
 # Build disposable Proxmox VE base image (artifacts/pve-base.qcow2)

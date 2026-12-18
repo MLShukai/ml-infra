@@ -70,6 +70,7 @@ just setup   # uv venv --clear, uv sync, pre-commit install
 | `just gate-monitoring`    | Configure and restart Prometheus, Node Exporter, and Alertmanager                       |
 | `just gate-check`         | Validate config, Tailscale OAuth, NAS mount, `restic` backup, and Discord readiness     |
 | `just gate-enable`        | Enable and start `ml-gate.service` once Discord is configured                           |
+| `just gate-discord ...`   | Show or hot-switch active Discord profile (`dev` / `prod` / `status`)                   |
 | `just pve-iso`            | Build unattended Proxmox VE installer ISO via `provision/pve_iso/build_iso.sh`          |
 | `just ctl ...`            | Run `mlgatectl` with `/etc/ml-gate/env` loaded under `sudo`                             |
 | `uv run mlgatectl --help` | Control-plane CLI (`check-config`, user/key/VM/config/node ops, `tick`, `backup`)       |
