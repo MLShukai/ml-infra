@@ -44,10 +44,13 @@ from mlgate_core.types import (
     SyncMachinesResult,
     User,
     Vm,
+    VmDiskUsage,
     VmStatusEntry,
 )
 
 STATUS_PAGE_SIZE = 20
+USERS_PAGE_SIZE = 10
+_EMBED_DESC_SOFT_LIMIT = 3900
 
 VISUAL_STATUS_ICON: dict[NodeVisualStatus, str] = {
     "down": "⚫",
@@ -172,6 +175,49 @@ def _format_vm_gpu_short(entry: VmStatusEntry) -> str:
     used_gb = sum(g.memory_used_bytes for g in metrics.gpus) / (1024**3)
     total_gb = sum(g.memory_total_bytes for g in metrics.gpus) / (1024**3)
     return f"GPU {avg_util * 100:.0f}%・{used_gb:.1f}/{total_gb:.0f}GB"
+
+
+def _format_gb(num_bytes: int, *, decimals: int = 1) -> str:
+    gb = num_bytes / (1024**3)
+    if decimals == 0:
+        return f"{gb:.0f}GB"
+    return f"{gb:.1f}GB"
+
+
+def _pool_short_label(pool: str) -> str:
+    return "/" if pool == "local-zfs" else pool
+
+
+def _format_vm_disk_short(disk: VmDiskUsage | None) -> str:
+    if disk is None:
+        return ""
+    alloc = _format_gb(disk.allocated_bytes, decimals=0)
+    if disk.used_bytes is None:
+        return f"💾 割当 {alloc}"
+    plus = "+" if disk.used_partial else ""
+    used = _format_gb(disk.used_bytes)
+    if len(disk.pools) > 1:
+        parts = [
+            f"{_pool_short_label(p.pool)}:"
+            + (
+                _format_gb(p.used_bytes)
+                if p.used_bytes is not None
+                else f"割当{_format_gb(p.allocated_bytes, decimals=0)}"
+            )
+            for p in disk.pools
+        ]
+        return f"💾 {used}{plus}/{alloc} ({', '.join(parts)})"
+    return f"💾 {used}{plus}/{alloc}"
+
+
+def _format_vm_disk_compact(disk: VmDiskUsage | None) -> str:
+    if disk is None:
+        return ""
+    alloc = _format_gb(disk.allocated_bytes, decimals=0)
+    if disk.used_bytes is None:
+        return f"割当 {alloc}"
+    plus = "+" if disk.used_partial else ""
+    return f"{_format_gb(disk.used_bytes)}{plus}/{alloc}"
 
 
 def _format_node_status_line(entry: NodeStatusEntry, now: datetime) -> str:
@@ -312,22 +358,24 @@ def render_status_board_page(
 def render_status_list(
     result: StatusListResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ephemeral ``/status`` or ``/status mine`` with ``[更新]`` button."""
+    """Render ephemeral ``/status``, ``/status mine``, or ``/status users`` with controls."""
     if result.mode == "mine":
         lines: list[str] = []
         for item in result.my_vms:
             vm = item.vm
+            disk_text = _format_vm_disk_short(item.disk)
+            disk_suffix = f"  {disk_text}" if disk_text else ""
             if vm.state == "running":
                 rem = _format_remaining(vm.expires_at, result.collected_at)
                 gpu_text = _format_vm_gpu_short(item)
                 lines.append(
                     f"▶️ `{vm.name}` [running] `{vm.ip}` ({vm.node} / {vm.flavor})  "
-                    f"{rem}  {gpu_text}"
+                    f"{rem}  {gpu_text}{disk_suffix}"
                 )
             elif vm.state == "stopped":
                 lines.append(
                     f"⏸️ `{vm.name}` [stopped] `{vm.ip}` ({vm.node} / {vm.flavor})  "
-                    f"停止中（再開: `/start {vm.name}`）"
+                    f"停止中（再開: `/start {vm.name}`）{disk_suffix}"
                 )
             elif vm.state == "create_queued":
                 pos = item.queue_position or "?"
@@ -339,8 +387,37 @@ def render_status_list(
                 pos = item.queue_position or "?"
                 lines.append(
                     f"⏳ `{vm.name}` [start_queued] `{vm.ip}` ({vm.node} / {vm.flavor})  "
-                    f"予約 {pos}番目"
+                    f"予約 {pos}番目{disk_suffix}"
                 )
+        if lines:
+            running_c = sum(1 for item in result.my_vms if item.vm.state == "running")
+            stopped_c = sum(1 for item in result.my_vms if item.vm.state == "stopped")
+            queued_c = sum(
+                1
+                for item in result.my_vms
+                if item.vm.state in {"create_queued", "start_queued"}
+            )
+            summary = f"合計: 稼働 {running_c} / 停止 {stopped_c} / 予約 {queued_c}"
+            has_disk = (
+                any(item.disk is not None for item in result.my_vms)
+                or result.total_disk_allocated_bytes > 0
+            )
+            if has_disk:
+                has_used = (
+                    any(
+                        item.disk is not None and item.disk.used_bytes is not None
+                        for item in result.my_vms
+                    )
+                    or result.total_disk_used_bytes > 0
+                )
+                alloc_str = _format_gb(result.total_disk_allocated_bytes, decimals=0)
+                if has_used:
+                    used_str = _format_gb(result.total_disk_used_bytes)
+                    summary += f" | ディスク実使用 {used_str} / 割当 {alloc_str}"
+                else:
+                    summary += f" | ディスク割当 {alloc_str}"
+            lines.append("")
+            lines.append(summary)
         body = "\n".join(lines) if lines else "保有している VM はありません。"
         embed = EmbedSpec(
             title=f"あなたの VM（{len(result.my_vms)} / 上限 {result.vm_limit} 台）",
@@ -363,6 +440,138 @@ def render_status_list(
             DiscordMessage(
                 embeds=(embed,),
                 components=rows,
+                ephemeral=True,
+                suppress_mentions=True,
+            ),
+            env_tag,
+        )
+
+    if result.mode == "users":
+        lines = [
+            f"全体合計: {result.total_vm_count} 台"
+            f"（稼働 {result.total_running_count} / 停止 {result.total_stopped_count} / 予約 {result.total_queued_count}）"
+        ]
+        if result.total_disk_allocated_bytes > 0 or result.total_disk_used_bytes > 0:
+            has_any_used = result.total_disk_used_bytes > 0 or any(
+                vm_item.disk is not None and vm_item.disk.used_bytes is not None
+                for summary in result.user_summaries
+                for vm_item in summary.vms
+            )
+            alloc_total_str = _format_gb(result.total_disk_allocated_bytes, decimals=0)
+            if has_any_used:
+                lines.append(
+                    f"VM ディスク合計: 実使用 {_format_gb(result.total_disk_used_bytes)}"
+                    f" / 割当 {alloc_total_str}"
+                )
+            else:
+                lines.append(f"VM ディスク合計: 割当 {alloc_total_str}")
+        if result.cluster_storage_pools:
+            pools_by_node: dict[str, list[str]] = {}
+            for pool_m in result.cluster_storage_pools:
+                pct = (
+                    (pool_m.used_bytes / pool_m.total_bytes * 100.0)
+                    if pool_m.total_bytes > 0
+                    else 0.0
+                )
+                pools_by_node.setdefault(pool_m.node, []).append(
+                    f"{pool_m.pool} {_format_gb(pool_m.used_bytes)}/"
+                    f"{_format_gb(pool_m.total_bytes, decimals=0)} ({pct:.0f}%)"
+                )
+            pool_parts = [
+                f"{n} [{', '.join(items)}]" for n, items in pools_by_node.items()
+            ]
+            lines.append(f"プール使用量: {' / '.join(pool_parts)}")
+
+        if result.user_summaries:
+            lines.append("")
+            current_len = sum(len(ln) + 1 for ln in lines)
+            for summary in result.user_summaries:
+                if summary.disk_known_count > 0:
+                    has_used = (
+                        any(
+                            v.disk is not None and v.disk.used_bytes is not None
+                            for v in summary.vms
+                        )
+                        or summary.total_disk_used_bytes > 0
+                    )
+                    alloc_str = _format_gb(
+                        summary.total_disk_allocated_bytes, decimals=0
+                    )
+                    if has_used:
+                        disk_hdr = (
+                            f" | 実使用 {_format_gb(summary.total_disk_used_bytes)}"
+                            f" / 割当 {alloc_str}"
+                        )
+                    else:
+                        disk_hdr = f" | 割当 {alloc_str}"
+                else:
+                    disk_hdr = ""
+                user_line = (
+                    f"**@{summary.username}** — {len(summary.vms)}/{summary.vm_limit}台 "
+                    f"(稼働{summary.running_count}/停止{summary.stopped_count}/予約{summary.queued_count})"
+                    f"{disk_hdr}"
+                )
+                if current_len + len(user_line) + 1 > _EMBED_DESC_SOFT_LIMIT:
+                    lines.append("…（表示上限に達したため一部省略）")
+                    break
+                lines.append(user_line)
+                current_len += len(user_line) + 1
+
+                for vm_item in summary.vms:
+                    vm = vm_item.vm
+                    loc = f"{vm.node} / {vm.flavor}" if vm.node else vm.flavor
+                    disk_c = _format_vm_disk_compact(vm_item.disk)
+                    disk_part = f" — {disk_c}" if disk_c else ""
+                    vm_line = f"  • `{vm.name}` [{vm.state}] {loc}{disk_part}"
+                    if current_len + len(vm_line) + 1 > _EMBED_DESC_SOFT_LIMIT:
+                        lines.append("  • …")
+                        current_len += 6
+                        break
+                    lines.append(vm_line)
+                    current_len += len(vm_line) + 1
+        else:
+            lines.append("")
+            lines.append("登録されている利用者はいません。")
+
+        page_suffix = (
+            f" ({result.page + 1}/{result.total_pages})"
+            if result.total_pages > 1
+            else ""
+        )
+        embed = EmbedSpec(
+            title=f"全ユーザー VM・ディスク使用状況{page_suffix}",
+            description="\n".join(lines),
+            color=_COLOR_INFO,
+            footer=f"取得: {result.collected_at.strftime('%H:%M')}",
+        )
+        user_buttons: list[ButtonSpec] = [
+            ButtonSpec(
+                label="更新",
+                custom_id=f"status:refresh:users:{result.page}",
+                style="primary",
+            )
+        ]
+        if result.total_pages > 1:
+            user_buttons.append(
+                ButtonSpec(
+                    label="前へ",
+                    custom_id=f"status:page:users:{max(0, result.page - 1)}",
+                    style="secondary",
+                    disabled=result.page <= 0,
+                )
+            )
+            user_buttons.append(
+                ButtonSpec(
+                    label="次へ",
+                    custom_id=f"status:page:users:{min(result.total_pages - 1, result.page + 1)}",
+                    style="secondary",
+                    disabled=result.page >= result.total_pages - 1,
+                )
+            )
+        return _apply_env_tag(
+            DiscordMessage(
+                embeds=(embed,),
+                components=(ActionRowSpec(components=tuple(user_buttons)),),
                 ephemeral=True,
                 suppress_mentions=True,
             ),

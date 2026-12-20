@@ -1,14 +1,16 @@
 """Cluster status query and persistent ``#ml-status`` board synchronization."""
 
+import asyncio
 import hashlib
 import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 
 from mlgate_core.errors import NotFoundError
-from mlgate_core.ports import Clock, MetricsClient, Notifier, Registry
+from mlgate_core.ports import Clock, Hypervisor, MetricsClient, Notifier, Registry
 from mlgate_core.render import (
     STATUS_PAGE_SIZE,
+    USERS_PAGE_SIZE,
     render_readme_pages,
     render_status_board_page,
 )
@@ -21,6 +23,7 @@ from mlgate_core.types import (
     Node,
     NodeHostMetrics,
     NodeStatusEntry,
+    NodeStorageMetric,
     NodeVisualStatus,
     Notification,
     QueueSummaryEntry,
@@ -29,7 +32,9 @@ from mlgate_core.types import (
     StatusDetailResult,
     StatusListResult,
     StatusMessageRecord,
+    UserStatusSummary,
     Vm,
+    VmDiskUsage,
     VmMetrics,
     VmStatusEntry,
 )
@@ -218,6 +223,88 @@ def _board_message_hash(msg: DiscordMessage) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+async def _fetch_vm_disks_for_nodes(
+    nodes: Sequence[Node],
+    vms: Sequence[Vm],
+    hypervisor: Hypervisor | None,
+) -> dict[tuple[str, int], VmDiskUsage]:
+    """Query per-VM disk usage only for nodes hosting at least one relevant VM."""
+    if hypervisor is None:
+        return {}
+    needed_names = {v.node for v in vms if v.node is not None and v.vmid is not None}
+    target_nodes = [n for n in nodes if n.name in needed_names]
+    if not target_nodes:
+        return {}
+
+    results = await asyncio.gather(
+        *(hypervisor.get_node_vm_disks(n) for n in target_nodes),
+        return_exceptions=True,
+    )
+    disks: dict[tuple[str, int], VmDiskUsage] = {}
+    for node, res in zip(target_nodes, results, strict=True):
+        if isinstance(res, BaseException):
+            continue
+        for vmid, usage in res.items():
+            disks[(node.name, vmid)] = usage
+    return disks
+
+
+async def _collect_cluster_storage_pools(
+    nodes: Sequence[Node],
+    node_metrics: Mapping[str, NodeHostMetrics],
+    hypervisor: Hypervisor | None,
+) -> tuple[NodeStorageMetric, ...]:
+    """Return tracked storage pools across nodes, falling back to hypervisor API."""
+    pools: list[NodeStorageMetric] = []
+    missing_nodes: list[Node] = []
+    for node in nodes:
+        hm = node_metrics.get(node.name)
+        if hm is not None and hm.storage_pools:
+            pools.extend(hm.storage_pools)
+        else:
+            missing_nodes.append(node)
+
+    if missing_nodes and hypervisor is not None:
+        fetched = await asyncio.gather(
+            *(hypervisor.get_node_storage(n) for n in missing_nodes),
+            return_exceptions=True,
+        )
+        for res in fetched:
+            if isinstance(res, BaseException):
+                continue
+            pools.extend(res)
+
+    pool_order = {"local-zfs": 0, "fast": 1, "hdd": 2}
+    pools.sort(key=lambda m: (m.node, pool_order.get(m.pool, 99), m.pool))
+    return tuple(pools)
+
+
+def _summarize_vm_entries(
+    entries: Sequence[VmStatusEntry],
+) -> tuple[int, int, int, int, int, int]:
+    """Return ``(running, stopped, queued, used_bytes, alloc_bytes, disk_known)``."""
+    running = 0
+    stopped = 0
+    queued = 0
+    used_bytes = 0
+    alloc_bytes = 0
+    disk_known = 0
+    for item in entries:
+        state = item.vm.state
+        if state == "running":
+            running += 1
+        elif state == "stopped":
+            stopped += 1
+        elif state in {"create_queued", "start_queued"}:
+            queued += 1
+        if item.disk is not None:
+            disk_known += 1
+            if item.disk.used_bytes is not None:
+                used_bytes += item.disk.used_bytes
+            alloc_bytes += item.disk.allocated_bytes
+    return running, stopped, queued, used_bytes, alloc_bytes, disk_known
+
+
 async def get_status_list(
     actor: Actor,
     selector: str = "all",
@@ -226,14 +313,20 @@ async def get_status_list(
     registry: Registry,
     metrics: MetricsClient,
     clock: Clock,
+    hypervisor: Hypervisor | None = None,
     config: CoreConfig | None = None,
 ) -> StatusListResult:
-    """Return cluster status overview or caller's own VM list (``selector='mine'``)."""
+    """Return cluster status overview, caller's own VM list (``mine``), or admin ``users`` view."""
     cfg = effective_config(config)
     cleaned = selector.strip() or "all"
-    is_mine = cleaned.lower() == "mine"
+    lowered = cleaned.lower()
+    is_mine = lowered == "mine"
+    is_users = lowered == "users"
 
-    if is_mine:
+    if is_users:
+        require_admin_actor(actor, registry)
+        user = None
+    elif is_mine:
         user = require_actor_user(actor, registry)
     elif actor.has_admin_role:
         require_admin_actor(actor, registry)
@@ -249,32 +342,40 @@ async def get_status_list(
     running_vms = [v for v in all_live_vms if v.state == "running"]
     snapshot = await metrics.query_cluster_metrics(nodes, running_vms)
 
+    queued_order = {
+        v.id: idx
+        for idx, v in enumerate(
+            sorted(
+                (
+                    v
+                    for v in all_live_vms
+                    if v.state in {"create_queued", "start_queued"}
+                ),
+                key=lambda v: (v.queued_at or v.created_at, v.id),
+            ),
+            start=1,
+        )
+    }
+
     if is_mine:
         assert user is not None
-        queued_order = {
-            v.id: idx
-            for idx, v in enumerate(
-                sorted(
-                    (
-                        v
-                        for v in all_live_vms
-                        if v.state in {"create_queued", "start_queued"}
-                    ),
-                    key=lambda v: (v.queued_at or v.created_at, v.id),
-                ),
-                start=1,
-            )
-        }
+        user_vms = [v for v in all_live_vms if v.user_id == user.id]
+        vm_disks = await _fetch_vm_disks_for_nodes(nodes, user_vms, hypervisor)
         my_vms = tuple(
             VmStatusEntry(
                 vm=v,
                 owner_username=user.username,
                 metrics=snapshot.vms.get(v.name),
                 queue_position=queued_order.get(v.id),
+                disk=(
+                    vm_disks.get((v.node, v.vmid))
+                    if v.node is not None and v.vmid is not None
+                    else None
+                ),
             )
-            for v in all_live_vms
-            if v.user_id == user.id
+            for v in user_vms
         )
+        run_c, stop_c, q_c, used_b, alloc_b, _ = _summarize_vm_entries(my_vms)
         return StatusListResult(
             mode="mine",
             entries=(),
@@ -282,6 +383,103 @@ async def get_status_list(
             tailnet=cfg.tailnet,
             my_vms=my_vms,
             vm_limit=max_vms_per_user(registry),
+            total_disk_used_bytes=used_b,
+            total_disk_allocated_bytes=alloc_b,
+            total_vm_count=len(my_vms),
+            total_running_count=run_c,
+            total_stopped_count=stop_c,
+            total_queued_count=q_c,
+        )
+
+    if is_users:
+        vm_disks = await _fetch_vm_disks_for_nodes(nodes, all_live_vms, hypervisor)
+        storage_pools = await _collect_cluster_storage_pools(
+            nodes, snapshot.nodes, hypervisor
+        )
+        vm_limit = max_vms_per_user(registry)
+        all_users = registry.list_users(include_deleted=True)
+        vms_by_user: dict[int, list[Vm]] = {}
+        for v in all_live_vms:
+            vms_by_user.setdefault(v.user_id, []).append(v)
+
+        summaries: list[UserStatusSummary] = []
+        total_run = 0
+        total_stop = 0
+        total_q = 0
+        total_used = 0
+        total_alloc = 0
+        total_vms = 0
+
+        for u in all_users:
+            u_vms = vms_by_user.get(u.id, [])
+            if u.deleted and not u_vms:
+                continue
+            vm_entries = tuple(
+                VmStatusEntry(
+                    vm=v,
+                    owner_username=u.username,
+                    metrics=snapshot.vms.get(v.name),
+                    queue_position=queued_order.get(v.id),
+                    disk=(
+                        vm_disks.get((v.node, v.vmid))
+                        if v.node is not None and v.vmid is not None
+                        else None
+                    ),
+                )
+                for v in u_vms
+            )
+            run_c, stop_c, q_c, used_b, alloc_b, disk_known = _summarize_vm_entries(
+                vm_entries
+            )
+            total_run += run_c
+            total_stop += stop_c
+            total_q += q_c
+            total_used += used_b
+            total_alloc += alloc_b
+            total_vms += len(vm_entries)
+            summaries.append(
+                UserStatusSummary(
+                    username=u.username,
+                    vm_limit=vm_limit,
+                    vms=vm_entries,
+                    running_count=run_c,
+                    stopped_count=stop_c,
+                    queued_count=q_c,
+                    total_disk_used_bytes=used_b,
+                    total_disk_allocated_bytes=alloc_b,
+                    disk_known_count=disk_known,
+                )
+            )
+
+        summaries.sort(
+            key=lambda s: (
+                -len(s.vms),
+                -s.total_disk_used_bytes,
+                -s.total_disk_allocated_bytes,
+                s.username,
+            )
+        )
+        total_pages = max(1, (len(summaries) + USERS_PAGE_SIZE - 1) // USERS_PAGE_SIZE)
+        clamped_page = max(0, min(page, total_pages - 1))
+        start = clamped_page * USERS_PAGE_SIZE
+        page_summaries = tuple(summaries[start : start + USERS_PAGE_SIZE])
+
+        return StatusListResult(
+            mode="users",
+            entries=(),
+            collected_at=snapshot.collected_at,
+            tailnet=cfg.tailnet,
+            vm_limit=vm_limit,
+            page=clamped_page,
+            total_pages=total_pages,
+            user_summaries=page_summaries,
+            cluster_storage_pools=storage_pools,
+            total_disk_used_bytes=total_used,
+            total_disk_allocated_bytes=total_alloc,
+            total_vm_count=total_vms,
+            total_running_count=total_run,
+            total_stopped_count=total_stop,
+            total_queued_count=total_q,
         )
 
     users_by_id = {u.id: u.username for u in registry.list_users(include_deleted=True)}

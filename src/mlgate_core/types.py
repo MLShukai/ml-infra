@@ -711,13 +711,50 @@ class DesktopInfoResult:
 
 
 @dataclass(frozen=True, slots=True)
+class VmDiskPoolUsage:
+    """Per-storage-pool thin-provisioned disk usage for a single VM."""
+
+    pool: str
+    used_bytes: int | None
+    allocated_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class VmDiskUsage:
+    """Aggregated disk usage across tracked pools for one Proxmox VM."""
+
+    node: str
+    vmid: int
+    used_bytes: int | None
+    allocated_bytes: int
+    pools: tuple[VmDiskPoolUsage, ...] = ()
+    used_partial: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class VmStatusEntry:
-    """VM entry paired with live metrics and optional queue position."""
+    """VM entry paired with live metrics, disk usage, and optional queue position."""
 
     vm: Vm
     owner_username: str | None = None
     metrics: VmMetrics | None = None
     queue_position: int | None = None
+    disk: VmDiskUsage | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UserStatusSummary:
+    """Per-user VM count and disk usage summary for admin ``/status users``."""
+
+    username: str
+    vm_limit: int
+    vms: tuple[VmStatusEntry, ...] = ()
+    running_count: int = 0
+    stopped_count: int = 0
+    queued_count: int = 0
+    total_disk_used_bytes: int = 0
+    total_disk_allocated_bytes: int = 0
+    disk_known_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -745,9 +782,9 @@ class QueueSummaryEntry:
 
 @dataclass(frozen=True, slots=True)
 class StatusListResult:
-    """Result returned by ``get_status_list`` for cluster overview or ``mine``."""
+    """Result returned by ``get_status_list`` for cluster, ``mine``, or ``users``."""
 
-    mode: Literal["cluster", "mine"]
+    mode: Literal["cluster", "mine", "users"]
     entries: tuple[NodeStatusEntry, ...]
     collected_at: datetime
     tailnet: str
@@ -757,6 +794,14 @@ class StatusListResult:
     available_flavors: tuple[str, ...] = ()
     page: int = 0
     total_pages: int = 1
+    user_summaries: tuple[UserStatusSummary, ...] = ()
+    cluster_storage_pools: tuple[NodeStorageMetric, ...] = ()
+    total_disk_used_bytes: int = 0
+    total_disk_allocated_bytes: int = 0
+    total_vm_count: int = 0
+    total_running_count: int = 0
+    total_stopped_count: int = 0
+    total_queued_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

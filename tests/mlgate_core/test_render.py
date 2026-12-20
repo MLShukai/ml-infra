@@ -105,7 +105,10 @@ from mlgate_core.types import (
     StatusListResult,
     SyncMachinesResult,
     User,
+    UserStatusSummary,
     Vm,
+    VmDiskPoolUsage,
+    VmDiskUsage,
     VmMetrics,
     VmStatusEntry,
 )
@@ -304,6 +307,101 @@ class TestRenderStatusSnapshots:
         assert detail.ephemeral is True
         assert detail.components[0].components[0].custom_id == "status:detail:gpu-01"
         assert any(f.name == "GPU 割り当て" for f in detail.embeds[0].fields)
+
+    def test_status_mine_and_users_render_disk_usage_and_pagination(
+        self, clock: FakeClock
+    ):
+        now = clock.now()
+        vm1 = _sample_vm(clock, name="alice-1", state="running")
+        vm2 = _sample_vm(clock, name="alice-2", state="stopped")
+        disk1 = VmDiskUsage(
+            node="gpu-01",
+            vmid=100,
+            used_bytes=18 * 1024**3,
+            allocated_bytes=620 * 1024**3,
+            pools=(
+                VmDiskPoolUsage("local-zfs", 12 * 1024**3, 120 * 1024**3),
+                VmDiskPoolUsage("fast", 6 * 1024**3, 500 * 1024**3),
+            ),
+        )
+        disk2 = VmDiskUsage(
+            node="gpu-01",
+            vmid=101,
+            used_bytes=None,
+            allocated_bytes=120 * 1024**3,
+            pools=(VmDiskPoolUsage("local-zfs", None, 120 * 1024**3),),
+        )
+        mine_entries = (
+            VmStatusEntry(vm=vm1, owner_username="alice", disk=disk1),
+            VmStatusEntry(vm=vm2, owner_username="alice", disk=disk2),
+        )
+        mine_msg = render_status_list(
+            StatusListResult(
+                mode="mine",
+                entries=(),
+                collected_at=now,
+                tailnet="test.example.ts.net",
+                my_vms=mine_entries,
+                vm_limit=5,
+                total_vm_count=2,
+                total_running_count=1,
+                total_stopped_count=1,
+                total_disk_used_bytes=18 * 1024**3,
+                total_disk_allocated_bytes=740 * 1024**3,
+            ),
+            env_tag="[dev]",
+        )
+        mine_desc = mine_msg.embeds[0].description or ""
+        assert "18.0GB/620GB" in mine_desc
+        assert "/:12.0GB" in mine_desc
+        assert "fast:6.0GB" in mine_desc
+        assert "割当 120GB" in mine_desc
+        assert "合計:" in mine_desc
+
+        users_msg = render_status_list(
+            StatusListResult(
+                mode="users",
+                entries=(),
+                collected_at=now,
+                tailnet="test.example.ts.net",
+                user_summaries=(
+                    UserStatusSummary(
+                        username="alice",
+                        vm_limit=5,
+                        vms=mine_entries,
+                        running_count=1,
+                        stopped_count=1,
+                        queued_count=0,
+                        total_disk_used_bytes=18 * 1024**3,
+                        total_disk_allocated_bytes=740 * 1024**3,
+                        disk_known_count=2,
+                    ),
+                ),
+                cluster_storage_pools=(
+                    NodeStorageMetric(
+                        "gpu-01", "local-zfs", 30 * 1024**3, 1000 * 1024**3
+                    ),
+                ),
+                total_vm_count=2,
+                total_running_count=1,
+                total_stopped_count=1,
+                total_disk_used_bytes=18 * 1024**3,
+                total_disk_allocated_bytes=740 * 1024**3,
+                page=0,
+                total_pages=2,
+            ),
+            env_tag="[dev]",
+        )
+        assert users_msg.ephemeral is True
+        users_desc = users_msg.embeds[0].description or ""
+        assert len(users_desc) <= 4096
+        assert "全体合計: 2 台" in users_desc
+        assert "@alice" in users_desc
+        assert "alice-1" in users_desc
+        assert "local-zfs" in users_desc
+        btn_ids = [c.custom_id for c in users_msg.components[0].components]  # type: ignore[union-attr]
+        assert "status:refresh:users:0" in btn_ids
+        assert "status:page:users:1" in btn_ids
 
 
 class TestRenderAllUseCaseRepliesAndChannels:

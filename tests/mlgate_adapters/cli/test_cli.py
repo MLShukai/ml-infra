@@ -515,6 +515,11 @@ class TestCliUserAndVmLifecycle:
             st_mine = cast(dict[str, object], json.loads(out))
             assert cast(dict[str, object], st_mine["result"])["mode"] == "mine"
 
+            code, out, _ = _run_cli(["--admin", "--json", "status", "users"], harness)
+            assert code == 0
+            st_users = cast(dict[str, object], json.loads(out))
+            assert cast(dict[str, object], st_users["result"])["mode"] == "users"
+
             code, out, _ = _run_cli(
                 ["--as", "2001", "--json", "status", "gpu-01"], harness
             )

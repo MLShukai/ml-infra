@@ -15,7 +15,7 @@ Discord から自分専用の GPU VM を借りて、SSH・VSCode・リモート�
 ### コマンド早見表
 
 - `/register` : 初回登録・Tailscale メール変更
-- `/status [mine | <ノード名>]` : 空き状況・自分の VM 一覧・ノード詳細
+- `/status [mine | <ノード名>]` : 空き状況・自分の VM/ディスク使用量一覧・ノード詳細（管理者は `users` で全ユーザー一覧）
 - `/request <flavor> [duration] [image] [name]` : GPU VM 作成（満杯時は自動予約、`image:desktop` で GUI）
 - `/shutdown <vm>` : 環境と固定 IP を残して GPU 返却（期限切れ時は自動実行）
 - `/start <vm> [duration] [flavor]` : 停止中 VM を再開（マルチ GPU 機は `flavor` 変更可）

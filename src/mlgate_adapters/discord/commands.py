@@ -678,9 +678,11 @@ def register_commands(
 
     @tree.command(
         name="status",
-        description="クラスタ稼働状況・自分の VM 一覧・ノード詳細を表示します",
+        description="クラスタ稼働状況・自分の VM/容量一覧・ノード詳細を表示します",
     )
-    @app_commands.describe(target="省略で全体一覧、'mine' で自分の VM、またはノード名")
+    @app_commands.describe(
+        target="省略で全体一覧、'mine' で自分の VM/容量、'users' で全ユーザー一覧(管理者)、またはノード名"
+    )
     async def cmd_status(
         interaction: discord.Interaction, target: str | None = None
     ) -> None:
@@ -688,14 +690,16 @@ def register_commands(
         cleaned = target.strip() if target else ""
 
         async def _action() -> DiscordMessage:
-            if not cleaned or cleaned.lower() in {"all", "mine"}:
-                selector = "mine" if cleaned.lower() == "mine" else "all"
+            lowered = cleaned.lower()
+            if not cleaned or lowered in {"all", "mine", "users"}:
+                selector = lowered if lowered in {"mine", "users"} else "all"
                 res = await get_status_list(
                     actor,
                     selector,
                     registry=runtime.registry,
                     metrics=runtime.metrics,
                     clock=runtime.clock,
+                    hypervisor=runtime.hypervisor,
                     config=runtime.core_config,
                 )
                 return render_status_list(res, env_tag=runtime.settings.env_tag)
@@ -721,8 +725,10 @@ def register_commands(
     async def ac_status_target(
         interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        _ = interaction
-        items: list[tuple[str, str]] = [("mine (自分の VM 一覧)", "mine")]
+        actor = actor_from_interaction(interaction, runtime.settings)
+        items: list[tuple[str, str]] = [("mine (自分の VM・容量一覧)", "mine")]
+        if actor.has_admin_role:
+            items.append(("users (全ユーザー VM・容量一覧 [管理者])", "users"))
         for node in runtime.registry.list_nodes(
             states=frozenset({"active", "retiring"})
         ):

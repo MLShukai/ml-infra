@@ -26,6 +26,7 @@ from mlgate_core.types import (
     NodeGpuInfo,
     NodeInventory,
     NodeStorageMetric,
+    VmDiskUsage,
     VmImage,
 )
 from provision.node_onboard import (
@@ -369,6 +370,9 @@ class FakeSshRunner:
             self.pvesm_pools.add(pool)
             return SshResult(0)
 
+        if command.startswith("pvesm set "):
+            return SshResult(0)
+
         if "systemctl reboot" in command:
             self.reboot_count += 1
             return SshResult(0)
@@ -571,6 +575,10 @@ class FakeHypervisor:
         _ = node
         return ()
 
+    async def get_node_vm_disks(self, node: Node) -> dict[int, VmDiskUsage]:
+        _ = node
+        return {}
+
     async def probe_node_inventory(
         self, node: Node, *, pci_devices: tuple[str, ...] = ()
     ) -> NodeInventory:
@@ -734,6 +742,22 @@ class TestStorageSafetyGuard:
         with pytest.raises(StateError) as exc_mismatch:
             await ensure_extra_pools(runner, node_def)
         assert "fast" in str(exc_mismatch.value)
+
+    async def test_ensure_extra_pools_enforces_local_zfs_sparse_without_extra_pools(
+        self,
+    ):
+        runner = FakeSshRunner()
+        node_def = NodeDef(
+            name="gpu-01",
+            ip="192.168.250.20",
+            mac="aa:bb:cc:dd:ee:01",
+            install_disk="/dev/nvme0n1",
+            gpus={"rtx-4090": 1},
+            extra_pools={},
+        )
+        await ensure_extra_pools(runner, node_def)
+        cmds = [cmd for cmd, _ in runner.commands]
+        assert "pvesm set local-zfs --sparse 1" in cmds
 
 
 class TestVfioConfiguration:
