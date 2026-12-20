@@ -7,6 +7,15 @@ Machine learning cluster management infrastructure for on-demand GPU VMs on stan
 [![Format & Lint](https://github.com/MLShukai/ml-infra/actions/workflows/pre-commit.yml/badge.svg)](https://github.com/MLShukai/ml-infra/actions/workflows/pre-commit.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/MLShukai/ml-infra/blob/main/LICENSE)
 
+## Contents
+
+- [Overview](#overview)
+- [Architecture](#architecture)
+- [Setup & Containerized Development](#setup--containerized-development)
+- [Commands & CLI](#commands--cli)
+- [User & Operator Guides](#user--operator-guides)
+- [Contributing](#contributing)
+
 ## Overview
 
 `ml-infra` lets team members and external researchers request isolated GPU VMs via Discord, connect directly over a Tailscale Subnet Router (SSH, VSCode, RDP, and Sunshine), and persist work across 3-tier local storage (`~/`, `~/fast`, `~/hdd`) and shared NAS shares (`~/nas`, `~/datasets`).
@@ -16,7 +25,7 @@ Machine learning cluster management infrastructure for on-demand GPU VMs on stan
 - **Leased VMs (`192.168.201.1–192.168.203.254`)**: Per-user VMs with immutable IP allocation, full `sudo`, Cloud-Init + QEMU Guest Agent initialization, and direct home mounts (`~/fast`, `~/hdd`, `~/nas`, `~/datasets`).
 - **Samba gateway (`ml-smb`, `192.168.200.3`)**: Dedicated Debian Samba Docker container (`provision/smb_container/`) on the UGREEN NAS (macvlan 10GbE), serving per-user `~/nas` and Sticky-Bit-protected `~/datasets`.
 - **Provisioning & E2E**: Shared unattended Proxmox VE ISO builder (`provision/pve_iso/`), automated node onboarding (`provision/node_onboard/`), Prometheus/Alertmanager templates (`provision/templates/`, `alerts/`), and a disposable Proxmox VE E2E suite covering 10 scenarios (`e2e/`, `compose.e2e.yaml`, `tests/e2e/`).
-- **Documentation & specs**: Operator setup guide in [`docs/operator-setup.md`](docs/operator-setup.md), unattended Proxmox VE installation guide in [`docs/os-install.md`](docs/os-install.md), and Japanese design specifications in [`specs/`](specs/).
+- **Documentation & specs**: End-user guide in [`docs/user-guide.md`](docs/user-guide.md), operator setup guide in [`docs/operator-setup.md`](docs/operator-setup.md), unattended Proxmox VE installation guide in [`docs/os-install.md`](docs/os-install.md), and Japanese design specifications in [`specs/`](specs/).
 
 ## Architecture
 
@@ -78,9 +87,10 @@ just setup   # uv venv --clear, uv sync, pre-commit install
 
 For Proxmox E2E automation, use the `justfile` recipes (`just pve-base`, `just e2e-up`, `just e2e-test`, `just e2e-down`), which automatically delegate into [`compose.e2e.yaml`](compose.e2e.yaml) when run on a host with `just` (see [`specs/07_test_environment.md`](specs/07_test_environment.md)). When `just` is not installed on the host, invoke them inside the container (for example, `docker compose -f compose.e2e.yaml run --rm -T e2e just pve-base`, or `docker compose -f compose.e2e.yaml up -d --build e2e` followed by `docker compose -f compose.e2e.yaml exec -T e2e just e2e-up`, `just e2e-test`, and `just e2e-down`, then `docker compose -f compose.e2e.yaml down`).
 
-## Operator Setup
+## User & Operator Guides
 
-See [`docs/operator-setup.md`](docs/operator-setup.md) for production setup instructions using [`install.sh`](install.sh), `provision/smb_container/`, and `just gate-*` / `just ctl` (control-plane bootstrap, Tailscale Subnet Router & OAuth, `ml-smb` & `restic` backups, Prometheus/Alertmanager, Proxmox node onboarding, and Discord Bot & `systemd` enablement), and [`docs/os-install.md`](docs/os-install.md) for shared-USB unattended Proxmox VE installation (`POST /pve-install` / `POST /pve-firstboot`).
+- **End-user guide**: [`docs/user-guide.md`](docs/user-guide.md) (SSH key setup, `/register` and Tailnet switching, `/request`, SSH/VSCode/RDP/Sunshine connection, storage lifetimes, VM lifecycle, and troubleshooting), the minimal `#ml-readme` auto-synced message in [`docs/discord-readme.md`](docs/discord-readme.md), and the 1-screen Discord pinned summary in [`specs/12_user_guide.md`](specs/12_user_guide.md).
+- **Operator setup**: [`docs/operator-setup.md`](docs/operator-setup.md) (`install.sh`, `provision/smb_container/`, `just gate-*` / `just ctl`) and [`docs/os-install.md`](docs/os-install.md) (shared-USB unattended Proxmox VE installation).
 
 ## Contributing
 

@@ -191,18 +191,20 @@ ______________________________________________________________________
 
 3. **チャンネル作成と閲覧・投稿権限マトリクス**
 
-   - 以下の 5 つのテキストチャンネルを作成し、各チャンネルの **チャンネルの編集（歯車）** → **権限** で `@everyone`・`ml-user`・`ml-admin`・Bot（招待後に Bot ロールまたは Bot メンバーを追加）の権限を次の表どおり設定します。
+   - 以下の 6 つのテキストチャンネルを作成し、各チャンネルの **チャンネルの編集（歯車）** → **権限** で `@everyone`・`ml-user`・`ml-admin`・Bot（招待後に Bot ロールまたは Bot メンバーを追加）の権限を次の表どおり設定します。
 
-   | チャンネル     | `@everyone` | `ml-user`         | `ml-admin`        | Bot                                                                            | 用途                                                                          |
-   | -------------- | ----------- | ----------------- | ----------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
-   | `#ml-status`   | 閲覧不可    | 閲覧可 / 送信可   | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可 / メッセージ管理可 | 全ノード状態の常設ボード（UI 付き）・`/status` 等実行（通常投稿は自動削除）   |
-   | `#ml-activity` | 閲覧不可    | 閲覧可 / 送信拒否 | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可                                             | VM 作成・起動・予約・`shutdown`・破棄・メンテナンス切替の履歴                 |
-   | `#ml-general`  | 閲覧不可    | 閲覧可 / 送信可   | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可                    | 通常の連絡・相談・雑談・利用案内ピン留め・コマンド実行                        |
-   | `#ml-admin`    | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可                    | 利用者登録・無人導入（未知 MAC 含む）・管理者操作監査・削除予定・git 同期結果 |
-   | `#ml-alerts`   | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可（Alertmanager は Webhook）                  | `NodeDown`・`NodeStorageHigh`・`GpuTemperatureHigh`・`BackupStale` 通知       |
+   | チャンネル     | `@everyone` | `ml-user`         | `ml-admin`        | Bot                                                                            | 用途                                                                                                |
+   | -------------- | ----------- | ----------------- | ----------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
+   | `#ml-readme`   | 閲覧不可    | 閲覧可 / 送信拒否 | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可 / メッセージ管理可 | 最小限の利用案内（`docs/discord-readme.md` を git 更新に追従して自動投稿・GitHub 詳細ガイドへ誘導） |
+   | `#ml-status`   | 閲覧不可    | 閲覧可 / 送信可   | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可 / メッセージ管理可 | 全ノード状態の常設ボード（UI 付き）・`/status` 等実行（通常投稿は自動削除）                         |
+   | `#ml-activity` | 閲覧不可    | 閲覧可 / 送信拒否 | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可                                             | VM 作成・起動・予約・`shutdown`・破棄・メンテナンス切替の履歴                                       |
+   | `#ml-general`  | 閲覧不可    | 閲覧可 / 送信可   | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可                    | 通常の連絡・相談・雑談・利用案内ピン留め・コマンド実行                                              |
+   | `#ml-admin`    | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可                    | 利用者登録・無人導入（未知 MAC 含む）・管理者操作監査・削除予定・git 同期結果                       |
+   | `#ml-alerts`   | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可（Alertmanager は Webhook）                  | `NodeDown`・`NodeStorageHigh`・`GpuTemperatureHigh`・`BackupStale` 通知                             |
 
    - **権限設定の要点**:
      - 全チャンネルで `@everyone` の **チャンネルを見る**（`View Channels`）を **✕（拒否）** にし、許可するロールのみ **✓（許可）** にします。
+     - `#ml-readme` は読み取り専用の案内チャンネルとして `ml-user` / `ml-admin` の **メッセージを送信** を **✕（拒否）** にし、Bot に送信・履歴閲覧・メッセージ管理権限を付与します（`MLGATE_DISCORD__CHANNEL_README` を設定すると 5 分周期の git 同期で `docs/discord-readme.md` が自動投稿・更新されます）。
      - `#ml-status` では利用者が `/status` などのスラッシュコマンドを実行できるよう `ml-user` / `ml-admin` の **メッセージを送信**（`Send Messages`）を **✓（許可）** にし、Bot に **メッセージの管理**（`Manage Messages`）を付与します（人間の通常テキスト投稿は Bot が自動削除し、常設ボードを維持します）。
      - `#ml-activity` では `ml-user` / `ml-admin` の **メッセージを送信**（`Send Messages`）を **✕（拒否）** にし、Bot のみ **✓** にします。
      - `#ml-alerts` では `ml-admin` の **メッセージを送信** を **✕** にし、Bot のみ **✓** にします（Alertmanager からの通知は後述の Webhook 経由で投稿されます）。
@@ -228,10 +230,11 @@ ______________________________________________________________________
    - 対象サーバーの **サーバー設定** → **連携サービス** → 招待した Bot 名 を開きます。
    - **コマンド** 一覧から管理者専用コマンド（`/delete`、`/restore`、`/config`、`/maintenance`）について、`@everyone` と `ml-user` を拒否し、`ml-admin` ロールのみ実行許可に設定します（Bot 側でも二重にロール検査を行います）。
 
-7. **利用者向け案内のピン留め**
+7. **利用者向け案内（`#ml-readme` 自動同期と初回 DM リンク）**
 
-   - [`specs/12_user_guide.md`](../specs/12_user_guide.md) の案内本文を `#ml-general` に投稿し、投稿メニューから **メッセージをピン留め** します。
-   - その投稿を右クリック → **メッセージリンクをコピー** で URL（`https://discord.com/channels/<guild_id>/<channel_id>/<message_id>`）を取得し、`MLGATE_DOCS__USER_GUIDE_URL`（または `config/prod.toml` の `[docs] user_guide_url`）に設定します。設定すると、初回 `/request` 時の DM に案内リンクが自動で添えられます。
+   - `MLGATE_DISCORD__CHANNEL_README` に `#ml-readme` のチャンネル ID を設定すると、`ml-gate` が 5 分周期の git 同期で最小限の概要 [`docs/discord-readme.md`](discord-readme.md)（GitHub 上の [`docs/user-guide.md`](user-guide.md) へのリンク付き）を自動的に投稿・編集同期します（即時反映したい場合は `just ctl tick --kind 5m` を実行します）。
+   - 必要に応じて [`specs/12_user_guide.md`](../specs/12_user_guide.md) の 1 画面サマリーも `#ml-general` にピン留めできます。
+   - `#ml-readme` の先頭メッセージ（または `#ml-general` のピン留め投稿）を右クリック → **メッセージリンクをコピー** で URL（`https://discord.com/channels/<guild_id>/<channel_id>/<message_id>`）を取得し、`MLGATE_DOCS__USER_GUIDE_URL`（または `config/prod.toml` の `[docs] user_guide_url`）に設定すると、初回 `/request` 時の DM に案内リンクが自動で添えられます。
 
 8. **Discord プロファイル（開発 `dev` / 本番 `prod`）の設定・サービス有効化・ワンコマンド切替**
 
@@ -252,6 +255,7 @@ ______________________________________________________________________
    MLGATE_DISCORD__CHANNEL_STATUS=<ml-status-channel-id>
    MLGATE_DISCORD__CHANNEL_ACTIVITY=<ml-activity-channel-id>
    MLGATE_DISCORD__CHANNEL_GENERAL=<ml-general-channel-id>
+   MLGATE_DISCORD__CHANNEL_README=<ml-readme-channel-id>
    MLGATE_DISCORD__CHANNEL_ADMIN=<ml-admin-channel-id>
    MLGATE_DISCORD__CHANNEL_ALERTS=<ml-alerts-channel-id>
    MLGATE_DOCS__USER_GUIDE_URL=<pinned-guide-message-url>

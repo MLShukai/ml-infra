@@ -142,6 +142,9 @@ class _DelegatingNotifier:
     ) -> bool:
         return await self._target.edit(channel, message_id, message)
 
+    async def delete_message(self, channel: str, message_id: str) -> bool:
+        return await self._target.delete_message(channel, message_id)
+
     async def test_dm(self, discord_id: str) -> bool:
         return await self._target.test_dm(discord_id)
 
@@ -409,6 +412,7 @@ def build_runtime(
             settings.paths.git_repo_dir,
             machines_yaml=settings.paths.machines_yaml,
             alerts_dir=settings.paths.alerts_dir,
+            user_guide_path=settings.paths.user_guide_path,
             remote=settings.git.remote,
             branch=settings.git.branch,
             pull=(settings.env == "prod"),

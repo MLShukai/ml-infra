@@ -32,6 +32,7 @@ from mlgate_core.types import (
     Periodic1hResult,
     Periodic1mResult,
     Periodic5mResult,
+    ReadmeSyncResult,
     StatusBoardSyncResult,
     SyncMachinesResult,
     UpdateResult,
@@ -49,7 +50,7 @@ from mlgate_core.usecases._common import (
     sync_prometheus_targets,
 )
 from mlgate_core.usecases.nodes import retire_node, sync_machines_from_yaml
-from mlgate_core.usecases.status import sync_status_board
+from mlgate_core.usecases.status import sync_readme_channel, sync_status_board
 from mlgate_core.usecases.users import process_due_deletions
 from mlgate_core.usecases.vms import dispatch_queue
 from mlgate_core.validation import parse_setting_seconds, resolve_setting
@@ -381,6 +382,16 @@ async def run_5m_tasks(
         registry.set_bot_state(LAST_ALERTS_HASH_KEY, git_state.alerts_hash)
         git_synced = True
 
+    readme_sync: ReadmeSyncResult | None = None
+    if git_state.readme_markdown is not None:
+        readme_sync = await sync_readme_channel(
+            git_state.readme_markdown,
+            registry=registry,
+            notifier=notifier,
+            clock=clock,
+            config=cfg,
+        )
+
     update_res: UpdateResult | None = None
     last_updated = registry.get_bot_state(LAST_UPDATED_COMMIT_KEY)
     if (
@@ -424,6 +435,7 @@ async def run_5m_tasks(
     return Periodic5mResult(
         git_synced=git_synced,
         sync_result=sync_result,
+        readme_sync=readme_sync,
         self_update=update_res,
     )
 

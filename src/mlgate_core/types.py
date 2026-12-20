@@ -439,6 +439,8 @@ class GitSyncState:
     alerts: tuple[AlertRuleFile, ...]
     machines_yaml_hash: str
     alerts_hash: str
+    readme_markdown: str | None = None
+    readme_hash: str = ""
     ci_passed: bool | None = None
     error: str | None = None
 
@@ -926,11 +928,23 @@ class Periodic1mResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ReadmeSyncResult:
+    """Outcome of ``sync_readme_channel``."""
+
+    pages_synced: int
+    reposted: int
+    edited: int
+    unchanged: int
+    deleted: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class Periodic5mResult:
     """Outcome of ``run_5m_tasks``."""
 
     git_synced: bool
     sync_result: SyncMachinesResult | None = None
+    readme_sync: ReadmeSyncResult | None = None
     self_update: UpdateResult | None = None
     error: str | None = None
 

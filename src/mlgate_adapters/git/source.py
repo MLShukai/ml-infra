@@ -72,6 +72,13 @@ def _load_alerts_dir(alerts_dir: Path) -> tuple[tuple[AlertRuleFile, ...], str]:
     return tuple(files), hasher.hexdigest()
 
 
+def _load_optional_readme(path: Path | None) -> tuple[str | None, str]:
+    if path is None or not path.is_file():
+        return None, ""
+    raw_bytes = path.read_bytes()
+    return raw_bytes.decode("utf-8"), _sha256_bytes(raw_bytes)
+
+
 class LocalGitSource:
     """``GitSource`` reading local working tree or pulling from a git remote."""
 
@@ -81,6 +88,7 @@ class LocalGitSource:
         *,
         machines_yaml: Path = Path("machines.yaml"),
         alerts_dir: Path = Path("alerts"),
+        user_guide_path: Path | None = Path("docs/discord-readme.md"),
         remote: str = "origin",
         branch: str = "main",
         pull: bool = False,
@@ -91,6 +99,7 @@ class LocalGitSource:
         self._repo_dir = repo_dir
         self._machines_yaml = machines_yaml
         self._alerts_dir = alerts_dir
+        self._user_guide_path = user_guide_path
         self._remote = remote
         self._branch = branch
         self._pull = pull
@@ -173,10 +182,18 @@ class LocalGitSource:
 
         machines_path = _resolve_repo_subpath(self._repo_dir, self._machines_yaml)
         alerts_path = _resolve_repo_subpath(self._repo_dir, self._alerts_dir)
+        guide_path: Path | None
+        if self._user_guide_path is None:
+            guide_path = None
+        elif self._user_guide_path.is_absolute():
+            guide_path = self._user_guide_path
+        else:
+            guide_path = self._repo_dir / self._user_guide_path
 
         try:
             machines_config, machines_hash = _load_machines_file(machines_path)
             alerts, alerts_hash = _load_alerts_dir(alerts_path)
+            readme_markdown, readme_hash = _load_optional_readme(guide_path)
         except (ValidationError, yaml.YAMLError, OSError) as exc:
             commit_sha = self._resolve_commit_sha(("", ""))
             return GitSyncState(
@@ -188,7 +205,7 @@ class LocalGitSource:
                 error=str(exc),
             )
 
-        commit_sha = self._resolve_commit_sha((machines_hash, alerts_hash))
+        commit_sha = self._resolve_commit_sha((machines_hash, alerts_hash, readme_hash))
         ci_passed = self._check_github_ci(commit_sha)
         return GitSyncState(
             commit_sha=commit_sha,
@@ -196,6 +213,8 @@ class LocalGitSource:
             alerts=alerts,
             machines_yaml_hash=machines_hash,
             alerts_hash=alerts_hash,
+            readme_markdown=readme_markdown,
+            readme_hash=readme_hash,
             ci_passed=ci_passed,
             error=None,
         )

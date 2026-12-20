@@ -165,6 +165,7 @@ class DiscordNotifier:
             "channel:status": config.channel_status,
             "channel:activity": config.channel_activity,
             "channel:general": config.channel_general,
+            "channel:readme": config.channel_readme,
             "channel:admin": config.channel_admin,
             "channel:alerts": config.channel_alerts,
         }
