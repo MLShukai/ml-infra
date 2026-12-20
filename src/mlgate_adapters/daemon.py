@@ -68,6 +68,9 @@ class _RuntimeNotifier:
     ) -> bool:
         return await self._runtime.notifier.edit(channel, message_id, message)
 
+    async def delete_message(self, channel: str, message_id: str) -> bool:
+        return await self._runtime.notifier.delete_message(channel, message_id)
+
     async def test_dm(self, discord_id: str) -> bool:
         return await self._runtime.notifier.test_dm(discord_id)
 

@@ -7,7 +7,11 @@ from collections.abc import Mapping, Sequence
 
 from mlgate_core.errors import NotFoundError
 from mlgate_core.ports import Clock, MetricsClient, Notifier, Registry
-from mlgate_core.render import STATUS_PAGE_SIZE, render_status_board_page
+from mlgate_core.render import (
+    STATUS_PAGE_SIZE,
+    render_readme_pages,
+    render_status_board_page,
+)
 from mlgate_core.scheduler import compute_blocked_gpu_pairs, select_best_fit_node
 from mlgate_core.types import (
     Actor,
@@ -20,6 +24,7 @@ from mlgate_core.types import (
     NodeVisualStatus,
     Notification,
     QueueSummaryEntry,
+    ReadmeSyncResult,
     StatusBoardSyncResult,
     StatusDetailResult,
     StatusListResult,
@@ -493,4 +498,100 @@ async def sync_status_board(
         reposted=reposted,
         edited=edited,
         unchanged=unchanged,
+    )
+
+
+async def sync_readme_channel(
+    markdown_text: str,
+    *,
+    registry: Registry,
+    notifier: Notifier,
+    clock: Clock,
+    channel_id: str = "channel:readme",
+    config: CoreConfig | None = None,
+) -> ReadmeSyncResult:
+    """Post, edit, or trim persistent ``#ml-readme`` guide messages from Markdown."""
+    cfg = effective_config(config)
+    now = clock.now()
+    pages = render_readme_pages(markdown_text, env_tag=cfg.env_tag)
+
+    reposted = 0
+    edited = 0
+    unchanged = 0
+    deleted = 0
+
+    for page_idx, rendered in enumerate(pages):
+        content_hash = _board_message_hash(rendered)
+        existing = registry.get_status_message(channel_id, page_idx)
+
+        if existing is None:
+            msg_id = await notifier.send(
+                Notification(
+                    destination=channel_id,
+                    kind="readme",
+                    message=rendered,
+                )
+            )
+            if msg_id is not None:
+                registry.upsert_status_message(
+                    StatusMessageRecord(
+                        channel_id=channel_id,
+                        page_index=page_idx,
+                        message_id=msg_id,
+                        content_hash=content_hash,
+                        updated_at=now,
+                    )
+                )
+                reposted += 1
+            continue
+
+        if existing.content_hash == content_hash:
+            unchanged += 1
+            continue
+
+        ok = await notifier.edit(channel_id, existing.message_id, rendered)
+        if ok:
+            registry.upsert_status_message(
+                StatusMessageRecord(
+                    channel_id=channel_id,
+                    page_index=page_idx,
+                    message_id=existing.message_id,
+                    content_hash=content_hash,
+                    updated_at=now,
+                )
+            )
+            edited += 1
+        else:
+            msg_id = await notifier.send(
+                Notification(
+                    destination=channel_id,
+                    kind="readme",
+                    message=rendered,
+                )
+            )
+            if msg_id is not None:
+                registry.upsert_status_message(
+                    StatusMessageRecord(
+                        channel_id=channel_id,
+                        page_index=page_idx,
+                        message_id=msg_id,
+                        content_hash=content_hash,
+                        updated_at=now,
+                    )
+                )
+                reposted += 1
+
+    total_pages = len(pages)
+    for existing_rec in registry.list_status_messages(channel_id):
+        if existing_rec.page_index >= total_pages:
+            await notifier.delete_message(channel_id, existing_rec.message_id)
+            registry.delete_status_message(channel_id, existing_rec.page_index)
+            deleted += 1
+
+    return ReadmeSyncResult(
+        pages_synced=total_pages,
+        reposted=reposted,
+        edited=edited,
+        unchanged=unchanged,
+        deleted=deleted,
     )

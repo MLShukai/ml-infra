@@ -342,3 +342,28 @@ class TestDiscordNotifier:
         act_am = activity_ch.sent_calls[0]["allowed_mentions"]
         assert isinstance(act_am, discord.AllowedMentions)
         assert act_am.users is False
+
+    async def test_discord_notifier_routes_channel_readme(self):
+        client = _FakeDiscordClient()
+        readme_ch = _FakeChannel()
+        client.channels[555] = readme_ch
+
+        notifier = DiscordNotifier(client, DiscordConfig(channel_readme=555))
+        msg_id = await notifier.send(
+            Notification(
+                destination="channel:readme",
+                kind="readme",
+                message=DiscordMessage(content="# Guide", suppress_mentions=True),
+            )
+        )
+        assert msg_id == "100"
+        assert (
+            await notifier.edit(
+                "channel:readme",
+                "100",
+                DiscordMessage(content="# Guide v2", suppress_mentions=True),
+            )
+            is True
+        )
+        assert await notifier.delete_message("channel:readme", "100") is True
+        assert readme_ch.messages[100].deleted is True

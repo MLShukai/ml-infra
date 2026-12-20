@@ -47,6 +47,10 @@ class _FakeNotifier:
         _ = (channel, message_id, message)
         return True
 
+    async def delete_message(self, channel: str, message_id: str) -> bool:
+        _ = (channel, message_id)
+        return True
+
     async def test_dm(self, discord_id: str) -> bool:
         _ = discord_id
         return True

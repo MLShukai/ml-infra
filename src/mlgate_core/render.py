@@ -1,5 +1,6 @@
 """Pure presentation functions converting core results into ``DiscordMessage`` specs."""
 
+import re
 from collections.abc import Sequence
 from datetime import datetime
 
@@ -1416,3 +1417,139 @@ def render_error(message: str, *, env_tag: str = "") -> DiscordMessage:
     return _apply_env_tag(
         DiscordMessage(content=f"❌ {message}", ephemeral=True), env_tag
     )
+
+
+# ---------------------------------------------------------------------------
+# Persistent #ml-readme channel
+# ---------------------------------------------------------------------------
+
+README_MAX_MESSAGE_LEN = 1900
+
+_MERMAID_BLOCK_RE = re.compile(r"```mermaid[^\n]*\n.*?```[ \t]*\n?", re.DOTALL)
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+
+
+def _split_markdown_sections(text: str) -> list[str]:
+    sections: list[str] = []
+    current: list[str] = []
+    in_fence = False
+
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+        elif (
+            not in_fence
+            and line.startswith("## ")
+            and any(ln.strip() for ln in current)
+        ):
+            sections.append("\n".join(current).strip())
+            current = []
+        current.append(line)
+
+    if any(ln.strip() for ln in current):
+        sections.append("\n".join(current).strip())
+    return sections
+
+
+def _split_oversized_block(block: str, max_len: int) -> list[str]:
+    chunks: list[str] = []
+    current_lines: list[str] = []
+    current_len = 0
+    open_fence: str | None = None
+
+    def _flush() -> None:
+        nonlocal current_lines, current_len
+        if not current_lines:
+            return
+        body = "\n".join(current_lines)
+        if open_fence is not None:
+            body += "\n```"
+        body = body.strip()
+        if body:
+            chunks.append(body)
+        current_lines = [open_fence] if open_fence is not None else []
+        current_len = len(open_fence) if open_fence is not None else 0
+
+    for raw_line in block.splitlines():
+        stripped = raw_line.lstrip()
+        is_fence_line = stripped.startswith("```")
+        close_reserve = 4 if open_fence is not None and not is_fence_line else 0
+        line_segments = (
+            [raw_line]
+            if len(raw_line) <= max_len - 16
+            else [
+                raw_line[i : i + max_len - 16]
+                for i in range(0, len(raw_line), max_len - 16)
+            ]
+        )
+
+        for seg in line_segments:
+            sep = 1 if current_lines else 0
+            if current_lines and current_len + sep + len(seg) + close_reserve > max_len:
+                _flush()
+                sep = 1 if current_lines else 0
+            current_lines.append(seg)
+            current_len += sep + len(seg)
+
+        if is_fence_line:
+            open_fence = None if open_fence is not None else stripped
+
+    if current_lines and not (
+        open_fence is not None
+        and len(current_lines) == 1
+        and current_lines[0] == open_fence
+    ):
+        body = "\n".join(current_lines)
+        if open_fence is not None:
+            body += "\n```"
+        body = body.strip()
+        if body:
+            chunks.append(body)
+
+    return chunks
+
+
+def render_readme_pages(
+    markdown_text: str, *, env_tag: str = ""
+) -> tuple[DiscordMessage, ...]:
+    """Split a Markdown user guide into Discord-safe ``#ml-readme`` pages."""
+    cleaned = _MERMAID_BLOCK_RE.sub("", markdown_text)
+    cleaned = _MULTI_BLANK_RE.sub("\n\n", cleaned).strip()
+    if not cleaned:
+        return ()
+
+    sections = _split_markdown_sections(cleaned)
+    raw_pages: list[str] = []
+    buf = ""
+
+    for section in sections:
+        if len(section) > README_MAX_MESSAGE_LEN:
+            if buf:
+                raw_pages.append(buf)
+                buf = ""
+            raw_pages.extend(_split_oversized_block(section, README_MAX_MESSAGE_LEN))
+            continue
+
+        if not buf:
+            buf = section
+        elif len(buf) + 2 + len(section) <= README_MAX_MESSAGE_LEN:
+            buf = f"{buf}\n\n{section}"
+        else:
+            raw_pages.append(buf)
+            buf = section
+
+    if buf:
+        raw_pages.append(buf)
+
+    messages: list[DiscordMessage] = []
+    for idx, content in enumerate(raw_pages):
+        msg = DiscordMessage(
+            content=content,
+            ephemeral=False,
+            suppress_mentions=True,
+        )
+        if idx == len(raw_pages) - 1:
+            msg = _apply_env_tag(msg, env_tag)
+        messages.append(msg)
+    return tuple(messages)

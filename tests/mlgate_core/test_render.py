@@ -1,10 +1,12 @@
 """Snapshot tests for pure ``mlgate_core.render`` functions."""
 
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
 from mlgate_core.render import (
+    README_MAX_MESSAGE_LEN,
     VISUAL_STATUS_ICON,
     render_activity_maintenance,
     render_activity_node_published,
@@ -51,6 +53,7 @@ from mlgate_core.render import (
     render_onboard_result,
     render_poweroff_dm,
     render_queued_started_dm,
+    render_readme_pages,
     render_register_reply,
     render_remove_key_reply,
     render_request_vm_reply,
@@ -540,3 +543,36 @@ class TestRenderAllUseCaseRepliesAndChannels:
         conf = render_confirm_prompt("確認", "続行？", "ok", "cancel", env_tag="[dev]")
         assert conf.ephemeral is True and (conf.embeds[0].footer or "") == "[dev]"
         assert "❌ boom [test]" == render_error("boom", env_tag="[test]").content
+
+
+class TestRenderReadmePages:
+    def test_strips_mermaid_blocks_and_respects_discord_limit(self):
+        sample = (
+            "# Title\n\n"
+            "Intro paragraph.\n\n"
+            "```mermaid\nflowchart LR\n  A --> B\n```\n\n"
+            "## Section 1\n\n"
+            + ("A" * 1200)
+            + "\n\n## Section 2\n\n"
+            + "```bash\n"
+            + "\n".join(f"echo line-{i:03d}" for i in range(150))
+            + "\n```\n"
+        )
+        pages = render_readme_pages(sample, env_tag="[test]")
+        assert len(pages) >= 2
+        for page in pages:
+            assert page.ephemeral is False
+            assert page.suppress_mentions is True
+            assert len(page.content) <= 2000
+            assert "```mermaid" not in page.content
+            assert page.content.count("```") % 2 == 0
+        assert pages[-1].content.endswith("[test]")
+
+    def test_renders_real_user_guide_within_discord_limits(self):
+        guide_path = Path(__file__).resolve().parents[2] / "docs" / "user-guide.md"
+        pages = render_readme_pages(guide_path.read_text(encoding="utf-8"))
+        assert len(pages) >= 1
+        assert all(0 < len(p.content) <= 2000 for p in pages)
+        assert all(len(p.content) <= README_MAX_MESSAGE_LEN for p in pages)
+        assert all("```mermaid" not in p.content for p in pages)
+        assert render_readme_pages("   \n\n") == ()

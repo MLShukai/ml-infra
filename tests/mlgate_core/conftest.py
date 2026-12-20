@@ -968,9 +968,13 @@ class FakeNotifier:
         self.edited: list[tuple[str, str, DiscordMessage]] = []
         self.dm_allowed: dict[str, bool] = {}
         self.deleted_messages: set[str] = set()
+        self.deleted: list[tuple[str, str]] = []
+        self.unconfigured_channels: set[str] = set()
         self._next_msg_id = 1
 
     async def send(self, notification: Notification) -> str | None:
+        if notification.destination in self.unconfigured_channels:
+            return None
         if notification.destination.startswith("dm:"):
             target_id = notification.destination.removeprefix("dm:")
             if not self.dm_allowed.get(target_id, True):
@@ -997,6 +1001,13 @@ class FakeNotifier:
         if message_id in self.deleted_messages:
             return False
         self.edited.append((channel, message_id, message))
+        return True
+
+    async def delete_message(self, channel: str, message_id: str) -> bool:
+        if message_id in self.deleted_messages:
+            return False
+        self.deleted_messages.add(message_id)
+        self.deleted.append((channel, message_id))
         return True
 
     async def test_dm(self, discord_id: str) -> bool:

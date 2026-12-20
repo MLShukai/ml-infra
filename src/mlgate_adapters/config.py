@@ -44,6 +44,7 @@ class DiscordConfig(BaseModel):
     channel_status: int | None = None
     channel_activity: int | None = None
     channel_general: int | None = None
+    channel_readme: int | None = None
     channel_admin: int | None = None
     channel_alerts: int | None = None
 
@@ -56,6 +57,7 @@ class PathsConfig(BaseModel):
     registry_db: Path = Path("/tmp/ml-gate-dev/registry.db")
     machines_yaml: Path = Path("machines.yaml")
     alerts_dir: Path = Path("alerts")
+    user_guide_path: Path = Path("docs/user-guide.md")
     git_repo_dir: Path = Path(".")
     prometheus_node_targets_path: Path | None = None
     prometheus_vm_targets_path: Path | None = None

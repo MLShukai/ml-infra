@@ -139,6 +139,8 @@ class TestLocalGitSource:
         assert state.machines_config.nodes["gpu-01"].mac == "aa:bb:cc:dd:ee:01"
         assert len(state.alerts) == 1
         assert state.alerts[0].filename == "mlgate.rules.yml"
+        assert state.readme_markdown is None
+        assert state.readme_hash == ""
         assert cmd.calls[0][0] == ["git", "-C", str(repo), "fetch", "origin", "main"]
         assert cmd.calls[1][0] == [
             "git",
@@ -149,6 +151,19 @@ class TestLocalGitSource:
             "origin",
             "main",
         ]
+
+    def test_loads_user_guide_markdown_and_hash_when_present(self, tmp_path: Path):
+        repo = tmp_path / "repo"
+        (repo / "docs").mkdir(parents=True)
+        (repo / "machines.yaml").write_text(_VALID_MACHINES_YAML, encoding="utf-8")
+        guide_text = "# ML Guide\n\nUse `/request`.\n"
+        (repo / "docs" / "user-guide.md").write_text(guide_text, encoding="utf-8")
+
+        src = LocalGitSource(repo, pull=False)
+        state = src.fetch_and_check()
+        assert state.error is None
+        assert state.readme_markdown == guide_text
+        assert len(state.readme_hash) == 64
 
     def test_returns_error_state_on_invalid_machines_yaml_or_pull_failure(
         self, tmp_path: Path

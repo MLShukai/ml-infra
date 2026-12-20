@@ -333,6 +333,146 @@ class TestPeriodic5mAnd1hTasks:
             for n in notifier.sent
         )
 
+    async def test_5m_syncs_readme_channel_posts_edits_reposts_and_deletes_extra(
+        self,
+        registry: FakeRegistry,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        cfg = sample_machines_config()
+        long_doc = (
+            "# Guide v1\n\n## Sec A\n\n"
+            + ("A" * 1200)
+            + "\n\n## Sec B\n\n"
+            + ("B" * 1200)
+        )
+        git_src = FakeGitSource(
+            GitSyncState(
+                commit_sha="sha-doc-1",
+                machines_config=cfg,
+                alerts=(),
+                machines_yaml_hash="mh",
+                alerts_hash="ah",
+                readme_markdown=long_doc,
+                readme_hash="rh1",
+            )
+        )
+
+        # 1st tick: posts 2 pages to channel:readme
+        r1 = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r1.readme_sync is not None
+        assert r1.readme_sync.pages_synced == 2
+        assert r1.readme_sync.reposted == 2
+        assert r1.readme_sync.edited == 0
+        posted_ids = [
+            rec.message_id for rec in registry.list_status_messages("channel:readme")
+        ]
+        assert len(posted_ids) == 2
+
+        # 2nd tick with unchanged content: zero Discord calls
+        notifier.sent.clear()
+        notifier.edited.clear()
+        r2 = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r2.readme_sync is not None
+        assert r2.readme_sync.unchanged == 2
+        assert notifier.sent == []
+        assert notifier.edited == []
+
+        # 3rd tick: edit page 0, repost page 1 (manually deleted on Discord)
+        notifier.deleted_messages.add(posted_ids[1])
+        git_src.state = GitSyncState(
+            commit_sha="sha-doc-2",
+            machines_config=cfg,
+            alerts=(),
+            machines_yaml_hash="mh",
+            alerts_hash="ah",
+            readme_markdown=long_doc.replace("Guide v1", "Guide v2").replace("B", "C"),
+            readme_hash="rh2",
+        )
+        r3 = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r3.readme_sync is not None
+        assert r3.readme_sync.edited == 1
+        assert r3.readme_sync.reposted == 1
+
+        # 4th tick: shrink to 1 page -> deletes surplus page 1 from Discord and DB
+        git_src.state = GitSyncState(
+            commit_sha="sha-doc-3",
+            machines_config=cfg,
+            alerts=(),
+            machines_yaml_hash="mh",
+            alerts_hash="ah",
+            readme_markdown="# Short Guide\n\nOnly one page.",
+            readme_hash="rh3",
+        )
+        r4 = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r4.readme_sync is not None
+        assert r4.readme_sync.pages_synced == 1
+        assert r4.readme_sync.deleted == 1
+        assert len(registry.list_status_messages("channel:readme")) == 1
+        assert any(ch == "channel:readme" for ch, _ in notifier.deleted)
+
+    async def test_5m_readme_sync_is_noop_when_channel_unconfigured(
+        self,
+        registry: FakeRegistry,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        notifier.unconfigured_channels.add("channel:readme")
+        git_src = FakeGitSource(
+            GitSyncState(
+                commit_sha="sha-unconf",
+                machines_config=sample_machines_config(),
+                alerts=(),
+                machines_yaml_hash="mh",
+                alerts_hash="ah",
+                readme_markdown="# Guide\n\nHello.",
+                readme_hash="rh",
+            )
+        )
+        res = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res.readme_sync is not None
+        assert res.readme_sync.reposted == 0
+        assert registry.list_status_messages("channel:readme") == []
+
     async def test_1h_due_deletions_retire_reconcile_and_backup_alert(
         self,
         registry: FakeRegistry,

@@ -23,6 +23,7 @@ from mlgate_core.usecases.status import (
     classify_node_visual_status,
     get_status_detail,
     get_status_list,
+    sync_readme_channel,
     sync_status_board,
 )
 from mlgate_core.usecases.users import (
@@ -74,6 +75,7 @@ __all__ = [
     "shutdown_vm",
     "start_vm",
     "sync_machines_from_yaml",
+    "sync_readme_channel",
     "sync_status_board",
     "unlock_node_install",
 ]
