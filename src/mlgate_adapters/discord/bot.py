@@ -1,5 +1,6 @@
 """Discord bot client wiring slash commands, persistent views, and ``DiscordNotifier``."""
 
+import asyncio
 import logging
 from typing import override
 
@@ -12,8 +13,11 @@ from mlgate_adapters.discord.views import (
     StatusBoardView,
     build_discord_notifier_callbacks,
 )
+from mlgate_adapters.git.source import read_repo_head_info
 from mlgate_adapters.notify.discord_notifier import DiscordNotifier
 from mlgate_adapters.runtime import RuntimeContainer
+from mlgate_core.render import render_admin_startup
+from mlgate_core.types import Notification
 
 __all__ = ["MlgateDiscordBot"]
 
@@ -37,6 +41,7 @@ class MlgateDiscordBot(discord.Client):
         self._notifier_bound = False
         self._persistent_views_added = False
         self._commands_synced = False
+        self._startup_notified = False
 
     @property
     def tree(self) -> app_commands.CommandTree:
@@ -73,6 +78,29 @@ class MlgateDiscordBot(discord.Client):
         self._register_persistent_views()
         self._bind_notifier()
 
+    async def _notify_startup(self) -> None:
+        settings = self._runtime.settings
+        commit_sha, commit_subject = await asyncio.to_thread(
+            read_repo_head_info, settings.paths.git_repo_dir
+        )
+        msg = render_admin_startup(
+            commit_sha=commit_sha,
+            branch=settings.git.branch,
+            commit_subject=commit_subject,
+            env_name=settings.env,
+            env_tag=settings.env_tag,
+        )
+        try:
+            await self._runtime.notifier.send(
+                Notification(
+                    destination="channel:admin",
+                    kind="bot_started",
+                    message=msg,
+                )
+            )
+        except Exception as exc:
+            _LOGGER.warning("Failed to send startup notification to #ml-admin: %s", exc)
+
     async def on_ready(self) -> None:
         """Ensure notifier & persistent views are bound and sync slash commands once."""
         self._register_persistent_views()
@@ -86,6 +114,9 @@ class MlgateDiscordBot(discord.Client):
             else:
                 await self._tree.sync()
             self._commands_synced = True
+        if not self._startup_notified:
+            self._startup_notified = True
+            await self._notify_startup()
         _LOGGER.info("MlgateDiscordBot ready (user=%s)", self.user)
 
     async def on_message(self, message: discord.Message) -> None:

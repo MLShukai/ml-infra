@@ -144,6 +144,7 @@ async def sync_machines_from_yaml(
     notifier: Notifier,
     clock: Clock,
     config: CoreConfig | None = None,
+    notify_admin: bool = True,
 ) -> SyncMachinesResult:
     """Reconcile ``machines.yaml`` and alert rules into registry and Prometheus."""
     cfg = effective_config(config)
@@ -242,7 +243,7 @@ async def sync_machines_from_yaml(
         retiring=tuple(retiring),
         alerts_synced=alerts_synced,
     )
-    if added or updated or retiring or alerts_synced:
+    if notify_admin and (added or updated or retiring or alerts_synced):
         await notifier.send(
             Notification(
                 destination="channel:admin",

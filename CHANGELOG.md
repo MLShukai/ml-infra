@@ -24,6 +24,7 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
   - `mlgatectl` CLI (`register`, `key`, `request`, `shutdown`, `start`, `extend`, `clone`, `destroy`, `desktop`, `status`, `delete`, `restore`, `maintenance`, `config`, `node sync|onboard|unlock-install|retire`, `tick`, `backup`, `check-config`, `check-tailscale`), Discord slash commands & persistent `#ml-status` board, and `ml-gate` daemon sharing `RuntimeContainer.mutation_lock`.
   - Per-VM thin-provisioned disk usage reporting via Proxmox VE storage content API (`get_node_vm_disks`) shown in `/status mine` (per-VM breakdown and user total) and admin-only `/status users` / `mlgatectl status users` (all-user VM count & disk usage list, cluster totals, and node storage pools), plus explicit `pvesm set local-zfs --sparse 1` enforcement during node onboarding.
   - One-command Discord profile switching (`just gate-discord dev|prod|status` / `./install.sh discord`) overlaying `/etc/ml-gate/discord.{dev,prod}.env` via `/etc/ml-gate/discord.env`, clearing `status_messages` cache, updating Alertmanager webhook routing, and restarting `ml-gate.service`.
+  - `#ml-admin` git `main` tracking notifications (`render_git_sync_admin`) showing `old_sha -> new_sha`, commit subject, actual diff summary (`machines.yaml`, `alerts/`, `#ml-readme`), and CI status without spurious alert-rule re-syncs, plus one-shot `ml-gate` startup notifications (`render_admin_startup`) on Discord ready.
 - **Disposable Proxmox VE E2E suite & documentation**:
   - Updated `e2e/`, `compose.e2e.yaml`, and `tests/e2e/test_scenarios.py` for `t-gate`, `t-smb`, and single-node Proxmox VE (`local-zfs` + `fast` + `hdd`) covering 10 E2E scenarios (`specs/07_test_environment.md`).
   - Rewrote `README.md`, `docs/operator-setup.md`, and `docs/os-install.md` for the v2 Proxmox VE architecture.
@@ -39,6 +40,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Fixed `GitSelfUpdater` skipping updates after `LocalGitSource` fast-forward and losing pre-restart notifications (`src/mlgate_adapters/git/updater.py`, `src/mlgate_core/usecases/periodic.py`)**:
+  - Track the boot-time commit SHA in `GitSelfUpdater` so `LocalGitSource`'s `git pull --ff-only` no longer masks pending self-updates as `old_sha == commit_sha`.
+  - Persist `last_updated_commit` and send the `#ml-admin` update notification before `systemctl restart ml-gate.service`, while deduplicating notifications via `UpdateResult.notified`.
 - **Silenced `asyncssh` DSA `CryptographyDeprecationWarning` log noise (`pyproject.toml`, `uv.lock`)**:
   - Upgraded `asyncssh` from `2.24.2` to `2.25.0` (which guards `cryptography` DSA imports against emitting deprecation warnings under `cryptography>=51.0` and also pulls in upstream security fixes).
   - Note: `asyncssh` `2.25.0` disables SHA-1 RSA (`ssh-rsa`) and `ssh-dss` certificates by default; modern OpenSSH hosts (Debian 12 / Ubuntu 24.04 / Proxmox VE 8–9) using Ed25519 / RSA-SHA2 / ECDSA are unaffected.

@@ -25,6 +25,7 @@ from mlgate_core.render import (
     render_admin_pve_install_locked,
     render_admin_pve_install_served,
     render_admin_queue_dispatch_failed,
+    render_admin_startup,
     render_admin_unknown_pve_install,
     render_admin_user_purged,
     render_admin_user_registered,
@@ -47,6 +48,7 @@ from mlgate_core.render import (
     render_expired_dm,
     render_expiring_dm,
     render_extend_vm_reply,
+    render_git_sync_admin,
     render_list_keys_reply,
     render_maintenance_reply,
     render_node_sync_admin,
@@ -60,6 +62,7 @@ from mlgate_core.render import (
     render_restore_user_reply,
     render_retire_completed,
     render_retire_notice_dm,
+    render_self_updated,
     render_shutdown_vm_reply,
     render_start_vm_reply,
     render_status_board_page,
@@ -91,6 +94,7 @@ from mlgate_core.types import (
     PveInstallDisk,
     PveInstallProbe,
     QueueSummaryEntry,
+    ReadmeSyncResult,
     RegisterResult,
     RemoveKeyResult,
     RequestVmResult,
@@ -684,3 +688,83 @@ class TestRenderReadmePages:
         assert all(len(p.content) <= README_MAX_MESSAGE_LEN for p in pages)
         assert all("```mermaid" not in p.content for p in pages)
         assert render_readme_pages("   \n\n") == ()
+
+
+class TestRenderGitSyncAndLifecycle:
+    def test_render_git_sync_admin_tracks_sha_transition_diff_and_ci(self):
+        msg = render_git_sync_admin(
+            branch="main",
+            old_sha="1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            new_sha="2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            commit_subject="feat(notify): add main sync message",
+            sync_result=SyncMachinesResult(
+                added=("gpu-03",),
+                updated=("gpu-01",),
+                retiring=("gpu-02",),
+                alerts_synced=True,
+            ),
+            readme_sync=ReadmeSyncResult(
+                pages_synced=1, reposted=0, edited=1, unchanged=0, deleted=0
+            ),
+            ci_passed=False,
+            env_tag="[test]",
+        )
+        assert msg.ephemeral is False
+        assert "git `main` に追従しました" in msg.content
+        assert "`1111111` → `2222222`" in msg.content
+        assert "feat(notify): add main sync message" in msg.content
+        assert "新規ノード登録: gpu-03" in msg.content
+        assert "定義更新: gpu-01" in msg.content
+        assert "取り外し開始: gpu-02" in msg.content
+        assert "Prometheus アラートルールを同期しました" in msg.content
+        assert "#ml-readme" in msg.content
+        assert "更新 1" in msg.content
+        assert "CI: 未完了/失敗" in msg.content
+        assert msg.content.endswith("[test]")
+
+    def test_render_git_sync_admin_initial_sync_without_changes(self):
+        msg = render_git_sync_admin(
+            branch="main",
+            old_sha=None,
+            new_sha="abcdef1234567890",
+            commit_subject="chore: initial",
+            sync_result=SyncMachinesResult(),
+            readme_sync=ReadmeSyncResult(
+                pages_synced=1, reposted=0, edited=0, unchanged=1, deleted=0
+            ),
+            ci_passed=True,
+        )
+        assert "git `main` を同期しました: `abcdef1`" in msg.content
+        assert "CI: 通過済み" in msg.content
+        assert "Prometheus アラートルール" not in msg.content
+        assert "#ml-readme" not in msg.content
+
+    def test_render_self_updated_with_and_without_old_sha(self):
+        with_old = render_self_updated(
+            "2222222bbbbbbbb", old_sha="1111111aaaaaaaa", env_tag="[dev]"
+        )
+        assert "`1111111` → `2222222`" in with_old.content
+        assert with_old.content.endswith("[dev]")
+
+        without_old = render_self_updated("2222222bbbbbbbb")
+        assert "`2222222`" in without_old.content
+
+    def test_render_admin_startup_includes_env_and_optional_commit_info(self):
+        full = render_admin_startup(
+            commit_sha="abcdef1234567890",
+            branch="main",
+            commit_subject="feat(bot): startup notify",
+            env_name="prod",
+        )
+        assert full.ephemeral is False
+        assert "ml-gate" in full.content
+        assert "起動しました" in full.content
+        assert "`prod`" in full.content
+        assert "`abcdef1`" in full.content
+        assert "`main`" in full.content
+        assert "feat(bot): startup notify" in full.content
+
+        minimal = render_admin_startup(env_name="dev", env_tag="[dev]")
+        assert "起動しました" in minimal.content
+        assert "`dev`" in minimal.content
+        assert minimal.content.endswith("[dev]")

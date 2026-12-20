@@ -72,6 +72,33 @@ def _load_alerts_dir(alerts_dir: Path) -> tuple[tuple[AlertRuleFile, ...], str]:
     return tuple(files), hasher.hexdigest()
 
 
+def read_repo_head_info(
+    repo_dir: Path,
+    *,
+    cmd_runner: CommandRunner | None = None,
+) -> tuple[str | None, str | None]:
+    """Return ``(commit_sha, commit_subject)`` for ``repo_dir`` if it is a git repo."""
+    if not (repo_dir / ".git").exists():
+        return None, None
+    runner = cmd_runner if cmd_runner is not None else SubprocessCommandRunner()
+    try:
+        sha_res = runner.run(["git", "-C", str(repo_dir), "rev-parse", "HEAD"])
+        commit_sha = (
+            sha_res.stdout.strip()
+            if sha_res.returncode == 0 and sha_res.stdout.strip()
+            else None
+        )
+        subj_res = runner.run(["git", "-C", str(repo_dir), "log", "-1", "--format=%s"])
+        commit_subject = (
+            subj_res.stdout.strip()
+            if subj_res.returncode == 0 and subj_res.stdout.strip()
+            else None
+        )
+    except OSError:
+        return None, None
+    return commit_sha, commit_subject
+
+
 def _load_optional_readme(path: Path | None) -> tuple[str | None, str]:
     if path is None or not path.is_file():
         return None, ""
@@ -117,6 +144,14 @@ class LocalGitSource:
                 return res.stdout.strip()
         joined = ":".join(fallback_hashes).encode("utf-8")
         return f"local-{_sha256_bytes(joined)[:12]}"
+
+    def _resolve_commit_subject(self) -> str | None:
+        if not (self._repo_dir / ".git").exists():
+            return None
+        res = self._run_git("log", "-1", "--format=%s")
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+        return None
 
     def _check_github_ci(self, commit_sha: str) -> bool | None:
         if not self._github_repo or commit_sha.startswith("local-"):
@@ -206,6 +241,7 @@ class LocalGitSource:
             )
 
         commit_sha = self._resolve_commit_sha((machines_hash, alerts_hash, readme_hash))
+        commit_subject = self._resolve_commit_subject()
         ci_passed = self._check_github_ci(commit_sha)
         return GitSyncState(
             commit_sha=commit_sha,
@@ -213,6 +249,8 @@ class LocalGitSource:
             alerts=alerts,
             machines_yaml_hash=machines_hash,
             alerts_hash=alerts_hash,
+            branch=self._branch,
+            commit_subject=commit_subject,
             readme_markdown=readme_markdown,
             readme_hash=readme_hash,
             ci_passed=ci_passed,
