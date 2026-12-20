@@ -4,6 +4,8 @@ import asyncio
 import logging
 import os
 import signal
+import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from io import StringIO
@@ -841,3 +843,13 @@ class TestDaemonMainCli:
         assert events == ["a_acquired", "a_releasing", "b_acquired"]
         assert not lock_a.locked()
         assert not lock_b.locked()
+
+    def test_import_daemon_emits_no_cryptography_deprecation_warnings(self):
+        proc = subprocess.run(
+            [sys.executable, "-c", "import mlgate_adapters.daemon"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "CryptographyDeprecationWarning" not in proc.stderr
