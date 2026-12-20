@@ -473,6 +473,134 @@ class TestPeriodic5mAnd1hTasks:
         assert res.readme_sync.reposted == 0
         assert registry.list_status_messages("channel:readme") == []
 
+    async def test_5m_notifies_admin_on_git_main_advance_without_spurious_alert_sync(
+        self,
+        registry: FakeRegistry,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        cfg = sample_machines_config()
+        alerts = (AlertRuleFile("mlgate.rules.yml", "groups: []"),)
+
+        # 1st tick: initial sync at sha1 -> syncs machines & alerts, notifies #ml-admin once
+        git_src = FakeGitSource(
+            GitSyncState(
+                commit_sha="1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                branch="main",
+                commit_subject="chore: initial deploy",
+                machines_config=cfg,
+                alerts=alerts,
+                machines_yaml_hash="mh1",
+                alerts_hash="ah1",
+                readme_markdown="# Guide v1\n\nHello.",
+                readme_hash="rh1",
+                ci_passed=True,
+            )
+        )
+        r1 = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r1.git_synced is True
+        assert len(metrics.synced_alerts) == 1
+        admin_msgs_1 = [n for n in notifier.sent if n.destination == "channel:admin"]
+        assert len(admin_msgs_1) == 1
+        assert admin_msgs_1[0].kind == "git_synced"
+        assert "`1111111`" in admin_msgs_1[0].message.content
+        assert "chore: initial deploy" in admin_msgs_1[0].message.content
+        assert "Prometheus アラートルール" in admin_msgs_1[0].message.content
+        assert "#ml-readme" in admin_msgs_1[0].message.content
+
+        # 2nd tick: same commit -> no #ml-admin notification
+        notifier.sent.clear()
+        r2 = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r2.git_synced is False
+        assert [n for n in notifier.sent if n.destination == "channel:admin"] == []
+
+        # 3rd tick: main advances to sha2 (code-only change: machines/alerts/readme unchanged)
+        git_src.state = GitSyncState(
+            commit_sha="2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            branch="main",
+            commit_subject="fix(status): tighten spacing",
+            machines_config=cfg,
+            alerts=alerts,
+            machines_yaml_hash="mh1",
+            alerts_hash="ah1",
+            readme_markdown="# Guide v1\n\nHello.",
+            readme_hash="rh1",
+            ci_passed=False,
+        )
+        notifier.sent.clear()
+        r3 = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r3.git_synced is True
+        # Alerts hash did not change -> must NOT re-sync alerts
+        assert len(metrics.synced_alerts) == 1
+        admin_msgs_3 = [n for n in notifier.sent if n.destination == "channel:admin"]
+        assert len(admin_msgs_3) == 1
+        assert admin_msgs_3[0].kind == "git_synced"
+        assert "`1111111` → `2222222`" in admin_msgs_3[0].message.content
+        assert "fix(status): tighten spacing" in admin_msgs_3[0].message.content
+        assert "Prometheus アラートルール" not in admin_msgs_3[0].message.content
+        assert "CI: 未完了/失敗" in admin_msgs_3[0].message.content
+
+    async def test_5m_does_not_duplicate_self_update_notification_when_already_notified(
+        self,
+        registry: FakeRegistry,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        self_updater: FakeSelfUpdater,
+        core_config: CoreConfig,
+    ):
+        cfg = sample_machines_config()
+        git_src = FakeGitSource(
+            GitSyncState(
+                commit_sha="3333333ccccccccccccccccccccccccccccccccc",
+                branch="main",
+                machines_config=cfg,
+                alerts=(),
+                machines_yaml_hash="mh1",
+                alerts_hash="ah1",
+                ci_passed=True,
+            )
+        )
+        self_updater.next_result = UpdateResult(
+            updated=True,
+            old_sha="2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            new_sha="3333333ccccccccccccccccccccccccccccccccc",
+            notified=True,
+        )
+        await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            self_updater=self_updater,
+            config=core_config,
+        )
+        assert [n for n in notifier.sent if n.kind == "self_updated"] == []
+
     async def test_1h_due_deletions_retire_reconcile_and_backup_alert(
         self,
         registry: FakeRegistry,

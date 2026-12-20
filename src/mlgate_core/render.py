@@ -30,6 +30,7 @@ from mlgate_core.types import (
     PurgedUserSummary,
     PveInstallProbe,
     QueueSummaryEntry,
+    ReadmeSyncResult,
     RegisterResult,
     RemoveKeyResult,
     RequestVmResult,
@@ -1583,6 +1584,63 @@ def render_backup_failed_alert(
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
+def _short_sha(sha: str | None) -> str:
+    if not sha:
+        return "unknown"
+    return sha[:7]
+
+
+def render_git_sync_admin(
+    *,
+    branch: str,
+    old_sha: str | None,
+    new_sha: str,
+    commit_subject: str | None = None,
+    sync_result: SyncMachinesResult | None = None,
+    readme_sync: ReadmeSyncResult | None = None,
+    ci_passed: bool | None = None,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render ``#ml-admin`` notice when git tracking syncs or advances."""
+    if old_sha and old_sha != new_sha:
+        header = (
+            f"🔄 git `{branch}` に追従しました: "
+            f"`{_short_sha(old_sha)}` → `{_short_sha(new_sha)}`"
+        )
+    else:
+        header = f"🔄 git `{branch}` を同期しました: `{_short_sha(new_sha)}`"
+    lines = [header]
+    if commit_subject:
+        lines.append(f"- コミット: {commit_subject}")
+    if sync_result is not None:
+        if sync_result.added:
+            lines.append(f"- 新規ノード登録: {', '.join(sync_result.added)}")
+        if sync_result.updated:
+            lines.append(f"- 定義更新: {', '.join(sync_result.updated)}")
+        if sync_result.retiring:
+            lines.append(f"- 取り外し開始: {', '.join(sync_result.retiring)}")
+        if sync_result.alerts_synced:
+            lines.append("- Prometheus アラートルールを同期しました")
+    if readme_sync is not None and (
+        readme_sync.edited or readme_sync.reposted or readme_sync.deleted
+    ):
+        parts: list[str] = []
+        if readme_sync.edited:
+            parts.append(f"更新 {readme_sync.edited}")
+        if readme_sync.reposted:
+            parts.append(f"再投稿 {readme_sync.reposted}")
+        if readme_sync.deleted:
+            parts.append(f"削除 {readme_sync.deleted}")
+        lines.append(f"- `#ml-readme` を同期しました（{' / '.join(parts)}）")
+    if ci_passed is True:
+        lines.append("- CI: 通過済み")
+    elif ci_passed is False:
+        lines.append("- CI: 未完了/失敗（自動更新は待機）")
+    return _apply_env_tag(
+        DiscordMessage(content="\n".join(lines), ephemeral=False), env_tag
+    )
+
+
 def render_self_update_failed(
     error: str | None, *, env_tag: str = ""
 ) -> DiscordMessage:
@@ -1591,10 +1649,45 @@ def render_self_update_failed(
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
-def render_self_updated(new_sha: str | None, *, env_tag: str = "") -> DiscordMessage:
+def render_self_updated(
+    new_sha: str | None,
+    *,
+    old_sha: str | None = None,
+    env_tag: str = "",
+) -> DiscordMessage:
     """Render ``#ml-admin`` message when ``ml-gate`` self-update succeeds."""
-    content = f"🔄 `ml-gate` を `{new_sha or 'unknown'}` に自動更新しました。"
+    if old_sha and old_sha != new_sha:
+        content = (
+            f"🔄 `ml-gate` を自動更新しました"
+            f"（`{_short_sha(old_sha)}` → `{_short_sha(new_sha)}`）。"
+            "サービスを再起動します。"
+        )
+    else:
+        content = f"🔄 `ml-gate` を `{_short_sha(new_sha)}` に自動更新しました。"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_admin_startup(
+    *,
+    commit_sha: str | None = None,
+    branch: str | None = None,
+    commit_subject: str | None = None,
+    env_name: str = "prod",
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render ``#ml-admin`` notice when ``ml-gate`` starts up and connects to Discord."""
+    meta_parts = [f"env: `{env_name}`"]
+    if commit_sha:
+        commit_part = f"commit: `{_short_sha(commit_sha)}`"
+        if branch:
+            commit_part = f"{commit_part} / `{branch}`"
+        meta_parts.append(commit_part)
+    lines = [f"🚀 `ml-gate` が起動しました（{', '.join(meta_parts)}）"]
+    if commit_subject:
+        lines.append(f"- コミット: {commit_subject}")
+    return _apply_env_tag(
+        DiscordMessage(content="\n".join(lines), ephemeral=False), env_tag
+    )
 
 
 def render_confirm_prompt(

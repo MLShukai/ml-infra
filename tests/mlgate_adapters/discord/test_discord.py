@@ -53,6 +53,7 @@ _ADMIN_ROLE_ID = 1002
 _GUILD_ID = 7777
 _STATUS_CH_ID = 5001
 _GENERAL_CH_ID = 5002
+_ADMIN_CH_ID = 5003
 
 
 @dataclass
@@ -169,6 +170,16 @@ class _FakeInteraction:
 @dataclass
 class _FakeChannel:
     id: int
+    sent: list[dict[str, Any]] = field(default_factory=list)
+
+    async def send(self, content: str | None = None, **kwargs: Any) -> "_FakeMessage":
+        self.sent.append({"content": content, **kwargs})
+        return _FakeMessage(
+            id=len(self.sent),
+            channel=self,
+            author=_FakeMember(id=0, name="bot", bot=True),
+            content=content or "",
+        )
 
 
 @dataclass
@@ -201,6 +212,7 @@ def _make_settings() -> AppSettings:
             "MLGATE_DISCORD__ROLE_ADMIN": str(_ADMIN_ROLE_ID),
             "MLGATE_DISCORD__CHANNEL_STATUS": str(_STATUS_CH_ID),
             "MLGATE_DISCORD__CHANNEL_GENERAL": str(_GENERAL_CH_ID),
+            "MLGATE_DISCORD__CHANNEL_ADMIN": str(_ADMIN_CH_ID),
         },
     )
 
@@ -934,16 +946,25 @@ class TestStatusBoardAndBot:
             return []
 
         monkeypatch.setattr(bot.tree, "sync", _fake_sync)
+        admin_ch = _FakeChannel(_ADMIN_CH_ID)
+        monkeypatch.setattr(
+            bot,
+            "get_channel",
+            lambda cid: admin_ch if cid == _ADMIN_CH_ID else None,
+        )
 
         await bot.on_ready()
 
         assert isinstance(runtime.notifier, DiscordNotifier)
         assert len(bot.persistent_views) == 1
         assert sync_calls == [_GUILD_ID]
+        assert len(admin_ch.sent) == 1
+        assert "起動しました" in (admin_ch.sent[0]["content"] or "")
 
-        # Reconnect does not re-sync redundantly
+        # Reconnect does not re-sync redundantly or duplicate startup notification
         await bot.on_ready()
         assert sync_calls == [_GUILD_ID]
+        assert len(admin_ch.sent) == 1
 
         # Stray human message in #ml-status is deleted
         human_in_status = _FakeMessage(

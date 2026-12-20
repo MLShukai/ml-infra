@@ -10,9 +10,11 @@ import httpx
 from mlgate_adapters.git.backup import CommandRunner, SubprocessCommandRunner
 from mlgate_adapters.sqlite.registry import SqliteRegistry
 from mlgate_core.ports import Notifier
+from mlgate_core.render import render_self_update_failed, render_self_updated
 from mlgate_core.types import DiscordMessage, Node, Notification, UpdateResult
 
 _LAST_FAILED_COMMIT_KEY = "last_failed_commit"
+_LAST_UPDATED_COMMIT_KEY = "last_updated_commit"
 type SmokeCheckFn = Callable[[], Awaitable[bool]]
 
 
@@ -47,6 +49,7 @@ class GitSelfUpdater:
         self._http_client = http_client
         self._cmd = cmd_runner if cmd_runner is not None else SubprocessCommandRunner()
         self._smoke_check = smoke_check
+        self._boot_sha: str | None = self._current_sha()
 
     def _current_sha(self) -> str | None:
         res = self._cmd.run(["git", "-C", str(self._repo_dir), "rev-parse", "HEAD"])
@@ -91,15 +94,16 @@ class GitSelfUpdater:
                 return False
         return True
 
-    async def _notify(self, destination: str, kind: str, text: str) -> None:
+    async def _send_notification(
+        self, destination: str, kind: str, message: DiscordMessage
+    ) -> None:
         if self._notifier is None:
             return
-        content = f"{text} {self._env_tag}".strip() if self._env_tag else text
         await self._notifier.send(
             Notification(
                 destination=destination,
                 kind=kind,
-                message=DiscordMessage(content=content, ephemeral=False),
+                message=message,
             )
         )
 
@@ -114,7 +118,11 @@ class GitSelfUpdater:
         if not self._enabled:
             return UpdateResult(updated=False, skipped=True, new_sha=commit_sha)
 
-        old_sha = await asyncio.to_thread(self._current_sha)
+        old_sha = (
+            self._boot_sha
+            if self._boot_sha is not None
+            else await asyncio.to_thread(self._current_sha)
+        )
         if old_sha == commit_sha:
             return UpdateResult(
                 updated=False,
@@ -169,6 +177,18 @@ class GitSelfUpdater:
                 if not await self._smoke_check():
                     raise RuntimeError("ml-gate smoke check failed")
 
+            # Persist updated commit & notify before systemctl restart terminates this process.
+            self._registry.set_bot_state(_LAST_UPDATED_COMMIT_KEY, commit_sha)
+            await self._send_notification(
+                "channel:admin",
+                "self_updated",
+                render_self_updated(
+                    commit_sha,
+                    old_sha=old_sha,
+                    env_tag=self._env_tag,
+                ),
+            )
+
             if self._restart_service:
                 restart_res = await asyncio.to_thread(
                     self._cmd.run,
@@ -193,11 +213,15 @@ class GitSelfUpdater:
                 )
             await asyncio.to_thread(self._registry.restore_from, backup_path)
             self._registry.set_bot_state(_LAST_FAILED_COMMIT_KEY, commit_sha)
-            await self._notify(
-                "channel:alerts",
-                "self_update_failed",
-                f"❌ ml-gate 自動更新に失敗しロールバックしました "
-                f"(`{old_sha or 'unknown'}` -> `{commit_sha}`): {exc}",
+            fail_msg = render_self_update_failed(
+                f"({old_sha or 'unknown'} -> {commit_sha}): {exc}",
+                env_tag=self._env_tag,
+            )
+            await self._send_notification(
+                "channel:admin", "self_update_failed", fail_msg
+            )
+            await self._send_notification(
+                "channel:alerts", "self_update_failed", fail_msg
             )
             return UpdateResult(
                 updated=False,
@@ -205,15 +229,13 @@ class GitSelfUpdater:
                 old_sha=old_sha,
                 new_sha=commit_sha,
                 error=str(exc),
+                notified=self._notifier is not None,
             )
 
-        await self._notify(
-            "channel:admin",
-            "self_update_succeeded",
-            f"🔄 ml-gate を更新しました (`{old_sha or 'unknown'}` -> `{commit_sha}`)",
-        )
+        self._boot_sha = commit_sha
         return UpdateResult(
             updated=True,
             old_sha=old_sha,
             new_sha=commit_sha,
+            notified=self._notifier is not None,
         )

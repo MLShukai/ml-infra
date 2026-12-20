@@ -19,6 +19,7 @@ from mlgate_core.render import (
     render_backup_failed_alert,
     render_expired_dm,
     render_expiring_dm,
+    render_git_sync_admin,
     render_node_sync_admin,
     render_poweroff_dm,
     render_self_update_failed,
@@ -363,20 +364,21 @@ async def run_5m_tasks(
 
     prev_sha = registry.get_bot_state(LAST_GIT_SHA_KEY)
     prev_alerts_hash = registry.get_bot_state(LAST_ALERTS_HASH_KEY)
+    sha_changed = prev_sha != git_state.commit_sha
+    alerts_changed = prev_alerts_hash != git_state.alerts_hash
     sync_result: SyncMachinesResult | None = None
     git_synced = False
 
-    if (
-        prev_sha != git_state.commit_sha or prev_alerts_hash != git_state.alerts_hash
-    ) and git_state.machines_config is not None:
+    if (sha_changed or alerts_changed) and git_state.machines_config is not None:
         sync_result = await sync_machines_from_yaml(
             git_state.machines_config,
-            git_state.alerts,
+            git_state.alerts if alerts_changed else (),
             registry=registry,
             metrics=metrics,
             notifier=notifier,
             clock=clock,
             config=cfg,
+            notify_admin=False,
         )
         registry.set_bot_state(LAST_GIT_SHA_KEY, git_state.commit_sha)
         registry.set_bot_state(LAST_ALERTS_HASH_KEY, git_state.alerts_hash)
@@ -390,6 +392,30 @@ async def run_5m_tasks(
             notifier=notifier,
             clock=clock,
             config=cfg,
+        )
+
+    has_sync_diff = sync_result is not None and bool(
+        sync_result.added
+        or sync_result.updated
+        or sync_result.retiring
+        or sync_result.alerts_synced
+    )
+    if git_synced and (sha_changed or has_sync_diff):
+        await notifier.send(
+            Notification(
+                destination="channel:admin",
+                kind="git_synced",
+                message=render_git_sync_admin(
+                    branch=git_state.branch,
+                    old_sha=prev_sha,
+                    new_sha=git_state.commit_sha,
+                    commit_subject=git_state.commit_subject,
+                    sync_result=sync_result,
+                    readme_sync=readme_sync,
+                    ci_passed=git_state.ci_passed,
+                    env_tag=cfg.env_tag,
+                ),
+            )
         )
 
     update_res: UpdateResult | None = None
@@ -406,31 +432,38 @@ async def run_5m_tasks(
         )
         if not update_res.skipped:
             registry.set_bot_state(LAST_UPDATED_COMMIT_KEY, git_state.commit_sha)
-            if update_res.rolled_back or update_res.error:
-                msg = render_self_update_failed(update_res.error, env_tag=cfg.env_tag)
-                await notifier.send(
-                    Notification(
-                        destination="channel:admin",
-                        kind="self_update_failed",
-                        message=msg,
+            if not update_res.notified:
+                if update_res.rolled_back or update_res.error:
+                    msg = render_self_update_failed(
+                        update_res.error, env_tag=cfg.env_tag
                     )
-                )
-                await notifier.send(
-                    Notification(
-                        destination="channel:alerts",
-                        kind="self_update_failed",
-                        message=msg,
+                    await notifier.send(
+                        Notification(
+                            destination="channel:admin",
+                            kind="self_update_failed",
+                            message=msg,
+                        )
                     )
-                )
-            elif update_res.updated:
-                msg = render_self_updated(update_res.new_sha, env_tag=cfg.env_tag)
-                await notifier.send(
-                    Notification(
-                        destination="channel:admin",
-                        kind="self_updated",
-                        message=msg,
+                    await notifier.send(
+                        Notification(
+                            destination="channel:alerts",
+                            kind="self_update_failed",
+                            message=msg,
+                        )
                     )
-                )
+                elif update_res.updated:
+                    msg = render_self_updated(
+                        update_res.new_sha,
+                        old_sha=update_res.old_sha,
+                        env_tag=cfg.env_tag,
+                    )
+                    await notifier.send(
+                        Notification(
+                            destination="channel:admin",
+                            kind="self_updated",
+                            message=msg,
+                        )
+                    )
 
     return Periodic5mResult(
         git_synced=git_synced,

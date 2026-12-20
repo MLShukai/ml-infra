@@ -439,6 +439,8 @@ class GitSyncState:
     alerts: tuple[AlertRuleFile, ...]
     machines_yaml_hash: str
     alerts_hash: str
+    branch: str = "main"
+    commit_subject: str | None = None
     readme_markdown: str | None = None
     readme_hash: str = ""
     ci_passed: bool | None = None
@@ -465,6 +467,7 @@ class UpdateResult:
     old_sha: str | None = None
     new_sha: str | None = None
     error: str | None = None
+    notified: bool = False
 
 
 @dataclass(frozen=True, slots=True)

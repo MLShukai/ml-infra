@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import override
 
 import httpx
 
@@ -74,6 +75,10 @@ class _FakeCmdRunner:
                 return CommandOutput(returncode=1, stdout="", stderr="cmd failed")
         if "rev-parse" in arg_list:
             return CommandOutput(returncode=0, stdout=f"{self.head_sha}\n", stderr="")
+        if "log" in arg_list:
+            return CommandOutput(
+                returncode=0, stdout="feat(core): test commit\n", stderr=""
+            )
         if "checkout" in arg_list:
             self.head_sha = arg_list[-1]
         return CommandOutput(returncode=0, stdout="ok\n", stderr="")
@@ -133,6 +138,8 @@ class TestLocalGitSource:
 
         assert state.error is None
         assert state.commit_sha == sha
+        assert state.branch == "main"
+        assert state.commit_subject == "feat(core): test commit"
         assert state.ci_passed is True
         assert state.machines_config is not None
         assert "gpu-01" in state.machines_config.nodes
@@ -217,6 +224,7 @@ class TestGitSelfUpdater:
 
         assert res.updated is True
         assert res.rolled_back is False
+        assert res.notified is True
         assert res.old_sha == "oldsha000000"
         assert res.new_sha == "newsha111111"
 
@@ -227,6 +235,59 @@ class TestGitSelfUpdater:
         assert len(notifier.sent) == 1
         assert "ml-gate" in notifier.sent[0].message.content
         assert "ml-gates" not in notifier.sent[0].message.content
+
+    async def test_updates_even_when_git_source_already_fast_forwarded_head_and_notifies_before_restart(
+        self, tmp_path: Path
+    ):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        reg = SqliteRegistry(tmp_path / "registry.db")
+        notifier = MemoryNotifier()
+        events: list[str] = []
+
+        class _OrderTrackingCmdRunner(_FakeCmdRunner):
+            @override
+            def run(
+                self,
+                args: list[str] | tuple[str, ...],
+                *,
+                cwd: Path | None = None,
+                env: dict[str, str] | None = None,
+            ) -> CommandOutput:
+                arg_list = list(args)
+                if arg_list[:2] == ["systemctl", "restart"]:
+                    # By the time systemctl restart runs, notification and bot_state must already be done
+                    events.append(
+                        f"restart:notified={len(notifier.sent)}:state={reg.get_bot_state('last_updated_commit')}"
+                    )
+                return super().run(args, cwd=cwd, env=env)
+
+        cmd = _OrderTrackingCmdRunner(head_sha="oldsha000000")
+        updater = GitSelfUpdater(
+            repo_dir=repo,
+            registry=reg,
+            snapshot_dir=tmp_path / "snapshots",
+            notifier=notifier,
+            enabled=True,
+            restart_service=True,
+            cmd_runner=cmd,  # type: ignore[arg-type]
+        )
+        # Simulate LocalGitSource having already run `git pull --ff-only` advancing HEAD
+        cmd.head_sha = "newsha111111"
+        try:
+            res = await updater.check_and_update(
+                commit_sha="newsha111111",
+                active_nodes=[_make_active_node()],
+            )
+            assert res.updated is True
+            assert res.skipped is False
+            assert res.notified is True
+            assert res.old_sha == "oldsha000000"
+            assert res.new_sha == "newsha111111"
+            assert events == ["restart:notified=1:state=newsha111111"]
+            assert "`oldsha0` → `newsha1`" in notifier.sent[0].message.content
+        finally:
+            reg.close()
 
     async def test_rolls_back_and_records_failed_commit_when_smoke_check_fails(
         self, tmp_path: Path
@@ -275,10 +336,13 @@ class TestGitSelfUpdater:
         flat_cmds = [c[0] for c in cmd.calls]
         assert ["git", "-C", str(repo), "checkout", "oldsha000000"] in flat_cmds
         assert ["systemctl", "restart", "ml-gate.service"] not in flat_cmds
-        assert len(notifier.sent) == 1
-        assert notifier.sent[0].destination == "channel:alerts"
-        assert "ml-gate" in notifier.sent[0].message.content
-        assert "ml-gates" not in notifier.sent[0].message.content
+        assert len(notifier.sent) == 2
+        assert {n.destination for n in notifier.sent} == {
+            "channel:admin",
+            "channel:alerts",
+        }
+        assert all("ml-gate" in n.message.content for n in notifier.sent)
+        assert all("ml-gates" not in n.message.content for n in notifier.sent)
 
     async def test_backup_runner_integrates_with_sqlite_registry(self, tmp_path: Path):
         reg = SqliteRegistry(tmp_path / "registry.db")
