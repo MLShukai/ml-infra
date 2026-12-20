@@ -34,6 +34,12 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 - Updated `install.sh` and `provision/templates/` (`prometheus.yml.j2`, `alertmanager.yml.j2`) for `/etc/ml-gate/`, `PROMETHEUS_TSDB_PATH` support, `pve_node`/`ml_vm` targets, and `NodeDown` Alertmanager routing.
 - Strengthened `tests/test_layers.py` and `.agents/hooks/posttooluse-boundary-guard.py` to keep `src/mlgate_core/` stdlib-only (forbidding `pydantic`, `pydantic_settings`, and `yaml`).
 
+### Fixed
+
+- **Hardened `ml-smb` SSH daemon against UGREEN UGOS host kill sweeps (`provision/smb_container/`)**:
+  - Copied `/usr/sbin/sshd` to `/usr/local/sbin/ml-smb-ctl` (with `PidFile /run/ml-smb-ctl.pid`) so host-side `pkill`/`killall sshd` routines on UGOS Pro no longer terminate the containerized SSH daemon.
+  - Supervised `ml-smb-ctl -D -e` inside `entrypoint.sh` with automatic restart (logging to `docker logs` without interrupting `smbd`), extended the `compose.smb.yaml` healthcheck to verify `ml-smb-ctl` alongside `smbd`, and persisted container-generated SSH host keys under `/var/lib/ml-smb/ssh_host_keys`.
+
 ### Removed
 
 - Removed all v1 bare-metal shared-OS components cleanly with zero compatibility shims: `agent/`, `tests/agent/`, `packages/` (`packages/base.yaml`), `provision/ventoy/`, `provision/deploys/`, `provision/inventory_probe.py`, legacy `provision/templates/*` (`50-mlgate.conf`, `audit-docker.rules`, `mlgate-boot.service`, `mlgate-nftables.conf`, `ml-gates.service`, `mlgate-tick.*`, `nas.*`, `nvidia-mlgate.conf`, `sudoers-*`), legacy occupancy/package usecases, and all `ml-gates` / `ML_GATES_ENV` / `MLGATES_*` references.
