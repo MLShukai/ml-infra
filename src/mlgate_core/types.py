@@ -328,6 +328,7 @@ class TailscaleInvite:
     email: str
     invite_url: str | None
     accepted: bool
+    manual_invite_required: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,6 +604,8 @@ class RegisterResult:
     dm_ok: bool
     ts_email_changed: bool = False
     ts_invite_sent: bool = False
+    ts_already_member: bool = False
+    ts_manual_invite_required: bool = False
 
 
 @dataclass(frozen=True, slots=True)

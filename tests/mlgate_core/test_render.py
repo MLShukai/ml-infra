@@ -340,7 +340,31 @@ class TestRenderAllUseCaseRepliesAndChannels:
             env_tag="[test]",
         )
         assert reg_msg.ephemeral is True and "テスト用の DM" in reg_msg.content
+        reg_member_msg = render_register_reply(
+            RegisterResult(
+                False,
+                user,
+                (KeyLineResult(1, True, "SHA256:abc", "pc"),),
+                True,
+                ts_already_member=True,
+            ),
+        )
+        assert "参加済み" in reg_member_msg.content
+        reg_manual_msg = render_register_reply(
+            RegisterResult(
+                False,
+                user,
+                (KeyLineResult(1, True, "SHA256:abc", "pc"),),
+                True,
+                ts_manual_invite_required=True,
+            ),
+        )
+        assert "管理者" in reg_manual_msg.content
         assert "[test]" in render_admin_user_registered(user, env_tag="[test]").content
+        assert (
+            "Invite external users"
+            in render_admin_user_registered(user, manual_invite_required=True).content
+        )
         assert (
             "削除予定"
             in render_delete_user_reply(

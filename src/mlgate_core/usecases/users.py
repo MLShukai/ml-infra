@@ -94,11 +94,15 @@ async def register(
             )
         ts_email_changed = normalized_email != synced.ts_email
         ts_invite_sent = False
+        ts_already_member = False
+        ts_manual_invite_required = False
         updated_user = synced
         if ts_email_changed:
             updated_user = registry.update_user_ts_email(synced.id, normalized_email)
-            await tailscale.invite_user(normalized_email)
-            ts_invite_sent = True
+            invite = await tailscale.invite_user(normalized_email)
+            ts_already_member = invite.accepted
+            ts_manual_invite_required = invite.manual_invite_required
+            ts_invite_sent = not invite.accepted and not invite.manual_invite_required
             await rebuild_tailscale_acl(registry, tailscale, cfg)
             registry.record_event(
                 at=now,
@@ -106,6 +110,19 @@ async def register(
                 user_id=synced.id,
                 payload={"ts_email": normalized_email},
             )
+            if ts_manual_invite_required:
+                await notifier.send(
+                    Notification(
+                        destination="channel:admin",
+                        kind="user_email_updated",
+                        message=render_admin_user_registered(
+                            updated_user,
+                            manual_invite_required=True,
+                            is_email_update=True,
+                            env_tag=cfg.env_tag,
+                        ),
+                    )
+                )
         elif admin_changed:
             await rebuild_tailscale_acl(registry, tailscale, cfg)
 
@@ -117,6 +134,8 @@ async def register(
             dm_ok=dm_ok,
             ts_email_changed=ts_email_changed,
             ts_invite_sent=ts_invite_sent,
+            ts_already_member=ts_already_member,
+            ts_manual_invite_required=ts_manual_invite_required,
         )
 
     validated_username = validate_username(username, admin_user=cfg.admin_user)
@@ -202,7 +221,10 @@ async def register(
             added_at=now,
         )
 
-    await tailscale.invite_user(normalized_email)
+    invite = await tailscale.invite_user(normalized_email)
+    ts_already_member = invite.accepted
+    ts_manual_invite_required = invite.manual_invite_required
+    ts_invite_sent = not invite.accepted and not invite.manual_invite_required
     if user.is_admin:
         await rebuild_tailscale_acl(registry, tailscale, cfg)
 
@@ -218,7 +240,11 @@ async def register(
         Notification(
             destination="channel:admin",
             kind="user_registered",
-            message=render_admin_user_registered(user, env_tag=cfg.env_tag),
+            message=render_admin_user_registered(
+                user,
+                manual_invite_required=ts_manual_invite_required,
+                env_tag=cfg.env_tag,
+            ),
         )
     )
 
@@ -227,7 +253,9 @@ async def register(
         user=user,
         key_results=tuple(line_results),
         dm_ok=dm_ok,
-        ts_invite_sent=True,
+        ts_invite_sent=ts_invite_sent,
+        ts_already_member=ts_already_member,
+        ts_manual_invite_required=ts_manual_invite_required,
     )
 
 

@@ -189,9 +189,52 @@ class HttpxTailscaleClient:
         """Close the underlying ``httpx.AsyncClient``."""
         await self._client.aclose()
 
+    async def _find_existing_member_id(self, cleaned_email: str) -> str | None:
+        path = f"/api/v2/tailnet/{self._encoded_tailnet}/users"
+        response = await self._request_with_auth(
+            "GET",
+            path,
+            headers={"Accept": "application/json"},
+        )
+        if not (200 <= response.status_code < 300):
+            return None
+        try:
+            payload = cast(object, response.json())
+        except ValueError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        raw_users = cast(dict[object, object], payload).get("users")
+        if not isinstance(raw_users, list):
+            return None
+        for entry in cast(list[object], raw_users):
+            if not isinstance(entry, dict):
+                continue
+            user_map = cast(dict[object, object], entry)
+            login_name = user_map.get("loginName")
+            status = user_map.get("status")
+            if (
+                isinstance(login_name, str)
+                and login_name.strip().lower() == cleaned_email
+                and status != "deleted"
+            ):
+                user_id = user_map.get("id")
+                return user_id if isinstance(user_id, str) else ""
+        return None
+
     async def invite_user(self, email: str) -> TailscaleInvite:
         """Invite ``email`` as a tailnet member idempotently."""
         cleaned_email = validate_ts_email(email)
+        existing_id = await self._find_existing_member_id(cleaned_email)
+        if existing_id is not None:
+            return TailscaleInvite(
+                id=existing_id,
+                email=cleaned_email,
+                invite_url=None,
+                accepted=True,
+                manual_invite_required=False,
+            )
+
         path = f"/api/v2/tailnet/{self._encoded_tailnet}/user-invites"
         response = await self._request_with_auth(
             "POST",
@@ -213,6 +256,7 @@ class HttpxTailscaleClient:
                 email=resp_email if isinstance(resp_email, str) else cleaned_email,
                 invite_url=invite_url if isinstance(invite_url, str) else None,
                 accepted=bool(accepted) if isinstance(accepted, bool) else False,
+                manual_invite_required=False,
             )
 
         if response.status_code in {400, 409, 422}:
@@ -225,7 +269,17 @@ class HttpxTailscaleClient:
                     email=cleaned_email,
                     invite_url=None,
                     accepted=accepted,
+                    manual_invite_required=False,
                 )
+
+        if response.status_code in {403, 404}:
+            return TailscaleInvite(
+                id="",
+                email=cleaned_email,
+                invite_url=None,
+                accepted=False,
+                manual_invite_required=True,
+            )
 
         raise ExternalServiceError(
             f"Tailscale user invite failed ({response.status_code}): "

@@ -37,6 +37,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Tailscale `invite_user` member lookup and manual-invite fallback (`src/mlgate_adapters/tailscale/client.py`, `src/mlgate_core/`)**:
+  - Check existing tailnet members via `GET /api/v2/tailnet/{tailnet}/users` before calling `POST /user-invites`, returning `accepted=True` for already-joined members without failing `/register`.
+  - Fall back gracefully (`manual_invite_required=True`) when `POST /user-invites` returns `403`/`404` under OAuth client credentials, completing `/register` and notifying `#ml-admin` to send an external invite via **Users → Invite external users**.
 - **Hardened `ml-smb` SSH daemon against UGREEN UGOS host kill sweeps (`provision/smb_container/`)**:
   - Copied `/usr/sbin/sshd` to `/usr/local/sbin/ml-smb-ctl` (with `PidFile /run/ml-smb-ctl.pid`) so host-side `pkill`/`killall sshd` routines on UGOS Pro no longer terminate the containerized SSH daemon.
   - Supervised `ml-smb-ctl -D -e` inside `entrypoint.sh` with automatic restart (logging to `docker logs` without interrupting `smbd`), extended the `compose.smb.yaml` healthcheck to verify `ml-smb-ctl` alongside `smbd`, and persisted container-generated SSH host keys under `/var/lib/ml-smb/ssh_host_keys`.
