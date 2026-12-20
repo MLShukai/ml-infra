@@ -36,6 +36,7 @@ from mlgate_core.types import (
     UpdateResult,
     User,
     Vm,
+    VmDiskUsage,
     VmImage,
     VmState,
 )
@@ -330,6 +331,8 @@ class Hypervisor(Protocol):
     ) -> DesktopCredentials: ...
 
     async def get_node_storage(self, node: Node) -> tuple[NodeStorageMetric, ...]: ...
+
+    async def get_node_vm_disks(self, node: Node) -> dict[int, VmDiskUsage]: ...
 
     async def probe_node_inventory(
         self,

@@ -43,6 +43,7 @@ from mlgate_core.types import (
     UpdateResult,
     User,
     Vm,
+    VmDiskUsage,
     VmImage,
     VmMetrics,
     VmState,
@@ -511,6 +512,7 @@ class FakeHypervisor:
             tuple[str, int], Literal["running", "stopped", "missing"]
         ] = {}
         self.node_storage: dict[str, tuple[NodeStorageMetric, ...]] = {}
+        self.vm_disks: dict[tuple[str, int], VmDiskUsage] = {}
         self.probed_inventories: dict[str, NodeInventory] = {}
         self.fail_methods: set[tuple[str, str]] = set()
         self.fail_vmids: set[tuple[str, str, int]] = set()
@@ -744,6 +746,12 @@ class FakeHypervisor:
     async def get_node_storage(self, node: Node) -> tuple[NodeStorageMetric, ...]:
         self._maybe_fail("get_node_storage", node.name)
         return self.node_storage.get(node.name, ())
+
+    async def get_node_vm_disks(self, node: Node) -> dict[int, VmDiskUsage]:
+        self._maybe_fail("get_node_vm_disks", node.name)
+        return {
+            vmid: usage for (n, vmid), usage in self.vm_disks.items() if n == node.name
+        }
 
     async def probe_node_inventory(
         self,

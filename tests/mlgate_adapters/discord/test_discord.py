@@ -745,6 +745,23 @@ class TestDiscordCommandsAndModals:
         assert ix_node.last_payload()["ephemeral"] is True
         assert "gpu-01" in _payload_text(ix_node.last_payload())
 
+        # /status users: non-admin denied and hidden from autocomplete; admin allowed
+        assert not any(c.value == "users" for c in ac_choices)
+        ix_users_denied = _FakeInteraction(alice)
+        await status_cmd.callback(_as_interaction(ix_users_denied), "users")
+        assert ix_users_denied.last_payload()["ephemeral"] is True
+        assert "管理者" in _payload_text(ix_users_denied.last_payload())
+
+        admin = _member(99, "admin", user_role=True, admin_role=True)
+        admin_ac = await ac(_as_interaction(_FakeInteraction(admin)), "")
+        assert any(c.value == "users" for c in admin_ac)
+        ix_users_ok = _FakeInteraction(admin)
+        await status_cmd.callback(_as_interaction(ix_users_ok), "users")
+        assert ix_users_ok.last_payload()["ephemeral"] is True
+        assert "全ユーザー VM・ディスク使用状況" in _payload_text(
+            ix_users_ok.last_payload()
+        )
+
     async def test_admin_commands_delete_restore_maintenance_and_config(self):
         runtime, _, registry, _, _, _, _, _, _ = _make_runtime_bundle()
         bot = MlgateDiscordBot(runtime)

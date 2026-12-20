@@ -2,12 +2,17 @@
 
 from datetime import timedelta
 
+import pytest
+
+from mlgate_core.errors import PermissionDeniedError
 from mlgate_core.types import (
     Actor,
     CoreConfig,
     NodeHostMetrics,
     NodeStorageMetric,
     StatusMessageRecord,
+    VmDiskPoolUsage,
+    VmDiskUsage,
     VmMetrics,
 )
 from mlgate_core.usecases.status import (
@@ -18,6 +23,7 @@ from mlgate_core.usecases.status import (
 )
 from tests.mlgate_core.conftest import (
     FakeClock,
+    FakeHypervisor,
     FakeMetricsClient,
     FakeNotifier,
     FakeRegistry,
@@ -266,3 +272,260 @@ class TestStatusUseCases:
             config=core_config,
         )
         assert res5.edited == 1
+
+    async def test_status_mine_includes_per_vm_disk_usage_and_survives_unreachable_node(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        metrics: FakeMetricsClient,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+        user_a = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now,
+        )
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        registry.upsert_node(
+            make_node("gpu-02", ip="192.168.250.21", gpus={"rtx4090": 2})
+        )
+        metrics.node_metrics["gpu-01"] = _node_metrics("gpu-01", up=True)
+        metrics.node_metrics["gpu-02"] = _node_metrics("gpu-02", up=False)
+
+        registry.create_vm(
+            name="alice-1",
+            user_id=user_a.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.1",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now,
+            expires_at=now + timedelta(hours=2),
+            created_at=now,
+        )
+        registry.create_vm(
+            name="alice-2",
+            user_id=user_a.id,
+            node="gpu-02",
+            vmid=101,
+            ip="192.168.249.2",
+            flavor="4090-1",
+            image="default",
+            state="stopped",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+        )
+        registry.create_vm(
+            name="alice-q",
+            user_id=user_a.id,
+            node=None,
+            vmid=None,
+            ip="192.168.249.3",
+            flavor="4090-1",
+            image="default",
+            state="create_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=now,
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+        )
+
+        used_1 = 15 * 1024**3
+        alloc_1 = 120 * 1024**3
+        hypervisor.vm_disks[("gpu-01", 100)] = VmDiskUsage(
+            node="gpu-01",
+            vmid=100,
+            used_bytes=used_1,
+            allocated_bytes=alloc_1,
+            pools=(VmDiskPoolUsage("local-zfs", used_1, alloc_1),),
+        )
+        hypervisor.fail_methods.add(("get_node_vm_disks", "gpu-02"))
+
+        alice = Actor("d-alice", has_user_role=True, has_admin_role=False)
+        mine = await get_status_list(
+            alice,
+            "mine",
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            hypervisor=hypervisor,
+            config=core_config,
+        )
+        assert mine.mode == "mine"
+        assert mine.total_vm_count == 3
+        assert mine.total_running_count == 1
+        assert mine.total_stopped_count == 1
+        assert mine.total_queued_count == 1
+        assert mine.total_disk_used_bytes == used_1
+        assert mine.total_disk_allocated_bytes == alloc_1
+        by_name = {entry.vm.name: entry for entry in mine.my_vms}
+        assert by_name["alice-1"].disk is not None
+        assert by_name["alice-1"].disk.used_bytes == used_1
+        assert by_name["alice-2"].disk is None
+        assert by_name["alice-q"].disk is None
+
+    async def test_status_users_admin_only_aggregates_all_users_disks_and_paginates(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        metrics: FakeMetricsClient,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        metrics.node_metrics["gpu-01"] = _node_metrics("gpu-01", up=True)
+
+        users = []
+        for idx in range(12):
+            u = registry.create_user(
+                discord_id=f"d-u{idx:02d}",
+                username=f"user{idx:02d}",
+                uid=20000 + idx,
+                ts_email=f"user{idx:02d}@example.com",
+                is_admin=(idx == 0),
+                created_at=now,
+            )
+            users.append(u)
+
+        # user05 has 2 VMs (1 running + 1 stopped), user02 has 1 VM (bigger disk)
+        registry.create_vm(
+            name="u5-run",
+            user_id=users[5].id,
+            node="gpu-01",
+            vmid=105,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now,
+            expires_at=now + timedelta(hours=2),
+            created_at=now,
+        )
+        registry.create_vm(
+            name="u5-stop",
+            user_id=users[5].id,
+            node="gpu-01",
+            vmid=106,
+            ip="192.168.249.11",
+            flavor="4090-1",
+            image="default",
+            state="stopped",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+        )
+        registry.create_vm(
+            name="u2-stop",
+            user_id=users[2].id,
+            node="gpu-01",
+            vmid=102,
+            ip="192.168.249.12",
+            flavor="4090-1",
+            image="default",
+            state="stopped",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+        )
+
+        hypervisor.vm_disks[("gpu-01", 105)] = VmDiskUsage(
+            node="gpu-01",
+            vmid=105,
+            used_bytes=10 * 1024**3,
+            allocated_bytes=100 * 1024**3,
+            pools=(VmDiskPoolUsage("local-zfs", 10 * 1024**3, 100 * 1024**3),),
+        )
+        hypervisor.vm_disks[("gpu-01", 106)] = VmDiskUsage(
+            node="gpu-01",
+            vmid=106,
+            used_bytes=20 * 1024**3,
+            allocated_bytes=100 * 1024**3,
+            pools=(VmDiskPoolUsage("local-zfs", 20 * 1024**3, 100 * 1024**3),),
+        )
+        hypervisor.vm_disks[("gpu-01", 102)] = VmDiskUsage(
+            node="gpu-01",
+            vmid=102,
+            used_bytes=50 * 1024**3,
+            allocated_bytes=200 * 1024**3,
+            pools=(VmDiskPoolUsage("local-zfs", 50 * 1024**3, 200 * 1024**3),),
+        )
+
+        non_admin = Actor("d-u01", has_user_role=True, has_admin_role=False)
+        with pytest.raises(PermissionDeniedError):
+            await get_status_list(
+                non_admin,
+                "users",
+                registry=registry,
+                metrics=metrics,
+                clock=clock,
+                hypervisor=hypervisor,
+                config=core_config,
+            )
+
+        admin = Actor("d-u00", has_user_role=True, has_admin_role=True)
+        page0 = await get_status_list(
+            admin,
+            "users",
+            page=0,
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            hypervisor=hypervisor,
+            config=core_config,
+        )
+        assert page0.mode == "users"
+        assert page0.total_pages == 2
+        assert page0.page == 0
+        assert len(page0.user_summaries) == 10
+        assert page0.user_summaries[0].username == "user05"
+        assert page0.user_summaries[0].total_disk_used_bytes == 30 * 1024**3
+        assert page0.user_summaries[1].username == "user02"
+        assert page0.user_summaries[1].total_disk_used_bytes == 50 * 1024**3
+        assert page0.total_vm_count == 3
+        assert page0.total_running_count == 1
+        assert page0.total_stopped_count == 2
+        assert page0.total_disk_used_bytes == 80 * 1024**3
+        assert page0.total_disk_allocated_bytes == 400 * 1024**3
+        assert len(page0.cluster_storage_pools) == 1
+
+        page1 = await get_status_list(
+            admin,
+            "users",
+            page=1,
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            hypervisor=hypervisor,
+            config=core_config,
+        )
+        assert page1.page == 1
+        assert len(page1.user_summaries) == 2
+        assert page1.total_disk_used_bytes == 80 * 1024**3

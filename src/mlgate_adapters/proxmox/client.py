@@ -20,6 +20,8 @@ from mlgate_core.types import (
     NodeGpuInfo,
     NodeInventory,
     NodeStorageMetric,
+    VmDiskPoolUsage,
+    VmDiskUsage,
     VmImage,
 )
 
@@ -883,6 +885,114 @@ class HttpxProxmoxHypervisor:
         order = {"local-zfs": 0, "fast": 1, "hdd": 2}
         metrics.sort(key=lambda m: order.get(m.pool, 99))
         return tuple(metrics)
+
+    async def get_node_vm_disks(self, node: Node) -> dict[int, VmDiskUsage]:
+        """Query per-VM disk usage across tracked pools (``local-zfs``, ``fast``, ``hdd``)."""
+        order = {"local-zfs": 0, "fast": 1, "hdd": 2}
+        async with self._open_client(node) as client:
+            storage_data = await self._request_data(
+                client, "GET", f"/nodes/{node.name}/storage"
+            )
+            if not isinstance(storage_data, list):
+                raise ExternalServiceError(
+                    f"Proxmox /nodes/{node.name}/storage returned non-list payload"
+                )
+            pools: list[str] = []
+            for item in cast(list[object], storage_data):
+                if not isinstance(item, Mapping):
+                    continue
+                pool = cast(Mapping[str, object], item).get("storage")
+                if (
+                    isinstance(pool, str)
+                    and pool in _TRACKED_STORAGE_POOLS
+                    and pool not in pools
+                ):
+                    pools.append(pool)
+            pools.sort(key=lambda p: order.get(p, 99))
+
+            # Track per-(vmid, pool): [alloc_bytes, used_sum, all_have_used, any_has_used]
+            per_vm_pool: dict[int, dict[str, tuple[int, int, bool, bool]]] = {}
+            for pool in pools:
+                content_data = await self._request_data(
+                    client,
+                    "GET",
+                    f"/nodes/{node.name}/storage/{pool}/content",
+                    params={"content": "images"},
+                )
+                if not isinstance(content_data, list):
+                    continue
+                for raw_vol in cast(list[object], content_data):
+                    if not isinstance(raw_vol, Mapping):
+                        continue
+                    vol = cast(Mapping[str, object], raw_vol)
+                    raw_vmid = vol.get("vmid")
+                    if not isinstance(raw_vmid, int) or isinstance(raw_vmid, bool):
+                        continue
+                    raw_size = vol.get("size")
+                    size_bytes = (
+                        max(0, raw_size)
+                        if isinstance(raw_size, int) and not isinstance(raw_size, bool)
+                        else 0
+                    )
+                    raw_used = vol.get("used")
+                    if isinstance(raw_used, int) and not isinstance(raw_used, bool):
+                        has_used = True
+                        used_val = max(0, raw_used)
+                    else:
+                        has_used = False
+                        used_val = 0
+
+                    vm_pools = per_vm_pool.setdefault(raw_vmid, {})
+                    prev = vm_pools.get(pool)
+                    if prev is None:
+                        vm_pools[pool] = (size_bytes, used_val, has_used, has_used)
+                    else:
+                        prev_alloc, prev_used, prev_all, prev_any = prev
+                        vm_pools[pool] = (
+                            prev_alloc + size_bytes,
+                            prev_used + used_val,
+                            prev_all and has_used,
+                            prev_any or has_used,
+                        )
+
+        result: dict[int, VmDiskUsage] = {}
+        for vmid, vm_pools in per_vm_pool.items():
+            pool_entries: list[VmDiskPoolUsage] = []
+            total_alloc = 0
+            total_used = 0
+            any_used = False
+            all_used = True
+            for pool in sorted(vm_pools.keys(), key=lambda p: order.get(p, 99)):
+                alloc_b, used_b, pool_all_used, pool_any_used = vm_pools[pool]
+                total_alloc += alloc_b
+                if pool_all_used:
+                    pool_used_opt: int | None = used_b
+                    total_used += used_b
+                    any_used = True
+                elif pool_any_used:
+                    pool_used_opt = used_b
+                    total_used += used_b
+                    any_used = True
+                    all_used = False
+                else:
+                    pool_used_opt = None
+                    all_used = False
+                pool_entries.append(
+                    VmDiskPoolUsage(
+                        pool=pool,
+                        used_bytes=pool_used_opt,
+                        allocated_bytes=alloc_b,
+                    )
+                )
+            result[vmid] = VmDiskUsage(
+                node=node.name,
+                vmid=vmid,
+                used_bytes=total_used if any_used else None,
+                allocated_bytes=total_alloc,
+                pools=tuple(pool_entries),
+                used_partial=any_used and not all_used,
+            )
+        return result
 
     async def probe_node_inventory(
         self,

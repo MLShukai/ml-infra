@@ -382,6 +382,7 @@ class StatusRefreshView(discord.ui.View):
                         registry=self._runtime.registry,
                         metrics=self._runtime.metrics,
                         clock=self._runtime.clock,
+                        hypervisor=self._runtime.hypervisor,
                         config=self._runtime.core_config,
                     )
                     reply = render_status_list(
@@ -478,6 +479,7 @@ async def _reply_board_mine(
             registry=runtime.registry,
             metrics=runtime.metrics,
             clock=runtime.clock,
+            hypervisor=runtime.hypervisor,
             config=runtime.core_config,
         )
         reply = render_status_list(result, env_tag=runtime.settings.env_tag)

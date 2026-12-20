@@ -480,7 +480,14 @@ async def _ensure_lvmthin_hdd_pool(
 
 
 async def ensure_extra_pools(runner: SshRunner, node_def: NodeDef) -> None:
-    """Idempotently provision ``fast`` (ZFS) and ``hdd`` (LVM-thin) storage pools."""
+    """Idempotently enforce ``local-zfs`` sparse mode and provision ``fast`` / ``hdd`` pools."""
+    if await _pvesm_pool_exists(runner, "local-zfs"):
+        await run_checked(
+            runner,
+            "pvesm set local-zfs --sparse 1",
+            error_context="Failed to enable sparse allocation on 'local-zfs'",
+        )
+
     if not node_def.extra_pools:
         return
 

@@ -746,6 +746,98 @@ class TestHttpxProxmoxHypervisor:
             ("hdd", 500, 5000),
         ]
 
+    async def test_get_node_vm_disks_aggregates_tracked_pools_and_handles_optional_used(
+        self, tmp_path: Path
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/api2/json/nodes/pve-test-a/storage":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {"storage": "local"},
+                            {"storage": "local-zfs"},
+                            {"storage": "fast"},
+                            {"storage": "hdd"},
+                        ]
+                    },
+                )
+            if path == "/api2/json/nodes/pve-test-a/storage/local-zfs/content":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "vmid": 100,
+                                "volid": "local-zfs:vm-100-disk-0",
+                                "size": 100 * 1024**3,
+                                "used": 12 * 1024**3,
+                            },
+                            {
+                                "vmid": 100,
+                                "volid": "local-zfs:vm-100-disk-1",
+                                "size": 4 * 1024**2,
+                                "used": 1 * 1024**2,
+                            },
+                            {
+                                "vmid": 101,
+                                "volid": "local-zfs:vm-101-disk-0",
+                                "size": 120 * 1024**3,
+                                "used": 8 * 1024**3,
+                            },
+                        ]
+                    },
+                )
+            if path == "/api2/json/nodes/pve-test-a/storage/fast/content":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "vmid": 100,
+                                "volid": "fast:vm-100-disk-0",
+                                "size": 500 * 1024**3,
+                                "used": 6 * 1024**3,
+                            }
+                        ]
+                    },
+                )
+            if path == "/api2/json/nodes/pve-test-a/storage/hdd/content":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "vmid": 101,
+                                "volid": "hdd:vm-101-disk-0",
+                                "size": 2000 * 1024**3,
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404, text="not found")
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        disks = await hv.get_node_vm_disks(_sample_node())
+        assert set(disks.keys()) == {100, 101}
+        d100 = disks[100]
+        assert d100.used_bytes == 18 * 1024**3 + 1 * 1024**2
+        assert d100.allocated_bytes == 600 * 1024**3 + 4 * 1024**2
+        assert d100.used_partial is False
+        assert [p.pool for p in d100.pools] == ["local-zfs", "fast"]
+
+        d101 = disks[101]
+        assert d101.used_bytes == 8 * 1024**3
+        assert d101.allocated_bytes == 2120 * 1024**3
+        assert d101.used_partial is True
+        assert [p.pool for p in d101.pools] == ["local-zfs", "hdd"]
+        assert d101.pools[1].used_bytes is None
+
     @pytest.mark.parametrize(
         ("pci_devices", "extra_pci", "expected_ids", "expected_isolated"),
         [
