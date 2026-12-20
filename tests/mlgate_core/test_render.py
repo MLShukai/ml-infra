@@ -568,6 +568,16 @@ class TestRenderReadmePages:
             assert page.content.count("```") % 2 == 0
         assert pages[-1].content.endswith("[test]")
 
+    def test_renders_discord_readme_as_single_message_with_github_link(self):
+        readme_path = Path(__file__).resolve().parents[2] / "docs" / "discord-readme.md"
+        pages = render_readme_pages(readme_path.read_text(encoding="utf-8"))
+        assert len(pages) == 1
+        assert 0 < len(pages[0].content) <= README_MAX_MESSAGE_LEN
+        assert (
+            "https://github.com/MLShukai/ml-infra/blob/main/docs/user-guide.md"
+            in pages[0].content
+        )
+
     def test_renders_real_user_guide_within_discord_limits(self):
         guide_path = Path(__file__).resolve().parents[2] / "docs" / "user-guide.md"
         pages = render_readme_pages(guide_path.read_text(encoding="utf-8"))

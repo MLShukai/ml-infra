@@ -157,7 +157,7 @@ class TestLocalGitSource:
         (repo / "docs").mkdir(parents=True)
         (repo / "machines.yaml").write_text(_VALID_MACHINES_YAML, encoding="utf-8")
         guide_text = "# ML Guide\n\nUse `/request`.\n"
-        (repo / "docs" / "user-guide.md").write_text(guide_text, encoding="utf-8")
+        (repo / "docs" / "discord-readme.md").write_text(guide_text, encoding="utf-8")
 
         src = LocalGitSource(repo, pull=False)
         state = src.fetch_and_check()

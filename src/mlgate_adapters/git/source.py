@@ -88,7 +88,7 @@ class LocalGitSource:
         *,
         machines_yaml: Path = Path("machines.yaml"),
         alerts_dir: Path = Path("alerts"),
-        user_guide_path: Path | None = Path("docs/user-guide.md"),
+        user_guide_path: Path | None = Path("docs/discord-readme.md"),
         remote: str = "origin",
         branch: str = "main",
         pull: bool = False,

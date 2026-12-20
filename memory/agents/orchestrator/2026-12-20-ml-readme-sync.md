@@ -52,3 +52,8 @@ Discord 上に `#ml-readme` チャンネルを用意し、`docs/user-guide.md` �
   - `LocalGitSource` の `user_guide_path` 解決で `_resolve_repo_subpath` を使うと、`repo_dir` 内にファイルが無いときに `cwd` の別リポジトリファイルを誤って拾うバグを単体テストで検出し、`repo_dir` 基準の厳密解決に修正。
   - 実ファイル `docs/user-guide.md` が見出し単位で 8 ページ（すべて 1,900 文字以内、Mermaid 除去済み）に分割されることを確認。
 - **段階 5（ドキュメント）**: `docs/operator-setup.md`・`docs/user-guide.md`・`specs/05_discord_spec.md`・`CHANGELOG.md` を同期し、`just run` 全通過を確認。
+
+## 追記: Discord `#ml-readme` の最小化（GitHub 詳細ガイドへ誘導）
+
+- Discord `#ml-readme` には長文の 8 ページ分割ではなく、最小限の 1 メッセージ（[`docs/discord-readme.md`](../../../docs/discord-readme.md)）だけを投稿し、詳細手順は GitHub 上の [`docs/user-guide.md`](../../../docs/user-guide.md) へ誘導する方針に変更。
+- `PathsConfig.user_guide_path`・`LocalGitSource` 既定値・`config/prod.toml` を `docs/discord-readme.md` へ切替え、1 メッセージ（1,900 文字以内）＆ GitHub URL を含むことを単体テストで検証。

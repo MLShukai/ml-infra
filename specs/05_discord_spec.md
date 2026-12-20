@@ -17,7 +17,7 @@
 
 | チャンネル | 見られる人 | 書き込める人 | 中身 | 残し方 |
 |---|---|---|---|---|
-| `#ml-readme` | `ml-user`、`ml-admin` | Bot だけ | 利用者ガイド（`docs/user-guide.md` を 2,000 文字以内に分割して自動投稿） | 5 分周期の git 同期で差分ページだけ編集・余剰ページは自動削除 |
+| `#ml-readme` | `ml-user`、`ml-admin` | Bot だけ | 最小限の利用案内（`docs/discord-readme.md` を自動投稿し、詳細は GitHub の `docs/user-guide.md` へ誘導） | 5 分周期の git 同期で差分だけ編集・余剰ページは自動削除 |
 | `#ml-status` | `ml-user`、`ml-admin` | Bot・`ml-user`・`ml-admin`（コマンド用。人間の通常テキスト投稿は Bot が自動削除） | 全ノードの空き GPU・稼働状況を示す常設メッセージ（［自分の VM］ボタン・ノード詳細メニュー付き）、スラッシュコマンド実行 | 常設メッセージ 1 つ（台数超過時はページ分割）を最短 1 分ごとに書き換え続ける |
 | `#ml-activity` | `ml-user`、`ml-admin` | Bot だけ | VM の作成・起動・予約・`shutdown`・破棄、ノードのメンテナンス切替 | 投稿を積み重ねて残す（`allowed_mentions` は空） |
 | `#ml-general` | `ml-user`、`ml-admin` | 全員 | 連絡・相談・雑談、利用者案内（`12_user_guide.md` ピン留め）、コマンド実行、非同期 DM 不可時のフォールバック案内 | 普通のチャンネル |

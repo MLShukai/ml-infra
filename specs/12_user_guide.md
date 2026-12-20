@@ -1,7 +1,7 @@
 # 利用者向けの案内（v2.2）
 
 最終更新: 2026-12-20
-置き場所: `#ml-general` にピン留めする。初めて `/request` した人には DM でリンクを送る（`05_discord_spec.md`）
+置き場所: `#ml-general` にピン留めする。`#ml-readme` の自動同期用サマリーは [`docs/discord-readme.md`](../docs/discord-readme.md) に置き、初めて `/request` した人には DM でリンクを送る（`05_discord_spec.md`）
 方針: 1 画面で読み切れる長さにする（手順の詳細は [`docs/user-guide.md`](../docs/user-guide.md) を参照）
 
 ______________________________________________________________________
