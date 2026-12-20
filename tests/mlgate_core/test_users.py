@@ -130,6 +130,60 @@ class TestUsersUseCases:
                 config=core_config,
             )
 
+    async def test_register_handles_existing_member_and_manual_invite_fallback(
+        self,
+        registry: FakeRegistry,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        tailscale.existing_members.add("owner@example.com")
+        tailscale.manual_invite_only = True
+
+        res_member = await register(
+            Actor("d-owner", has_user_role=True, has_admin_role=True),
+            "owner",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIownerKey laptop",
+            "owner@example.com",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_member.ts_already_member is True
+        assert res_member.ts_invite_sent is False
+        assert res_member.ts_manual_invite_required is False
+
+        res_ext = await register(
+            Actor("d-bob", has_user_role=True, has_admin_role=False),
+            "bob",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIbobKey laptop",
+            "bob@example.com",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_ext.ts_already_member is False
+        assert res_ext.ts_invite_sent is False
+        assert res_ext.ts_manual_invite_required is True
+        admin_notes = [
+            n
+            for n in notifier.sent
+            if n.destination == "channel:admin" and n.kind == "user_registered"
+        ]
+        assert "Invite external users" in admin_notes[-1].message.content
+        assert "bob@example.com" in admin_notes[-1].message.content
+
     async def test_register_requires_role_and_valid_key(
         self,
         registry: FakeRegistry,

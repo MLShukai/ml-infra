@@ -47,7 +47,7 @@ ______________________________________________________________________
      tailscale status --json | jq -r .MagicDNSSuffix
      ```
 
-   - **OAuth クライアント作成**: Tailscale Admin Console → **Settings** → **OAuth clients** からクライアントを発行し、`devices:core`（write）および `device_invites` 相当のスコープを付与します。
+   - **OAuth クライアント作成**: Tailscale Admin Console → **Settings** → **OAuth clients**（または **Trust credentials**）からクライアントを発行し、`policy_file`（write、前提の `devices:core:read`・`devices:posture_attributes` を含む）および `users` スコープを付与します。なお Tailscale の OAuth クライアントでは `user-invites` API が非対応（404）のため、Tailnet 未参加の外部ユーザーが `/register` した場合は `#ml-admin` 通知に従い **Users → Invite external users** から手動招待してください（既に参加済みのメンバーは `GET /users` で自動判定されます）。
 
    - **Subnet Router の設定（VM 専用帯のみ広報）**: `ml-gate` ホスト上で IP フォワーディングを有効化し、貸し出し VM 専用帯（`192.168.201.0/24`、`192.168.202.0/24`、`192.168.203.0/24`）を Subnet Router として広報します（インフラ帯 `192.168.200.0/24` は一般利用者へ広報しません）。
 

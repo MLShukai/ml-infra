@@ -53,6 +53,8 @@ class TestHttpxTailscaleClient:
                     json={"access_token": f"tok-{token_calls}", "expires_in": 300},
                 )
             seen_auth_headers.append(request.headers.get("Authorization", ""))
+            if request.method == "GET" and request.url.path.endswith("/users"):
+                return httpx.Response(200, json={"users": []})
             return httpx.Response(
                 200,
                 json=[{"id": "inv-1", "email": "alice@example.com"}],
@@ -64,7 +66,7 @@ class TestHttpxTailscaleClient:
             clock.advance(100.0)
             await ts.invite_user("bob@example.com")
             assert token_calls == 1
-            assert seen_auth_headers == ["Bearer tok-1", "Bearer tok-1"]
+            assert set(seen_auth_headers) == {"Bearer tok-1"}
 
             # Advance past expiry window (300 - 30 = 270s)
             clock.advance(200.0)
@@ -80,6 +82,8 @@ class TestHttpxTailscaleClient:
                 return httpx.Response(
                     200, json={"access_token": "tok", "expires_in": 3600}
                 )
+            if request.method == "GET" and request.url.path.endswith("/users"):
+                return httpx.Response(200, json={"users": []})
             assert request.url.path == "/api/v2/tailnet/test.ts.net/user-invites"
             body = cast(list[dict[str, object]], json.loads(request.content))
             assert body[0]["email"] == "alice@example.com"
@@ -112,16 +116,19 @@ class TestHttpxTailscaleClient:
             assert res_created.email == "alice@example.com"
             assert res_created.invite_url == "https://login.tailscale.com/invite/inv-42"
             assert res_created.accepted is False
+            assert res_created.manual_invite_required is False
 
             mode = "already_invited"
             res_invited = await client.invite_user("alice@example.com")
             assert res_invited.email == "alice@example.com"
             assert res_invited.accepted is False
+            assert res_invited.manual_invite_required is False
 
             mode = "already_member"
             res_member = await client.invite_user("alice@example.com")
             assert res_member.email == "alice@example.com"
             assert res_member.accepted is True
+            assert res_member.manual_invite_required is False
 
             mode = "server_error"
             with pytest.raises(ExternalServiceError) as exc_info:
@@ -130,6 +137,73 @@ class TestHttpxTailscaleClient:
 
             with pytest.raises(ValidationError):
                 await client.invite_user("not-an-email")
+
+    async def test_invite_user_returns_accepted_when_already_in_tailnet_users(self):
+        seen_paths: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200, json={"access_token": "tok", "expires_in": 3600}
+                )
+            seen_paths.append((request.method, request.url.path))
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/tailnet/test.ts.net/users"
+            ):
+                return httpx.Response(
+                    200,
+                    json={
+                        "users": [
+                            {
+                                "id": "u123CNTRL",
+                                "loginName": "Alice@Example.com",
+                                "status": "active",
+                            }
+                        ]
+                    },
+                )
+            raise AssertionError(
+                f"Unexpected request: {request.method} {request.url.path}"
+            )
+
+        async with _build_client(handler) as client:
+            res = await client.invite_user("alice@example.com")
+            assert res.id == "u123CNTRL"
+            assert res.email == "alice@example.com"
+            assert res.invite_url is None
+            assert res.accepted is True
+            assert res.manual_invite_required is False
+            assert seen_paths == [("GET", "/api/v2/tailnet/test.ts.net/users")]
+
+    @pytest.mark.parametrize("invite_status", [404, 403])
+    async def test_invite_user_falls_back_to_manual_invite_on_404_and_403(
+        self, invite_status: int
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200, json={"access_token": "tok", "expires_in": 3600}
+                )
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/tailnet/test.ts.net/users"
+            ):
+                return httpx.Response(200, json={"users": []})
+            if (
+                request.method == "POST"
+                and request.url.path == "/api/v2/tailnet/test.ts.net/user-invites"
+            ):
+                return httpx.Response(invite_status, json={"message": "not found"})
+            return httpx.Response(500)
+
+        async with _build_client(handler) as client:
+            res = await client.invite_user("newuser@example.com")
+            assert res.id == ""
+            assert res.email == "newuser@example.com"
+            assert res.invite_url is None
+            assert res.accepted is False
+            assert res.manual_invite_required is True
 
     async def test_sync_acl_preserves_unmanaged_sections_and_replaces_managed_rules(
         self,

@@ -802,15 +802,33 @@ class FakeTailscaleClient:
     def __init__(self) -> None:
         self.invites: list[TailscaleInvite] = []
         self.acl_syncs: list[dict[str, object]] = []
+        self.existing_members: set[str] = set()
+        self.manual_invite_only: bool = False
         self._next_id = 1
 
     async def invite_user(self, email: str) -> TailscaleInvite:
-        inv = TailscaleInvite(
-            id=f"ts-inv-{self._next_id}",
-            email=email,
-            invite_url=f"https://login.tailscale.com/invite/{self._next_id}",
-            accepted=False,
-        )
+        if email.strip().lower() in self.existing_members:
+            inv = TailscaleInvite(
+                id=f"ts-member-{self._next_id}",
+                email=email,
+                invite_url=None,
+                accepted=True,
+            )
+        elif self.manual_invite_only:
+            inv = TailscaleInvite(
+                id="",
+                email=email,
+                invite_url=None,
+                accepted=False,
+                manual_invite_required=True,
+            )
+        else:
+            inv = TailscaleInvite(
+                id=f"ts-inv-{self._next_id}",
+                email=email,
+                invite_url=f"https://login.tailscale.com/invite/{self._next_id}",
+                accepted=False,
+            )
         self._next_id += 1
         self.invites.append(inv)
         return inv

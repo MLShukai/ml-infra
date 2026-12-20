@@ -564,12 +564,38 @@ def render_register_reply(
             f"Tailscale メール: `{result.user.ts_email}`）。"
         )
         if result.ts_email_changed:
-            msg += "\n新しいメールアドレスへ Tailnet 招待を再送し、ACL を更新しました。"
+            if result.ts_already_member:
+                msg += (
+                    "\n新しいメールアドレスはすでに ML 専用 Tailnet に参加済みのため、"
+                    "ACL を更新しました。"
+                )
+            elif result.ts_manual_invite_required:
+                msg += (
+                    "\nACL を更新しました（Tailscale への自動招待が利用できないため、"
+                    "管理者による手動招待をお待ちください）。"
+                )
+            else:
+                msg += "\n新しいメールアドレスへ Tailnet 招待を再送し、ACL を更新しました。"
     else:
+        if result.ts_already_member:
+            ts_line = (
+                f"Tailscale アカウント（`{result.user.ts_email}`）は"
+                "すでに ML 専用 Tailnet に参加済みです。"
+            )
+        elif result.ts_manual_invite_required:
+            ts_line = (
+                "Tailscale への自動招待が利用できないため、管理者が Tailscale 管理画面から"
+                "招待メールを送信するまでお待ちください。"
+            )
+        else:
+            ts_line = (
+                "Tailnet 招待メールを確認して ML 専用 Tailnet に参加してください。"
+            )
+
         lines = [
             f"利用者登録が完了しました（ユーザー名: `{result.user.username}`, "
             f"UID: `{result.user.uid}`, Tailscale メール: `{result.user.ts_email}`）。",
-            "Tailnet 招待メールを確認して ML 専用 Tailnet に参加してください。",
+            ts_line,
         ]
         for kr in result.key_results:
             if kr.ok:
@@ -589,12 +615,24 @@ def render_register_reply(
     return _apply_env_tag(DiscordMessage(content=msg, ephemeral=True), env_tag)
 
 
-def render_admin_user_registered(user: User, *, env_tag: str = "") -> DiscordMessage:
-    """Render ``#ml-admin`` audit message for a new user registration."""
+def render_admin_user_registered(
+    user: User,
+    *,
+    manual_invite_required: bool = False,
+    is_email_update: bool = False,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render ``#ml-admin`` audit message for registration or email update."""
+    prefix = "📧 Tailscale メール変更" if is_email_update else "🆕 新規利用者登録"
     content = (
-        f"🆕 新規利用者登録: `{user.username}` (<@{user.discord_id}>, "
+        f"{prefix}: `{user.username}` (<@{user.discord_id}>, "
         f"UID: `{user.uid}`, Tailscale: `{user.ts_email}`)"
     )
+    if manual_invite_required:
+        content += (
+            "\n⚠️ Tailscale 自動招待が利用できません。Tailscale 管理画面の "
+            f"**Users → Invite external users** から `{user.ts_email}` を手動招待してください。"
+        )
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
