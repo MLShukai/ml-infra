@@ -206,7 +206,9 @@ class TestUpdaterConfig:
             ("ML_SMB_HEALTH_TIMEOUT_SECONDS", "-5"),
         ],
     )
-    def test_from_env_rejects_invalid_numeric_values(self, env_var: str, bad_value: str):
+    def test_from_env_rejects_invalid_numeric_values(
+        self, env_var: str, bad_value: str
+    ):
         with pytest.raises(ValueError):
             UpdaterConfig.from_env({env_var: bad_value})
 
@@ -258,7 +260,9 @@ class TestSmbContainerUpdater:
         runner_bad = _FakeCommandRunner(remote_sha=sha_bad)
         updater_bad = SmbContainerUpdater(cfg, cmd_runner=runner_bad)
         assert updater_bad.run_once().action == "skipped_failed"
-        assert not any(cmd[:2] == ["docker", "compose"] for cmd, _, _ in runner_bad.calls)
+        assert not any(
+            cmd[:2] == ["docker", "compose"] for cmd, _, _ in runner_bad.calls
+        )
 
     def test_unrelated_commit_advances_state_without_rebuilding(self, tmp_path: Path):
         old_sha = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"
@@ -395,9 +399,16 @@ class TestSmbContainerUpdater:
         assert "healthy" in outcome.detail.lower()
 
         cmds = [cmd for cmd, _, _ in runner.calls]
-        assert ["docker", "tag", "sha256:oldimage0001", "smb_container-ml-smb:latest"] in cmds
+        assert [
+            "docker",
+            "tag",
+            "sha256:oldimage0001",
+            "smb_container-ml-smb:latest",
+        ] in cmds
         rollback_ups = [
-            cmd for cmd in cmds if cmd[:2] == ["docker", "compose"] and "--no-build" in cmd
+            cmd
+            for cmd in cmds
+            if cmd[:2] == ["docker", "compose"] and "--no-build" in cmd
         ]
         assert len(rollback_ups) == 1
         assert rollback_ups[0][-1] == "ml-smb"

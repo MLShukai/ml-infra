@@ -226,7 +226,9 @@ class UpdaterConfig:
             env.get("ML_SMB_AUTO_UPDATE", "true"), "ML_SMB_AUTO_UPDATE"
         )
         repo_url = (
-            env.get("ML_SMB_REPO_URL", "https://github.com/MLShukai/ml-infra.git").strip()
+            env.get(
+                "ML_SMB_REPO_URL", "https://github.com/MLShukai/ml-infra.git"
+            ).strip()
             or "https://github.com/MLShukai/ml-infra.git"
         )
         branch = env.get("ML_SMB_BRANCH", "main").strip() or "main"
@@ -253,9 +255,7 @@ class UpdaterConfig:
             env.get("ML_SMB_STATE_FILE", "/var/lib/ml-smb/updater-state.json").strip()
             or "/var/lib/ml-smb/updater-state.json"
         )
-        container_name = (
-            env.get("ML_SMB_CONTAINER_NAME", "ml-smb").strip() or "ml-smb"
-        )
+        container_name = env.get("ML_SMB_CONTAINER_NAME", "ml-smb").strip() or "ml-smb"
 
         return cls(
             repo_url=repo_url,
@@ -364,8 +364,10 @@ class SmbContainerUpdater:
                 detail="Commit previously failed and was rolled back",
             )
 
-        if not force and old_sha is not None and not self._has_watched_changes(
-            old_sha, target_sha
+        if (
+            not force
+            and old_sha is not None
+            and not self._has_watched_changes(old_sha, target_sha)
         ):
             self._save_state(
                 UpdaterState(
@@ -429,7 +431,9 @@ class SmbContainerUpdater:
                 detail=str(exc),
             )
 
-        self._save_state(UpdaterState(last_applied_sha=target_sha, last_failed_sha=None))
+        self._save_state(
+            UpdaterState(last_applied_sha=target_sha, last_failed_sha=None)
+        )
         _logger.info(
             "Successfully updated %s (%s -> %s)",
             self._config.service_name,
@@ -520,7 +524,9 @@ class SmbContainerUpdater:
         )
         if diff_res.returncode != 0:
             return True
-        changed = {line.strip() for line in diff_res.stdout.splitlines() if line.strip()}
+        changed = {
+            line.strip() for line in diff_res.stdout.splitlines() if line.strip()
+        }
         return bool(changed.intersection(WATCHED_PATHS))
 
     def _checkout(self, commit_sha: str) -> None:
@@ -556,7 +562,11 @@ class SmbContainerUpdater:
                 image_name=None,
                 inherited_env={},
             )
-        if not isinstance(parsed, list) or not parsed or not isinstance(parsed[0], dict):
+        if (
+            not isinstance(parsed, list)
+            or not parsed
+            or not isinstance(parsed[0], dict)
+        ):
             return _ContainerSnapshot(
                 project_name="smb_container",
                 image_id=None,
@@ -567,11 +577,13 @@ class SmbContainerUpdater:
         info = cast(dict[str, Any], parsed[0])
         config_obj = cast(dict[str, Any], info.get("Config") or {})
         labels = cast(dict[str, Any], config_obj.get("Labels") or {})
-        project_name = str(
-            labels.get("com.docker.compose.project") or "smb_container"
-        )
+        project_name = str(labels.get("com.docker.compose.project") or "smb_container")
         raw_image_id = info.get("Image")
-        image_id = str(raw_image_id) if isinstance(raw_image_id, str) and raw_image_id else None
+        image_id = (
+            str(raw_image_id)
+            if isinstance(raw_image_id, str) and raw_image_id
+            else None
+        )
         raw_image_name = config_obj.get("Image")
         image_name = (
             str(raw_image_name)
@@ -594,7 +606,11 @@ class SmbContainerUpdater:
                 continue
             dest = mount_map.get("Destination")
             src = mount_map.get("Source")
-            if isinstance(dest, str) and isinstance(src, str) and dest in _MOUNT_TARGET_TO_ENV:
+            if (
+                isinstance(dest, str)
+                and isinstance(src, str)
+                and dest in _MOUNT_TARGET_TO_ENV
+            ):
                 inherited[_MOUNT_TARGET_TO_ENV[dest]] = src
 
         net_settings = cast(dict[str, Any], info.get("NetworkSettings") or {})
@@ -648,7 +664,9 @@ class SmbContainerUpdater:
         ]
         res = self._cmd.run(args, cwd=compose_file.parent, env=compose_env)
         if res.returncode != 0:
-            detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+            detail = (
+                res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
+            )
             raise RuntimeError(f"docker compose up failed: {detail}")
 
     def _wait_for_healthy(self) -> None:
