@@ -7,6 +7,15 @@ Machine learning cluster management infrastructure for on-demand GPU VMs on stan
 [![Format & Lint](https://github.com/MLShukai/ml-infra/actions/workflows/pre-commit.yml/badge.svg)](https://github.com/MLShukai/ml-infra/actions/workflows/pre-commit.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/MLShukai/ml-infra/blob/main/LICENSE)
 
+## Contents
+
+- [Overview](#overview)
+- [Architecture](#architecture)
+- [Setup & Containerized Development](#setup--containerized-development)
+- [Commands & CLI](#commands--cli)
+- [User & Operator Guides](#user--operator-guides)
+- [Contributing](#contributing)
+
 ## Overview
 
 `ml-infra` lets team members and external researchers request isolated GPU VMs via Discord, connect directly over a Tailscale Subnet Router (SSH, VSCode, RDP, and Sunshine), and persist work across 3-tier local storage (`~/`, `~/fast`, `~/hdd`) and shared NAS shares (`~/nas`, `~/datasets`).
