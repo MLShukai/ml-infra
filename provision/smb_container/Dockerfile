@@ -13,11 +13,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g 19999 mlusers \
-    && mkdir -p /srv/ml/users /srv/ml/datasets /var/lib/ml-smb /run/sshd /etc/ml-smb /usr/local/share/ml-smb /root/.ssh \
+    && mkdir -p /srv/ml/users /srv/ml/datasets /var/lib/ml-smb /var/lib/ml-smb/ssh_host_keys /run/sshd /etc/ml-smb /usr/local/share/ml-smb /root/.ssh \
     && chmod 0755 /srv/ml/users \
     && chmod 1777 /srv/ml/datasets \
+    && chmod 0700 /var/lib/ml-smb/ssh_host_keys \
     && chmod 0755 /run/sshd \
-    && chmod 0700 /root/.ssh
+    && chmod 0700 /root/.ssh \
+    && rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
+    && cp -p /usr/sbin/sshd /usr/local/sbin/ml-smb-ctl
 
 RUN printf '%s\n' \
     'PasswordAuthentication no' \
@@ -25,6 +28,7 @@ RUN printf '%s\n' \
     'ChallengeResponseAuthentication no' \
     'PubkeyAuthentication yes' \
     'PermitRootLogin prohibit-password' \
+    'PidFile /run/ml-smb-ctl.pid' \
     'AuthorizedKeysFile .ssh/authorized_keys /etc/ml-smb/authorized_keys' \
     > /etc/ssh/sshd_config.d/ml-smb.conf
 

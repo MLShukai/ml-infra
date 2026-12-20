@@ -20,7 +20,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "testparm -s /etc/samba/smb.conf >/dev/null && smbcontrol smbd ping >/dev/null",
+          'testparm -s /etc/samba/smb.conf >/dev/null && smbcontrol smbd ping >/dev/null && python3 -c ''from pathlib import Path; pid = int(Path("/run/ml-smb-ctl.pid").read_text().strip()); assert Path(f"/proc/{pid}/comm").read_text().strip() == "ml-smb-ctl"''',
         ]
       interval: 30s
       timeout: 5s

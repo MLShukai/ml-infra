@@ -194,11 +194,16 @@ class TestSmbContainer:
             "/srv/ml/users",
             "/srv/ml/datasets",
             "/var/lib/ml-smb",
+            "/var/lib/ml-smb/ssh_host_keys",
             "/run/sshd",
         ):
             assert directory in dockerfile
         assert "chmod 1777 /srv/ml/datasets" in dockerfile
         assert "PasswordAuthentication no" in dockerfile
+        assert "PidFile /run/ml-smb-ctl.pid" in dockerfile
+        assert "rm -f /etc/ssh/ssh_host_*_key" in dockerfile
+        assert "cp -p /usr/sbin/sshd /usr/local/sbin/ml-smb-ctl" in dockerfile
+        assert "ln -s /usr/sbin/sshd" not in dockerfile
         assert "19999" in dockerfile
 
     def test_smb_conf_defines_smb3_nas_and_datasets(self):
@@ -250,9 +255,14 @@ class TestSmbContainer:
         assert "groupadd -g 19999 mlusers" in text
         assert "/etc/ml-smb/authorized_keys" in text
         assert "/var/lib/ml-smb/users.json" in text
+        assert "/var/lib/ml-smb/ssh_host_keys" in text
         assert "smbpasswd" in text
         assert '"-s"' in text and '"-a"' in text
-        assert "/usr/sbin/sshd" in text
+        assert "/usr/local/sbin/ml-smb-ctl" in text
+        assert "/usr/sbin/sshd" not in text
+        assert "-D" in text and "-e" in text
+        assert "/run/ml-smb-ctl.pid" in text
+        assert "trap " in text and "TERM" in text and "INT" in text
         assert "smbd --foreground --no-process-group" in text
 
     def test_compose_smb_yaml_configures_macvlan_volumes_and_healthcheck(self):
@@ -284,6 +294,10 @@ class TestSmbContainer:
             str(part) for part in cast(list[object], healthcheck["test"])
         )
         assert "testparm" in hc_test or "smbclient" in hc_test
+        assert "smbcontrol smbd ping" in hc_test
+        assert "/run/ml-smb-ctl.pid" in hc_test
+        assert "ml-smb-ctl" in hc_test
+        assert "$" not in hc_test
 
         top_networks = cast(dict[str, Any], raw["networks"])
         ml_lan = cast(dict[str, Any], top_networks["ml_lan"])
