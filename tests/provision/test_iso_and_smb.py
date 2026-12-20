@@ -294,3 +294,45 @@ class TestSmbContainer:
         ipam_cfg = cast(list[dict[str, Any]], ml_lan["ipam"]["config"])[0]
         assert "192.168.200.0/22" in str(ipam_cfg["subnet"])
         assert "192.168.200.1" in str(ipam_cfg["gateway"])
+
+
+class TestSmbUpdaterArtifacts:
+    def test_dockerfile_updater_installs_runtime_and_copies_script(self):
+        dockerfile_path = SMB_DIR / "Dockerfile.updater"
+        assert dockerfile_path.is_file()
+        text = dockerfile_path.read_text(encoding="utf-8")
+        assert "FROM docker:" in text
+        for pkg in ("python3", "git", "ca-certificates", "tini"):
+            assert pkg in text
+        assert "COPY updater.py /usr/local/bin/updater.py" in text
+        assert "/usr/local/bin/updater.py" in text
+
+    def test_compose_defines_ml_smb_updater_without_macvlan(self):
+        compose_path = SMB_DIR / "compose.smb.yaml"
+        raw = cast(
+            dict[str, Any],
+            yaml.safe_load(compose_path.read_text(encoding="utf-8")),
+        )
+        services = cast(dict[str, Any], raw["services"])
+        assert "ml-smb-updater" in services
+        updater_svc = cast(dict[str, Any], services["ml-smb-updater"])
+
+        assert updater_svc["container_name"] == "ml-smb-updater"
+        assert updater_svc["restart"] == "unless-stopped"
+        assert "networks" not in updater_svc
+
+        volumes = [str(v) for v in cast(list[object], updater_svc["volumes"])]
+        assert any("/var/run/docker.sock:/var/run/docker.sock" in v for v in volumes)
+        assert any(":/var/lib/ml-smb" in v for v in volumes)
+
+        env = cast(dict[str, Any], updater_svc["environment"])
+        for key in (
+            "ML_SMB_AUTO_UPDATE",
+            "ML_SMB_UPDATE_INTERVAL_SECONDS",
+            "ML_SMB_AUTHORIZED_KEYS",
+            "MACVLAN_PARENT",
+            "SMB_USERS_VOLUME",
+            "SMB_DATASETS_VOLUME",
+            "SMB_STATE_VOLUME",
+        ):
+            assert key in env, key

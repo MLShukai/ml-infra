@@ -27,6 +27,33 @@ services:
       retries: 3
       start_period: 10s
 
+  ml-smb-updater:
+    build:
+      context: .
+      dockerfile: Dockerfile.updater
+    container_name: ml-smb-updater
+    restart: unless-stopped
+    environment:
+      ML_SMB_AUTO_UPDATE: ${ML_SMB_AUTO_UPDATE:-true}
+      ML_SMB_UPDATE_INTERVAL_SECONDS: ${ML_SMB_UPDATE_INTERVAL_SECONDS:-300}
+      ML_SMB_HEALTH_TIMEOUT_SECONDS: ${ML_SMB_HEALTH_TIMEOUT_SECONDS:-90}
+      ML_SMB_REPO_URL: ${ML_SMB_REPO_URL:-https://github.com/MLShukai/ml-infra.git}
+      ML_SMB_BRANCH: ${ML_SMB_BRANCH:-main}
+      ML_SMB_GITHUB_REPO: ${ML_SMB_GITHUB_REPO:-MLShukai/ml-infra}
+      ML_SMB_AUTHORIZED_KEYS: ${ML_SMB_AUTHORIZED_KEYS:-}
+      MACVLAN_PARENT: ${MACVLAN_PARENT:-eth0}
+      SMB_IP: ${SMB_IP:-192.168.200.3}
+      SMB_SUBNET: ${SMB_SUBNET:-192.168.200.0/22}
+      SMB_GATEWAY: ${SMB_GATEWAY:-192.168.200.1}
+      SMB_USERS_VOLUME: ${SMB_USERS_VOLUME:-}
+      SMB_DATASETS_VOLUME: ${SMB_DATASETS_VOLUME:-}
+      SMB_SAMBA_PRIVATE_VOLUME: ${SMB_SAMBA_PRIVATE_VOLUME:-}
+      SMB_SAMBA_ETC_VOLUME: ${SMB_SAMBA_ETC_VOLUME:-}
+      SMB_STATE_VOLUME: ${SMB_STATE_VOLUME:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${SMB_STATE_VOLUME:-ml_smb_state}:/var/lib/ml-smb
+
 networks:
   ml_lan:
     driver: macvlan

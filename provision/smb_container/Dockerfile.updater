@@ -1,0 +1,13 @@
+FROM docker:27-cli
+
+RUN apk add --no-cache \
+        python3 \
+        git \
+        ca-certificates \
+        tini \
+    && git config --system --add safe.directory '*'
+
+COPY updater.py /usr/local/bin/updater.py
+RUN chmod +x /usr/local/bin/updater.py
+
+ENTRYPOINT ["/sbin/tini", "--", "python3", "/usr/local/bin/updater.py"]

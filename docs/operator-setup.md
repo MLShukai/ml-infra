@@ -83,6 +83,8 @@ ______________________________________________________________________
      docker compose -f compose.smb.yaml up -d --build
    ```
 
+   - 同梱のサイドカー `ml-smb-updater` は 5 分周期で `main` を確認し、GitHub CI が全通過かつ `provision/smb_container/` に変更があるときだけ既存のボリューム・公開鍵・IP を維持したまま `ml-smb` を自動再ビルドします（更新後 `healthy` にならなければ旧イメージへ自動ロールバックします。無効化する場合は `ML_SMB_AUTO_UPDATE=false`、手動で即時適用する場合は `docker exec ml-smb-updater python3 /usr/local/bin/updater.py --once --force` を実行します）。
+
 2. **UGREEN NAS のバックアップ用 NFS 設定と `/nas-admin` マウント（`just gate-nas`）**
 
    - UGREEN NAS 管理画面（**共有フォルダ** → `/volume1/public` → **NFS 権限**）で、`ml-gate`（`192.168.200.2`）に対して **読み書き / Squash: `no_root_squash`** を設定します（VM 側の `~/nas` と `~/datasets` 配信は `ml-smb` コンテナ経由で SMB3 認証するため、GPU ノードや VM から NAS 本体への NFS 権限は不要です）。
