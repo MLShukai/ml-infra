@@ -73,7 +73,7 @@ ______________________________________________________________________
 
    - UGREEN DXP4800 Plus（`.200.11`）上で、標準 Debian Samba コンテナ [`provision/smb_container/compose.smb.yaml`](../provision/smb_container/compose.smb.yaml) を展開します（macvlan で `192.168.200.3` を割り当て、10GbE 直結・UGOS 本体の SMB と完全分離）。
    - Btrfs ボリューム上で `users`（`/srv/ml/users`）と `datasets`（`/srv/ml/datasets`）の **Btrfs 日次スナップショット** を有効化しておきます。
-   - `/var/lib/samba/private`、`/etc/samba`、`/var/lib/ml-smb`（コンテナ再作成時のアカウント同期用）を永続ボリュームにマウントし、`ML_SMB_AUTHORIZED_KEYS` に `ml-gate` の制御用公開鍵（`sudo cat /etc/ml-gate/ssh/id_ed25519.pub`）を渡して起動します。
+   - `/var/lib/samba/private`、`/etc/samba`、`/var/lib/ml-smb`（コンテナ再作成時のアカウント同期および SSH ホスト鍵永続化用）を永続ボリュームにマウントし、`ML_SMB_AUTHORIZED_KEYS` に `ml-gate` の制御用公開鍵（`sudo cat /etc/ml-gate/ssh/id_ed25519.pub`）を渡して起動します。コンテナ内の制御用 SSH デーモンは、UGOS Pro ホスト側の SSH 停止処理（`pkill`/`killall sshd`）による巻き込み終了を避けるため別名バイナリ（`/usr/local/sbin/ml-smb-ctl`）で監視・自動再起動されます。
 
    ```bash
    # UGREEN NAS 上で実行（MACVLAN_PARENT は 10GbE NIC 名に合わせる）
