@@ -49,7 +49,7 @@
 
 - `pyproject.toml` の `"asyncssh>=2.18"` を `"asyncssh>=2.25.0"` に変更し、`uv lock --upgrade-package asyncssh && uv sync --frozen` で `asyncssh 2.24.2` → `2.25.0` に更新。
 - 確認: `mlgate_adapters.daemon` / `mlgate_adapters.cli` / `mlgate_adapters.smb` / `provision.node_onboard` の import で DSA 関連警告 0 件。
-- `just run`: `pre-commit run -a` 全通過、`pytest -v --cov` 465 passed / 10 skipped / 1 warning（`discord/player.py:30` の `audioop` のみ）、`pyright` 0 errors / 0 warnings / 0 informations。
+- `just run`: `pre-commit run -a` 全通過、`pytest -v --cov` 465 passed / 10 skipped / 1 warning（`discord/player.py:30` の `audioop` のみ）、`pyright` 0 errors / 0 warnings。
 
 ## 段階 4: リファクタリング・自己レビュー
 
