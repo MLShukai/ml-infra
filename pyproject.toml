@@ -7,7 +7,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
-    "asyncssh>=2.18",
+    "asyncssh>=2.25.0",
     "discord-py>=2.4",
     "httpx>=0.28",
     "pydantic>=2.10",

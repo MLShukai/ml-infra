@@ -39,6 +39,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Silenced `asyncssh` DSA `CryptographyDeprecationWarning` log noise (`pyproject.toml`, `uv.lock`)**:
+  - Upgraded `asyncssh` from `2.24.2` to `2.25.0` (which guards `cryptography` DSA imports against emitting deprecation warnings under `cryptography>=51.0` and also pulls in upstream security fixes).
+  - Note: `asyncssh` `2.25.0` disables SHA-1 RSA (`ssh-rsa`) and `ssh-dss` certificates by default; modern OpenSSH hosts (Debian 12 / Ubuntu 24.04 / Proxmox VE 8–9) using Ed25519 / RSA-SHA2 / ECDSA are unaffected.
 - **Tailscale `invite_user` member lookup and manual-invite fallback (`src/mlgate_adapters/tailscale/client.py`, `src/mlgate_core/`)**:
   - Check existing tailnet members via `GET /api/v2/tailnet/{tailnet}/users` before calling `POST /user-invites`, returning `accepted=True` for already-joined members without failing `/register`.
   - Fall back gracefully (`manual_invite_required=True`) when `POST /user-invites` returns `403`/`404` under OAuth client credentials, completing `/register` and notifying `#ml-admin` to send an external invite via **Users → Invite external users**.
