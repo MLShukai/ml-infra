@@ -26,6 +26,7 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 - **Disposable Proxmox VE E2E suite & documentation**:
   - Updated `e2e/`, `compose.e2e.yaml`, and `tests/e2e/test_scenarios.py` for `t-gate`, `t-smb`, and single-node Proxmox VE (`local-zfs` + `fast` + `hdd`) covering 10 E2E scenarios (`specs/07_test_environment.md`).
   - Rewrote `README.md`, `docs/operator-setup.md`, and `docs/os-install.md` for the v2 Proxmox VE architecture.
+  - Added end-user workflow guide [`docs/user-guide.md`](docs/user-guide.md) and synced the `#ml-general` pinned summary [`specs/12_user_guide.md`](specs/12_user_guide.md) with current Discord commands, Tailscale Tailnet switching, and storage/lifecycle rules.
 
 ### Changed
 
