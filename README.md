@@ -89,7 +89,7 @@ For Proxmox E2E automation, use the `justfile` recipes (`just pve-base`, `just e
 
 ## User & Operator Guides
 
-- **End-user guide**: [`docs/user-guide.md`](docs/user-guide.md) (SSH key setup, `/register` and Tailnet switching, `/request`, SSH/VSCode/RDP/Sunshine connection, storage lifetimes, VM lifecycle, and troubleshooting), the minimal `#ml-readme` auto-synced message in [`docs/discord-readme.md`](docs/discord-readme.md), and the 1-screen Discord pinned summary in [`specs/12_user_guide.md`](specs/12_user_guide.md).
+- **End-user guide**: [`docs/user-guide.md`](docs/user-guide.md) (SSH key setup, `/register` and Tailnet switching, optional client-side Docker Tailscale proxy [`compose.tailscale-proxy.yaml`](compose.tailscale-proxy.yaml) for SSH/VSCode/Web UI and `--profile desktop` Sunshine/Moonlight/RDP without switching the host Tailnet, `/request`, storage lifetimes, VM lifecycle, and troubleshooting), the minimal `#ml-readme` auto-synced message in [`docs/discord-readme.md`](docs/discord-readme.md), and the 1-screen Discord pinned summary in [`specs/12_user_guide.md`](specs/12_user_guide.md).
 - **Operator setup**: [`docs/operator-setup.md`](docs/operator-setup.md) (`install.sh`, `provision/smb_container/`, `just gate-*` / `just ctl`) and [`docs/os-install.md`](docs/os-install.md) (shared-USB unattended Proxmox VE installation).
 
 ## Contributing

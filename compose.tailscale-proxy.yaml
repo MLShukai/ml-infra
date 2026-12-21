@@ -1,0 +1,95 @@
+# Client-side Tailscale proxy for joining the ML Infra tailnet without
+# switching the host machine's active Tailscale profile.
+#
+# Default (SSH / VSCode / Web UI / RDP via SSH tunnel):
+#   docker compose -f compose.tailscale-proxy.yaml up -d
+#
+# Optional Sunshine/Moonlight + direct RDP forwarding for a desktop VM:
+#   ML_DESKTOP_HOST=<vm-ip> docker compose -f compose.tailscale-proxy.yaml --profile desktop up -d
+
+name: ml-infra-tailscale-proxy
+
+services:
+  ts-proxy:
+    image: tailscale/tailscale:stable
+    hostname: ${ML_TS_PROXY_HOSTNAME:-ml-infra-proxy}
+    restart: unless-stopped
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_SOCKS5_SERVER: 0.0.0.0:1055
+      TS_OUTBOUND_HTTP_PROXY_LISTEN: 0.0.0.0:1056
+      TS_EXTRA_ARGS: "--accept-routes"
+    ports:
+      # Loopback-only bindings to avoid exposing the tailnet to the local LAN.
+      - "127.0.0.1:${ML_TS_SOCKS5_PORT:-1055}:1055"
+      - "127.0.0.1:${ML_TS_HTTP_PROXY_PORT:-1056}:1056"
+    volumes:
+      - ml-infra-tailscale-proxy-state:/var/lib/tailscale
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "tailscale",
+          "--socket=/tmp/tailscaled.sock",
+          "status",
+          "--peers=false",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  ts-desktop:
+    image: tailscale/tailscale:stable
+    profiles: ["desktop"]
+    hostname: ${ML_TS_DESKTOP_HOSTNAME:-ml-infra-desktop}
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - ': "$${TS_TAILNET_TARGET_IP:?Set ML_DESKTOP_HOST to the target VM IP (e.g. 192.168.201.12)}"; exec /usr/local/bin/containerboot'
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      TS_TAILNET_TARGET_IP: "${ML_DESKTOP_HOST:-}"
+      TS_EXTRA_ARGS: "--accept-routes"
+    ports:
+      # RDP (GNOME Remote Desktop)
+      - "127.0.0.1:${ML_RDP_PORT:-3389}:3389/tcp"
+      # Sunshine / Moonlight control, web UI, and RTSP (TCP)
+      - "127.0.0.1:47984:47984/tcp"
+      - "127.0.0.1:47989:47989/tcp"
+      - "127.0.0.1:47990:47990/tcp"
+      - "127.0.0.1:48010:48010/tcp"
+      # Sunshine / Moonlight video, control, audio, and metrics streams (UDP)
+      - "127.0.0.1:47998:47998/udp"
+      - "127.0.0.1:47999:47999/udp"
+      - "127.0.0.1:48000:48000/udp"
+      - "127.0.0.1:48002:48002/udp"
+      - "127.0.0.1:48010:48010/udp"
+    volumes:
+      - ml-infra-tailscale-desktop-state:/var/lib/tailscale
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "tailscale",
+          "--socket=/tmp/tailscaled.sock",
+          "status",
+          "--peers=false",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  ml-infra-tailscale-proxy-state:
+  ml-infra-tailscale-desktop-state:
