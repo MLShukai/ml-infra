@@ -11,6 +11,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_PATH = REPO_ROOT / "compose.tailscale-proxy.yaml"
+JUSTFILE_PATH = REPO_ROOT / "justfile"
 
 _SUNSHINE_TCP_PORTS = (47984, 47989, 47990, 48010)
 _SUNSHINE_UDP_PORTS = (47998, 47999, 48000, 48002, 48010)
@@ -188,3 +189,89 @@ class TestTailscaleProxyCompose:
         )
         assert desktop_res.returncode == 0, desktop_res.stderr
         assert set(desktop_res.stdout.splitlines()) == {"ts-proxy", "ts-desktop"}
+
+
+class TestTailscaleProxyJustRecipes:
+    def test_justfile_defines_all_tailscale_proxy_recipes(self):
+        text = JUSTFILE_PATH.read_text(encoding="utf-8")
+        assert "compose.tailscale-proxy.yaml" in text
+        for recipe in (
+            "ts-up:",
+            "ts-logs ",
+            "ts-status ",
+            "ts-desktop ",
+            "ts-desktop-stop:",
+            "ts-down ",
+        ):
+            assert recipe in text, recipe
+
+    @pytest.mark.parametrize(
+        ("args", "expected_substrings"),
+        [
+            (["ts-up"], ["compose.tailscale-proxy.yaml", "up -d"]),
+            (
+                ["ts-logs"],
+                [
+                    "compose.tailscale-proxy.yaml",
+                    "--profile desktop",
+                    "logs -f",
+                    "ts-proxy",
+                ],
+            ),
+            (
+                ["ts-logs", "ts-desktop"],
+                ["compose.tailscale-proxy.yaml", "logs -f", "ts-desktop"],
+            ),
+            (
+                ["ts-status"],
+                [
+                    "compose.tailscale-proxy.yaml",
+                    "exec",
+                    "ts-proxy",
+                    "tailscale --socket=/tmp/tailscaled.sock status",
+                ],
+            ),
+            (
+                ["ts-desktop", "198.51.100.10"],
+                [
+                    "ML_DESKTOP_HOST=",
+                    "198.51.100.10",
+                    "compose.tailscale-proxy.yaml",
+                    "--profile desktop",
+                    "up -d",
+                ],
+            ),
+            (
+                ["ts-desktop-stop"],
+                [
+                    "compose.tailscale-proxy.yaml",
+                    "--profile desktop",
+                    "stop ts-desktop",
+                ],
+            ),
+            (
+                ["ts-down"],
+                ["compose.tailscale-proxy.yaml", "--profile desktop", "down"],
+            ),
+            (
+                ["ts-down", "-v"],
+                ["compose.tailscale-proxy.yaml", "--profile desktop", "down", "-v"],
+            ),
+        ],
+    )
+    def test_just_dry_run_renders_expected_compose_commands(
+        self, args: list[str], expected_substrings: list[str]
+    ):
+        if shutil.which("just") is None:
+            pytest.skip("just CLI not installed")
+        res = subprocess.run(
+            ["just", "--dry-run", *args],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        rendered = res.stdout + res.stderr
+        for expected in expected_substrings:
+            assert expected in rendered, f"{expected!r} not in {rendered!r}"

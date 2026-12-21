@@ -2,10 +2,11 @@
 # switching the host machine's active Tailscale profile.
 #
 # Default (SSH / VSCode / Web UI / RDP via SSH tunnel):
-#   docker compose -f compose.tailscale-proxy.yaml up -d
+#   just ts-up          # or: docker compose -f compose.tailscale-proxy.yaml up -d
 #
 # Optional Sunshine/Moonlight + direct RDP forwarding for a desktop VM:
-#   ML_DESKTOP_HOST=<vm-ip> docker compose -f compose.tailscale-proxy.yaml --profile desktop up -d
+#   just ts-desktop <vm-ip>
+#   # or: ML_DESKTOP_HOST=<vm-ip> docker compose -f compose.tailscale-proxy.yaml --profile desktop up -d
 
 name: ml-infra-tailscale-proxy
 

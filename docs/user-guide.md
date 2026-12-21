@@ -71,7 +71,7 @@ Get-Content $HOME\.ssh\id_ed25519.pub
 1. 手元の PC に [Tailscale](https://tailscale.com/download) をインストールし、利用するアカウント（Google / Microsoft / GitHub 等）を用意します。このアカウントの **メールアドレス** を次の `/register` で入力します。
 2. **重要（接続方法は 2 通り）**: すでに自分の個人 Tailnet や別アカウントで Tailscale を使っている場合でも、今回参加する **`ML Infra`** はそれらとは別の独立した Tailnet です。接続方法は次の 2 つから選べます。
    - **方法 A（通常）**: 手元の Tailscale アプリで **`ML Infra`** を選択／**Switch（切替）** して接続します。
-   - **方法 B（Docker プロキシ経由）**: ホスト PC の Tailnet を切り替えずに使いたい場合は、Docker コンテナ側だけで `ML Infra` に参加し、SOCKS5 プロキシジャンプ（SSH / VSCode / Web UI）や `--profile desktop`（Sunshine / Moonlight / RDP）で接続できます（手順は [（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B)）。
+   - **方法 B（Docker プロキシ経由）**: ホスト PC の Tailnet を切り替えずに使いたい場合は、Docker コンテナ側だけで `ML Infra` に参加し、SOCKS5 プロキシジャンプ（SSH / VSCode / Web UI）や `just ts-desktop <IP>`（Sunshine / Moonlight / RDP）で接続できます（手順は [（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B)）。
 
 ### 3. Discord の DM 受信を有効にする
 
@@ -140,7 +140,7 @@ ______________________________________________________________________
 
 ## ステップ 3: VM への接続と開発
 
-**方法 A（Tailscale を `ML Infra` に切替済み）** の状態であれば、割り当てられた固定 IP へ直接接続します。**方法 B（Docker プロキシ経由）** の場合は、[Docker 経由の接続手順](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B) のとおり `~/.ssh/config` に `ProxyCommand` を設定すれば同じ `ssh` コマンドや VSCode で接続できます（Sunshine / Moonlight・RDP 直結は `--profile desktop` で `127.0.0.1` へ接続）。この固定 IP は `/shutdown` や `/start` を繰り返しても **`/destroy` するまで変わりません**。
+**方法 A（Tailscale を `ML Infra` に切替済み）** の状態であれば、割り当てられた固定 IP へ直接接続します。**方法 B（Docker プロキシ経由）** の場合は、[Docker 経由の接続手順](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B) のとおり `~/.ssh/config` に `ProxyCommand` を設定すれば同じ `ssh` コマンドや VSCode で接続できます（Sunshine / Moonlight・RDP 直結は `just ts-desktop <IP>` で `127.0.0.1` へ接続）。この固定 IP は `/shutdown` や `/start` を繰り返しても **`/destroy` するまで変わりません**。
 
 ### SSH 接続
 
@@ -281,26 +281,26 @@ ______________________________________________________________________
 
 個人用や別組織の Tailnet をホスト PC で繋ぎっぱなしにしたい場合は、リポジトリ直下の [`compose.tailscale-proxy.yaml`](../compose.tailscale-proxy.yaml) を使って **Docker コンテナ側だけで `ML Infra` Tailnet と Subnet Router 配下（`192.168.201.0/24`〜`203.0/24`）へ参加**できます。
 
-- **既定モード（`ts-proxy`）**: 特権不要の userspace モードで SOCKS5 (`127.0.0.1:1055`) / HTTP プロキシ (`127.0.0.1:1056`) を提供します。SSH・VSCode Remote-SSH・Web UI・SSH トンネル経由の RDP にそのまま使えます。
-- **デスクトップ転送モード（`--profile desktop` / `ts-desktop`）**: UDP ストリーミングを使う **Sunshine / Moonlight** と **RDP 直結** 向けに、指定した 1 台の `desktop` VM へカーネル空間で TCP / UDP ポートを透過転送します。
+- **既定モード（`just ts-up` / `ts-proxy`）**: 特権不要の userspace モードで SOCKS5 (`127.0.0.1:1055`) / HTTP プロキシ (`127.0.0.1:1056`) を提供します。SSH・VSCode Remote-SSH・Web UI は VM の固定 IP（`192.168.201.x`）そのまま使えます。
+- **デスクトップ転送モード（`just ts-desktop <IP>` / `ts-desktop`）**: Moonlight や RDP クライアントはプロキシ設定を持たず UDP も使うため、ホスト OS のルーティングテーブルを変更せず Docker だけで通すにはローカル転送が必要です。`just ts-desktop <IP>` で指定した 1 台の `desktop` VM へ `127.0.0.1` から TCP / UDP を透過転送します。
 
 > **認証とセキュリティの前提**
 >
 > - `ml-infra` の Tailscale ACL は `/register` で登録した個人のメールアドレス単位でアクセスを許可しています。コンテナ認証時は **タグ付き Auth Key を使わず**、ログに出る URL から自分のアカウントで **`ML Infra`** Tailnet を選んでログインしてください。
 > - 公開ポートはすべて **`127.0.0.1`（ループバックのみ）** に限定されています。`0.0.0.0` に広げると同じ LAN の第三者が自分の権限で `ML Infra` へ接続できる踏み台になるため変更しないでください。
 
-### 1. SSH / VSCode / Web UI / RDP（SSH トンネル）— `ts-proxy`
+### 1. SSH / VSCode / Web UI / RDP（SSH トンネル）— `just ts-up`
 
-1. コンテナを起動します（`compose.tailscale-proxy.yaml` 単体でも動作します）。
+1. プロキシコンテナを起動します（`just` がない場合は `docker compose -f compose.tailscale-proxy.yaml up -d`）。
 
    ```bash
-   docker compose -f compose.tailscale-proxy.yaml up -d
+   just ts-up
    ```
 
 2. **初回のみ** ログに表示される認証 URL をブラウザで開き、自分のアカウントで **`ML Infra`** Tailnet を選んでログインします。
 
    ```bash
-   docker compose -f compose.tailscale-proxy.yaml logs -f ts-proxy
+   just ts-logs
    ```
 
    認証情報は Docker ボリューム（`ml-infra-tailscale-proxy-state`）に永続化されるため、次回起動時や PC 再起動後は自動で再接続されます（ログイン完了前は `docker ps` 上で `unhealthy` 表示になりますが正常です）。
@@ -316,7 +316,7 @@ ______________________________________________________________________
    - Linux で `ncat`（`nmap` 同梱）を使う場合: `ProxyCommand ncat --proxy-type socks5 --proxy 127.0.0.1:1055 %h %p`
    - Windows（Git for Windows）の場合: `ProxyCommand "C:/Program Files/Git/mingw64/bin/connect.exe" -S 127.0.0.1:1055 %h %p`
 
-4. これでホスト PC の Tailnet を切り替えずに、通常どおり SSH や VSCode Remote-SSH が使えます。
+4. これでホスト PC の Tailnet を切り替えずに、VM の固定 IP（`192.168.201.x`）そのままで SSH や VSCode Remote-SSH が使えます。
 
    ```bash
    # SSH
@@ -328,42 +328,35 @@ ______________________________________________________________________
 
    Web UI へアクセスしたい場合は、ブラウザのプロキシ拡張（FoxyProxy 等）で `192.168.200.0/22` を SOCKS5 `127.0.0.1:1055`（または HTTP プロキシ `127.0.0.1:1056`）に向けるか、`curl -x http://127.0.0.1:1056 ...` を利用してください。
 
-### 2. Sunshine / Moonlight（＋RDP 直結）— `--profile desktop`
+### 2. Sunshine / Moonlight（＋RDP 直結）— `just ts-desktop <IP>`
 
-Sunshine / Moonlight は UDP ストリーミング（`47998–48000`, `48002`, `48010/udp`）を使うため、SOCKS5 プロキシ単体では接続できません。`--profile desktop` を有効にすると、`ts-proxy` の SSH 接続を切らずに `desktop` VM 用の TCP / UDP 透過転送コンテナ（`ts-desktop`）を追加起動できます。
+Moonlight や RDP アプリは SOCKS5 プロキシ設定を持たず、Sunshine は UDP ストリーミング（`47998–48000`, `48002`, `48010/udp`）も使います。`just ts-desktop <IP>` を実行すると、`ts-proxy` の SSH 接続を切らずに `desktop` VM 用の TCP / UDP 透過転送コンテナ（`ts-desktop`）を起動できます。
 
-1. 接続先 VM の固定 IP を `ML_DESKTOP_HOST` に指定して起動します。
+1. 接続先 VM の固定 IP を渡して起動します（`just` がない場合は `ML_DESKTOP_HOST=192.168.201.12 docker compose -f compose.tailscale-proxy.yaml --profile desktop up -d`）。
 
    ```bash
-   # macOS / Linux
-   ML_DESKTOP_HOST=192.168.201.12 docker compose -f compose.tailscale-proxy.yaml --profile desktop up -d
-   ```
-
-   ```powershell
-   # Windows PowerShell
-   $env:ML_DESKTOP_HOST = "192.168.201.12"
-   docker compose -f compose.tailscale-proxy.yaml --profile desktop up -d
+   just ts-desktop 192.168.201.12
    ```
 
 2. **初回のみ** `ts-desktop` のログに表示される認証 URL から **`ML Infra`** Tailnet へログインします（状態は `ml-infra-tailscale-desktop-state` ボリュームに保存されます）。
 
    ```bash
-   docker compose -f compose.tailscale-proxy.yaml --profile desktop logs -f ts-desktop
+   just ts-logs ts-desktop
    ```
 
 3. 手元のクライアントから **`127.0.0.1`** へ接続します。
 
    - **Sunshine / Moonlight**: Moonlight アプリでホスト **`127.0.0.1`** を追加します。初回ペアリングはブラウザで `https://127.0.0.1:47990` を開き、DM で届いた一時パスワードでログインして PIN を入力します。
-   - **RDP**: `127.0.0.1:3389` へそのまま接続できます（ポートが競合する場合は `ML_RDP_PORT=13389` のように変更できます）。
+   - **RDP**: `127.0.0.1:3389` へそのまま接続できます（ポートが競合する場合は `ML_RDP_PORT=13389 just ts-desktop 192.168.201.12` のように変更できます）。
 
 4. 接続先 VM の切替・終了:
 
-   - 別の VM に切り替えたいときは `ML_DESKTOP_HOST=<別のVM IP>` で同じ `up -d` コマンドを実行してください。`ts-desktop` だけが再作成され、**再ログイン不要かつ `ts-proxy` の SSH / VSCode セッションも維持**されます。
+   - 別の VM に切り替えたいときは `just ts-desktop <別のVM IP>` を実行するだけです。`ts-desktop` だけが再作成され、**再ログイン不要かつ `ts-proxy` の SSH / VSCode セッションも維持**されます。
 
    - 使い終わってローカルの Sunshine / RDP ポートを解放したいときは `ts-desktop` だけ停止できます。
 
      ```bash
-     docker compose -f compose.tailscale-proxy.yaml --profile desktop stop ts-desktop
+     just ts-desktop-stop
      ```
 
 ### 3. 状態確認・カスタマイズ・リセット
@@ -371,7 +364,7 @@ Sunshine / Moonlight は UDP ストリーミング（`47998–48000`, `48002`, `
 - **接続状態と Subnet Route 受信の確認**:
 
   ```bash
-  docker compose -f compose.tailscale-proxy.yaml exec ts-proxy tailscale --socket=/tmp/tailscaled.sock status
+  just ts-status
   ```
 
 - **主な環境変数**（必要に応じて上書き可）:
@@ -389,10 +382,10 @@ Sunshine / Moonlight は UDP ストリーミング（`47998–48000`, `48002`, `
 
   ```bash
   # 停止（認証状態は保持）
-  docker compose -f compose.tailscale-proxy.yaml --profile desktop down
+  just ts-down
 
   # 認証状態を消して最初からやり直す場合
-  docker compose -f compose.tailscale-proxy.yaml --profile desktop down -v
+  just ts-down -v
   ```
 
 ______________________________________________________________________

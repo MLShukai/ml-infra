@@ -13,6 +13,7 @@ pve_ssh_port := env_var_or_default("PVE_SSH_PORT", "2222")
 e2e_ssh_key := env_var_or_default("E2E_SSH_KEY", artifacts_dir + "/e2e_id_ed25519")
 tofu_dir := env_var_or_default("TOFU_DIR", "e2e/tofu")
 compose_e2e := env_var_or_default("COMPOSE_E2E", "compose.e2e.yaml")
+compose_ts_proxy := env_var_or_default("COMPOSE_TS_PROXY", "compose.tailscale-proxy.yaml")
 e2e_in_container := env_var_or_default("E2E_IN_CONTAINER", "0")
 
 _docker_fn := '''
@@ -260,3 +261,27 @@ e2e-down:
     fi
     rm -f "{{ pve_overlay_image }}" "{{ pve_pid_file }}"
     _docker docker compose -f "{{ compose_e2e }}" down
+
+# Start client-side Tailscale SOCKS5/HTTP proxy (SSH / VSCode / Web UI)
+ts-up:
+    docker compose -f "{{ compose_ts_proxy }}" up -d
+
+# Follow Tailscale proxy logs / initial login URL (default: ts-proxy; or ts-desktop)
+ts-logs SERVICE="ts-proxy":
+    docker compose -f "{{ compose_ts_proxy }}" --profile desktop logs -f "{{ SERVICE }}"
+
+# Show client-side Tailscale proxy status and accepted subnet routes
+ts-status SERVICE="ts-proxy":
+    docker compose -f "{{ compose_ts_proxy }}" --profile desktop exec "{{ SERVICE }}" tailscale --socket=/tmp/tailscaled.sock status
+
+# Forward Sunshine/Moonlight and RDP on 127.0.0.1 to a desktop VM IP
+ts-desktop IP:
+    ML_DESKTOP_HOST="{{ IP }}" docker compose -f "{{ compose_ts_proxy }}" --profile desktop up -d
+
+# Stop ts-desktop (release local Sunshine/RDP ports without disconnecting SSH)
+ts-desktop-stop:
+    docker compose -f "{{ compose_ts_proxy }}" --profile desktop stop ts-desktop
+
+# Stop client-side Tailscale proxy containers (pass -v to reset login state)
+ts-down *ARGS:
+    docker compose -f "{{ compose_ts_proxy }}" --profile desktop down {{ ARGS }}
