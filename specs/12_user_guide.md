@@ -12,7 +12,7 @@ ______________________________________________________________________
 
 - 事前に **Discord のサーバー DM 受信を ON** にし、手元で SSH 公開鍵（`ssh-keygen -t ed25519`）と Tailscale アカウントを用意します。
 - `/register` で **ユーザー名・SSH 公開鍵・Tailscale メールアドレス** を登録します。
-- 届いた招待から **`ML Infra`** Tailnet に参加し、手元の Tailscale アプリで **`ML Infra` を選択／Switch して接続** します（個人 Tailnet のままだと繋がりません。鍵の追加・削除は `/key add` / `/key remove` / `/key list`）。
+- 届いた招待から **`ML Infra`** Tailnet に参加し、手元の Tailscale アプリで **`ML Infra` を選択／Switch して接続** します（個人 Tailnet のままだと繋がりません。普段の Tailnet を切り替えずに使いたい場合は [`docs/user-guide.md`](../docs/user-guide.md) の Docker プロキシ手順も利用できます。鍵の追加・削除は `/key add` / `/key remove` / `/key list`）。
 
 **2. マシン（VM）を作って使う**
 

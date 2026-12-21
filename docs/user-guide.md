@@ -69,7 +69,9 @@ Get-Content $HOME\.ssh\id_ed25519.pub
 貸し出し VM へは **`ML Infra` Tailnet** 経由で接続します。
 
 1. 手元の PC に [Tailscale](https://tailscale.com/download) をインストールし、利用するアカウント（Google / Microsoft / GitHub 等）を用意します。このアカウントの **メールアドレス** を次の `/register` で入力します。
-2. **重要（別 Tailnet としての参加と Switch）**: すでに自分の個人 Tailnet や別アカウントで Tailscale を使っている場合でも、今回参加する **`ML Infra`** はそれらとは別の独立した Tailnet です。招待承認後はログイン時に **`ML Infra`** を選択し、普段の Tailnet と併用する場合は Tailscale アプリのメニュー（**Switch account / Switch tailnet**）から **`ML Infra`** へ切り替えて接続します。
+2. **重要（接続方法は 2 通り）**: すでに自分の個人 Tailnet や別アカウントで Tailscale を使っている場合でも、今回参加する **`ML Infra`** はそれらとは別の独立した Tailnet です。接続方法は次の 2 つから選べます。
+   - **方法 A（通常）**: 手元の Tailscale アプリで **`ML Infra`** を選択／**Switch（切替）** して接続します。
+   - **方法 B（Docker プロキシ経由）**: ホスト PC の Tailnet を切り替えずに使いたい場合は、Docker コンテナ側だけで `ML Infra` に参加し、SOCKS5 プロキシジャンプ（SSH / VSCode / Web UI）や `--profile desktop`（Sunshine / Moonlight / RDP）で接続できます（手順は [（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B)）。
 
 ### 3. Discord の DM 受信を有効にする
 
@@ -88,12 +90,14 @@ ______________________________________________________________________
    - **SSH 公開鍵**：ステップ 0 でコピーした公開鍵（1 行に 1 本、複数行でまとめて登録可。最大 10 本）。
    - **Tailscale メールアドレス**：Tailscale にログインしているメールアドレス。
 3. 送信すると自分専用の NAS 個人領域（`~/nas`）が自動作成され、テスト用 DM が届きます。
-4. **`ML Infra` Tailnet へ参加し、選択／Switch して接続する**：
+4. **`ML Infra` Tailnet へ参加し、接続方法（方法 A または 方法 B）を選ぶ**：
    - まだ `ML Infra` に参加していない場合は、管理者から Tailscale の招待リンク／メールが届くので承認して参加します。
-   - **重要（ログイン選択と Switch 手順）**：
+   - **方法 A（通常：PC の Tailscale を `ML Infra` へ切り替えて接続）**：
      - 初回ログイン時に Tailnet 選択画面が出たら、個人用ではなく **`ML Infra`** を選択してログインしてください。
      - すでに別の Tailnet（個人用や別組織など）に接続中の場合は、タスクバー／メニューバーの Tailscale アイコン → **アカウント（または Switch）** から **`ML Infra`** に切り替えてください（切り替えないと `192.168.201.x` へ接続できません）。
      - CLI を使っている場合は `tailscale switch --list` で一覧を確認し、`tailscale switch <ML InfraのIDまたはアカウント>` で切り替えられます。
+   - **方法 B（任意：ホストの Tailnet を切り替えずに Docker プロキシ経由で接続）**：
+     - 個人 Tailnet を繋ぎっぱなしにしたい場合は、[`compose.tailscale-proxy.yaml`](../compose.tailscale-proxy.yaml) を使って Docker コンテナ側だけで `ML Infra` に参加し、ローカルプロキシ経由で接続できます。詳しい手順は [（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B) を参照してください。
 
 > Tailscale のメールアドレスを後から変更したいときは、再度 `/register` を実行してメールアドレスだけ書き換えます（ユーザー名は変更不可）。
 
@@ -136,7 +140,7 @@ ______________________________________________________________________
 
 ## ステップ 3: VM への接続と開発
 
-Tailscale が **`ML Infra`** に切り替わって接続されている状態で、割り当てられた固定 IP へ直接接続します。この固定 IP は `/shutdown` や `/start` を繰り返しても **`/destroy` するまで変わりません**。
+**方法 A（Tailscale を `ML Infra` に切替済み）** の状態であれば、割り当てられた固定 IP へ直接接続します。**方法 B（Docker プロキシ経由）** の場合は、[Docker 経由の接続手順](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B) のとおり `~/.ssh/config` に `ProxyCommand` を設定すれば同じ `ssh` コマンドや VSCode で接続できます（Sunshine / Moonlight・RDP 直結は `--profile desktop` で `127.0.0.1` へ接続）。この固定 IP は `/shutdown` や `/start` を繰り返しても **`/destroy` するまで変わりません**。
 
 ### SSH 接続
 
@@ -408,7 +412,7 @@ ______________________________________________________________________
 ## よくあるトラブルと対処法
 
 - **`ssh` がタイムアウトして `192.168.201.x` に繋がらない**
-  1. 手元の Tailscale アプリが **`ML Infra`** に切り替わっているか確認してください（個人用など別 Tailnet のままだと接続できません。Tailscale メニューから Switch で **`ML Infra`** を選択してください）。
+  1. 手元の Tailscale アプリが **`ML Infra`** に切り替わっているか確認してください（個人用など別 Tailnet のままだと接続できません。Tailscale メニューから Switch で **`ML Infra`** を選択してください）。Docker プロキシ経由（方法 B）を使っている場合は、`ts-proxy` コンテナが起動・認証済みであることと `~/.ssh/config` の `ProxyCommand` を確認してください。
   2. `/status mine` で対象 VM が `running` になっているか確認してください（期限切れで `stopped` になっていれば `/start` で再開できます）。
 - **`Permission denied (publickey)` が出る**
   - `/key list` で手元の公開鍵が登録されているか確認し、なければ `/key add` で追加してください。

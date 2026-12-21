@@ -3,7 +3,7 @@
 Discord から自分専用の GPU VM を借りて、SSH・VSCode・リモートデスクトップで開発できます。
 📖 **詳細ガイド（GitHub）**: https://github.com/MLShukai/ml-infra/blob/main/docs/user-guide.md
 
-> **重要（Tailscale の切替）**: VM への接続には、個人アカウントの Tailnet とは別に、招待された **`ML Infra`** を選択してログイン／**Switch（切替）** して接続する必要があります（別 Tailnet のままだと `192.168.201.x` に繋がりません）。
+> **重要（Tailscale の切替）**: VM への接続には、個人アカウントの Tailnet とは別に、招待された **`ML Infra`** を選択してログイン／**Switch（切替）** して接続する必要があります（別 Tailnet のままだと `192.168.201.x` に繋がりません）。普段の Tailnet を切り替えずに使いたい場合は、詳細ガイドの **Docker プロキシ経由手順**（`compose.tailscale-proxy.yaml`）も利用できます。
 
 ### 最短スタート（初回〜接続）
 
@@ -28,7 +28,7 @@ Discord から自分専用の GPU VM を借りて、SSH・VSCode・リモート�
 - 全体の流れ・事前準備（SSH 鍵作成・Tailscale の **`ML Infra`** 選択／Switch・DM 設定）
 - 初回登録 (`/register`) と **`ML Infra`** Tailnet への参加・切替
 - 空き確認・GPU VM 作成 (`/request`・`default` / `desktop` / `raw` の選び方)
-- VM への接続（SSH・VSCode Remote-SSH・RDP / Sunshine）
+- VM への接続（SSH・VSCode Remote-SSH・RDP / Sunshine・Docker プロキシ経由）
 - フォルダ構成とデータの寿命（`~`・`~/fast`・`~/hdd`・`~/nas`・`~/datasets`）
 - 日常の VM 管理（停止・再開・延長・複製・破棄・SSH 鍵管理）
 - チャンネル使い分け・よくあるトラブル対応・コマンド早見表
