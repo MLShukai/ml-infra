@@ -82,7 +82,7 @@ just setup   # uv venv --clear, uv sync, pre-commit install
 | `just gate-discord ...`   | Show or hot-switch active Discord profile (`dev` / `prod` / `status`)                   |
 | `just pve-iso`            | Build unattended Proxmox VE installer ISO via `provision/pve_iso/build_iso.sh`          |
 | `just ctl ...`            | Run `mlgatectl` with `/etc/ml-gate/env` loaded under `sudo`                             |
-| `just ts-up` / `ts-down`  | Start/stop client-side Docker Tailscale proxy (`compose.tailscale-proxy.yaml`)          |
+| `just ts-up` / `ts-down`  | One-shot start/stop for Docker Tailscale proxy + `~/.ssh/config` `ProxyCommand`         |
 | `just ts-desktop <ip>`    | Forward Sunshine/Moonlight and RDP on `127.0.0.1` to a desktop VM via `ts-desktop`      |
 | `uv run mlgatectl --help` | Control-plane CLI (`check-config`, user/key/VM/config/node ops, `tick`, `backup`)       |
 | `uv run ml-gate --help`   | Control-plane daemon (HTTP install server, periodic scheduler, and Discord bot)         |

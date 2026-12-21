@@ -194,9 +194,12 @@ class TestTailscaleProxyCompose:
 class TestTailscaleProxyJustRecipes:
     def test_justfile_defines_all_tailscale_proxy_recipes(self):
         text = JUSTFILE_PATH.read_text(encoding="utf-8")
+        assert (
+            'set windows-shell := ["C:/Program Files/Git/bin/bash.exe", "-cu"]' in text
+        )
         assert "compose.tailscale-proxy.yaml" in text
         for recipe in (
-            "ts-up:",
+            "ts-up ",
             "ts-logs ",
             "ts-status ",
             "ts-desktop ",
@@ -208,7 +211,15 @@ class TestTailscaleProxyJustRecipes:
     @pytest.mark.parametrize(
         ("args", "expected_substrings"),
         [
-            (["ts-up"], ["compose.tailscale-proxy.yaml", "up -d"]),
+            (
+                ["ts-up"],
+                [
+                    "provision/tailscale_proxy/proxy_ctl.py",
+                    "up",
+                    "--compose-file",
+                    "compose.tailscale-proxy.yaml",
+                ],
+            ),
             (
                 ["ts-logs"],
                 [
@@ -251,11 +262,22 @@ class TestTailscaleProxyJustRecipes:
             ),
             (
                 ["ts-down"],
-                ["compose.tailscale-proxy.yaml", "--profile desktop", "down"],
+                [
+                    "provision/tailscale_proxy/proxy_ctl.py",
+                    "down",
+                    "--compose-file",
+                    "compose.tailscale-proxy.yaml",
+                ],
             ),
             (
                 ["ts-down", "-v"],
-                ["compose.tailscale-proxy.yaml", "--profile desktop", "down", "-v"],
+                [
+                    "provision/tailscale_proxy/proxy_ctl.py",
+                    "down",
+                    "--compose-file",
+                    "compose.tailscale-proxy.yaml",
+                    "-v",
+                ],
             ),
         ],
     )

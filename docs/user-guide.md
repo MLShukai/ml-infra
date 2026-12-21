@@ -289,44 +289,32 @@ ______________________________________________________________________
 > - `ml-infra` の Tailscale ACL は `/register` で登録した個人のメールアドレス単位でアクセスを許可しています。コンテナ認証時は **タグ付き Auth Key を使わず**、ログに出る URL から自分のアカウントで **`ML Infra`** Tailnet を選んでログインしてください。
 > - 公開ポートはすべて **`127.0.0.1`（ループバックのみ）** に限定されています。`0.0.0.0` に広げると同じ LAN の第三者が自分の権限で `ML Infra` へ接続できる踏み台になるため変更しないでください。
 
-### 1. SSH / VSCode / Web UI / RDP（SSH トンネル）— `just ts-up`
+### 1. SSH / VSCode / Web UI / RDP（SSH トンネル）— `just ts-up` 一発セットアップ
 
-1. プロキシコンテナを起動します（`just` がない場合は `docker compose -f compose.tailscale-proxy.yaml up -d`）。
+Windows では [Git for Windows](https://gitforwindows.org/)（Git Bash）を入れておくと、`justfile` が自動で Git Bash をシェルとして使用し、同梱の `connect.exe` も自動検出されます。
+
+1. 次のコマンドを実行します。**コンテナ起動 → 初回ログイン URL 表示・認証待機 → `~/.ssh/config` への `ProxyCommand` 自動追記**まで一発で完了します。
 
    ```bash
    just ts-up
    ```
 
-2. **初回のみ** ログに表示される認証 URL をブラウザで開き、自分のアカウントで **`ML Infra`** Tailnet を選んでログインします。
+   - **初回のみ**: コンソールに認証 URL（`https://login.tailscale.com/...`）が表示されるので、ブラウザで開いて自分のアカウントで **`ML Infra`** Tailnet を選択してログインしてください。認証が完了すると自動で続きの処理へ進みます（状態は Docker ボリュームに永続化されるため、2 回目以降はログイン不要で即完了します）。
+   - `~/.ssh/config` には管理マーカー（`# >>> ml-infra tailscale-proxy >>>`）付きで `Match host 192.168.200.*,192.168.201.*,192.168.202.*,192.168.203.*` ブロックが安全に追記されます。IP 直指定だけでなく既存の `Host ml-1`（`HostName 192.168.201.x`）エイリアスや VSCode Remote-SSH でもそのまま有効になります（既存の他設定は変更しません。`~/.ssh/config` を触りたくない場合は `just ts-up --skip-ssh-config`）。
+
+2. これでホストの Tailnet を切り替えずに、VM の固定 IP（`192.168.201.x`）そのままで SSH や VSCode が使えます。
 
    ```bash
-   just ts-logs
-   ```
-
-   認証情報は Docker ボリューム（`ml-infra-tailscale-proxy-state`）に永続化されるため、次回起動時や PC 再起動後は自動で再接続されます（ログイン完了前は `docker ps` 上で `unhealthy` 表示になりますが正常です）。
-
-3. 手元の `~/.ssh/config` に SOCKS5 経由の `ProxyCommand` を追加します。
-
-   ```sshconfig
-   # macOS / Linux (BSD nc / openbsd-netcat)
-   Host 192.168.200.* 192.168.201.* 192.168.202.* 192.168.203.*
-       ProxyCommand nc -X 5 -x 127.0.0.1:1055 %h %p
-   ```
-
-   - Linux で `ncat`（`nmap` 同梱）を使う場合: `ProxyCommand ncat --proxy-type socks5 --proxy 127.0.0.1:1055 %h %p`
-   - Windows（Git for Windows）の場合: `ProxyCommand "C:/Program Files/Git/mingw64/bin/connect.exe" -S 127.0.0.1:1055 %h %p`
-
-4. これでホスト PC の Tailnet を切り替えずに、VM の固定 IP（`192.168.201.x`）そのままで SSH や VSCode Remote-SSH が使えます。
-
-   ```bash
-   # SSH
+   # SSH（既存の Host エイリアスでも接続可）
    ssh alice@192.168.201.12
 
-   # SSH トンネル経由で RDP 接続したい場合（RDP クライアントで 127.0.0.1:13389 へ接続）
+   # SSH トンネルで RDP 接続する場合（127.0.0.1:13389 へ接続）
    ssh -N -L 13389:127.0.0.1:3389 alice@192.168.201.12
    ```
 
-   Web UI へアクセスしたい場合は、ブラウザのプロキシ拡張（FoxyProxy 等）で `192.168.200.0/22` を SOCKS5 `127.0.0.1:1055`（または HTTP プロキシ `127.0.0.1:1056`）に向けるか、`curl -x http://127.0.0.1:1056 ...` を利用してください。
+   Web UI はブラウザのプロキシ拡張（FoxyProxy 等）で `192.168.200.0/22` を SOCKS5 `127.0.0.1:1055`（または HTTP `127.0.0.1:1056`）に向けるか、`curl -x http://127.0.0.1:1056 ...` で開けます。
+
+   > `just` がない環境では `python3 provision/tailscale_proxy/proxy_ctl.py up`（Windows は `python`）で同じセットアップを実行できます。
 
 ### 2. Sunshine / Moonlight（＋RDP 直結）— `just ts-desktop <IP>`
 
@@ -378,10 +366,10 @@ Moonlight や RDP アプリは SOCKS5 プロキシ設定を持たず、Sunshine 
   | `ML_RDP_PORT`            | `3389`             | ホスト `127.0.0.1` の RDP 転送ポート       |
   | `ML_TS_DESKTOP_HOSTNAME` | `ml-infra-desktop` | Tailnet 上に表示される `ts-desktop` 名     |
 
-- **停止・認証リセット**:
+- **停止・`~/.ssh/config` 自動撤去・認証リセット**:
 
   ```bash
-  # 停止（認証状態は保持）
+  # 停止（~/.ssh/config の管理ブロックも自動で削除され、方法 A へそのまま戻せます）
   just ts-down
 
   # 認証状態を消して最初からやり直す場合

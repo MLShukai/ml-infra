@@ -1,4 +1,7 @@
 set dotenv-load := true
+set windows-shell := ["C:/Program Files/Git/bin/bash.exe", "-cu"]
+
+python_bin := if os() == "windows" { "python" } else { "python3" }
 
 artifacts_dir := env_var_or_default("ARTIFACTS_DIR", "artifacts")
 pve_iso_url := env_var_or_default("PVE_ISO_URL", "https://enterprise.proxmox.com/iso/proxmox-ve_9.3-1.iso")
@@ -262,9 +265,9 @@ e2e-down:
     rm -f "{{ pve_overlay_image }}" "{{ pve_pid_file }}"
     _docker docker compose -f "{{ compose_e2e }}" down
 
-# Start client-side Tailscale SOCKS5/HTTP proxy (SSH / VSCode / Web UI)
-ts-up:
-    docker compose -f "{{ compose_ts_proxy }}" up -d
+# Start Tailscale proxy, wait for first-time login if needed, and configure ~/.ssh/config
+ts-up *ARGS:
+    {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py up --compose-file "{{ compose_ts_proxy }}" {{ ARGS }}
 
 # Follow Tailscale proxy logs / initial login URL (default: ts-proxy; or ts-desktop)
 ts-logs SERVICE="ts-proxy":
@@ -282,6 +285,6 @@ ts-desktop IP:
 ts-desktop-stop:
     docker compose -f "{{ compose_ts_proxy }}" --profile desktop stop ts-desktop
 
-# Stop client-side Tailscale proxy containers (pass -v to reset login state)
+# Stop Tailscale proxy containers and remove ~/.ssh/config block (pass -v to reset login state)
 ts-down *ARGS:
-    docker compose -f "{{ compose_ts_proxy }}" --profile desktop down {{ ARGS }}
+    {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py down --compose-file "{{ compose_ts_proxy }}" {{ ARGS }}
