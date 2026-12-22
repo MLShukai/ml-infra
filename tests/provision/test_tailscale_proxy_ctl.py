@@ -284,6 +284,57 @@ class TestRunDownStatusAndWgToggle:
         )
         assert calls == [["sudo", "/usr/bin/wg-quick", "up", str(wg_config.resolve())]]
 
+    def test_run_wg_toggle_on_macos_uses_homebrew_bash_and_preserves_path(
+        self, tmp_path: Path
+    ):
+        wg_config = tmp_path / "ml-infra-wg.conf"
+        wg_config.write_text(_SAMPLE_CLIENT_CONF, encoding="utf-8")
+        fake_brew_bin = tmp_path / "opt" / "homebrew" / "bin"
+        fake_brew_bin.mkdir(parents=True)
+        fake_bash = fake_brew_bin / "bash"
+        fake_bash.write_text("", encoding="utf-8")
+        fake_wg_quick = fake_brew_bin / "wg-quick"
+        fake_wg_quick.write_text("", encoding="utf-8")
+
+        calls: list[list[str]] = []
+
+        def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(list(args))
+            return _completed(args, returncode=0)
+
+        run_wg_toggle(
+            "up",
+            wg_config=wg_config,
+            which=lambda name: str(fake_wg_quick) if name == "wg-quick" else None,
+            runner=runner,
+            platform="darwin",
+            geteuid=lambda: 1000,
+            macos_bash_candidates=(fake_bash,),
+        )
+        assert len(calls) == 1
+        cmd = calls[0]
+        assert cmd[:2] == ["sudo", "env"]
+        assert cmd[2].startswith(f"PATH={fake_brew_bin}:")
+        assert cmd[3:] == [
+            str(fake_bash),
+            str(fake_wg_quick),
+            "up",
+            str(wg_config.resolve()),
+        ]
+
+    def test_run_wg_toggle_on_macos_errors_when_bash4_missing(self, tmp_path: Path):
+        wg_config = tmp_path / "ml-infra-wg.conf"
+        wg_config.write_text(_SAMPLE_CLIENT_CONF, encoding="utf-8")
+        fake_wg_quick = tmp_path / "isolated_bin" / "wg-quick"
+        with pytest.raises(RuntimeError, match="brew install bash"):
+            run_wg_toggle(
+                "up",
+                wg_config=wg_config,
+                which=lambda name: str(fake_wg_quick) if name == "wg-quick" else None,
+                platform="darwin",
+                macos_bash_candidates=(tmp_path / "missing-bash",),
+            )
+
     def test_run_wg_toggle_errors_clearly_when_config_or_wg_quick_missing(
         self, tmp_path: Path
     ):

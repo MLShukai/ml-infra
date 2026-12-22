@@ -26,6 +26,11 @@ DEFAULT_WG_CONFIG = Path("artifacts/ml-infra-wg.conf")
 _CONTAINER_WG_CONFIG = "/var/lib/wireguard/client.conf"
 _TAILSCALE_SOCKET = "/tmp/tailscaled.sock"
 _LOGIN_URL_RE = re.compile(r"https://login\.tailscale\.com/\S+")
+_MACOS_BASH4_CANDIDATES = (
+    Path("/opt/homebrew/bin/bash"),
+    Path("/usr/local/bin/bash"),
+)
+_SYSTEM_PATH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
 type CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 type WhichFn = Callable[[str], str | None]
@@ -290,6 +295,22 @@ def run_status(
     print(wg_res.stdout.rstrip(), flush=True)
 
 
+def _find_macos_bash4(wg_quick_path: Path, candidates: Sequence[Path]) -> Path | None:
+    search_order = [wg_quick_path.parent / "bash", *candidates]
+    for candidate in search_order:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _build_env_path(extra_dirs: Sequence[Path]) -> str:
+    ordered: list[str] = []
+    for raw in [*(str(d) for d in extra_dirs), *_SYSTEM_PATH_DIRS]:
+        if raw and raw not in ordered:
+            ordered.append(raw)
+    return ":".join(ordered)
+
+
 def run_wg_toggle(
     action: str,
     *,
@@ -298,6 +319,7 @@ def run_wg_toggle(
     runner: CommandRunner | None = None,
     platform: str = sys.platform,
     geteuid: Callable[[], int] | None = None,
+    macos_bash_candidates: Sequence[Path] = _MACOS_BASH4_CANDIDATES,
 ) -> None:
     """Bring the host WireGuard tunnel up or down using wg-quick (Linux / macOS CLI)."""
     if action not in {"up", "down"}:
@@ -328,7 +350,29 @@ def run_wg_toggle(
         is_root = os.geteuid() == 0
 
     cmd: list[str] = [] if is_root else ["sudo"]
-    cmd.extend([wg_quick, action, str(wg_config.resolve())])
+    if platform == "darwin":
+        # macOS ships bash 3.2 at /bin/bash and sudo resets PATH via secure_path;
+        # invoke Homebrew bash 4+ explicitly and keep wg/wireguard-go on PATH.
+        wg_quick_path = Path(wg_quick)
+        bash4 = _find_macos_bash4(wg_quick_path, macos_bash_candidates)
+        if bash4 is None:
+            raise RuntimeError(
+                "macOS `wg-quick` requires bash 4+ (system /bin/bash is 3.2). "
+                "Run `brew install bash` (or use the WireGuard App Store app)."
+            )
+        env_path = _build_env_path([wg_quick_path.parent, bash4.parent])
+        cmd.extend(
+            [
+                "env",
+                f"PATH={env_path}",
+                str(bash4),
+                wg_quick,
+                action,
+                str(wg_config.resolve()),
+            ]
+        )
+    else:
+        cmd.extend([wg_quick, action, str(wg_config.resolve())])
 
     if runner is not None:
         res = runner(cmd)
