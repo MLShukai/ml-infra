@@ -1,0 +1,51 @@
+# Client-side Tailscale + local WireGuard L3 gateway for reaching the ML Infra
+# subnet (192.168.200.0/22) without switching the host's active Tailscale profile.
+#
+# Quick start:
+#   just ts-up      # builds/starts gateway, waits for login, writes artifacts/ml-infra-wg.conf
+#   just ts-wg-up   # Linux / macOS CLI (or import artifacts/ml-infra-wg.conf in WireGuard app)
+
+name: ml-infra-tailscale-proxy
+
+services:
+  ts-proxy:
+    build:
+      context: provision/tailscale_proxy
+      dockerfile: Dockerfile
+    hostname: ${ML_TS_PROXY_HOSTNAME:-ml-infra-gw}
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      TS_EXTRA_ARGS: "--accept-routes"
+      ML_WG_PORT: "${ML_WG_PORT:-51820}"
+      ML_WG_MTU: "${ML_WG_MTU:-1280}"
+    ports:
+      # Loopback-only UDP binding so only the local host can use this gateway.
+      - "127.0.0.1:${ML_WG_PORT:-51820}:51820/udp"
+    volumes:
+      - ml-infra-tailscale-proxy-state:/var/lib/tailscale
+      - ml-infra-tailscale-wg-state:/var/lib/wireguard
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "tailscale",
+          "--socket=/tmp/tailscaled.sock",
+          "status",
+          "--peers=false",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  ml-infra-tailscale-proxy-state:
+  ml-infra-tailscale-wg-state:

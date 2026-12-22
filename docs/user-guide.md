@@ -17,6 +17,7 @@
 - [ステップ 3: VM への接続と開発](#%E3%82%B9%E3%83%86%E3%83%83%E3%83%97-3-vm-%E3%81%B8%E3%81%AE%E6%8E%A5%E7%B6%9A%E3%81%A8%E9%96%8B%E7%99%BA)
 - [ステップ 4: フォルダ構成とデータの寿命](#%E3%82%B9%E3%83%86%E3%83%83%E3%83%97-4-%E3%83%95%E3%82%A9%E3%83%AB%E3%83%80%E6%A7%8B%E6%88%90%E3%81%A8%E3%83%87%E3%83%BC%E3%82%BF%E3%81%AE%E5%AF%BF%E5%91%BD)
 - [ステップ 5: 日常の VM 管理（停止・再開・延長・複製・破棄・鍵管理）](#%E3%82%B9%E3%83%86%E3%83%83%E3%83%97-5-%E6%97%A5%E5%B8%B8%E3%81%AE-vm-%E7%AE%A1%E7%90%86%E5%81%9C%E6%AD%A2%E5%86%8D%E9%96%8B%E5%BB%B6%E9%95%B7%E8%A4%87%E8%A3%BD%E7%A0%B4%E6%A3%84%E9%8D%B5%E7%AE%A1%E7%90%86)
+- [（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B)
 - [Discord チャンネルの使い分け](#discord-%E3%83%81%E3%83%A3%E3%83%B3%E3%83%8D%E3%83%AB%E3%81%AE%E4%BD%BF%E3%81%84%E5%88%86%E3%81%91)
 - [よくあるトラブルと対処法](#%E3%82%88%E3%81%8F%E3%81%82%E3%82%8B%E3%83%88%E3%83%A9%E3%83%96%E3%83%AB%E3%81%A8%E5%AF%BE%E5%87%A6%E6%B3%95)
 
@@ -34,7 +35,7 @@ flowchart LR
 ```
 
 > **最初に知っておくポイント（Tailscale の `ML Infra` 切替）**
-> すでに個人用アカウントや別組織の Tailnet で Tailscale を使っている場合でも、ML GPU クラスタは **別の Tailnet（`ML Infra`）** として参加します。VM に接続するときは、Tailscale ログイン画面で **`ML Infra`** を選択するか、アプリメニューから **`ML Infra` へ Switch（切替）** してください（普段の Tailnet へ戻したいときも Switch でいつでも切り替えられます）。
+> すでに個人用アカウントや別組織の Tailnet で Tailscale を使っている場合でも、ML GPU クラスタは **別の Tailnet（`ML Infra`）** として参加します。VM に接続するときは、Tailscale ログイン画面で **`ML Infra`** を選択するか、アプリメニューから **`ML Infra` へ Switch（切替）** してください（普段の Tailnet へ戻したいときも Switch でいつでも切り替えられます）。ホスト PC の Tailnet を切り替えずに使いたい場合は、[（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B) も利用できます。
 
 ______________________________________________________________________
 
@@ -68,7 +69,9 @@ Get-Content $HOME\.ssh\id_ed25519.pub
 貸し出し VM へは **`ML Infra` Tailnet** 経由で接続します。
 
 1. 手元の PC に [Tailscale](https://tailscale.com/download) をインストールし、利用するアカウント（Google / Microsoft / GitHub 等）を用意します。このアカウントの **メールアドレス** を次の `/register` で入力します。
-2. **重要（別 Tailnet としての参加と Switch）**: すでに自分の個人 Tailnet や別アカウントで Tailscale を使っている場合でも、今回参加する **`ML Infra`** はそれらとは別の独立した Tailnet です。招待承認後はログイン時に **`ML Infra`** を選択し、普段の Tailnet と併用する場合は Tailscale アプリのメニュー（**Switch account / Switch tailnet**）から **`ML Infra`** へ切り替えて接続します。
+2. **重要（接続方法は 2 通り）**: すでに自分の個人 Tailnet や別アカウントで Tailscale を使っている場合でも、今回参加する **`ML Infra`** はそれらとは別の独立した Tailnet です。接続方法は次の 2 つから選べます。
+   - **方法 A（通常）**: 手元の Tailscale アプリで **`ML Infra`** を選択／**Switch（切替）** して接続します。
+   - **方法 B（Docker + ローカル WireGuard 経由）**: ホスト PC の Tailnet を切り替えずに使いたい場合は、Docker コンテナ側だけで `ML Infra` に参加し、ローカル WireGuard トンネルで `192.168.200.0/22` だけを転送します。`ping`・SSH・VSCode・ブラウザ・RDP・Sunshine / Moonlight すべて VM の固定 IP（`192.168.201.x`）そのままで繋がります（手順は [（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B)）。
 
 ### 3. Discord の DM 受信を有効にする
 
@@ -87,12 +90,14 @@ ______________________________________________________________________
    - **SSH 公開鍵**：ステップ 0 でコピーした公開鍵（1 行に 1 本、複数行でまとめて登録可。最大 10 本）。
    - **Tailscale メールアドレス**：Tailscale にログインしているメールアドレス。
 3. 送信すると自分専用の NAS 個人領域（`~/nas`）が自動作成され、テスト用 DM が届きます。
-4. **`ML Infra` Tailnet へ参加し、選択／Switch して接続する**：
+4. **`ML Infra` Tailnet へ参加し、接続方法（方法 A または 方法 B）を選ぶ**：
    - まだ `ML Infra` に参加していない場合は、管理者から Tailscale の招待リンク／メールが届くので承認して参加します。
-   - **重要（ログイン選択と Switch 手順）**：
+   - **方法 A（通常：PC の Tailscale を `ML Infra` へ切り替えて接続）**：
      - 初回ログイン時に Tailnet 選択画面が出たら、個人用ではなく **`ML Infra`** を選択してログインしてください。
      - すでに別の Tailnet（個人用や別組織など）に接続中の場合は、タスクバー／メニューバーの Tailscale アイコン → **アカウント（または Switch）** から **`ML Infra`** に切り替えてください（切り替えないと `192.168.201.x` へ接続できません）。
      - CLI を使っている場合は `tailscale switch --list` で一覧を確認し、`tailscale switch <ML InfraのIDまたはアカウント>` で切り替えられます。
+   - **方法 B（任意：ホストの Tailnet を切り替えずに Docker + WireGuard 経由で接続）**：
+     - 個人 Tailnet を繋ぎっぱなしにしたい場合は、[`compose.tailscale-proxy.yaml`](../compose.tailscale-proxy.yaml) を使って Docker コンテナ側だけで `ML Infra` に参加し、ローカル WireGuard トンネル経由で `192.168.200.0/22` へ直接アクセスできます。詳しい手順は [（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B) を参照してください。
 
 > Tailscale のメールアドレスを後から変更したいときは、再度 `/register` を実行してメールアドレスだけ書き換えます（ユーザー名は変更不可）。
 
@@ -135,7 +140,7 @@ ______________________________________________________________________
 
 ## ステップ 3: VM への接続と開発
 
-Tailscale が **`ML Infra`** に切り替わって接続されている状態で、割り当てられた固定 IP へ直接接続します。この固定 IP は `/shutdown` や `/start` を繰り返しても **`/destroy` するまで変わりません**。
+**方法 A（Tailscale を `ML Infra` に切替済み）** でも **方法 B（Docker + ローカル WireGuard トンネル ON 済み）** でも、割り当てられた固定 IP（`192.168.201.x`）へそのまま直接接続できます（`~/.ssh/config` の `ProxyCommand` なども不要です）。この固定 IP は `/shutdown` や `/start` を繰り返しても **`/destroy` するまで変わりません**。
 
 ### SSH 接続
 
@@ -272,6 +277,105 @@ stateDiagram-v2
 
 ______________________________________________________________________
 
+## （任意）ホストの Tailnet を切り替えずに Docker 経由で接続する
+
+個人用や別組織の Tailnet をホスト PC で繋ぎっぱなしにしたい場合は、リポジトリ直下の [`compose.tailscale-proxy.yaml`](../compose.tailscale-proxy.yaml) を使って **Docker コンテナ側だけで `ML Infra` Tailnet に参加し、ローカル WireGuard トンネル（`127.0.0.1:51820/udp`）経由で `192.168.200.0/22` だけを転送**できます。
+
+- **一般的なネットワークと同じ感覚で利用可能**: `ping`（ICMP）・SSH（`ProxyCommand` 不要）・VSCode Remote-SSH・ブラウザ・RDP・Sunshine / Moonlight（UDP 含む）すべてが VM の固定 IP（`192.168.201.x`）そのままで繋がります。
+- **普段の Tailnet と共存**: WireGuard は `192.168.200.0/22` のみを受け持つため、ホスト側 Tailscale の `100.64.0.0/10` やインターネット通信・DNS 設定と競合しません。
+- **認証とセキュリティの前提**:
+  - `ml-infra` の Tailscale ACL は `/register` で登録した個人メールアドレス単位で許可しています。コンテナ認証時は **タグ付き Auth Key を使わず**、表示される URL から自分のアカウントで **`ML Infra`** Tailnet を選択してください。
+  - ホスト公開ポートは **`127.0.0.1:51820/udp`（ループバックのみ）** に限定されています。`0.0.0.0` に広げないでください。生成される `artifacts/ml-infra-wg.conf` には秘密鍵が含まれるため共有・コミットしないでください（`artifacts/` は `.gitignore` 済み）。
+
+### 1. 事前準備（OS 別インストール方法）
+
+手元の PC に Docker と WireGuard クライアントを導入します（`just` を入れると短縮コマンドが使えます）。
+
+- **macOS**
+
+  - Docker: [Docker Desktop](https://www.docker.com/products/docker-desktop/) または [OrbStack](https://orbstack.dev/)
+  - WireGuard（どちらか一方）:
+    - **GUI アプリ（おすすめ・`sudo` 不要）**: App Store から [WireGuard](https://apps.apple.com/app/wireguard/id1451685025) をインストール
+    - **CLI (`wg-quick`)**: `brew install wireguard-tools`
+  - `just`（任意）: `brew install just`
+
+- **Windows**
+
+  - Docker: [Docker Desktop](https://www.docker.com/products/docker-desktop/)（WSL2 バックエンド）
+  - シェル・補助ツール: [Git for Windows](https://gitforwindows.org/)（`justfile` のシェルとして使用）、Python 3.12+、`just`（任意: `winget install Casey.Just`）
+  - WireGuard: [WireGuard for Windows](https://www.wireguard.com/install/) をインストール（または `winget install WireGuard.WireGuard`）
+
+- **Linux**
+
+  - Docker: Docker Engine + Docker Compose プラグイン、`just`（任意）
+  - WireGuard（`wireguard-tools`）:
+    - Debian / Ubuntu: `sudo apt update && sudo apt install -y wireguard-tools`
+    - Fedora: `sudo dnf install -y wireguard-tools`
+    - Arch Linux: `sudo pacman -S wireguard-tools`
+
+### 2. ゲートウェイ起動と WireGuard 接続
+
+1. ゲートウェイを起動します（**ビルド・起動 → 初回 Tailscale ログイン待機 → `artifacts/ml-infra-wg.conf` 自動生成**まで一発で進みます）。
+
+   ```bash
+   just ts-up
+   # just がない場合: python3 provision/tailscale_proxy/proxy_ctl.py up（Windows は python）
+   ```
+
+   - **初回のみ**: コンソールに `https://login.tailscale.com/...` が表示されるので、ブラウザで開いて自分のアカウントで **`ML Infra`** Tailnet を選択してログインしてください。状態は Docker ボリュームに永続化されるため、2 回目以降はログイン不要で即完了します。
+
+2. ホストの WireGuard トンネルを ON にします。
+
+   - **macOS / Windows（GUI アプリ）**: 初回のみ WireGuard アプリの **「ファイルからトンネルをインポート」** で `artifacts/ml-infra-wg.conf` を読み込み、トグルを **ON（有効化）** にします（鍵はボリュームに永続化されるため、2 回目以降はトグル ON/OFF だけで使えます）。
+
+   - **Linux / macOS（CLI）**:
+
+     ```bash
+     just ts-wg-up
+     ```
+
+3. 疎通確認と接続を行います。
+
+   ```bash
+   ping -c 2 10.200.200.1     # ホスト ↔ Docker ゲートウェイの疎通確認
+   ping -c 2 192.168.201.12   # 稼働中の自分の VM への疎通確認
+   ssh alice@192.168.201.12   # SSH・VSCode・RDP・Moonlight すべて通常どおり IP 指定で接続可
+   ```
+
+### 3. 状態確認・停止・カスタマイズ・リセット
+
+- **接続状態（Tailscale + WireGuard `wg0`）とログの確認**:
+
+  ```bash
+  just ts-status
+  just ts-logs
+  ```
+
+- **停止・リセット**:
+
+  ```bash
+  # CLI の場合はトンネルを落とす（GUI アプリの場合はトグル OFF）
+  just ts-wg-down
+
+  # コンテナ停止（Tailscale 認証と WireGuard 鍵は保持）
+  just ts-down
+
+  # 認証状態と WireGuard 鍵を初期化する場合（次回 just ts-up 後に GUI へ再インポートが必要）
+  just ts-down -v
+  ```
+
+- **主な環境変数**（必要に応じて上書き可）:
+
+  | 環境変数               | 既定値        | 用途                                       |
+  | ---------------------- | ------------- | ------------------------------------------ |
+  | `ML_WG_PORT`           | `51820`       | ホスト `127.0.0.1` の WireGuard UDP ポート |
+  | `ML_WG_MTU`            | `1280`        | WireGuard トンネル MTU（Tailscale 整合値） |
+  | `ML_TS_PROXY_HOSTNAME` | `ml-infra-gw` | Tailnet 上に表示されるゲートウェイ名       |
+
+> ホスト側の個人 Tailscale で **Exit Node** を有効にしている環境では、個人側 Tailscale が `192.168.200.0/22` の経路より優先される場合があります。繋がらない場合は Exit Node を一時 OFF にして確認してください。
+
+______________________________________________________________________
+
 ## Discord チャンネルの使い分け
 
 | チャンネル     | 用途                                                                                     |
@@ -286,8 +390,8 @@ ______________________________________________________________________
 
 ## よくあるトラブルと対処法
 
-- **`ssh` がタイムアウトして `192.168.201.x` に繋がらない**
-  1. 手元の Tailscale アプリが **`ML Infra`** に切り替わっているか確認してください（個人用など別 Tailnet のままだと接続できません。Tailscale メニューから Switch で **`ML Infra`** を選択してください）。
+- **`ssh` や `ping` がタイムアウトして `192.168.201.x` に繋がらない**
+  1. **方法 A** の場合は、手元の Tailscale アプリが **`ML Infra`** に切り替わっているか確認してください（個人用など別 Tailnet のままだと接続できません）。**方法 B（Docker + WireGuard）** の場合は、`just ts-status` で Tailscale 接続と `wg0` を確認し、ホストの WireGuard トンネルが ON になっているか確認してください（`ping 10.200.200.1` でゲートウェイ到達を確認できます）。
   2. `/status mine` で対象 VM が `running` になっているか確認してください（期限切れで `stopped` になっていれば `/start` で再開できます）。
 - **`Permission denied (publickey)` が出る**
   - `/key list` で手元の公開鍵が登録されているか確認し、なければ `/key add` で追加してください。

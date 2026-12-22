@@ -1,4 +1,7 @@
 set dotenv-load := true
+set windows-shell := ["C:/Program Files/Git/bin/bash.exe", "-cu"]
+
+python_bin := if os() == "windows" { "python" } else { "python3" }
 
 artifacts_dir := env_var_or_default("ARTIFACTS_DIR", "artifacts")
 pve_iso_url := env_var_or_default("PVE_ISO_URL", "https://enterprise.proxmox.com/iso/proxmox-ve_9.3-1.iso")
@@ -13,6 +16,7 @@ pve_ssh_port := env_var_or_default("PVE_SSH_PORT", "2222")
 e2e_ssh_key := env_var_or_default("E2E_SSH_KEY", artifacts_dir + "/e2e_id_ed25519")
 tofu_dir := env_var_or_default("TOFU_DIR", "e2e/tofu")
 compose_e2e := env_var_or_default("COMPOSE_E2E", "compose.e2e.yaml")
+compose_ts_proxy := env_var_or_default("COMPOSE_TS_PROXY", "compose.tailscale-proxy.yaml")
 e2e_in_container := env_var_or_default("E2E_IN_CONTAINER", "0")
 
 _docker_fn := '''
@@ -260,3 +264,27 @@ e2e-down:
     fi
     rm -f "{{ pve_overlay_image }}" "{{ pve_pid_file }}"
     _docker docker compose -f "{{ compose_e2e }}" down
+
+# Start Tailscale + WireGuard gateway, wait for login, and write artifacts/ml-infra-wg.conf
+ts-up *ARGS:
+    {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py up --compose-file "{{ compose_ts_proxy }}" {{ ARGS }}
+
+# Bring up the host WireGuard tunnel via wg-quick (Linux / macOS CLI)
+ts-wg-up:
+    {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py wg-up
+
+# Bring down the host WireGuard tunnel via wg-quick (Linux / macOS CLI)
+ts-wg-down:
+    {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py wg-down
+
+# Follow Tailscale gateway container logs
+ts-logs:
+    docker compose -f "{{ compose_ts_proxy }}" logs -f ts-proxy
+
+# Show Tailscale and local WireGuard (wg0) status inside the gateway
+ts-status:
+    {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py status --compose-file "{{ compose_ts_proxy }}"
+
+# Stop Tailscale gateway container (pass -v to reset Tailscale login and WireGuard keys)
+ts-down *ARGS:
+    {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py down --compose-file "{{ compose_ts_proxy }}" {{ ARGS }}
