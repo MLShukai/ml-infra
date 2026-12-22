@@ -59,39 +59,39 @@ just setup   # uv venv --clear, uv sync, pre-commit install
 
 ## Commands & CLI
 
-| Recipe / Command          | Description                                                                             |
-| ------------------------- | --------------------------------------------------------------------------------------- |
-| `just setup`              | Recreate `.venv/`, install dependencies and pre-commit                                  |
-| `just format`             | Run all pre-commit hooks (ruff, mdformat, codespell, ...)                               |
-| `just test`               | Run pytest with coverage                                                                |
-| `just test-fast`          | Run pytest excluding `slow` and `e2e` tests                                             |
-| `just type`               | Run pyright (strict on `src/`, standard elsewhere)                                      |
-| `just run`                | Run `format`, `test`, and `type` (gate before commit)                                   |
-| `just clean`              | Remove build, coverage, and cache artifacts                                             |
-| `just pve-base`           | Build the disposable Proxmox VE base image inside `compose.e2e.yaml`                    |
-| `just e2e-up`             | Start `compose.e2e.yaml`, boot disposable PVE, deploy `t-gate`/`t-smb`, and onboard     |
-| `just e2e-test`           | Execute all 10 Proxmox `@pytest.mark.e2e` scenarios inside the `e2e` container          |
-| `just e2e-down`           | Collect E2E logs, stop the disposable PVE VM, and tear down `compose.e2e.yaml`          |
-| `./install.sh`            | Stage-based idempotent `ml-gate` host installer (`bootstrap` / `nas` / `monitoring`...) |
-| `just gate-bootstrap`     | Run `./install.sh bootstrap` (preflight, apt packages, `uv` venv, SSH keys, env)        |
-| `just gate-nas`           | Mount `/nas-admin` and verify `no_root_squash` (`./install.sh nas`)                     |
-| `just gate-backup-init`   | Verify SFTP access and initialize local & remote `restic` repos                         |
-| `just gate-monitoring`    | Configure and restart Prometheus, Node Exporter, and Alertmanager                       |
-| `just gate-check`         | Validate config, Tailscale OAuth, NAS mount, `restic` backup, and Discord readiness     |
-| `just gate-enable`        | Enable and start `ml-gate.service` once Discord is configured                           |
-| `just gate-discord ...`   | Show or hot-switch active Discord profile (`dev` / `prod` / `status`)                   |
-| `just pve-iso`            | Build unattended Proxmox VE installer ISO via `provision/pve_iso/build_iso.sh`          |
-| `just ctl ...`            | Run `mlgatectl` with `/etc/ml-gate/env` loaded under `sudo`                             |
-| `just ts-up` / `ts-down`  | One-shot start/stop for Docker Tailscale proxy + `~/.ssh/config` `ProxyCommand`         |
-| `just ts-desktop <ip>`    | Forward Sunshine/Moonlight and RDP on `127.0.0.1` to a desktop VM via `ts-desktop`      |
-| `uv run mlgatectl --help` | Control-plane CLI (`check-config`, user/key/VM/config/node ops, `tick`, `backup`)       |
-| `uv run ml-gate --help`   | Control-plane daemon (HTTP install server, periodic scheduler, and Discord bot)         |
+| Recipe / Command          | Description                                                                               |
+| ------------------------- | ----------------------------------------------------------------------------------------- |
+| `just setup`              | Recreate `.venv/`, install dependencies and pre-commit                                    |
+| `just format`             | Run all pre-commit hooks (ruff, mdformat, codespell, ...)                                 |
+| `just test`               | Run pytest with coverage                                                                  |
+| `just test-fast`          | Run pytest excluding `slow` and `e2e` tests                                               |
+| `just type`               | Run pyright (strict on `src/`, standard elsewhere)                                        |
+| `just run`                | Run `format`, `test`, and `type` (gate before commit)                                     |
+| `just clean`              | Remove build, coverage, and cache artifacts                                               |
+| `just pve-base`           | Build the disposable Proxmox VE base image inside `compose.e2e.yaml`                      |
+| `just e2e-up`             | Start `compose.e2e.yaml`, boot disposable PVE, deploy `t-gate`/`t-smb`, and onboard       |
+| `just e2e-test`           | Execute all 10 Proxmox `@pytest.mark.e2e` scenarios inside the `e2e` container            |
+| `just e2e-down`           | Collect E2E logs, stop the disposable PVE VM, and tear down `compose.e2e.yaml`            |
+| `./install.sh`            | Stage-based idempotent `ml-gate` host installer (`bootstrap` / `nas` / `monitoring`...)   |
+| `just gate-bootstrap`     | Run `./install.sh bootstrap` (preflight, apt packages, `uv` venv, SSH keys, env)          |
+| `just gate-nas`           | Mount `/nas-admin` and verify `no_root_squash` (`./install.sh nas`)                       |
+| `just gate-backup-init`   | Verify SFTP access and initialize local & remote `restic` repos                           |
+| `just gate-monitoring`    | Configure and restart Prometheus, Node Exporter, and Alertmanager                         |
+| `just gate-check`         | Validate config, Tailscale OAuth, NAS mount, `restic` backup, and Discord readiness       |
+| `just gate-enable`        | Enable and start `ml-gate.service` once Discord is configured                             |
+| `just gate-discord ...`   | Show or hot-switch active Discord profile (`dev` / `prod` / `status`)                     |
+| `just pve-iso`            | Build unattended Proxmox VE installer ISO via `provision/pve_iso/build_iso.sh`            |
+| `just ctl ...`            | Run `mlgatectl` with `/etc/ml-gate/env` loaded under `sudo`                               |
+| `just ts-up` / `ts-down`  | Start/stop Docker Tailscale + local WireGuard L3 gateway (`compose.tailscale-proxy.yaml`) |
+| `just ts-wg-up` / `down`  | Toggle host WireGuard tunnel via `wg-quick` (Linux / macOS CLI)                           |
+| `uv run mlgatectl --help` | Control-plane CLI (`check-config`, user/key/VM/config/node ops, `tick`, `backup`)         |
+| `uv run ml-gate --help`   | Control-plane daemon (HTTP install server, periodic scheduler, and Discord bot)           |
 
 For Proxmox E2E automation, use the `justfile` recipes (`just pve-base`, `just e2e-up`, `just e2e-test`, `just e2e-down`), which automatically delegate into [`compose.e2e.yaml`](compose.e2e.yaml) when run on a host with `just` (see [`specs/07_test_environment.md`](specs/07_test_environment.md)). When `just` is not installed on the host, invoke them inside the container (for example, `docker compose -f compose.e2e.yaml run --rm -T e2e just pve-base`, or `docker compose -f compose.e2e.yaml up -d --build e2e` followed by `docker compose -f compose.e2e.yaml exec -T e2e just e2e-up`, `just e2e-test`, and `just e2e-down`, then `docker compose -f compose.e2e.yaml down`).
 
 ## User & Operator Guides
 
-- **End-user guide**: [`docs/user-guide.md`](docs/user-guide.md) (SSH key setup, `/register` and Tailnet switching, optional client-side Docker Tailscale proxy [`compose.tailscale-proxy.yaml`](compose.tailscale-proxy.yaml) for SSH/VSCode/Web UI and `--profile desktop` Sunshine/Moonlight/RDP without switching the host Tailnet, `/request`, storage lifetimes, VM lifecycle, and troubleshooting), the minimal `#ml-readme` auto-synced message in [`docs/discord-readme.md`](docs/discord-readme.md), and the 1-screen Discord pinned summary in [`specs/12_user_guide.md`](specs/12_user_guide.md).
+- **End-user guide**: [`docs/user-guide.md`](docs/user-guide.md) (SSH key setup, `/register` and Tailnet switching, optional client-side Docker Tailscale + local WireGuard L3 gateway [`compose.tailscale-proxy.yaml`](compose.tailscale-proxy.yaml) for direct `192.168.201.x` access to ping/SSH/VSCode/browser/RDP/Sunshine without switching the host Tailnet, `/request`, storage lifetimes, VM lifecycle, and troubleshooting), the minimal `#ml-readme` auto-synced message in [`docs/discord-readme.md`](docs/discord-readme.md), and the 1-screen Discord pinned summary in [`specs/12_user_guide.md`](specs/12_user_guide.md).
 - **Operator setup**: [`docs/operator-setup.md`](docs/operator-setup.md) (`install.sh`, `provision/smb_container/`, `just gate-*` / `just ctl`) and [`docs/os-install.md`](docs/os-install.md) (shared-USB unattended Proxmox VE installation).
 
 ## Contributing

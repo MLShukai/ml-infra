@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Manage the client-side Docker Tailscale proxy and ~/.ssh/config block.
+"""Manage the client-side Docker Tailscale + local WireGuard L3 gateway.
 
 Uses only the Python standard library so end users can run it directly with
-``python3`` without installing project dependencies.
+``python3`` (or ``python`` on Windows) without installing project dependencies.
 """
 
 from __future__ import annotations
@@ -20,12 +20,12 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-BLOCK_START = "# >>> ml-infra tailscale-proxy >>>"
-BLOCK_END = "# <<< ml-infra tailscale-proxy <<<"
-_MATCH_HOSTS = "192.168.200.*,192.168.201.*,192.168.202.*,192.168.203.*"
+DEFAULT_COMPOSE_FILE = Path("compose.tailscale-proxy.yaml")
+# Keep the stem <= 15 chars so Linux wg-quick interface naming (IFNAMSIZ) succeeds.
+DEFAULT_WG_CONFIG = Path("artifacts/ml-infra-wg.conf")
+_CONTAINER_WG_CONFIG = "/var/lib/wireguard/client.conf"
 _TAILSCALE_SOCKET = "/tmp/tailscaled.sock"
 _LOGIN_URL_RE = re.compile(r"https://login\.tailscale\.com/\S+")
-_WINDOWS_GIT_CONNECT = Path("C:/Program Files/Git/mingw64/bin/connect.exe")
 
 type CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 type WhichFn = Callable[[str], str | None]
@@ -40,84 +40,8 @@ def _default_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _validate_port(port: int) -> None:
-    if not (1 <= port <= 65535):
-        raise ValueError(f"SOCKS5 port must be between 1 and 65535, got {port}")
-
-
-def _format_executable(path_str: str) -> str:
-    normalized = path_str.replace("\\", "/")
-    return f'"{normalized}"' if " " in normalized else normalized
-
-
-def detect_socks5_proxy_command(
-    port: int,
-    *,
-    which: WhichFn = shutil.which,
-    runner: CommandRunner = _default_runner,
-    platform: str = sys.platform,
-    windows_git_connect: Path = _WINDOWS_GIT_CONNECT,
-) -> str:
-    """Detect an available local SOCKS5 ProxyCommand for OpenSSH."""
-    _validate_port(port)
-
-    if platform == "win32":
-        connect_path = which("connect")
-        if connect_path:
-            return f"{_format_executable(connect_path)} -S 127.0.0.1:{port} %h %p"
-        if windows_git_connect.is_file():
-            return f"{_format_executable(str(windows_git_connect))} -S 127.0.0.1:{port} %h %p"
-
-    nc_path = which("nc")
-    if nc_path:
-        help_res = runner([nc_path, "-h"])
-        help_text = f"{help_res.stdout}\n{help_res.stderr}"
-        if "-X" in help_text:
-            return f"nc -X 5 -x 127.0.0.1:{port} %h %p"
-
-    if which("ncat"):
-        return f"ncat --proxy-type socks5 --proxy 127.0.0.1:{port} %h %p"
-
-    if which("connect"):
-        return f"connect -S 127.0.0.1:{port} %h %p"
-
-    raise RuntimeError(
-        "No SOCKS5 proxy helper found (checked OpenBSD nc, ncat, connect). "
-        "Install openbsd-netcat/nmap (or Git for Windows) or pass --proxy-command explicitly."
-    )
-
-
-def render_ssh_config_block(proxy_command: str) -> str:
-    """Render the managed OpenSSH Match block for ML Infra subnets."""
-    cleaned = proxy_command.strip()
-    if not cleaned or "\n" in cleaned or "\r" in cleaned:
-        raise ValueError("ProxyCommand must be a non-empty single line")
-    return (
-        f"{BLOCK_START}\n"
-        f"Match host {_MATCH_HOSTS}\n"
-        f"    ProxyCommand {cleaned}\n"
-        f"{BLOCK_END}\n"
-    )
-
-
-def _find_block_span(text: str) -> tuple[int, int] | None:
-    start = text.find(BLOCK_START)
-    end = text.find(BLOCK_END)
-    if start == -1 and end == -1:
-        return None
-    if start == -1 or end == -1 or end < start:
-        raise ValueError(
-            "Found unterminated ml-infra tailscale-proxy block in SSH config"
-        )
-    end_after = end + len(BLOCK_END)
-    if end_after < len(text) and text[end_after] == "\n":
-        end_after += 1
-    return start, end_after
-
-
 def _atomic_write_private(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
@@ -133,53 +57,6 @@ def _atomic_write_private(path: Path, content: str) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
-
-
-def install_ssh_config(ssh_config: Path, proxy_command: str) -> bool:
-    """Idempotently install or update the managed ProxyCommand block."""
-    block = render_ssh_config_block(proxy_command)
-    existing = ssh_config.read_text(encoding="utf-8") if ssh_config.exists() else ""
-
-    span = _find_block_span(existing)
-    if span is not None:
-        start, end = span
-        updated = existing[:start] + block + existing[end:]
-    elif not existing:
-        updated = block
-    else:
-        sep = "\n" if existing.endswith("\n") else "\n\n"
-        updated = existing + sep + block
-
-    if updated == existing and ssh_config.exists():
-        return False
-
-    _atomic_write_private(ssh_config, updated)
-    return True
-
-
-def remove_ssh_config(ssh_config: Path) -> bool:
-    """Idempotently remove the managed ProxyCommand block without touching other entries."""
-    if not ssh_config.exists():
-        return False
-
-    existing = ssh_config.read_text(encoding="utf-8")
-    span = _find_block_span(existing)
-    if span is None:
-        return False
-
-    start, end = span
-    before = existing[:start]
-    after = existing[end:]
-
-    if before and after:
-        updated = before.rstrip("\n") + "\n\n" + after.lstrip("\n")
-    elif before:
-        updated = before.rstrip("\n") + "\n"
-    else:
-        updated = after.lstrip("\n")
-
-    _atomic_write_private(ssh_config, updated)
-    return True
 
 
 def _extract_login_url_from_logs(
@@ -255,33 +132,79 @@ def _wait_for_tailscale_running(
 
         if monotonic() >= deadline:
             raise TimeoutError(
-                "Timed out waiting for Tailscale proxy login/connection. "
+                "Timed out waiting for Tailscale gateway login/connection. "
                 "Check `just ts-logs` and retry `just ts-up`."
             )
         sleep(poll_interval_seconds)
 
 
+def _export_wg_config(
+    compose_file: Path, wg_config: Path, runner: CommandRunner
+) -> None:
+    res = runner(
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(compose_file),
+            "exec",
+            "-T",
+            "ts-proxy",
+            "cat",
+            _CONTAINER_WG_CONFIG,
+        ]
+    )
+    if res.returncode != 0 or "[Interface]" not in res.stdout:
+        detail = (res.stderr or res.stdout).strip()
+        raise RuntimeError(f"Failed to read WireGuard client config: {detail}")
+    _atomic_write_private(wg_config, res.stdout)
+
+
+def _print_next_steps(wg_config: Path, platform: str) -> None:
+    print(f"Wrote WireGuard client config to {wg_config} (mode 0600).", flush=True)
+    if platform == "darwin":
+        print(
+            "Next step (macOS):\n"
+            f"  - GUI app (recommended): import `{wg_config}` into the WireGuard app (first time only) and toggle ON.\n"
+            "  - CLI (`brew install wireguard-tools`): run `just ts-wg-up`.",
+            flush=True,
+        )
+    elif platform == "win32":
+        print(
+            "Next step (Windows):\n"
+            f"  - Import `{wg_config}` into the WireGuard app (first time only) and click Activate.",
+            flush=True,
+        )
+    else:
+        print(
+            "Next step (Linux):\n"
+            "  - Run `just ts-wg-up` (requires `wireguard-tools` and sudo).",
+            flush=True,
+        )
+    print(
+        "Once active, ping / SSH / VSCode / browser / RDP / Sunshine all work directly via 192.168.201.x.",
+        flush=True,
+    )
+
+
 def run_up(
     *,
-    compose_file: Path,
-    ssh_config: Path,
-    port: int,
-    proxy_command: str | None = None,
-    skip_ssh_config: bool = False,
+    compose_file: Path = DEFAULT_COMPOSE_FILE,
+    wg_config: Path = DEFAULT_WG_CONFIG,
     timeout_seconds: float = 300.0,
     poll_interval_seconds: float = 1.0,
     runner: CommandRunner = _default_runner,
-    which: WhichFn = shutil.which,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    platform: str = sys.platform,
 ) -> None:
-    """Start ts-proxy, wait until Tailscale is Running, and configure ~/.ssh/config."""
-    _validate_port(port)
-
-    up_res = runner(["docker", "compose", "-f", str(compose_file), "up", "-d"])
+    """Build/start ts-proxy, wait for Tailscale Running, and export WireGuard config."""
+    up_res = runner(
+        ["docker", "compose", "-f", str(compose_file), "up", "-d", "--build"]
+    )
     if up_res.returncode != 0:
         detail = (up_res.stderr or up_res.stdout).strip()
-        raise RuntimeError(f"Failed to start Tailscale proxy container: {detail}")
+        raise RuntimeError(f"Failed to start Tailscale gateway container: {detail}")
 
     ts_ips = _wait_for_tailscale_running(
         compose_file,
@@ -292,121 +215,164 @@ def run_up(
         sleep=sleep,
     )
     ip_note = f" ({', '.join(ts_ips)})" if ts_ips else ""
-    print(f"Tailscale proxy connected{ip_note}.", flush=True)
+    print(f"Tailscale gateway connected{ip_note}.", flush=True)
 
-    if not skip_ssh_config:
-        resolved_cmd = proxy_command or detect_socks5_proxy_command(
-            port, which=which, runner=runner
-        )
-        changed = install_ssh_config(ssh_config, resolved_cmd)
-        action = "Updated" if changed else "Already configured"
-        print(f"{action} {ssh_config} with: {resolved_cmd}", flush=True)
-
-    http_port = os.environ.get("ML_TS_HTTP_PROXY_PORT", "1056")
-    print(
-        f"Ready! Connect via SSH (`ssh <user>@<vm-ip>`), VSCode Remote-SSH, "
-        f"SOCKS5 (`127.0.0.1:{port}`), or HTTP proxy (`http://127.0.0.1:{http_port}`).",
-        flush=True,
-    )
+    _export_wg_config(compose_file, wg_config, runner)
+    _print_next_steps(wg_config, platform)
 
 
 def run_down(
     *,
-    compose_file: Path,
-    ssh_config: Path,
+    compose_file: Path = DEFAULT_COMPOSE_FILE,
+    wg_config: Path = DEFAULT_WG_CONFIG,
     remove_volumes: bool = False,
-    keep_ssh_config: bool = False,
     runner: CommandRunner = _default_runner,
 ) -> None:
-    """Stop client-side Tailscale proxy containers and clean up ~/.ssh/config."""
-    cmd = [
-        "docker",
-        "compose",
-        "-f",
-        str(compose_file),
-        "--profile",
-        "desktop",
-        "down",
-    ]
+    """Stop the gateway container (and remove exported WireGuard config when resetting volumes)."""
+    cmd = ["docker", "compose", "-f", str(compose_file), "down"]
     if remove_volumes:
         cmd.append("-v")
 
     down_res = runner(cmd)
     if down_res.returncode != 0:
         detail = (down_res.stderr or down_res.stdout).strip()
-        raise RuntimeError(f"Failed to stop Tailscale proxy containers: {detail}")
+        raise RuntimeError(f"Failed to stop Tailscale gateway container: {detail}")
 
-    if not keep_ssh_config:
-        removed = remove_ssh_config(ssh_config)
-        if removed:
-            print(f"Removed ml-infra tailscale-proxy block from {ssh_config}.")
-
-
-def _default_socks5_port() -> int:
-    raw = os.environ.get("ML_TS_SOCKS5_PORT", "1055")
-    try:
-        port = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"Invalid ML_TS_SOCKS5_PORT value: {raw!r}") from exc
-    _validate_port(port)
-    return port
+    if remove_volumes and wg_config.exists():
+        wg_config.unlink()
+        print(f"Removed {wg_config} (new WireGuard keys will be generated on next up).")
 
 
-def _default_ssh_config_path() -> Path:
-    return Path.home() / ".ssh" / "config"
+def run_status(
+    *,
+    compose_file: Path = DEFAULT_COMPOSE_FILE,
+    runner: CommandRunner = _default_runner,
+) -> None:
+    """Display both Tailscale status and local WireGuard peer status."""
+    ts_res = runner(
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(compose_file),
+            "exec",
+            "-T",
+            "ts-proxy",
+            "tailscale",
+            f"--socket={_TAILSCALE_SOCKET}",
+            "status",
+        ]
+    )
+    if ts_res.returncode != 0:
+        detail = (ts_res.stderr or ts_res.stdout).strip()
+        raise RuntimeError(f"Failed to read Tailscale status: {detail}")
+    print("=== Tailscale ===", flush=True)
+    print(ts_res.stdout.rstrip(), flush=True)
+
+    wg_res = runner(
+        [
+            "docker",
+            "compose",
+            "-f",
+            str(compose_file),
+            "exec",
+            "-T",
+            "ts-proxy",
+            "wg",
+            "show",
+            "wg0",
+        ]
+    )
+    if wg_res.returncode != 0:
+        detail = (wg_res.stderr or wg_res.stdout).strip()
+        raise RuntimeError(f"Failed to read WireGuard status: {detail}")
+    print("\n=== WireGuard (wg0) ===", flush=True)
+    print(wg_res.stdout.rstrip(), flush=True)
+
+
+def run_wg_toggle(
+    action: str,
+    *,
+    wg_config: Path = DEFAULT_WG_CONFIG,
+    which: WhichFn = shutil.which,
+    runner: CommandRunner | None = None,
+    platform: str = sys.platform,
+    geteuid: Callable[[], int] | None = None,
+) -> None:
+    """Bring the host WireGuard tunnel up or down using wg-quick (Linux / macOS CLI)."""
+    if action not in {"up", "down"}:
+        raise ValueError(f"Unsupported wg-quick action: {action}")
+    if not wg_config.is_file():
+        raise RuntimeError(
+            f"WireGuard config not found at {wg_config}. Run `just ts-up` first."
+        )
+    if platform == "win32":
+        raise RuntimeError(
+            "On Windows, toggle the tunnel in the official WireGuard app "
+            f"(import `{wg_config}` first)."
+        )
+
+    wg_quick = which("wg-quick")
+    if not wg_quick:
+        hint = (
+            "brew install wireguard-tools (or use the WireGuard App Store app)"
+            if platform == "darwin"
+            else "sudo apt install wireguard-tools"
+        )
+        raise RuntimeError(f"`wg-quick` not found in PATH. Install via: {hint}")
+
+    is_root = False
+    if geteuid is not None:
+        is_root = geteuid() == 0
+    elif hasattr(os, "geteuid"):
+        is_root = os.geteuid() == 0
+
+    cmd: list[str] = [] if is_root else ["sudo"]
+    cmd.extend([wg_quick, action, str(wg_config.resolve())])
+
+    if runner is not None:
+        res = runner(cmd)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise RuntimeError(f"wg-quick {action} failed: {detail}")
+        return
+
+    # Inherit TTY so sudo can prompt for a password interactively.
+    interactive = subprocess.run(cmd, check=False)
+    if interactive.returncode != 0:
+        raise RuntimeError(
+            f"wg-quick {action} exited with code {interactive.returncode}"
+        )
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Manage the ML Infra client-side Docker Tailscale proxy."
+        description="Manage the ML Infra client-side Docker Tailscale + WireGuard gateway."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_up = sub.add_parser(
         "up",
-        help="Start ts-proxy, wait for Tailscale login if needed, and update ~/.ssh/config.",
+        help="Start ts-proxy, wait for Tailscale login, and export artifacts/ml-infra-wg.conf.",
     )
-    p_up.add_argument(
-        "--compose-file",
-        type=Path,
-        default=Path("compose.tailscale-proxy.yaml"),
-    )
-    p_up.add_argument(
-        "--ssh-config",
-        type=Path,
-        default=None,
-    )
-    p_up.add_argument("--port", type=int, default=None)
-    p_up.add_argument("--proxy-command", default=None)
+    p_up.add_argument("--compose-file", type=Path, default=DEFAULT_COMPOSE_FILE)
+    p_up.add_argument("--wg-config", type=Path, default=DEFAULT_WG_CONFIG)
     p_up.add_argument("--timeout", type=float, default=300.0)
-    p_up.add_argument("--skip-ssh-config", action="store_true")
 
-    p_down = sub.add_parser(
-        "down",
-        help="Stop proxy containers and remove the managed ~/.ssh/config block.",
-    )
-    p_down.add_argument(
-        "--compose-file",
-        type=Path,
-        default=Path("compose.tailscale-proxy.yaml"),
-    )
-    p_down.add_argument("--ssh-config", type=Path, default=None)
+    p_down = sub.add_parser("down", help="Stop the Tailscale gateway container.")
+    p_down.add_argument("--compose-file", type=Path, default=DEFAULT_COMPOSE_FILE)
+    p_down.add_argument("--wg-config", type=Path, default=DEFAULT_WG_CONFIG)
     p_down.add_argument("-v", "--volumes", action="store_true")
-    p_down.add_argument("--keep-ssh-config", action="store_true")
 
-    p_install = sub.add_parser(
-        "ssh-install",
-        help="Only install or update the managed ~/.ssh/config block.",
-    )
-    p_install.add_argument("--ssh-config", type=Path, default=None)
-    p_install.add_argument("--port", type=int, default=None)
-    p_install.add_argument("--proxy-command", default=None)
+    p_status = sub.add_parser("status", help="Show Tailscale and WireGuard status.")
+    p_status.add_argument("--compose-file", type=Path, default=DEFAULT_COMPOSE_FILE)
 
-    p_remove = sub.add_parser(
-        "ssh-remove",
-        help="Only remove the managed ~/.ssh/config block.",
-    )
-    p_remove.add_argument("--ssh-config", type=Path, default=None)
+    for action in ("wg-up", "wg-down"):
+        p_wg = sub.add_parser(
+            action,
+            help=f"Run `wg-quick {action.removeprefix('wg-')}` for the exported WireGuard config.",
+        )
+        p_wg.add_argument("--wg-config", type=Path, default=DEFAULT_WG_CONFIG)
 
     return parser
 
@@ -416,38 +382,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
-        ssh_config: Path = (
-            args.ssh_config if args.ssh_config is not None else _default_ssh_config_path()
-        )
         if args.command == "up":
-            port = args.port if args.port is not None else _default_socks5_port()
             run_up(
                 compose_file=args.compose_file,
-                ssh_config=ssh_config,
-                port=port,
-                proxy_command=args.proxy_command,
-                skip_ssh_config=args.skip_ssh_config,
+                wg_config=args.wg_config,
                 timeout_seconds=args.timeout,
             )
         elif args.command == "down":
             run_down(
                 compose_file=args.compose_file,
-                ssh_config=ssh_config,
+                wg_config=args.wg_config,
                 remove_volumes=args.volumes,
-                keep_ssh_config=args.keep_ssh_config,
             )
-        elif args.command == "ssh-install":
-            port = args.port if args.port is not None else _default_socks5_port()
-            cmd = args.proxy_command or detect_socks5_proxy_command(port)
-            changed = install_ssh_config(ssh_config, cmd)
-            status = "Updated" if changed else "Already configured"
-            print(f"{status} {ssh_config} with: {cmd}")
-        elif args.command == "ssh-remove":
-            removed = remove_ssh_config(ssh_config)
-            if removed:
-                print(f"Removed ml-infra tailscale-proxy block from {ssh_config}.")
-            else:
-                print(f"No ml-infra tailscale-proxy block found in {ssh_config}.")
+        elif args.command == "status":
+            run_status(compose_file=args.compose_file)
+        elif args.command == "wg-up":
+            run_wg_toggle("up", wg_config=args.wg_config)
+        elif args.command == "wg-down":
+            run_wg_toggle("down", wg_config=args.wg_config)
     except (RuntimeError, TimeoutError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

@@ -45,3 +45,11 @@
 
 - `compose.tailscale-proxy.yaml` と `tests/test_tailscale_proxy_compose.py` の差分を通しで確認。
 - 仕様準拠・セキュリティ不変条件（全ポート `127.0.0.1` 限定バインド、`privileged` 未使用、秘密情報なし）・`mlgate_core` 非接触・テストの公開契約検証・本番 IP 非混入（`198.51.100.10` 利用）を確認。整理点なし。
+
+## 設計改訂（2026-12-22）: ローカル WireGuard L3 ゲートウェイへ一本化
+
+- ユーザー要望（「`ping` や一般的な感覚でそのまま `192.168.201.x` へ接続したい」「Linux / macOS / Windows の導入方法も記載」）を受け、SOCKS5 (`ts-proxy`) + ポート転送 (`ts-desktop`) + `~/.ssh/config` `ProxyCommand` 方式を廃止し、**単一コンテナ `ts-proxy`（Tailscale TUN `--accept-routes` + ローカル WireGuard `127.0.0.1:51820/udp` + `MASQUERADE` + `TCPMSS`）** へ一本化した。
+- `provision/tailscale_proxy/Dockerfile`（`tailscale/tailscale:stable` + `wireguard-tools` + `wireguard-go`）と `entrypoint.sh`（カーネル WireGuard 優先・`wireguard-go` 自動フォールバック、鍵のボリューム永続化、`client.conf` 生成）を追加。
+- `provision/tailscale_proxy/proxy_ctl.py` を WireGuard ゲートウェイ向けに刷新（`up` でビルド・起動・ログイン待機・`artifacts/ml-infra-wg.conf` (`0600`) 出力、`wg-up`/`wg-down` で Unix `wg-quick` 操作、`status` で Tailscale + `wg show wg0` 表示、`down -v` でボリューム＋生成設定リセット）。
+- `justfile` の `windows-shell` に Git Bash を維持し、`just ts-up` / `ts-wg-up` / `ts-wg-down` / `ts-logs` / `ts-status` / `ts-down` へ整理。
+- Docker イメージビルドおよび `--network=none` 隔離コンテナでの `entrypoint.sh` 動作検証まで完了。

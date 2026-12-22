@@ -265,26 +265,26 @@ e2e-down:
     rm -f "{{ pve_overlay_image }}" "{{ pve_pid_file }}"
     _docker docker compose -f "{{ compose_e2e }}" down
 
-# Start Tailscale proxy, wait for first-time login if needed, and configure ~/.ssh/config
+# Start Tailscale + WireGuard gateway, wait for login, and write artifacts/ml-infra-wg.conf
 ts-up *ARGS:
     {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py up --compose-file "{{ compose_ts_proxy }}" {{ ARGS }}
 
-# Follow Tailscale proxy logs / initial login URL (default: ts-proxy; or ts-desktop)
-ts-logs SERVICE="ts-proxy":
-    docker compose -f "{{ compose_ts_proxy }}" --profile desktop logs -f "{{ SERVICE }}"
+# Bring up the host WireGuard tunnel via wg-quick (Linux / macOS CLI)
+ts-wg-up:
+    {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py wg-up
 
-# Show client-side Tailscale proxy status and accepted subnet routes
-ts-status SERVICE="ts-proxy":
-    docker compose -f "{{ compose_ts_proxy }}" --profile desktop exec "{{ SERVICE }}" tailscale --socket=/tmp/tailscaled.sock status
+# Bring down the host WireGuard tunnel via wg-quick (Linux / macOS CLI)
+ts-wg-down:
+    {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py wg-down
 
-# Forward Sunshine/Moonlight and RDP on 127.0.0.1 to a desktop VM IP
-ts-desktop IP:
-    ML_DESKTOP_HOST="{{ IP }}" docker compose -f "{{ compose_ts_proxy }}" --profile desktop up -d
+# Follow Tailscale gateway container logs
+ts-logs:
+    docker compose -f "{{ compose_ts_proxy }}" logs -f ts-proxy
 
-# Stop ts-desktop (release local Sunshine/RDP ports without disconnecting SSH)
-ts-desktop-stop:
-    docker compose -f "{{ compose_ts_proxy }}" --profile desktop stop ts-desktop
+# Show Tailscale and local WireGuard (wg0) status inside the gateway
+ts-status:
+    {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py status --compose-file "{{ compose_ts_proxy }}"
 
-# Stop Tailscale proxy containers and remove ~/.ssh/config block (pass -v to reset login state)
+# Stop Tailscale gateway container (pass -v to reset Tailscale login and WireGuard keys)
 ts-down *ARGS:
     {{ python_bin }} provision/tailscale_proxy/proxy_ctl.py down --compose-file "{{ compose_ts_proxy }}" {{ ARGS }}

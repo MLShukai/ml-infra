@@ -1,8 +1,6 @@
 """Unit and contract tests for ``provision/tailscale_proxy/proxy_ctl.py``."""
 
 import json
-import os
-import shutil
 import stat
 import subprocess
 from collections.abc import Sequence
@@ -11,15 +9,24 @@ from pathlib import Path
 import pytest
 
 from provision.tailscale_proxy.proxy_ctl import (
-    BLOCK_END,
-    BLOCK_START,
-    detect_socks5_proxy_command,
-    install_ssh_config,
+    DEFAULT_WG_CONFIG,
     main,
-    remove_ssh_config,
-    render_ssh_config_block,
     run_down,
+    run_status,
     run_up,
+    run_wg_toggle,
+)
+
+_SAMPLE_CLIENT_CONF = (
+    "[Interface]\n"
+    "PrivateKey = fake-client-private-key\n"
+    "Address = 10.200.200.2/32\n"
+    "MTU = 1280\n\n"
+    "[Peer]\n"
+    "PublicKey = fake-server-public-key\n"
+    "Endpoint = 127.0.0.1:51820\n"
+    "AllowedIPs = 10.200.200.1/32, 192.168.200.0/22\n"
+    "PersistentKeepalive = 25\n"
 )
 
 
@@ -37,190 +44,16 @@ def _completed(
     )
 
 
-class TestSshConfigManagement:
-    def test_install_creates_ssh_dir_and_config_with_secure_permissions(
-        self, tmp_path: Path
-    ):
-        ssh_config = tmp_path / "ssh_home" / "config"
-        proxy_cmd = "nc -X 5 -x 127.0.0.1:1055 %h %p"
+class TestRunUpAndConfigExport:
+    def test_default_wg_config_name_fits_linux_ifname_limit(self):
+        assert DEFAULT_WG_CONFIG.parent == Path("artifacts")
+        assert DEFAULT_WG_CONFIG.suffix == ".conf"
+        assert len(DEFAULT_WG_CONFIG.stem) <= 15
 
-        changed = install_ssh_config(ssh_config, proxy_cmd)
-
-        assert changed is True
-        assert ssh_config.is_file()
-        assert stat.S_IMODE(ssh_config.parent.stat().st_mode) == 0o700
-        assert stat.S_IMODE(ssh_config.stat().st_mode) == 0o600
-
-        text = ssh_config.read_text(encoding="utf-8")
-        assert BLOCK_START in text
-        assert BLOCK_END in text
-        assert (
-            "Match host 192.168.200.*,192.168.201.*,192.168.202.*,192.168.203.*"
-            in text
-        )
-        assert f"    ProxyCommand {proxy_cmd}" in text
-
-    def test_install_is_idempotent_and_preserves_existing_entries(
-        self, tmp_path: Path
-    ):
-        ssh_config = tmp_path / "config"
-        existing = (
-            "Host ml-1\n"
-            "    HostName 192.168.201.12\n"
-            "    User alice\n\n"
-            "Host github.com\n"
-            "    User git\n"
-        )
-        ssh_config.write_text(existing, encoding="utf-8")
-
-        first = install_ssh_config(ssh_config, "nc -X 5 -x 127.0.0.1:1055 %h %p")
-        second = install_ssh_config(ssh_config, "nc -X 5 -x 127.0.0.1:1055 %h %p")
-        updated = install_ssh_config(ssh_config, "nc -X 5 -x 127.0.0.1:2055 %h %p")
-
-        assert first is True
-        assert second is False
-        assert updated is True
-
-        text = ssh_config.read_text(encoding="utf-8")
-        assert text.count(BLOCK_START) == 1
-        assert text.count(BLOCK_END) == 1
-        assert "Host ml-1\n    HostName 192.168.201.12\n    User alice\n" in text
-        assert "Host github.com\n    User git\n" in text
-        assert "127.0.0.1:2055" in text
-        assert "127.0.0.1:1055" not in text
-
-    def test_remove_deletes_only_managed_block_and_is_idempotent(
-        self, tmp_path: Path
-    ):
-        ssh_config = tmp_path / "config"
-        existing = "Host ml-1\n    HostName 192.168.201.12\n    User alice\n"
-        ssh_config.write_text(existing, encoding="utf-8")
-
-        install_ssh_config(ssh_config, "nc -X 5 -x 127.0.0.1:1055 %h %p")
-        removed = remove_ssh_config(ssh_config)
-        removed_again = remove_ssh_config(ssh_config)
-
-        assert removed is True
-        assert removed_again is False
-        assert ssh_config.read_text(encoding="utf-8") == existing
-
-    def test_remove_on_missing_file_is_noop(self, tmp_path: Path):
-        assert remove_ssh_config(tmp_path / "nonexistent") is False
-
-    def test_broken_marker_block_raises_instead_of_corrupting_file(
-        self, tmp_path: Path
-    ):
-        ssh_config = tmp_path / "config"
-        broken = f"Host keep\n    User bob\n\n{BLOCK_START}\nMatch host *\n"
-        ssh_config.write_text(broken, encoding="utf-8")
-
-        with pytest.raises(ValueError, match="unterminated"):
-            install_ssh_config(ssh_config, "nc -X 5 -x 127.0.0.1:1055 %h %p")
-
-        assert ssh_config.read_text(encoding="utf-8") == broken
-
-    def test_openssh_evaluates_proxy_command_for_alias_and_ip_only(
-        self, tmp_path: Path
-    ):
-        if shutil.which("ssh") is None:
-            pytest.skip("ssh CLI not installed")
-
-        ssh_config = tmp_path / "config"
-        ssh_config.write_text(
-            "Host ml-1\n    HostName 192.168.201.12\n    User alice\n",
-            encoding="utf-8",
-        )
-        install_ssh_config(ssh_config, "nc -X 5 -x 127.0.0.1:1055 %h %p")
-
-        for target, expected in (
-            ("ml-1", "proxycommand nc -X 5 -x 127.0.0.1:1055 %h %p"),
-            ("alice@192.168.201.12", "proxycommand nc -X 5 -x 127.0.0.1:1055 %h %p"),
-            ("example.com", None),
-        ):
-            res = subprocess.run(
-                ["ssh", "-G", "-F", str(ssh_config), target],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert res.returncode == 0, res.stderr
-            proxy_lines = [
-                line
-                for line in res.stdout.splitlines()
-                if line.startswith("proxycommand ")
-            ]
-            if expected is None:
-                assert proxy_lines == []
-            else:
-                assert proxy_lines == [expected]
-
-    def test_render_block_rejects_multiline_proxy_command(self):
-        with pytest.raises(ValueError, match="single line"):
-            render_ssh_config_block("nc -X 5\nHost *")
-
-
-class TestDetectProxyCommand:
-    def test_prefers_openbsd_nc_with_x_flag(self):
-        def which(name: str) -> str | None:
-            return "/usr/bin/nc" if name == "nc" else None
-
-        def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-            assert args == ["/usr/bin/nc", "-h"]
-            return _completed(args, returncode=1, stderr="usage: nc [-X proxy_version]")
-
-        cmd = detect_socks5_proxy_command(1055, which=which, runner=runner)
-        assert cmd == "nc -X 5 -x 127.0.0.1:1055 %h %p"
-
-    def test_falls_back_to_ncat_when_nc_lacks_socks_support(self):
-        def which(name: str) -> str | None:
-            return {"nc": "/usr/bin/nc", "ncat": "/usr/bin/ncat"}.get(name)
-
-        def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-            return _completed(args, returncode=0, stdout="GNU netcat help without socks")
-
-        cmd = detect_socks5_proxy_command(1055, which=which, runner=runner)
-        assert cmd == "ncat --proxy-type socks5 --proxy 127.0.0.1:1055 %h %p"
-
-    def test_falls_back_to_connect_when_nc_and_ncat_absent(self):
-        def which(name: str) -> str | None:
-            return "/usr/bin/connect" if name == "connect" else None
-
-        cmd = detect_socks5_proxy_command(1055, which=which, platform="linux")
-        assert cmd == "connect -S 127.0.0.1:1055 %h %p"
-
-    def test_windows_uses_quoted_git_for_windows_connect_path(self, tmp_path: Path):
-        fake_connect = tmp_path / "Program Files" / "Git" / "mingw64" / "bin" / "connect.exe"
-        fake_connect.parent.mkdir(parents=True)
-        fake_connect.write_text("", encoding="utf-8")
-
-        cmd = detect_socks5_proxy_command(
-            1055,
-            which=lambda _: None,
-            platform="win32",
-            windows_git_connect=fake_connect,
-        )
-        assert cmd == f'"{fake_connect.as_posix()}" -S 127.0.0.1:1055 %h %p'
-
-    def test_raises_when_no_socks_helper_is_available(self, tmp_path: Path):
-        with pytest.raises(RuntimeError, match="SOCKS5"):
-            detect_socks5_proxy_command(
-                1055,
-                which=lambda _: None,
-                platform="linux",
-                windows_git_connect=tmp_path / "missing.exe",
-            )
-
-    @pytest.mark.parametrize("bad_port", [0, -1, 65536])
-    def test_rejects_invalid_port(self, bad_port: int):
-        with pytest.raises(ValueError, match="port"):
-            detect_socks5_proxy_command(bad_port)
-
-
-class TestRunUpAndDown:
-    def test_run_up_starts_proxy_waits_for_login_and_installs_ssh_config(
+    def test_run_up_builds_waits_for_login_and_exports_private_wg_config(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ):
-        ssh_config = tmp_path / "config"
+        wg_config = tmp_path / "artifacts" / "ml-infra-wg.conf"
         calls: list[list[str]] = []
         status_responses = iter(
             [
@@ -255,25 +88,19 @@ class TestRunUpAndDown:
                 return _completed(cmd, returncode=0)
             if "status" in cmd:
                 return next(status_responses)
+            if "cat" in cmd:
+                return _completed(cmd, returncode=0, stdout=_SAMPLE_CLIENT_CONF)
             raise AssertionError(f"Unexpected command: {cmd}")
 
         now = [0.0]
-
-        def monotonic() -> float:
-            return now[0]
-
-        def sleep(seconds: float) -> None:
-            now[0] += seconds
-
         run_up(
             compose_file=Path("compose.tailscale-proxy.yaml"),
-            ssh_config=ssh_config,
-            port=1055,
-            proxy_command="nc -X 5 -x 127.0.0.1:1055 %h %p",
+            wg_config=wg_config,
             timeout_seconds=30.0,
             runner=runner,
-            monotonic=monotonic,
-            sleep=sleep,
+            monotonic=lambda: now[0],
+            sleep=lambda s: now.__setitem__(0, now[0] + s),
+            platform="darwin",
         )
 
         assert calls[0] == [
@@ -283,19 +110,22 @@ class TestRunUpAndDown:
             "compose.tailscale-proxy.yaml",
             "up",
             "-d",
+            "--build",
         ]
-        assert ssh_config.is_file()
-        assert "127.0.0.1:1055" in ssh_config.read_text(encoding="utf-8")
+        assert wg_config.is_file()
+        assert stat.S_IMODE(wg_config.stat().st_mode) == 0o600
+        assert wg_config.read_text(encoding="utf-8") == _SAMPLE_CLIENT_CONF
 
         out = capsys.readouterr().out
         assert "https://login.tailscale.com/a/example123" in out
         assert "ML Infra" in out
         assert "100.64.0.42" in out
+        assert str(wg_config) in out
 
-    def test_run_up_falls_back_to_logs_for_auth_url_when_status_has_empty_url(
+    def test_run_up_falls_back_to_logs_for_auth_url(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ):
-        ssh_config = tmp_path / "config"
+        wg_config = tmp_path / "ml-infra-wg.conf"
         status_responses = iter(
             [
                 _completed(
@@ -307,7 +137,7 @@ class TestRunUpAndDown:
                     [],
                     returncode=0,
                     stdout=json.dumps(
-                        {"BackendState": "Running", "TailscaleIPs": ["100.64.0.99"]}
+                        {"BackendState": "Running", "TailscaleIPs": ["100.64.0.77"]}
                     ),
                 ),
             ]
@@ -323,27 +153,29 @@ class TestRunUpAndDown:
                 return _completed(
                     cmd,
                     returncode=0,
-                    stdout="To authenticate, visit:\n\thttps://login.tailscale.com/a/fromlogs\n",
+                    stdout="To authenticate, visit:\n  https://login.tailscale.com/a/fromlogs\n",
                 )
+            if "cat" in cmd:
+                return _completed(cmd, returncode=0, stdout=_SAMPLE_CLIENT_CONF)
             raise AssertionError(f"Unexpected command: {cmd}")
 
         now = [0.0]
         run_up(
             compose_file=Path("compose.tailscale-proxy.yaml"),
-            ssh_config=ssh_config,
-            port=1055,
-            proxy_command="nc -X 5 -x 127.0.0.1:1055 %h %p",
+            wg_config=wg_config,
             timeout_seconds=30.0,
             runner=runner,
             monotonic=lambda: now[0],
             sleep=lambda s: now.__setitem__(0, now[0] + s),
+            platform="linux",
         )
 
         out = capsys.readouterr().out
         assert "https://login.tailscale.com/a/fromlogs" in out
+        assert "just ts-wg-up" in out
 
-    def test_run_up_times_out_without_modifying_ssh_config(self, tmp_path: Path):
-        ssh_config = tmp_path / "config"
+    def test_run_up_times_out_without_writing_wg_config(self, tmp_path: Path):
+        wg_config = tmp_path / "ml-infra-wg.conf"
 
         def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
             cmd = list(args)
@@ -364,22 +196,22 @@ class TestRunUpAndDown:
         with pytest.raises(TimeoutError, match="Tailscale"):
             run_up(
                 compose_file=Path("compose.tailscale-proxy.yaml"),
-                ssh_config=ssh_config,
-                port=1055,
-                proxy_command="nc -X 5 -x 127.0.0.1:1055 %h %p",
+                wg_config=wg_config,
                 timeout_seconds=2.0,
                 runner=runner,
                 monotonic=lambda: now[0],
                 sleep=lambda s: now.__setitem__(0, now[0] + s),
             )
 
-        assert not ssh_config.exists()
+        assert not wg_config.exists()
 
-    def test_run_down_stops_compose_and_removes_ssh_config_block(self, tmp_path: Path):
-        ssh_config = tmp_path / "config"
-        ssh_config.write_text("Host keep\n    User alice\n", encoding="utf-8")
-        install_ssh_config(ssh_config, "nc -X 5 -x 127.0.0.1:1055 %h %p")
 
+class TestRunDownStatusAndWgToggle:
+    def test_run_down_keeps_wg_config_by_default_and_removes_on_volumes_reset(
+        self, tmp_path: Path
+    ):
+        wg_config = tmp_path / "ml-infra-wg.conf"
+        wg_config.write_text(_SAMPLE_CLIENT_CONF, encoding="utf-8")
         calls: list[list[str]] = []
 
         def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -388,44 +220,89 @@ class TestRunUpAndDown:
 
         run_down(
             compose_file=Path("compose.tailscale-proxy.yaml"),
-            ssh_config=ssh_config,
+            wg_config=wg_config,
+            remove_volumes=False,
+            runner=runner,
+        )
+        assert calls[-1] == [
+            "docker",
+            "compose",
+            "-f",
+            "compose.tailscale-proxy.yaml",
+            "down",
+        ]
+        assert wg_config.exists()
+
+        run_down(
+            compose_file=Path("compose.tailscale-proxy.yaml"),
+            wg_config=wg_config,
             remove_volumes=True,
             runner=runner,
         )
-
-        assert calls == [
-            [
-                "docker",
-                "compose",
-                "-f",
-                "compose.tailscale-proxy.yaml",
-                "--profile",
-                "desktop",
-                "down",
-                "-v",
-            ]
+        assert calls[-1] == [
+            "docker",
+            "compose",
+            "-f",
+            "compose.tailscale-proxy.yaml",
+            "down",
+            "-v",
         ]
-        assert ssh_config.read_text(encoding="utf-8") == "Host keep\n    User alice\n"
+        assert not wg_config.exists()
 
-    def test_cli_ssh_install_and_remove_round_trip(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    def test_run_status_prints_tailscale_and_wireguard_outputs(
+        self, capsys: pytest.CaptureFixture[str]
     ):
-        ssh_config = tmp_path / "config"
-        monkeypatch.delenv("ML_TS_SOCKS5_PORT", raising=False)
+        def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            cmd = list(args)
+            if "tailscale" in cmd:
+                return _completed(cmd, stdout="100.64.0.42 ml-infra-gw linux -")
+            if "wg" in cmd:
+                return _completed(cmd, stdout="interface: wg0\n  listening port: 51820")
+            raise AssertionError(f"Unexpected command: {cmd}")
 
-        rc_install = main(
-            [
-                "ssh-install",
-                "--ssh-config",
-                str(ssh_config),
-                "--proxy-command",
-                "nc -X 5 -x 127.0.0.1:1055 %h %p",
-            ]
+        run_status(compose_file=Path("compose.tailscale-proxy.yaml"), runner=runner)
+        out = capsys.readouterr().out
+        assert "100.64.0.42" in out
+        assert "interface: wg0" in out
+
+    def test_run_wg_toggle_invokes_sudo_wg_quick_on_unix(self, tmp_path: Path):
+        wg_config = tmp_path / "ml-infra-wg.conf"
+        wg_config.write_text(_SAMPLE_CLIENT_CONF, encoding="utf-8")
+        calls: list[list[str]] = []
+
+        def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            calls.append(list(args))
+            return _completed(args, returncode=0)
+
+        run_wg_toggle(
+            "up",
+            wg_config=wg_config,
+            which=lambda name: f"/usr/bin/{name}",
+            runner=runner,
+            platform="linux",
+            geteuid=lambda: 1000,
         )
-        assert rc_install == 0
-        assert BLOCK_START in ssh_config.read_text(encoding="utf-8")
+        assert calls == [["sudo", "/usr/bin/wg-quick", "up", str(wg_config.resolve())]]
 
-        rc_remove = main(["ssh-remove", "--ssh-config", str(ssh_config)])
-        assert rc_remove == 0
-        assert BLOCK_START not in ssh_config.read_text(encoding="utf-8")
-        assert os.path.exists(ssh_config)
+    def test_run_wg_toggle_errors_clearly_when_config_or_wg_quick_missing(
+        self, tmp_path: Path
+    ):
+        with pytest.raises(RuntimeError, match="just ts-up"):
+            run_wg_toggle("up", wg_config=tmp_path / "missing.conf", platform="linux")
+
+        wg_config = tmp_path / "ml-infra-wg.conf"
+        wg_config.write_text(_SAMPLE_CLIENT_CONF, encoding="utf-8")
+        with pytest.raises(RuntimeError, match="wg-quick"):
+            run_wg_toggle(
+                "up",
+                wg_config=wg_config,
+                which=lambda _: None,
+                platform="darwin",
+            )
+
+        with pytest.raises(RuntimeError, match="WireGuard"):
+            run_wg_toggle("up", wg_config=wg_config, platform="win32")
+
+    def test_cli_returns_nonzero_when_wg_config_missing(self, tmp_path: Path):
+        rc = main(["wg-up", "--wg-config", str(tmp_path / "missing.conf")])
+        assert rc == 1

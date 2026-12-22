@@ -71,7 +71,7 @@ Get-Content $HOME\.ssh\id_ed25519.pub
 1. 手元の PC に [Tailscale](https://tailscale.com/download) をインストールし、利用するアカウント（Google / Microsoft / GitHub 等）を用意します。このアカウントの **メールアドレス** を次の `/register` で入力します。
 2. **重要（接続方法は 2 通り）**: すでに自分の個人 Tailnet や別アカウントで Tailscale を使っている場合でも、今回参加する **`ML Infra`** はそれらとは別の独立した Tailnet です。接続方法は次の 2 つから選べます。
    - **方法 A（通常）**: 手元の Tailscale アプリで **`ML Infra`** を選択／**Switch（切替）** して接続します。
-   - **方法 B（Docker プロキシ経由）**: ホスト PC の Tailnet を切り替えずに使いたい場合は、Docker コンテナ側だけで `ML Infra` に参加し、SOCKS5 プロキシジャンプ（SSH / VSCode / Web UI）や `just ts-desktop <IP>`（Sunshine / Moonlight / RDP）で接続できます（手順は [（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B)）。
+   - **方法 B（Docker + ローカル WireGuard 経由）**: ホスト PC の Tailnet を切り替えずに使いたい場合は、Docker コンテナ側だけで `ML Infra` に参加し、ローカル WireGuard トンネルで `192.168.200.0/22` だけを転送します。`ping`・SSH・VSCode・ブラウザ・RDP・Sunshine / Moonlight すべて VM の固定 IP（`192.168.201.x`）そのままで繋がります（手順は [（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B)）。
 
 ### 3. Discord の DM 受信を有効にする
 
@@ -96,8 +96,8 @@ ______________________________________________________________________
      - 初回ログイン時に Tailnet 選択画面が出たら、個人用ではなく **`ML Infra`** を選択してログインしてください。
      - すでに別の Tailnet（個人用や別組織など）に接続中の場合は、タスクバー／メニューバーの Tailscale アイコン → **アカウント（または Switch）** から **`ML Infra`** に切り替えてください（切り替えないと `192.168.201.x` へ接続できません）。
      - CLI を使っている場合は `tailscale switch --list` で一覧を確認し、`tailscale switch <ML InfraのIDまたはアカウント>` で切り替えられます。
-   - **方法 B（任意：ホストの Tailnet を切り替えずに Docker プロキシ経由で接続）**：
-     - 個人 Tailnet を繋ぎっぱなしにしたい場合は、[`compose.tailscale-proxy.yaml`](../compose.tailscale-proxy.yaml) を使って Docker コンテナ側だけで `ML Infra` に参加し、ローカルプロキシ経由で接続できます。詳しい手順は [（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B) を参照してください。
+   - **方法 B（任意：ホストの Tailnet を切り替えずに Docker + WireGuard 経由で接続）**：
+     - 個人 Tailnet を繋ぎっぱなしにしたい場合は、[`compose.tailscale-proxy.yaml`](../compose.tailscale-proxy.yaml) を使って Docker コンテナ側だけで `ML Infra` に参加し、ローカル WireGuard トンネル経由で `192.168.200.0/22` へ直接アクセスできます。詳しい手順は [（任意）ホストの Tailnet を切り替えずに Docker 経由で接続する](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B) を参照してください。
 
 > Tailscale のメールアドレスを後から変更したいときは、再度 `/register` を実行してメールアドレスだけ書き換えます（ユーザー名は変更不可）。
 
@@ -140,7 +140,7 @@ ______________________________________________________________________
 
 ## ステップ 3: VM への接続と開発
 
-**方法 A（Tailscale を `ML Infra` に切替済み）** の状態であれば、割り当てられた固定 IP へ直接接続します。**方法 B（Docker プロキシ経由）** の場合は、[Docker 経由の接続手順](#%E4%BB%BB%E6%84%8F%E3%83%9B%E3%82%B9%E3%83%88%E3%81%AE-tailnet-%E3%82%92%E5%88%87%E3%82%8A%E6%9B%BF%E3%81%88%E3%81%9A%E3%81%AB-docker-%E7%B5%8C%E7%94%B1%E3%81%A7%E6%8E%A5%E7%B6%9A%E3%81%99%E3%82%8B) のとおり `~/.ssh/config` に `ProxyCommand` を設定すれば同じ `ssh` コマンドや VSCode で接続できます（Sunshine / Moonlight・RDP 直結は `just ts-desktop <IP>` で `127.0.0.1` へ接続）。この固定 IP は `/shutdown` や `/start` を繰り返しても **`/destroy` するまで変わりません**。
+**方法 A（Tailscale を `ML Infra` に切替済み）** でも **方法 B（Docker + ローカル WireGuard トンネル ON 済み）** でも、割り当てられた固定 IP（`192.168.201.x`）へそのまま直接接続できます（`~/.ssh/config` の `ProxyCommand` なども不要です）。この固定 IP は `/shutdown` や `/start` を繰り返しても **`/destroy` するまで変わりません**。
 
 ### SSH 接続
 
@@ -279,102 +279,100 @@ ______________________________________________________________________
 
 ## （任意）ホストの Tailnet を切り替えずに Docker 経由で接続する
 
-個人用や別組織の Tailnet をホスト PC で繋ぎっぱなしにしたい場合は、リポジトリ直下の [`compose.tailscale-proxy.yaml`](../compose.tailscale-proxy.yaml) を使って **Docker コンテナ側だけで `ML Infra` Tailnet と Subnet Router 配下（`192.168.201.0/24`〜`203.0/24`）へ参加**できます。
+個人用や別組織の Tailnet をホスト PC で繋ぎっぱなしにしたい場合は、リポジトリ直下の [`compose.tailscale-proxy.yaml`](../compose.tailscale-proxy.yaml) を使って **Docker コンテナ側だけで `ML Infra` Tailnet に参加し、ローカル WireGuard トンネル（`127.0.0.1:51820/udp`）経由で `192.168.200.0/22` だけを転送**できます。
 
-- **既定モード（`just ts-up` / `ts-proxy`）**: 特権不要の userspace モードで SOCKS5 (`127.0.0.1:1055`) / HTTP プロキシ (`127.0.0.1:1056`) を提供します。SSH・VSCode Remote-SSH・Web UI は VM の固定 IP（`192.168.201.x`）そのまま使えます。
-- **デスクトップ転送モード（`just ts-desktop <IP>` / `ts-desktop`）**: Moonlight や RDP クライアントはプロキシ設定を持たず UDP も使うため、ホスト OS のルーティングテーブルを変更せず Docker だけで通すにはローカル転送が必要です。`just ts-desktop <IP>` で指定した 1 台の `desktop` VM へ `127.0.0.1` から TCP / UDP を透過転送します。
+- **一般的なネットワークと同じ感覚で利用可能**: `ping`（ICMP）・SSH（`ProxyCommand` 不要）・VSCode Remote-SSH・ブラウザ・RDP・Sunshine / Moonlight（UDP 含む）すべてが VM の固定 IP（`192.168.201.x`）そのままで繋がります。
+- **普段の Tailnet と共存**: WireGuard は `192.168.200.0/22` のみを受け持つため、ホスト側 Tailscale の `100.64.0.0/10` やインターネット通信・DNS 設定と競合しません。
+- **認証とセキュリティの前提**:
+  - `ml-infra` の Tailscale ACL は `/register` で登録した個人メールアドレス単位で許可しています。コンテナ認証時は **タグ付き Auth Key を使わず**、表示される URL から自分のアカウントで **`ML Infra`** Tailnet を選択してください。
+  - ホスト公開ポートは **`127.0.0.1:51820/udp`（ループバックのみ）** に限定されています。`0.0.0.0` に広げないでください。生成される `artifacts/ml-infra-wg.conf` には秘密鍵が含まれるため共有・コミットしないでください（`artifacts/` は `.gitignore` 済み）。
 
-> **認証とセキュリティの前提**
->
-> - `ml-infra` の Tailscale ACL は `/register` で登録した個人のメールアドレス単位でアクセスを許可しています。コンテナ認証時は **タグ付き Auth Key を使わず**、ログに出る URL から自分のアカウントで **`ML Infra`** Tailnet を選んでログインしてください。
-> - 公開ポートはすべて **`127.0.0.1`（ループバックのみ）** に限定されています。`0.0.0.0` に広げると同じ LAN の第三者が自分の権限で `ML Infra` へ接続できる踏み台になるため変更しないでください。
+### 1. 事前準備（OS 別インストール方法）
 
-### 1. SSH / VSCode / Web UI / RDP（SSH トンネル）— `just ts-up` 一発セットアップ
+手元の PC に Docker と WireGuard クライアントを導入します（`just` を入れると短縮コマンドが使えます）。
 
-Windows では [Git for Windows](https://gitforwindows.org/)（Git Bash）を入れておくと、`justfile` が自動で Git Bash をシェルとして使用し、同梱の `connect.exe` も自動検出されます。
+- **macOS**
 
-1. 次のコマンドを実行します。**コンテナ起動 → 初回ログイン URL 表示・認証待機 → `~/.ssh/config` への `ProxyCommand` 自動追記**まで一発で完了します。
+  - Docker: [Docker Desktop](https://www.docker.com/products/docker-desktop/) または [OrbStack](https://orbstack.dev/)
+  - WireGuard（どちらか一方）:
+    - **GUI アプリ（おすすめ・`sudo` 不要）**: App Store から [WireGuard](https://apps.apple.com/app/wireguard/id1451685025) をインストール
+    - **CLI (`wg-quick`)**: `brew install wireguard-tools`
+  - `just`（任意）: `brew install just`
+
+- **Windows**
+
+  - Docker: [Docker Desktop](https://www.docker.com/products/docker-desktop/)（WSL2 バックエンド）
+  - シェル・補助ツール: [Git for Windows](https://gitforwindows.org/)（`justfile` のシェルとして使用）、Python 3.12+、`just`（任意: `winget install Casey.Just`）
+  - WireGuard: [WireGuard for Windows](https://www.wireguard.com/install/) をインストール（または `winget install WireGuard.WireGuard`）
+
+- **Linux**
+
+  - Docker: Docker Engine + Docker Compose プラグイン、`just`（任意）
+  - WireGuard（`wireguard-tools`）:
+    - Debian / Ubuntu: `sudo apt update && sudo apt install -y wireguard-tools`
+    - Fedora: `sudo dnf install -y wireguard-tools`
+    - Arch Linux: `sudo pacman -S wireguard-tools`
+
+### 2. ゲートウェイ起動と WireGuard 接続
+
+1. ゲートウェイを起動します（**ビルド・起動 → 初回 Tailscale ログイン待機 → `artifacts/ml-infra-wg.conf` 自動生成**まで一発で進みます）。
 
    ```bash
    just ts-up
+   # just がない場合: python3 provision/tailscale_proxy/proxy_ctl.py up（Windows は python）
    ```
 
-   - **初回のみ**: コンソールに認証 URL（`https://login.tailscale.com/...`）が表示されるので、ブラウザで開いて自分のアカウントで **`ML Infra`** Tailnet を選択してログインしてください。認証が完了すると自動で続きの処理へ進みます（状態は Docker ボリュームに永続化されるため、2 回目以降はログイン不要で即完了します）。
-   - `~/.ssh/config` には管理マーカー（`# >>> ml-infra tailscale-proxy >>>`）付きで `Match host 192.168.200.*,192.168.201.*,192.168.202.*,192.168.203.*` ブロックが安全に追記されます。IP 直指定だけでなく既存の `Host ml-1`（`HostName 192.168.201.x`）エイリアスや VSCode Remote-SSH でもそのまま有効になります（既存の他設定は変更しません。`~/.ssh/config` を触りたくない場合は `just ts-up --skip-ssh-config`）。
+   - **初回のみ**: コンソールに `https://login.tailscale.com/...` が表示されるので、ブラウザで開いて自分のアカウントで **`ML Infra`** Tailnet を選択してログインしてください。状態は Docker ボリュームに永続化されるため、2 回目以降はログイン不要で即完了します。
 
-2. これでホストの Tailnet を切り替えずに、VM の固定 IP（`192.168.201.x`）そのままで SSH や VSCode が使えます。
+2. ホストの WireGuard トンネルを ON にします。
 
-   ```bash
-   # SSH（既存の Host エイリアスでも接続可）
-   ssh alice@192.168.201.12
+   - **macOS / Windows（GUI アプリ）**: 初回のみ WireGuard アプリの **「ファイルからトンネルをインポート」** で `artifacts/ml-infra-wg.conf` を読み込み、トグルを **ON（有効化）** にします（鍵はボリュームに永続化されるため、2 回目以降はトグル ON/OFF だけで使えます）。
 
-   # SSH トンネルで RDP 接続する場合（127.0.0.1:13389 へ接続）
-   ssh -N -L 13389:127.0.0.1:3389 alice@192.168.201.12
-   ```
-
-   Web UI はブラウザのプロキシ拡張（FoxyProxy 等）で `192.168.200.0/22` を SOCKS5 `127.0.0.1:1055`（または HTTP `127.0.0.1:1056`）に向けるか、`curl -x http://127.0.0.1:1056 ...` で開けます。
-
-   > `just` がない環境では `python3 provision/tailscale_proxy/proxy_ctl.py up`（Windows は `python`）で同じセットアップを実行できます。
-
-### 2. Sunshine / Moonlight（＋RDP 直結）— `just ts-desktop <IP>`
-
-Moonlight や RDP アプリは SOCKS5 プロキシ設定を持たず、Sunshine は UDP ストリーミング（`47998–48000`, `48002`, `48010/udp`）も使います。`just ts-desktop <IP>` を実行すると、`ts-proxy` の SSH 接続を切らずに `desktop` VM 用の TCP / UDP 透過転送コンテナ（`ts-desktop`）を起動できます。
-
-1. 接続先 VM の固定 IP を渡して起動します（`just` がない場合は `ML_DESKTOP_HOST=192.168.201.12 docker compose -f compose.tailscale-proxy.yaml --profile desktop up -d`）。
-
-   ```bash
-   just ts-desktop 192.168.201.12
-   ```
-
-2. **初回のみ** `ts-desktop` のログに表示される認証 URL から **`ML Infra`** Tailnet へログインします（状態は `ml-infra-tailscale-desktop-state` ボリュームに保存されます）。
-
-   ```bash
-   just ts-logs ts-desktop
-   ```
-
-3. 手元のクライアントから **`127.0.0.1`** へ接続します。
-
-   - **Sunshine / Moonlight**: Moonlight アプリでホスト **`127.0.0.1`** を追加します。初回ペアリングはブラウザで `https://127.0.0.1:47990` を開き、DM で届いた一時パスワードでログインして PIN を入力します。
-   - **RDP**: `127.0.0.1:3389` へそのまま接続できます（ポートが競合する場合は `ML_RDP_PORT=13389 just ts-desktop 192.168.201.12` のように変更できます）。
-
-4. 接続先 VM の切替・終了:
-
-   - 別の VM に切り替えたいときは `just ts-desktop <別のVM IP>` を実行するだけです。`ts-desktop` だけが再作成され、**再ログイン不要かつ `ts-proxy` の SSH / VSCode セッションも維持**されます。
-
-   - 使い終わってローカルの Sunshine / RDP ポートを解放したいときは `ts-desktop` だけ停止できます。
+   - **Linux / macOS（CLI）**:
 
      ```bash
-     just ts-desktop-stop
+     just ts-wg-up
      ```
 
-### 3. 状態確認・カスタマイズ・リセット
+3. 疎通確認と接続を行います。
 
-- **接続状態と Subnet Route 受信の確認**:
+   ```bash
+   ping -c 2 10.200.200.1     # ホスト ↔ Docker ゲートウェイの疎通確認
+   ping -c 2 192.168.201.12   # 稼働中の自分の VM への疎通確認
+   ssh alice@192.168.201.12   # SSH・VSCode・RDP・Moonlight すべて通常どおり IP 指定で接続可
+   ```
+
+### 3. 状態確認・停止・カスタマイズ・リセット
+
+- **接続状態（Tailscale + WireGuard `wg0`）とログの確認**:
 
   ```bash
   just ts-status
+  just ts-logs
+  ```
+
+- **停止・リセット**:
+
+  ```bash
+  # CLI の場合はトンネルを落とす（GUI アプリの場合はトグル OFF）
+  just ts-wg-down
+
+  # コンテナ停止（Tailscale 認証と WireGuard 鍵は保持）
+  just ts-down
+
+  # 認証状態と WireGuard 鍵を初期化する場合（次回 just ts-up 後に GUI へ再インポートが必要）
+  just ts-down -v
   ```
 
 - **主な環境変数**（必要に応じて上書き可）:
 
-  | 環境変数                 | 既定値             | 用途                                       |
-  | ------------------------ | ------------------ | ------------------------------------------ |
-  | `ML_TS_SOCKS5_PORT`      | `1055`             | ホスト `127.0.0.1` の SOCKS5 ポート        |
-  | `ML_TS_HTTP_PROXY_PORT`  | `1056`             | ホスト `127.0.0.1` の HTTP プロキシポート  |
-  | `ML_TS_PROXY_HOSTNAME`   | `ml-infra-proxy`   | Tailnet 上に表示される `ts-proxy` ノード名 |
-  | `ML_DESKTOP_HOST`        | （必須・既定なし） | `ts-desktop` の転送先 VM IP                |
-  | `ML_RDP_PORT`            | `3389`             | ホスト `127.0.0.1` の RDP 転送ポート       |
-  | `ML_TS_DESKTOP_HOSTNAME` | `ml-infra-desktop` | Tailnet 上に表示される `ts-desktop` 名     |
+  | 環境変数               | 既定値        | 用途                                       |
+  | ---------------------- | ------------- | ------------------------------------------ |
+  | `ML_WG_PORT`           | `51820`       | ホスト `127.0.0.1` の WireGuard UDP ポート |
+  | `ML_WG_MTU`            | `1280`        | WireGuard トンネル MTU（Tailscale 整合値） |
+  | `ML_TS_PROXY_HOSTNAME` | `ml-infra-gw` | Tailnet 上に表示されるゲートウェイ名       |
 
-- **停止・`~/.ssh/config` 自動撤去・認証リセット**:
-
-  ```bash
-  # 停止（~/.ssh/config の管理ブロックも自動で削除され、方法 A へそのまま戻せます）
-  just ts-down
-
-  # 認証状態を消して最初からやり直す場合
-  just ts-down -v
-  ```
+> ホスト側の個人 Tailscale で **Exit Node** を有効にしている環境では、個人側 Tailscale が `192.168.200.0/22` の経路より優先される場合があります。繋がらない場合は Exit Node を一時 OFF にして確認してください。
 
 ______________________________________________________________________
 
@@ -392,8 +390,8 @@ ______________________________________________________________________
 
 ## よくあるトラブルと対処法
 
-- **`ssh` がタイムアウトして `192.168.201.x` に繋がらない**
-  1. 手元の Tailscale アプリが **`ML Infra`** に切り替わっているか確認してください（個人用など別 Tailnet のままだと接続できません。Tailscale メニューから Switch で **`ML Infra`** を選択してください）。Docker プロキシ経由（方法 B）を使っている場合は、`ts-proxy` コンテナが起動・認証済みであることと `~/.ssh/config` の `ProxyCommand` を確認してください。
+- **`ssh` や `ping` がタイムアウトして `192.168.201.x` に繋がらない**
+  1. **方法 A** の場合は、手元の Tailscale アプリが **`ML Infra`** に切り替わっているか確認してください（個人用など別 Tailnet のままだと接続できません）。**方法 B（Docker + WireGuard）** の場合は、`just ts-status` で Tailscale 接続と `wg0` を確認し、ホストの WireGuard トンネルが ON になっているか確認してください（`ping 10.200.200.1` でゲートウェイ到達を確認できます）。
   2. `/status mine` で対象 VM が `running` になっているか確認してください（期限切れで `stopped` になっていれば `/start` で再開できます）。
 - **`Permission denied (publickey)` が出る**
   - `/key list` で手元の公開鍵が登録されているか確認し、なければ `/key add` で追加してください。
