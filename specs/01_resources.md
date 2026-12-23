@@ -77,17 +77,17 @@
 ### 5.2 `machines.yaml` の定義形式
 
 - 物理ハードウェアの詳細（CPU コア数、RAM 容量、各 GPU の具体的な PCI バスアドレス `0000:01:00` 等）は、Proxmox インストール後の自動受け入れ（`10_machine_onboarding.md`）で Proxmox API から自動検出して `nodes.inventory` に記録する。人が `nodes:` に書くのは **`ip`・`mac`・`install_disk`・期待する搭載 GPU 枚数マップ `gpus`**（および任意の `extra_pools`・`allow_flavors`・ノード別 GPU 電力上限上書き `power_limit_watts`）だけでよい（特定の PCI アドレスを明示制限したい場合のみ `pci_devices` を任意指定する）
-- 電源容量超過を抑えるため、GPU 電力制限（Power Limit）は `gpu_types.<type>.power_limit_watts` で既定上限（W）を定義し、電源制約が厳しい特定ノードのみ `nodes.<node>.power_limit_watts` で GPU 種別ごとに上書きする（優先順位: ノード個別 > GPU 種別既定）
+- 電源容量超過を抑えるため、GPU 電力制限（Power Limit）は基本未設定（制限なし）とし、電源容量が厳しい特別なマルチ GPU サーバー等でのみ `nodes.<node>.power_limit_watts`（必要に応じて `gpu_types.<type>.power_limit_watts`）を追記する（優先順位: ノード個別 > GPU 種別既定）
 - Flavor の `gpus` も同様に `{ <gpu_type>: <枚数> }` のマップで表すことで、「同種 GPU N 枚（`4090-4` 等）」も「異種 GPU セット（`radeon-set` = R9700 + 9060XT）」も特別扱いなく同一構造で表現する
 
 ```yaml
 gpu_types:
-  rtx-4060:         { vendor: nvidia, vram_gb: 8,  power_limit_watts: 115 }
-  rtx-5070ti:       { vendor: nvidia, vram_gb: 16, power_limit_watts: 250 }
-  rtx-4090:         { vendor: nvidia, vram_gb: 24, power_limit_watts: 350 }
-  rtx-3070:         { vendor: nvidia, vram_gb: 8,  power_limit_watts: 180 }
-  radeon-pro-r9700: { vendor: amd,    vram_gb: 32, power_limit_watts: 250 }
-  rx-9060xt:        { vendor: amd,    vram_gb: 16, power_limit_watts: 150 }
+  rtx-4060:         { vendor: nvidia, vram_gb: 8 }
+  rtx-5070ti:       { vendor: nvidia, vram_gb: 16 }
+  rtx-4090:         { vendor: nvidia, vram_gb: 24 }
+  rtx-3070:         { vendor: nvidia, vram_gb: 8 }
+  radeon-pro-r9700: { vendor: amd,    vram_gb: 32 }
+  rx-9060xt:        { vendor: amd,    vram_gb: 16 }
 
 nodes:
   pve-4060-a:
@@ -111,7 +111,6 @@ nodes:
       hdd:  { device: "/dev/disk/by-id/ata-10tb-...", kind: lvmthin, vm_quota_gb: 2000 }
     allow_flavors: [4060-2]                          # 切り分けず 2 枚セット枠のみ許可
     gpus: { rtx-4060: 2 }
-    power_limit_watts: { rtx-4060: 100 }             # 電源容量に応じたノード個別上書き（任意）
 
   pve-radeon-a:
     ip: 192.168.200.24
@@ -126,7 +125,9 @@ nodes:
     install_disk: "/dev/disk/by-id/nvme-..."
     gpus: { rtx-5070ti: 1 }
 
-  # 今後追加: pve-4090-a (gpus: { rtx-4090: 6 }), pve-3070-a (gpus: { rtx-3070: 8 })
+  # 今後追加:
+  # pve-4090-a (gpus: { rtx-4090: 6 }, power_limit_watts: { rtx-4090: 300 })
+  # pve-3070-a (gpus: { rtx-3070: 8 }, power_limit_watts: { rtx-3070: 180 })
 
 flavors:
   4060-1:     { gpus: { rtx-4060: 1 },                       vcpus: 12, ram_gb: 48,  disk_gb: 120 }

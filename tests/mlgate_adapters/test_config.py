@@ -301,10 +301,6 @@ class TestRepoDeclarativeFiles:
 
         parsed = parse_machines_data(cast(dict[str, object], raw))
         assert len(parsed.gpu_types) >= 1
-        assert all(
-            g.power_limit_watts is not None and g.power_limit_watts > 0
-            for g in parsed.gpu_types.values()
-        )
         assert len(parsed.flavors) >= 1
 
     def test_prometheus_alert_rules_cover_all_spec_alerts(self):
