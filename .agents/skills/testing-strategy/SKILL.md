@@ -8,7 +8,7 @@ description: ml-infra のテスト戦略。3 段階テスト（単体・結合�
 ## 3 段階の検証
 
 1. **単体・契約テスト（`just test` / PR の CI）**：コアのユースケース・スケジューラ・状態遷移・検証・権限、`render` のスナップショット、Discord / Proxmox / HTTP / SMB / Tailscale / Prometheus アダプタの契約テスト、hook と import 層の検査。Discord や実マシンなしで数秒で完了する
-2. **結合試験（`@pytest.mark.e2e` / Proxmox VE 上の VM 群）**：`mlgatectl`（CLI アダプタ）経由で `t-gate`・`t-smb`・使い捨て単体 Proxmox VE（`local-zfs` + `fast` + `hdd`）・Ubuntu VM・Prometheus/Alertmanager・restic を検証する
+2. **結合試験（`@pytest.mark.e2e` / Proxmox VE 上の VM 群）**：`mlgatectl`（CLI アダプタ）経由で `t-gate`・`t-smb`・使い捨て単体 Proxmox VE（`local-zfs` + `fast` + `hdd`）・Debian 13 VM・Prometheus/Alertmanager・restic を検証する
 3. **実機確認**：本物の GPU マシン 1 台での無人 Proxmox 導入・VFIO パススルー着脱・`desktop` VM（RDP / Sunshine）確認
 
 ## 基本原則

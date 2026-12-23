@@ -18,9 +18,9 @@ ______________________________________________________________________
 
 - `#ml-status`（または `/status` / `/status mine`）で空いている GPU 枠を確認し、`/request flavor:4060-1 duration:1d` のようにリクエストします（期間は `1h`〜`14d`、省略時は `1d`）。
   - **イメージ選択（`image:`）**:
-    - `default`（省略時）: Ubuntu 24.04 ＋ GPU ドライバ（`nvidia-smi` / `amd-smi`）＋ Docker ＋ `uv` 入り
+    - `default`（省略時）: Debian 13 ＋ GPU ドライバ（`nvidia-smi` / `amd-smi`）＋ Docker ＋ `uv` 入り
     - `desktop`: 上に加えてリモートデスクトップ（RDP / Sunshine。一時パスワード再発行は `/desktop <VM名>`）入り
-    - `raw`: 何も入っていない素の Ubuntu（NAS 自動マウントなし）
+    - `raw`: 何も入っていない素の Debian 13（NAS 自動マウントなし）
 - 空きがあれば数十秒で自分専用の VM が立ち上がり、**固定 IP（`192.168.201.x`〜`203.x`）** と `ssh` コマンドが表示されます（満杯なら先着予約になり、空き次第自動で起動して DM が届きます）。
 - VM の中は自分専用の Linux です。**`sudo apt install ...` も Docker も `sudo reboot` も自由に使えます。**
 

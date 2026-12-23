@@ -24,7 +24,7 @@ Linux ホスト（x86-64、/dev/kvm、nested virtualization 有効）
    └─ VM: 使い捨て単体 Proxmox VE（試験セグメント 192.168.248.0/22、local-zfs + fast + hdd）
       ├─ t-gate        (ml-gate: CLI mlgatectl / レジストリ / 無人導入 HTTP / Prometheus)
       ├─ t-smb         (標準 Debian Samba ゲートウェイ: 個人 /nas と Sticky Bit 付き /datasets)
-      ├─ tpl-ubuntu-*  (ゲスト VM テンプレート。偽 nvidia-smi / amd-smi 入り)
+      ├─ tpl-debian-*  (ゲスト VM テンプレート。偽 nvidia-smi / amd-smi 入り)
       └─ <動的生成 VM> (ml-gate が Proxmox API で作成・起動・停止・複製・破棄する貸し出し VM)
 ```
 

@@ -186,7 +186,7 @@ scp_to_pve "e2e/fake-bin/rocm-smi" "/var/lib/mlgate-templates/rocm-smi"
 
 ssh_pve "bash -eu -s" <<'REMOTE_PVE_TPL_EOF'
 STAGE=/var/lib/mlgate-templates
-BASE_IMG=/var/lib/vz/template/iso/noble-server-cloudimg-amd64.img
+BASE_IMG=/var/lib/vz/template/iso/debian-13-generic-amd64.qcow2
 chmod 0755 "${STAGE}/mlgate-guest-init" "${STAGE}/mlgate-desktop-init" \
     "${STAGE}/mlgate-gpu-metrics" "${STAGE}/nvidia-smi" "${STAGE}/rocm-smi"
 
@@ -249,7 +249,12 @@ build_tpl() {
         /usr/sbin/qm destroy "${vmid}" --purge 1 --destroy-unreferenced-disks 1
     fi
 
-    cp -f "${BASE_IMG}" "${work_img}"
+    if [ "${kind}" = "raw" ]; then
+        cp -f "${BASE_IMG}" "${work_img}"
+    else
+        qemu-img create -f qcow2 "${work_img}" 10G
+        virt-resize --expand /dev/sda1 "${BASE_IMG}" "${work_img}"
+    fi
 
     cat > "${custom_sh}" <<'CUSTOM_COMMON_HEAD'
 #!/bin/sh
@@ -297,6 +302,7 @@ CUSTOM_DESKTOP
     fi
 
     cat >> "${custom_sh}" <<'CUSTOM_TAIL'
+apt-get clean
 rm -f /etc/apt/apt.conf.d/02proxy
 cloud-init clean --logs || true
 truncate -s 0 /etc/machine-id
@@ -354,10 +360,10 @@ CUSTOM_TAIL
     rm -f "${work_img}" "${custom_sh}"
 }
 
-build_tpl 9000 tpl-ubuntu-raw raw
-build_tpl 9001 tpl-ubuntu-default-nvidia default-nvidia
-build_tpl 9011 tpl-ubuntu-default-amd default-amd
-build_tpl 9002 tpl-ubuntu-desktop-nvidia desktop-nvidia
+build_tpl 9000 tpl-debian-raw raw
+build_tpl 9001 tpl-debian-default-nvidia default-nvidia
+build_tpl 9011 tpl-debian-default-amd default-amd
+build_tpl 9002 tpl-debian-desktop-nvidia desktop-nvidia
 REMOTE_PVE_TPL_EOF
 
 echo "==> Provisioning t-gate (${IP_GATE})..."

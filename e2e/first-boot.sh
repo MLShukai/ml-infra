@@ -8,8 +8,8 @@ E2E_GW_IP="192.168.248.1"
 E2E_NODE_CIDR="192.168.250.20/22"
 E2E_SUBNET="192.168.248.0/22"
 INFRA_TEMPLATE_VMID=9900
-UBUNTU_IMG_URL="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
-UBUNTU_IMG_PATH="/var/lib/vz/template/iso/noble-server-cloudimg-amd64.img"
+DEBIAN_IMG_URL="https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
+DEBIAN_IMG_PATH="/var/lib/vz/template/iso/debian-13-generic-amd64.qcow2"
 FAST_DISK="/dev/disk/by-id/virtio-mlgate-fast"
 HDD_DISK="/dev/disk/by-id/virtio-mlgate-hdd"
 TOKEN_ENV_FILE="/root/pve-e2e-token.env"
@@ -209,16 +209,16 @@ if [ ! -f "${TOKEN_ENV_FILE}" ]; then
     chmod 0600 "${TOKEN_ENV_FILE}"
 fi
 
-# 5. Cache Ubuntu 24.04 Cloud Image and create infra template VM (ID 9900) on local-zfs.
-mkdir -p "$(dirname "${UBUNTU_IMG_PATH}")"
-if [ ! -s "${UBUNTU_IMG_PATH}" ]; then
-    curl -fsSL "${UBUNTU_IMG_URL}" -o "${UBUNTU_IMG_PATH}.tmp"
-    mv "${UBUNTU_IMG_PATH}.tmp" "${UBUNTU_IMG_PATH}"
+# 5. Cache Debian 13 (Trixie) Cloud Image and create infra template VM (ID 9900) on local-zfs.
+mkdir -p "$(dirname "${DEBIAN_IMG_PATH}")"
+if [ ! -s "${DEBIAN_IMG_PATH}" ]; then
+    curl -fsSL "${DEBIAN_IMG_URL}" -o "${DEBIAN_IMG_PATH}.tmp"
+    mv "${DEBIAN_IMG_PATH}.tmp" "${DEBIAN_IMG_PATH}"
 fi
 
 if ! qm status "${INFRA_TEMPLATE_VMID}" >/dev/null 2>&1; then
     WORK_IMG="/tmp/infra-9900.img"
-    cp -f "${UBUNTU_IMG_PATH}" "${WORK_IMG}"
+    cp -f "${DEBIAN_IMG_PATH}" "${WORK_IMG}"
     virt-customize -a "${WORK_IMG}" \
         --install qemu-guest-agent,openssh-server,cloud-init \
         --run-command "systemctl enable qemu-guest-agent ssh || systemctl enable qemu-guest-agent sshd || true" \
@@ -226,7 +226,7 @@ if ! qm status "${INFRA_TEMPLATE_VMID}" >/dev/null 2>&1; then
         --run-command "truncate -s 0 /etc/machine-id && rm -f /etc/ssh/ssh_host_*"
 
     /usr/sbin/qm create "${INFRA_TEMPLATE_VMID}" \
-        --name e2e-infra-ubuntu-2404 \
+        --name e2e-infra-debian-13 \
         --memory 2048 \
         --cores 2 \
         --machine q35 \
