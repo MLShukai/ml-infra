@@ -17,9 +17,10 @@
 
 | `image` 指定 | Proxmox 上のテンプレート名（予約 VMID） | 中身 |
 |---|---|---|
-| **`default`（既定）** | `tpl-ubuntu-default-nvidia`（`9001`）<br>`tpl-ubuntu-default-amd`（`9011`） | `raw` に加え、GPU ドライバ（`nvidia-smi` または `amd-smi` / `rocm-smi` が通る状態）、Docker Engine（GPU ランタイム設定済み）、`uv` 等の最小限の CLI ツールを入れたもの。**PyTorch などの上位ライブラリは入れない** |
+| **`default`（既定）** | `tpl-ubuntu-default-nvidia`（`9001`）<br>`tpl-ubuntu-default-amd`（`9011`） | Ubuntu 24.04 Cloud Image に GPU ドライバ（`nvidia-smi` または `amd-smi` / `rocm-smi` が通る状態）、GPU 電力制限ヘルパー（`mlgate-gpu-power-limit`）、Docker Engine（GPU ランタイム設定済み）、`uv` 等の最小限の CLI ツールを入れたもの。**PyTorch などの上位ライブラリは入れない** |
 | **`desktop`** | `tpl-ubuntu-desktop-nvidia`（`9002`）<br>`tpl-ubuntu-desktop-amd`（`9012`） | `default` の上に GNOME（Wayland）、仮想モニター EDID、GNOME Remote Desktop（RDP）、Sunshine を追加したもの（`11_remote_desktop.md`） |
-| **`raw`** | `tpl-ubuntu-raw`（`9000`） | 公式の Ubuntu 24.04 Server Cloud Image に `qemu-guest-agent` のみを入れた素のイメージ（GPU ドライバ・Docker・自動マウント設定なし） |
+
+※ 全 VM で GPU 電力制限と監視を確実に適用するため、ドライバ未導入の `raw` イメージ（旧 `9000`）は廃止した。
 
 ## 3. 各テンプレートの構成詳細
 
@@ -31,14 +32,15 @@
 ### 3.2 `default` に入れる最小限のもの
 
 1. **GPU ドライバとコンテナランタイム**
-   - **`nvidia` 版**: NVIDIA 公式リポジトリの open カーネルモジュール版ドライバ（580 系以降、`nvidia-smi` 動作、GPU プロファイラ非特権許可 `NVreg_RestrictProfilingToAdminUsers=0`）＋ `nvidia-container-toolkit`
+   - **`nvidia` 版**: NVIDIA 公式リポジトリの open カーネルモジュール版ドライバ（580 系以降、`nvidia-smi` 動作、`nvidia-persistenced` 有効化、GPU プロファイラ非特権許可 `NVreg_RestrictProfilingToAdminUsers=0`）＋ `nvidia-container-toolkit`
    - **`amd` 版**: AMD 公式リポジトリの `amdgpu` ドライバと ROCm ランタイム最小セット（Radeon AI PRO R9700 / RX 9060 XT で `amd-smi`・`rocm-smi` と `--device /dev/kfd --device /dev/dri` コンテナが動く構成、`render`・`video` グループ付与）
 2. **Docker Engine**: 公式リポジトリの `docker-ce`、`docker-compose-plugin`
 3. **最小限のツール**:
    - Python パッケージ管理: **`uv`**（`/usr/local/bin/uv`）
    - 基本 CLI: `git`、`git-lfs`、`curl`、`wget`、`tmux`、`vim`、`htop`、`nvtop`、`jq`、`rsync`、`unzip`、`build-essential`
    - ストレージマウント用: `cifs-utils`（`~/nas`・`~/datasets` マウント用）
-   - 監視用: `prometheus-node-exporter`（textfile collector 有効）＋ 1 分ごとに GPU 使用率・VRAM・温度を書き出す軽量 systemd timer（`04_status_spec.md`）
+   - GPU 電力制限: `/usr/local/sbin/mlgate-gpu-power-limit` ＋ VM 再起動時自動適用用 `mlgate-gpu-power-limit.service`
+   - 監視用: `prometheus-node-exporter`（textfile collector 有効）＋ 1 分ごとに GPU 使用率・VRAM・温度・電力・電力上限を書き出す軽量 systemd timer（`04_status_spec.md`）
 
 ## 4. Cloud-Init ＋ QEMU Guest Agent による起動時構成とホーム直下マウント
 
@@ -47,8 +49,9 @@
 1. **Proxmox 標準 Cloud-Init API パラメータ**:
    - 固定 IP（`ipconfig0: ip=192.168.201.x/22,gw=192.168.200.1`）、DNS（`nameserver: 192.168.200.1`）、ホスト名（`<username>-<slug>`）、初期ユーザー（`ciuser: <username>`）、登録済み全 SSH 公開鍵（`sshkeys`）を設定する（テンプレート側で既定の `ubuntu` ユーザー作成は無効化しておく）
 2. **VM 起動直後（Tailscale ACL 開放前）の QEMU Guest Agent 実行**:
-   - **UID / GID の統一**: `<username>` アカウントとホームディレクトリの UID / GID をレジストリの `users.uid`（`20000`〜`59999`）に揃え、`sudo NOPASSWD: ALL` とグループ（`default` / `desktop` では `docker`、AMD では加えて `render`・`video`）を設定する
-   - **ホーム直下（`~/`）への直接マウント（`default` / `desktop` のみ）**:
+   - **UID / GID の統一**: `<username>` アカウントとホームディレクトリの UID / GID をレジストリの `users.uid`（`20000`〜`59999`）に揃え、`sudo NOPASSWD: ALL` とグループ（`docker`、AMD では加えて `render`・`video`）を設定する
+   - **GPU 電力制限の適用**: `machines.yaml`（ノード個別上書き > GPU 種別既定値）から解決した電力上限を `/etc/mlgate/power-limit.json` に原子的に書き出し、`/usr/local/sbin/mlgate-gpu-power-limit --apply` を即時実行する（以降の VM 内 `sudo reboot` 時も `mlgate-gpu-power-limit.service` が自動再適用する）
+   - **ホーム直下（`~/`）への直接マウント**:
      - シンボリックリンクではなく本物のディレクトリとして `/etc/fstab` に登録してマウントする（未マウント時のローカルディスク誤書き込みを防ぐため、マウント前の空ディレクトリは読み取り専用属性にする）
      - **`~/fast`**: `extra_pools.fast` 由来の追加ディスク（`scsi1`）があれば、未フォーマット時のみ `mkfs.ext4` し、`/home/<username>/fast` にマウントして所有者を `<uid>:<uid>` にする
      - **`~/hdd`**: `extra_pools.hdd` 由来の追加ディスク（`scsi2`）があれば、未フォーマット時のみ `mkfs.ext4` し、`/home/<username>/hdd` にマウントして所有者を `<uid>:<uid>` にする

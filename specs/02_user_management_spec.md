@@ -180,7 +180,7 @@ CREATE TABLE events (
 - **引数**:
   - `flavor`: `machines.yaml` に定義された Flavor 名（例: `4060-1`, `4060-2`, `radeon-set`, `5070ti-1`, `4090-2`）
   - `duration`: `^\d+[hdw]$`。省略時は `request.default_duration`（既定 `1d`、範囲 `1h`〜`14d`）
-  - `image`: `default`（既定）| `desktop` | `raw`（内容は `03_vm_templates.md`）
+  - `image`: `default`（既定）| `desktop`（内容は `03_vm_templates.md`）
   - `name`: 任意の識別名（省略時は `<username>-<連番>`）
 - **上限チェック**: 未破棄 VM 数が `vm.max_per_user`（既定 5 台）に達している場合はエラーを返す
 - **動作**:
@@ -255,7 +255,7 @@ CREATE TABLE events (
 
 ## 9. ホーム直下のストレージ構成と `ml-smb`（NAS 連携）
 
-利用者が SSH ログインしてすぐ `ls` で全ストレージを把握でき、`find ~/fast` 等でシンボリックリンクの罠を踏まないよう、**すべての追加ストレージはホーム直下（`/home/<username>/...`）に直接マウント** する（`raw` イメージを除く）。
+利用者が SSH ログインしてすぐ `ls` で全ストレージを把握でき、`find ~/fast` 等でシンボリックリンクの罠を踏まないよう、**すべての追加ストレージはホーム直下（`/home/<username>/...`）に直接マウント** する。
 
 | マウント先 | 実体の場所 | 寿命と保護の仕組み |
 |---|---|---|

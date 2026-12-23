@@ -105,7 +105,7 @@ ______________________________________________________________________
 4. **初回起動後の自動受け入れ（`POST /pve-firstboot`）**
 
    - Proxmox VE の初回起動時、`[first-boot]` フックが `http://192.168.200.2:8880/pve-firstboot` を呼び出します。
-   - `node.state == "installing"` の場合のみ `ml-gate` が自動受け入れ（`onboard_node`）を開始し、API トークン発行・`fast`/`hdd` プール構築・IOMMU/VFIO 構成・PCIe/IOMMU グループ検証・Proxmox Firewall と `node_exporter` 設定・Ubuntu 24.04 テンプレート（`9000`–`9012`）構築・スモークテストまでを一貫して実行し、完了すると `state = 'active'` で公開されます。
+   - `node.state == "installing"` の場合のみ `ml-gate` が自動受け入れ（`onboard_node`）を開始し、API トークン発行・`fast`/`hdd` プール構築・IOMMU/VFIO 構成・PCIe/IOMMU グループ検証・Proxmox Firewall と `node_exporter` 設定・Ubuntu 24.04 テンプレート（`9001`–`9012`）構築・スモークテストまでを一貫して実行し、完了すると `state = 'active'` で公開されます。
 
 ______________________________________________________________________
 

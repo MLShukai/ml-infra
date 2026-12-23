@@ -27,7 +27,7 @@ Discord から自分専用の GPU VM を借りて、SSH・VSCode・リモート�
 
 - 全体の流れ・事前準備（SSH 鍵作成・Tailscale の **`ML Infra`** 選択／Switch・DM 設定）
 - 初回登録 (`/register`) と **`ML Infra`** Tailnet への参加・切替
-- 空き確認・GPU VM 作成 (`/request`・`default` / `desktop` / `raw` の選び方)
+- 空き確認・GPU VM 作成 (`/request`・`default` / `desktop` の選び方)
 - VM への接続（SSH・VSCode Remote-SSH・RDP / Sunshine・Docker + WireGuard 経由）
 - フォルダ構成とデータの寿命（`~`・`~/fast`・`~/hdd`・`~/nas`・`~/datasets`）
 - 日常の VM 管理（停止・再開・延長・複製・破棄・SSH 鍵管理）
