@@ -27,4 +27,4 @@
 - **仮想モニター（ヘッドレス描画）**: パススルーされた GPU に物理モニターが刺さっていなくても高解像度で Wayland セッションが立ち上がるよう、テンプレート内に仮想 EDID と DRM カーネルオプション（NVIDIA / AMD それぞれのヘッドレス出力設定）を組み込んでおく。物理ダミープラグは不要とする
 - **自動ログインとセッション起動**: VM 起動時に Cloud-Init / QEMU Guest Agent が利用者を GDM 自動ログインに設定して GNOME セッションを立ち上げ、ランダム生成した一時パスワードを `grdctl`（RDP）と Sunshine に設定する
 - **セキュリティ**: Tailscale ACL により、その VM が `running` の間も **所有者本人（と管理者）以外の Tailnet メンバーからはその VM の IP（`3389` や Sunshine ポートを含む全ポート）へパケットが届かない**。さらに起動のたびに一時パスワードを更新する二重防御とする
-- **中に入れる主なソフト**: `gdm3`、GNOME 最小構成（`gnome-session`、`gnome-shell`、`nautilus`、`gnome-terminal`）、`gnome-remote-desktop`、Sunshine、`firefox`、Steam 導入に必要な 32bit グラフィックライブラリ一式
+- **中に入れる主なソフト**: `gdm3`、GNOME 最小構成（`gnome-session`、`gnome-shell`、`nautilus`、`gnome-terminal`）、`gnome-remote-desktop`、Sunshine、`firefox-esr`、Steam 導入に必要な 32bit グラフィックライブラリ一式

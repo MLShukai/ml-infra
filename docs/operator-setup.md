@@ -150,7 +150,7 @@ ______________________________________________________________________
 
 3. **ノードの受け入れ（自動 `first-boot` または `just ctl node onboard`）**
 
-   - 無人インストール後は `[first-boot]` フックが `POST /pve-firstboot` を呼び出し、自動で受け入れ処理（API トークン発行、`fast`/`hdd` プール構築、IOMMU/VFIO 構成、PCIe/IOMMU グループ検証、Proxmox Firewall と `node_exporter` 設定、Ubuntu 24.04 テンプレート `9000`–`9012` 構築、スモークテスト）が走ります。
+   - 無人インストール後は `[first-boot]` フックが `POST /pve-firstboot` を呼び出し、自動で受け入れ処理（API トークン発行、`fast`/`hdd` プール構築、IOMMU/VFIO 構成、PCIe/IOMMU グループ検証、Proxmox Firewall と `node_exporter` 設定、Debian 13 テンプレート `9000`–`9012` 構築、スモークテスト）が走ります。
    - 既存の Proxmox VE ノードを手動で受け入れる場合、または途中失敗から再実行する場合は次を実行します（全ステップ冪等のため途中から再開できます）。
 
    ```bash
@@ -325,7 +325,7 @@ ______________________________________________________________________
 | 項目                            | 採用した既定値                                                                              | 参照・根拠                                                            |
 | ------------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | Proxmox ノード構成              | 単体 Proxmox VE 独立ノード群（Corosync クラスタなし）                                       | `specs/01_resources.md` §1, `specs/08_core_tools.md`                  |
-| ゲスト VM ベース OS             | Ubuntu 24.04 LTS Cloud Image（`raw`/`default`/`desktop`）                                   | `specs/03_vm_templates.md` §1–2                                       |
+| ゲスト VM ベース OS             | Debian 13 (Trixie) Generic Cloud Image（`raw`/`default`/`desktop`）                         | `specs/03_vm_templates.md` §1–2                                       |
 | `expiring` DM 通知              | 有効、`notify.expiring_before = "1h"`（DM ブロック時は `#ml-general` に秘密情報なしで通知） | `specs/02_user_management_spec.md` §10, `specs/05_discord_spec.md` §5 |
 | Prometheus TSDB（Raspberry Pi） | `PROMETHEUS_TSDB_PATH` に USB SSD または `tmpfs`、保持 `2d`                                 | `specs/04_status_spec.md` §3.1, `install.sh`                          |
 | `ml-gate` 起動方式              | `/etc/systemd/system/ml-gate.service`（`install.sh services` / `just gate-enable`）         | `mlgate_adapters.daemon:main`                                         |
