@@ -20,6 +20,27 @@ def load_gpu_metrics_script() -> str:
     return (_SCRIPT_DIR / "mlgate-gpu-metrics.sh").read_text(encoding="utf-8")
 
 
+def load_gpu_power_limit_script() -> str:
+    """Return contents of ``mlgate-gpu-power-limit.sh``."""
+    return (_SCRIPT_DIR / "mlgate-gpu-power-limit.sh").read_text(encoding="utf-8")
+
+
+def render_gpu_power_limit_service() -> str:
+    """Return systemd oneshot service unit re-applying GPU power limits at boot."""
+    return (
+        "[Unit]\n"
+        "Description=Apply ml-gate GPU power limits\n"
+        "After=local-fs.target nvidia-persistenced.service\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "ExecStart=/usr/local/sbin/mlgate-gpu-power-limit --apply\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
 def render_gpu_metrics_service() -> str:
     """Return systemd oneshot service unit for GPU metrics collection."""
     return (

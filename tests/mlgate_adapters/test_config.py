@@ -318,5 +318,6 @@ class TestRepoDeclarativeFiles:
             "NodeDown",
             "NodeStorageHigh",
             "GpuTemperatureHigh",
+            "GpuPowerLimitExceeded",
             "BackupStale",
         }

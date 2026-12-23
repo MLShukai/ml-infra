@@ -345,7 +345,6 @@ class TestTemplateAndFirewallHelpers:
     def test_resolve_template_vmid(
         self, flavors: dict[str, FlavorDef], gpu_types: dict[str, GpuTypeDef]
     ):
-        assert resolve_template_vmid("raw", flavors["4090-1"], gpu_types) == 9000
         assert resolve_template_vmid("default", flavors["4090-1"], gpu_types) == 9001
         assert resolve_template_vmid("desktop", flavors["4090-1"], gpu_types) == 9002
         assert (

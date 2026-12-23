@@ -1,5 +1,11 @@
 """Periodic 1m, 5m, and 1h background orchestration use cases."""
 
+import json
+from collections.abc import Mapping
+from datetime import datetime
+from typing import cast
+
+from mlgate_core.machines import resolve_gpu_power_limits
 from mlgate_core.ports import (
     BackupRunner,
     Clock,
@@ -20,6 +26,9 @@ from mlgate_core.render import (
     render_expired_dm,
     render_expiring_dm,
     render_git_sync_admin,
+    render_gpu_power_limit_check_failed_alert,
+    render_gpu_power_limit_reset_alert,
+    render_gpu_power_limit_reset_dm,
     render_node_sync_admin,
     render_poweroff_dm,
     render_self_update_failed,
@@ -28,6 +37,8 @@ from mlgate_core.render import (
 from mlgate_core.scheduler import compute_blocked_gpu_pairs
 from mlgate_core.types import (
     CoreConfig,
+    GpuPowerLimitEntry,
+    Node,
     NodeStorageMetric,
     Notification,
     Periodic1hResult,
@@ -44,9 +55,14 @@ from mlgate_core.usecases._common import (
     LAST_FAILED_COMMIT_KEY,
     LAST_GIT_SHA_KEY,
     LAST_UPDATED_COMMIT_KEY,
+    clear_vm_power_limit_state,
     effective_config,
+    encode_power_limits,
     get_machines_config,
+    power_limit_fail_state_key,
+    power_limit_target_state_key,
     rebuild_tailscale_acl,
+    record_vm_power_limit_target,
     send_background_dm,
     sync_prometheus_targets,
 )
@@ -55,6 +71,245 @@ from mlgate_core.usecases.status import sync_readme_channel, sync_status_board
 from mlgate_core.usecases.users import process_due_deletions
 from mlgate_core.usecases.vms import dispatch_queue
 from mlgate_core.validation import parse_setting_seconds, resolve_setting
+
+
+def _decode_saved_limits(raw_json: str | None) -> dict[str, int] | None:
+    if not raw_json:
+        return None
+    try:
+        loaded = cast(object, json.loads(raw_json))
+    except ValueError:
+        return None
+    if not isinstance(loaded, Mapping):
+        return None
+    out: dict[str, int] = {}
+    for k, v in cast(Mapping[object, object], loaded).items():
+        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool):
+            out[k] = v
+    return out
+
+
+def _validate_power_limit_result(
+    check_res_gpus: tuple[GpuPowerLimitEntry, ...],
+    *,
+    expected_gpu_count: int,
+    gpu_limits: Mapping[str, int],
+) -> str | None:
+    if len(check_res_gpus) < expected_gpu_count or not check_res_gpus:
+        return (
+            f"GPU 検出数が不足しています（期待 {expected_gpu_count} 基 / "
+            f"応答 {len(check_res_gpus)} 基）"
+        )
+    allowed_targets = set(gpu_limits.values())
+    for entry in check_res_gpus:
+        if entry.target_watts not in allowed_targets:
+            return f"応答の目標電力上限（{entry.target_watts}W）が定義値と一致しません"
+        if entry.reset_ok and (
+            entry.applied_watts is None
+            or entry.applied_watts > entry.target_watts + 1.0
+        ):
+            return f"適用後の電力上限（{entry.applied_watts}W）が目標（{entry.target_watts}W）を満たしていません"
+    return None
+
+
+async def _emit_power_limit_exec_failure(
+    *,
+    node: Node,
+    vm: Vm,
+    owner_name: str,
+    error_text: str,
+    fail_key: str,
+    registry: Registry,
+    notifier: Notifier,
+    now: datetime,
+    cfg: CoreConfig,
+    errors: list[tuple[str, str]],
+) -> bool:
+    errors.append((node.name, f"power_limit:{vm.name}: {error_text}"))
+    if registry.get_bot_state(fail_key) == "exec_error":
+        return False
+    msg_id = await notifier.send(
+        Notification(
+            destination="channel:alerts",
+            kind="gpu_power_limit_check_failed",
+            message=render_gpu_power_limit_check_failed_alert(
+                vm, owner_name, error_text, env_tag=cfg.env_tag
+            ),
+        )
+    )
+    if msg_id is not None:
+        registry.set_bot_state(fail_key, "exec_error")
+    registry.record_event(
+        at=now,
+        kind="vm_gpu_power_limit_check_failed",
+        user_id=vm.user_id,
+        vm_id=vm.id,
+        node=node.name,
+        payload={"error": error_text},
+    )
+    return True
+
+
+async def _enforce_vm_gpu_power_limit(
+    *,
+    node: Node,
+    vm: Vm,
+    gpu_limits: Mapping[str, int],
+    expected_gpu_count: int,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    notifier: Notifier,
+    now: datetime,
+    cfg: CoreConfig,
+    errors: list[tuple[str, str]],
+) -> tuple[bool, bool]:
+    """Enforce GPU power limits on one running VM; return ``(was_reset, warned)``."""
+    assert vm.vmid is not None
+    fail_key = power_limit_fail_state_key(vm.id)
+    target_key = power_limit_target_state_key(vm.id)
+    prev_target_json = registry.get_bot_state(target_key)
+    new_target_json = encode_power_limits(gpu_limits)
+
+    owner = registry.get_user_by_id(vm.user_id)
+    owner_name = owner.username if owner else str(vm.user_id)
+
+    try:
+        check_res = await hypervisor.enforce_gpu_power_limits(
+            node,
+            vmid=vm.vmid,
+            gpu_power_limits=gpu_limits,
+        )
+    except Exception as exc:
+        warned = await _emit_power_limit_exec_failure(
+            node=node,
+            vm=vm,
+            owner_name=owner_name,
+            error_text=str(exc),
+            fail_key=fail_key,
+            registry=registry,
+            notifier=notifier,
+            now=now,
+            cfg=cfg,
+            errors=errors,
+        )
+        return False, warned
+
+    validation_err = _validate_power_limit_result(
+        check_res.gpus,
+        expected_gpu_count=expected_gpu_count,
+        gpu_limits=gpu_limits,
+    )
+    if validation_err is not None:
+        warned = await _emit_power_limit_exec_failure(
+            node=node,
+            vm=vm,
+            owner_name=owner_name,
+            error_text=validation_err,
+            fail_key=fail_key,
+            registry=registry,
+            notifier=notifier,
+            now=now,
+            cfg=cfg,
+            errors=errors,
+        )
+        return False, warned
+
+    any_reset_failed = any(not g.reset_ok for g in check_res.gpus)
+    if any_reset_failed:
+        failed_summary = "; ".join(
+            f"GPU {g.index}: {g.error or 'reset failed'}"
+            for g in check_res.gpus
+            if not g.reset_ok
+        )
+        errors.append((node.name, f"power_limit_reset:{vm.name}: {failed_summary}"))
+        if registry.get_bot_state(fail_key) == "reset_failed":
+            return False, False
+        msg_id = await notifier.send(
+            Notification(
+                destination="channel:alerts",
+                kind="gpu_power_limit_changed",
+                message=render_gpu_power_limit_reset_alert(
+                    vm, owner_name, check_res, env_tag=cfg.env_tag
+                ),
+            )
+        )
+        if msg_id is not None:
+            registry.set_bot_state(fail_key, "reset_failed")
+        registry.record_event(
+            at=now,
+            kind="vm_gpu_power_limit_changed",
+            user_id=vm.user_id,
+            vm_id=vm.id,
+            node=node.name,
+            payload={
+                "config_tampered": check_res.config_tampered,
+                "reset_ok": False,
+            },
+        )
+        return False, True
+
+    record_vm_power_limit_target(registry, vm.id, gpu_limits)
+
+    # First-time enforcement on a pre-existing VM (e.g. after rollout or new limit):
+    # apply silently without false-positive tamper warnings.
+    if prev_target_json is None:
+        return False, False
+
+    if prev_target_json != new_target_json:
+        prev_limits = _decode_saved_limits(prev_target_json) or {}
+        prev_values = tuple(prev_limits.values())
+        drifted_before_update = any(
+            g.previous_watts is None
+            or not any(abs(g.previous_watts - float(pv)) <= 1.0 for pv in prev_values)
+            for g in check_res.gpus
+        )
+        if not drifted_before_update:
+            return False, False
+
+    any_changed = any(g.changed for g in check_res.gpus)
+    if not any_changed and not check_res.config_tampered:
+        return False, False
+
+    was_reset = any(g.changed and g.reset_ok for g in check_res.gpus)
+    await notifier.send(
+        Notification(
+            destination="channel:alerts",
+            kind="gpu_power_limit_changed",
+            message=render_gpu_power_limit_reset_alert(
+                vm, owner_name, check_res, env_tag=cfg.env_tag
+            ),
+        )
+    )
+    if owner is not None and not owner.deleted:
+        await send_background_dm(
+            notifier,
+            owner,
+            "gpu_power_limit_changed",
+            render_gpu_power_limit_reset_dm(vm, check_res, env_tag=cfg.env_tag),
+        )
+    registry.record_event(
+        at=now,
+        kind="vm_gpu_power_limit_changed",
+        user_id=vm.user_id,
+        vm_id=vm.id,
+        node=node.name,
+        payload={
+            "config_tampered": check_res.config_tampered,
+            "gpus": [
+                {
+                    "index": g.index,
+                    "name": g.name,
+                    "target_watts": g.target_watts,
+                    "previous_watts": g.previous_watts,
+                    "applied_watts": g.applied_watts,
+                    "changed": g.changed,
+                }
+                for g in check_res.gpus
+                if g.changed
+            ],
+        },
+    )
+    return was_reset, True
 
 
 async def run_1m_tasks(
@@ -80,6 +335,9 @@ async def run_1m_tasks(
     expired_shutdown = 0
     poweroff_synced = 0
     missing_synced = 0
+    power_limits_checked = 0
+    power_limits_reset = 0
+    power_limit_warnings = 0
 
     all_live_vms = registry.list_vms()
     active_nodes = registry.list_nodes(states=frozenset({"active"}))
@@ -155,6 +413,7 @@ async def run_1m_tasks(
             )
             expired_ids.add(vm.id)
             expired_shutdown += 1
+            clear_vm_power_limit_state(registry, vm.id)
 
             owner = registry.get_user_by_id(vm.user_id)
             owner_name = owner.username if owner else str(vm.user_id)
@@ -205,6 +464,7 @@ async def run_1m_tasks(
                 break
 
             if status == "stopped":
+                clear_vm_power_limit_state(registry, vm.id)
                 updated = registry.update_vm(
                     vm.id,
                     state="stopped",
@@ -241,6 +501,7 @@ async def run_1m_tasks(
                     node=node.name,
                 )
             elif status == "missing":
+                clear_vm_power_limit_state(registry, vm.id)
                 updated = registry.update_vm(
                     vm.id,
                     state="stopped",
@@ -265,6 +526,32 @@ async def run_1m_tasks(
                     vm_id=vm.id,
                     node=node.name,
                 )
+            elif status == "running":
+                flavor = machines_cfg.flavors.get(vm.flavor)
+                if flavor is None:
+                    continue
+                gpu_limits = resolve_gpu_power_limits(
+                    node, machines_cfg.gpu_types, flavor
+                )
+                if not gpu_limits:
+                    continue
+                power_limits_checked += 1
+                was_reset, warned = await _enforce_vm_gpu_power_limit(
+                    node=node,
+                    vm=vm,
+                    gpu_limits=gpu_limits,
+                    expected_gpu_count=sum(flavor.gpus.values()),
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    notifier=notifier,
+                    now=now,
+                    cfg=cfg,
+                    errors=errors,
+                )
+                if was_reset:
+                    power_limits_reset += 1
+                if warned:
+                    power_limit_warnings += 1
 
     if acl_dirty:
         await rebuild_tailscale_acl(registry, tailscale, cfg)
@@ -319,6 +606,9 @@ async def run_1m_tasks(
         missing_synced=missing_synced,
         dispatched=len(dispatched_vms),
         storage_published=storage_published,
+        power_limits_checked=power_limits_checked,
+        power_limits_reset=power_limits_reset,
+        power_limit_warnings=power_limit_warnings,
         status_sync=status_res,
         errors=tuple(errors),
     )

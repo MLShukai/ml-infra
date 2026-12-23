@@ -6,7 +6,13 @@ from typing import Any
 import pytest
 
 from mlgate_core.errors import ValidationError
-from mlgate_core.machines import MachinesConfig, normalize_mac, parse_machines_data
+from mlgate_core.machines import (
+    MachinesConfig,
+    normalize_mac,
+    parse_machines_data,
+    resolve_gpu_power_limits,
+)
+from tests.mlgate_core.conftest import make_node
 
 
 def _valid_raw_machines() -> dict[str, Any]:
@@ -188,3 +194,60 @@ class TestMachinesParser:
     def test_from_json_rejects_non_object(self):
         with pytest.raises(ValidationError):
             MachinesConfig.from_json("[]")
+
+    def test_power_limit_watts_parse_roundtrip_and_resolution(self):
+        raw = copy.deepcopy(_valid_raw_machines())
+        raw["gpu_types"]["rtx4090"]["power_limit_watts"] = 350
+        raw["gpu_types"]["radeon-pro"]["power_limit_watts"] = 250
+        raw["gpu_types"]["mi100"]["power_limit_watts"] = 200
+        raw["nodes"]["gpu-01"]["power_limit_watts"] = {"rtx4090": 300}
+
+        cfg = parse_machines_data(raw)
+        assert cfg.gpu_types["rtx4090"].power_limit_watts == 350
+        assert cfg.nodes["gpu-01"].power_limit_watts == {"rtx4090": 300}
+        assert cfg.nodes["amd-set"].power_limit_watts == {}
+
+        reloaded = MachinesConfig.from_json(cfg.to_json())
+        assert reloaded == cfg
+
+        node_override = make_node(
+            "gpu-01",
+            gpus={"rtx4090": 2},
+            power_limit_watts={"rtx4090": 300},
+        )
+        node_default = make_node("gpu-02", gpus={"rtx4090": 2})
+        node_amd = make_node("amd-set", gpus={"radeon-pro": 1, "mi100": 1})
+
+        assert resolve_gpu_power_limits(
+            node_override, cfg.gpu_types, cfg.flavors["4090-1"]
+        ) == {"rtx4090": 300}
+        assert resolve_gpu_power_limits(
+            node_default, cfg.gpu_types, cfg.flavors["4090-1"]
+        ) == {"rtx4090": 350}
+        assert resolve_gpu_power_limits(
+            node_amd, cfg.gpu_types, cfg.flavors["radeon-set"]
+        ) == {"radeon-pro": 250, "mi100": 200}
+
+    @pytest.mark.parametrize("bad_val", [0, -100, True, "300"])
+    def test_rejects_invalid_gpu_type_power_limit(self, bad_val: object):
+        raw = copy.deepcopy(_valid_raw_machines())
+        raw["gpu_types"]["rtx4090"]["power_limit_watts"] = bad_val
+        with pytest.raises(ValidationError):
+            parse_machines_data(raw)
+
+    def test_rejects_invalid_node_power_limit_entries(self):
+        raw_unmounted = copy.deepcopy(_valid_raw_machines())
+        raw_unmounted["nodes"]["gpu-01"]["power_limit_watts"] = {"mi100": 200}
+        with pytest.raises(ValidationError) as exc1:
+            parse_machines_data(raw_unmounted)
+        assert "mi100" in str(exc1.value)
+
+        raw_unknown = copy.deepcopy(_valid_raw_machines())
+        raw_unknown["nodes"]["gpu-01"]["power_limit_watts"] = {"nonexistent": 200}
+        with pytest.raises(ValidationError):
+            parse_machines_data(raw_unknown)
+
+        raw_bad_watts = copy.deepcopy(_valid_raw_machines())
+        raw_bad_watts["nodes"]["gpu-01"]["power_limit_watts"] = {"rtx4090": 0}
+        with pytest.raises(ValidationError):
+            parse_machines_data(raw_bad_watts)

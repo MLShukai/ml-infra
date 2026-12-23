@@ -28,7 +28,8 @@ Proxmox 物理ノード (.200.20〜)               ml-gate (.200.2)
 ```
 
 - **なぜ GPU メトリクスをゲスト VM 側から取るか**: GPU を VFIO で VM にパススルーしている間は、物理ホスト側のドライバが `vfio-pci` になるためホストからは `nvidia-smi` / `amd-smi` が見えない。そのため `default`・`desktop` テンプレート内に軽量なメトリクス出力タイマーを入れておき、`running` 中の VM だけを Prometheus の収集対象（`file_sd_configs`）に載せる
-- **利用者の `sudo` 自由度との両立**: 利用者が自分の VM 内で `node_exporter` を止めたり `raw` イメージを使ったりしている場合は、ゲストのメトリクスが取れなくてもアラートは鳴らさず、`/status` の GPU 使用率表示を `—` にするだけで正常稼働として扱う。**アラートの対象は物理ノード（Proxmox ホスト）・NAS・`ml-gate` バックアップのみ** に絞る
+- **利用者の `sudo` 自由度との両立**: 利用者が自分の VM 内で `node_exporter` を止めている場合でも死活アラートは鳴らさず、`/status` の GPU 使用率表示を `—` にするだけで正常稼働として扱う。一方で **電源容量保護のための GPU 電力制限** は `ml-gate`（ホスト外側）の 1 分定期処理から QEMU Guest Agent 経由で検査・自動リセットし、変更・設定ファイル改ざん・監視失敗（QGA 停止や不正応答・GPU 検出数不足）を検知した際に `#ml-alerts` へ警告（変更リセット時は所有者 DM も）を通知する。
+- **VFIO パススルー＋ゲスト内 `sudo` の前提と限界**: パススルー GPU の制御レジスタはゲストカーネルへ委譲されているため、ゲスト内で `root` がドライバ・管理バイナリ・QGA 自体を意図的に乗っ取るケースをソフトウェアだけで完全に防ぐことはできない。本仕組みは信頼関係ベースの共用クラスタにおけるデフォルト適用・うっかり解除の自動修復・改ざん検知を目的とし、物理電源の最終防衛が必要なマルチ GPU サーバーではホスト外側の IPMI/PDU 電力監視と併用する。
 
 ## 3. 収集するメトリクス
 
@@ -49,6 +50,8 @@ Proxmox 物理ノード (.200.20〜)               ml-gate (.200.2)
 | `mlgate_gpu_memory_used_bytes` / `_total_bytes` | `gpu` | VRAM 使用量・総量 |
 | `mlgate_gpu_temperature_celsius` | `gpu` | GPU 温度（°C） |
 | `mlgate_gpu_power_watts` | `gpu` | 消費電力（W） |
+| `mlgate_gpu_power_limit_watts` | `gpu` | 現在の適用電力上限（W） |
+| `mlgate_gpu_power_limit_target_watts` | `gpu` | `/etc/mlgate/power-limit.json` に設定された目標電力上限（W） |
 
 ## 4. `/status` と `#ml-status` の表示
 
@@ -108,4 +111,5 @@ Bot は **レジストリ（`nodes`・`vms` テーブルの割り当て・予約
 | `NodeDown` | `maintenance="false"` の Proxmox 物理ノードで `up{job="pve_node"} == 0` が続く（`@ml-admin` メンション） | 5 分 |
 | `NodeStorageHigh` | 物理ノードの `/`、または `mlgate_node_storage_*` で報告される `local-zfs` / `fast` / `hdd` プールの使用率が高い | 85% |
 | `GpuTemperatureHigh` | 稼働中 VM から報告される `mlgate_gpu_temperature_celsius` が高い | 85°C |
+| `GpuPowerLimitExceeded` | 稼働中 VM の適用上限または実消費電力が設定された目標上限（`mlgate_gpu_power_limit_target_watts`）を超過 | 3 分 |
 | `BackupStale` | `ml-gate` の restic バックアップ最終成功時刻が古い | 2 時間 |

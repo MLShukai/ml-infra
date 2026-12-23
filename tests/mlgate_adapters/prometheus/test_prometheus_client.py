@@ -421,6 +421,7 @@ class TestV2AlertRulesYaml:
             "NodeDown",
             "NodeStorageHigh",
             "GpuTemperatureHigh",
+            "GpuPowerLimitExceeded",
             "BackupStale",
         }
         assert 'job="pve_node"' in rules_by_name["NodeDown"]["expr"]

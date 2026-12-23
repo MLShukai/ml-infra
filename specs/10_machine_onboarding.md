@@ -55,7 +55,7 @@ Proxmox VE のインストールが終わり再起動すると、`first-boot` �
 | 3 | IOMMU・VFIO 構成 | カーネル引数（`iommu=pt`）と `vfio-pci` モジュール、ホスト側での対象 GPU ドライバのブラックリスト（BMC の ASPEED VGA は除外）を設定し、更新があれば再起動して復帰を待つ |
 | 4 | ハードウェアと IOMMU の自動検出・検証 | Proxmox API（`/nodes/{node}/status`・`/hardware/pci`）から CPU コア数・RAM 容量・全 GPU の PCI アドレスを収集して `machines.yaml` の `gpus` 枚数宣言と照合し、そのノードで許可される Flavor の割り当て単位ごとに IOMMU グループが他の無関係な PCI デバイスと分離されていることを検証して `nodes.inventory` に保存する |
 | 5 | Proxmox Firewall と監視の設定 | ノードの Firewall を有効化し、テナント VM 用の横通信遮断ルール（ゲートウェイ `.200.1` と `ml-smb` `.200.3:445` 以外の LAN 内通信を DROP）および `prometheus-node-exporter` を設定する |
-| 6 | ゲスト VM テンプレートの構築 | そのノードの GPU ベンダーに対応する Debian 13 テンプレート（`raw`=`9000`、`default`=`9001`/`9011`、`desktop`=`9002`/`9012`）を `local-zfs` 上に自動ビルドしてテンプレート化する（`03_vm_templates.md`） |
+| 6 | ゲスト VM テンプレートの構築 | そのノードの GPU ベンダーに対応する Debian 13 テンプレート（`default`=`9001`/`9011`、`desktop`=`9002`/`9012`）を `local-zfs` 上に自動ビルドしてテンプレート化する（`03_vm_templates.md`） |
 | 7 | 動作確認と公開 | テスト VM のクローン・追加ディスクと GPU のアタッチ・起動・QEMU Guest Agent 応答・`shutdown`・`destroy` を通し、成功したら `nodes.state = 'active'` にして監視対象と `/request` 対象に加え、`#ml-admin` と `#ml-activity` に公開を投稿する |
 
 ## 5. ノードの取り外し

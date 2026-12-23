@@ -38,6 +38,7 @@ from mlgate_core.types import (
     RestoreUserResult,
 )
 from mlgate_core.usecases._common import (
+    clear_vm_power_limit_state,
     effective_config,
     rebuild_tailscale_acl,
     require_admin_actor,
@@ -326,6 +327,7 @@ async def delete_user(
                 expires_at=None,
                 expiring_notified=False,
             )
+            clear_vm_power_limit_state(registry, vm.id)
             stopped_vms.append(vm.name)
 
     smb_disabled = True
@@ -485,6 +487,7 @@ async def process_due_deletions(
                     started_at=None,
                     expires_at=None,
                 )
+                clear_vm_power_limit_state(registry, vm.id)
                 destroyed_vms.append(vm.name)
             except Exception as exc:
                 failed_vms.append((vm.name, str(exc)))

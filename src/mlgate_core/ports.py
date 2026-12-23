@@ -20,6 +20,7 @@ from mlgate_core.types import (
     DesktopCredentials,
     DiscordMessage,
     GitSyncState,
+    GpuPowerLimitCheckResult,
     InspectedKey,
     Node,
     NodeGpuInfo,
@@ -320,7 +321,16 @@ class Hypervisor(Protocol):
         smb_ip: str,
         smb_secret: str | None,
         regenerate_identity: bool = False,
+        gpu_power_limits: Mapping[str, int] | None = None,
     ) -> None: ...
+
+    async def enforce_gpu_power_limits(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        gpu_power_limits: Mapping[str, int],
+    ) -> GpuPowerLimitCheckResult: ...
 
     async def setup_desktop(
         self,

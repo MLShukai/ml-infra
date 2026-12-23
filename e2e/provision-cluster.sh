@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Provision E2E cluster: t-smb, Proxmox templates (9000/9001/9011/9002), and t-gate (ml-gate).
+# Provision E2E cluster: t-smb, Proxmox templates (9001/9011/9002), and t-gate (ml-gate).
 set -euo pipefail
 
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-artifacts}"
@@ -176,11 +176,12 @@ IN ACCEPT -source 192.168.248.0/22 -dest 192.168.248.1 -p tcp -dport 53 -log nol
 FW
 REMOTE_PVE_FW_EOF
 
-echo "==> Building Proxmox VM templates (9000, 9001, 9011, 9002) on pve-e2e-a..."
+echo "==> Building Proxmox VM templates (9001, 9011, 9002) on pve-e2e-a..."
 ssh_pve "mkdir -p /var/lib/mlgate-templates"
 scp_to_pve "provision/node_onboard/mlgate-guest-init.sh" "/var/lib/mlgate-templates/mlgate-guest-init"
 scp_to_pve "provision/node_onboard/mlgate-desktop-init.sh" "/var/lib/mlgate-templates/mlgate-desktop-init"
 scp_to_pve "provision/node_onboard/mlgate-gpu-metrics.sh" "/var/lib/mlgate-templates/mlgate-gpu-metrics"
+scp_to_pve "provision/node_onboard/mlgate-gpu-power-limit.sh" "/var/lib/mlgate-templates/mlgate-gpu-power-limit"
 scp_to_pve "e2e/fake-bin/nvidia-smi" "/var/lib/mlgate-templates/nvidia-smi"
 scp_to_pve "e2e/fake-bin/rocm-smi" "/var/lib/mlgate-templates/rocm-smi"
 
@@ -188,7 +189,8 @@ ssh_pve "bash -eu -s" <<'REMOTE_PVE_TPL_EOF'
 STAGE=/var/lib/mlgate-templates
 BASE_IMG=/var/lib/vz/template/iso/debian-13-generic-amd64.qcow2
 chmod 0755 "${STAGE}/mlgate-guest-init" "${STAGE}/mlgate-desktop-init" \
-    "${STAGE}/mlgate-gpu-metrics" "${STAGE}/nvidia-smi" "${STAGE}/rocm-smi"
+    "${STAGE}/mlgate-gpu-metrics" "${STAGE}/mlgate-gpu-power-limit" \
+    "${STAGE}/nvidia-smi" "${STAGE}/rocm-smi"
 
 cat > "${STAGE}/99-mlgate-sshd.conf" <<'EOF'
 # Managed by ml-gate node onboarding
@@ -232,6 +234,19 @@ AccuracySec=5s
 WantedBy=timers.target
 EOF
 
+cat > "${STAGE}/mlgate-gpu-power-limit.service" <<'EOF'
+[Unit]
+Description=Apply ml-gate GPU power limits
+After=local-fs.target nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mlgate-gpu-power-limit --apply
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 cat > "${STAGE}/nvidia-mlgate.conf" <<'EOF'
 # Managed by ml-gate: allow non-admin GPU profiling inside tenant VMs
 options nvidia NVreg_RestrictProfilingToAdminUsers=0
@@ -249,12 +264,8 @@ build_tpl() {
         /usr/sbin/qm destroy "${vmid}" --purge 1 --destroy-unreferenced-disks 1
     fi
 
-    if [ "${kind}" = "raw" ]; then
-        cp -f "${BASE_IMG}" "${work_img}"
-    else
-        qemu-img create -f qcow2 "${work_img}" 10G
-        virt-resize --expand /dev/sda1 "${BASE_IMG}" "${work_img}"
-    fi
+    qemu-img create -f qcow2 "${work_img}" 10G
+    virt-resize --expand /dev/sda1 "${BASE_IMG}" "${work_img}"
 
     cat > "${custom_sh}" <<'CUSTOM_COMMON_HEAD'
 #!/bin/sh
@@ -266,8 +277,7 @@ systemctl enable qemu-guest-agent
 systemctl enable ssh || systemctl enable sshd || true
 CUSTOM_COMMON_HEAD
 
-    if [ "${kind}" != "raw" ]; then
-        cat >> "${custom_sh}" <<'CUSTOM_NONRAW'
+    cat >> "${custom_sh}" <<'CUSTOM_COMMON_BODY'
 apt-get install -y --no-install-recommends ca-certificates curl git jq cifs-utils prometheus-node-exporter python3 docker.io busybox-static
 install -d -m 0755 /var/lib/prometheus/node-exporter /opt
 mkdir -p /tmp/bb-rootfs/bin
@@ -291,9 +301,8 @@ ExecStart=/bin/sh -c 'docker image inspect e2e-busybox:latest >/dev/null 2>&1 ||
 [Install]
 WantedBy=multi-user.target
 DOCKERPRELOAD
-systemctl enable docker prometheus-node-exporter mlgate-gpu-metrics.timer mlgate-e2e-docker-preload.service
-CUSTOM_NONRAW
-    fi
+systemctl enable docker prometheus-node-exporter mlgate-gpu-metrics.timer mlgate-gpu-power-limit.service mlgate-e2e-docker-preload.service
+CUSTOM_COMMON_BODY
 
     if [ "${kind}" = "desktop-nvidia" ]; then
         cat >> "${custom_sh}" <<'CUSTOM_DESKTOP'
@@ -314,16 +323,14 @@ CUSTOM_TAIL
         -a "${work_img}"
         --copy-in "${STAGE}/02proxy:/etc/apt/apt.conf.d"
         --copy-in "${STAGE}/mlgate-guest-init:/usr/local/sbin"
+        --copy-in "${STAGE}/mlgate-gpu-metrics:/usr/local/sbin"
+        --copy-in "${STAGE}/mlgate-gpu-metrics.service:/etc/systemd/system"
+        --copy-in "${STAGE}/mlgate-gpu-metrics.timer:/etc/systemd/system"
+        --copy-in "${STAGE}/mlgate-gpu-power-limit:/usr/local/sbin"
+        --copy-in "${STAGE}/mlgate-gpu-power-limit.service:/etc/systemd/system"
         --copy-in "${STAGE}/99-mlgate-cloud.cfg:/etc/cloud/cloud.cfg.d"
         --copy-in "${STAGE}/99-mlgate-sshd.conf:/etc/ssh/sshd_config.d"
     )
-    if [ "${kind}" != "raw" ]; then
-        vc_args+=(
-            --copy-in "${STAGE}/mlgate-gpu-metrics:/usr/local/sbin"
-            --copy-in "${STAGE}/mlgate-gpu-metrics.service:/etc/systemd/system"
-            --copy-in "${STAGE}/mlgate-gpu-metrics.timer:/etc/systemd/system"
-        )
-    fi
     case "${kind}" in
         default-nvidia)
             vc_args+=(
@@ -360,7 +367,6 @@ CUSTOM_TAIL
     rm -f "${work_img}" "${custom_sh}"
 }
 
-build_tpl 9000 tpl-debian-raw raw
 build_tpl 9001 tpl-debian-default-nvidia default-nvidia
 build_tpl 9011 tpl-debian-default-amd default-amd
 build_tpl 9002 tpl-debian-desktop-nvidia desktop-nvidia

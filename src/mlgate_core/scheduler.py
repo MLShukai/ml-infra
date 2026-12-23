@@ -343,9 +343,6 @@ def resolve_template_vmid(
     gpu_types: Mapping[str, GpuTypeDef],
 ) -> int:
     """Resolve reserved Proxmox template VMID for ``(image, flavor)``."""
-    if image == "raw":
-        return 9000
-
     vendors: set[str] = set()
     for gt in flavor.gpus:
         gdef = gpu_types.get(gt)

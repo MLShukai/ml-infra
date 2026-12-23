@@ -337,14 +337,14 @@ def register_commands(
     @app_commands.describe(
         flavor="使用する GPU Flavor 名",
         duration="利用期限（例: 12h, 2d, 1w。省略時は既定値）",
-        image="VM イメージ種別（default / desktop / raw）",
+        image="VM イメージ種別（default / desktop）",
         name="任意の VM 識別名（省略時は連番）",
     )
     async def cmd_request(
         interaction: discord.Interaction,
         flavor: str,
         duration: str | None = None,
-        image: Literal["default", "desktop", "raw"] = "default",
+        image: Literal["default", "desktop"] = "default",
         name: str | None = None,
     ) -> None:
         actor = actor_from_interaction(interaction, runtime.settings)

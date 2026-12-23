@@ -6,7 +6,7 @@ import posixpath
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 
 from mlgate_core.errors import ValidationError
 
@@ -75,6 +75,7 @@ class GpuTypeDef:
     name: str
     vendor: GpuVendor
     vram_gb: int
+    power_limit_watts: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +102,7 @@ class NodeDef:
     )
     allow_flavors: tuple[str, ...] = ()
     pci_devices: tuple[str, ...] = ()
+    power_limit_watts: dict[str, int] = field(default_factory=dict[str, int])
     retire: bool = False
 
 
@@ -115,6 +117,28 @@ class FlavorDef:
     disk_gb: int
 
 
+class _HasPowerLimitWatts(Protocol):
+    @property
+    def power_limit_watts(self) -> Mapping[str, int]: ...
+
+
+def resolve_gpu_power_limits(
+    node: _HasPowerLimitWatts,
+    gpu_types: Mapping[str, GpuTypeDef],
+    flavor: FlavorDef,
+) -> dict[str, int]:
+    """Resolve effective ``{gpu_type: watts}`` power limits (node override > gpu_type default)."""
+    limits: dict[str, int] = {}
+    for gpu_type in flavor.gpus:
+        if gpu_type in node.power_limit_watts:
+            limits[gpu_type] = node.power_limit_watts[gpu_type]
+            continue
+        gdef = gpu_types.get(gpu_type)
+        if gdef is not None and gdef.power_limit_watts is not None:
+            limits[gpu_type] = gdef.power_limit_watts
+    return limits
+
+
 @dataclass(frozen=True, slots=True)
 class MachinesConfig:
     """Validated ``machines.yaml`` cluster configuration."""
@@ -127,7 +151,15 @@ class MachinesConfig:
         """Serialize into a JSON-compatible dictionary."""
         return {
             "gpu_types": {
-                name: {"vendor": g.vendor, "vram_gb": g.vram_gb}
+                name: {
+                    "vendor": g.vendor,
+                    "vram_gb": g.vram_gb,
+                    **(
+                        {"power_limit_watts": g.power_limit_watts}
+                        if g.power_limit_watts is not None
+                        else {}
+                    ),
+                }
                 for name, g in self.gpu_types.items()
             },
             "nodes": {
@@ -146,6 +178,7 @@ class MachinesConfig:
                     },
                     "allow_flavors": list(n.allow_flavors),
                     "pci_devices": list(n.pci_devices),
+                    "power_limit_watts": dict(n.power_limit_watts),
                     "retire": n.retire,
                 }
                 for name, n in self.nodes.items()
@@ -237,7 +270,19 @@ def parse_machines_data(raw: Mapping[str, object]) -> MachinesConfig:
         vram_gb = _require_int(
             spec.get("vram_gb"), f"gpu_types.{name}.vram_gb", minimum=1
         )
-        gpu_types[name] = GpuTypeDef(name=name, vendor=vendor, vram_gb=vram_gb)
+        power_limit_watts: int | None = None
+        if "power_limit_watts" in spec and spec["power_limit_watts"] is not None:
+            power_limit_watts = _require_int(
+                spec["power_limit_watts"],
+                f"gpu_types.{name}.power_limit_watts",
+                minimum=1,
+            )
+        gpu_types[name] = GpuTypeDef(
+            name=name,
+            vendor=vendor,
+            vram_gb=vram_gb,
+            power_limit_watts=power_limit_watts,
+        )
 
     raw_flavors = _require_mapping(root.get("flavors", {}), "flavors")
     flavors: dict[str, FlavorDef] = {}
@@ -381,6 +426,27 @@ def parse_machines_data(raw: Mapping[str, object]) -> MachinesConfig:
                 if pci not in pci_devices_list:
                     pci_devices_list.append(pci)
 
+        power_limit_watts_map: dict[str, int] = {}
+        if "power_limit_watts" in spec and spec["power_limit_watts"] is not None:
+            raw_pl = _require_mapping(
+                spec["power_limit_watts"], f"nodes.{name}.power_limit_watts"
+            )
+            for raw_gt, raw_watts in raw_pl.items():
+                gt = _require_str(raw_gt, f"nodes.{name}.power_limit_watts キー")
+                if gt not in gpu_types:
+                    raise ValidationError(
+                        f"nodes.{name}.power_limit_watts: 未定義の GPU 種別 '{gt}' です"
+                    )
+                if gt not in gpus:
+                    raise ValidationError(
+                        f"nodes.{name}.power_limit_watts: ノードに搭載されていない GPU 種別 '{gt}' です"
+                    )
+                power_limit_watts_map[gt] = _require_int(
+                    raw_watts,
+                    f"nodes.{name}.power_limit_watts.{gt}",
+                    minimum=1,
+                )
+
         retire = False
         if "retire" in spec and spec["retire"] is not None:
             retire = _require_bool(spec["retire"], f"nodes.{name}.retire")
@@ -394,6 +460,7 @@ def parse_machines_data(raw: Mapping[str, object]) -> MachinesConfig:
             extra_pools=extra_pools,
             allow_flavors=tuple(allow_flavors_list),
             pci_devices=tuple(pci_devices_list),
+            power_limit_watts=power_limit_watts_map,
             retire=retire,
         )
 

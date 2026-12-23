@@ -399,9 +399,13 @@ class ProxmoxNodeProvisioner:
         inventory: NodeInventory,
         template_vmids: tuple[int, ...],
     ) -> None:
+        if not template_vmids:
+            raise StateError(
+                f"No VM templates available on node '{node.name}' for smoke test"
+            )
         source_vmid = next(
             (v for v in template_vmids if v in {9001, 9011}),
-            template_vmids[0] if template_vmids else 9000,
+            template_vmids[0],
         )
         qm_list = await run_checked(
             runner,

@@ -26,6 +26,13 @@ nodes: {}
   #   allow_flavors: [4060-2]
   #   gpus: { rtx-4060: 2 }
   #
+  # pve-4090-a:
+  #   ip: 192.168.200.26
+  #   mac: "aa:bb:cc:dd:ee:06"
+  #   install_disk: "/dev/disk/by-id/nvme-..."
+  #   gpus: { rtx-4090: 6 }
+  #   power_limit_watts: { rtx-4090: 300 } # Add only on PSU-constrained GPU servers
+  #
   # pve-radeon-a:
   #   ip: 192.168.200.24
   #   mac: "aa:bb:cc:dd:ee:04"

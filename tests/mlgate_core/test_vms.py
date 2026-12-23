@@ -11,6 +11,7 @@ from mlgate_core.errors import (
     StateError,
     ValidationError,
 )
+from mlgate_core.machines import parse_machines_data
 from mlgate_core.types import Actor, CoreConfig
 from mlgate_core.usecases.users import register
 from mlgate_core.usecases.vms import (
@@ -68,7 +69,7 @@ async def _register_user(
 
 
 class TestRequestAndRollback:
-    async def test_request_best_fit_raw_desktop_dm_block_and_first_request(
+    async def test_request_best_fit_default_desktop_dm_block_and_rejects_raw(
         self,
         registry: FakeRegistry,
         hypervisor: FakeHypervisor,
@@ -80,9 +81,22 @@ class TestRequestAndRollback:
         clock: FakeClock,
         core_config: CoreConfig,
     ):
-        seed_machines_config(registry)
-        # gpu-01 has 2x4090, gpu-02 has 4x4090 -> Best-Fit picks gpu-01 for 4090-1
-        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        cfg = seed_machines_config(registry)
+        # Seed gpu_types default power limit and node-specific override on gpu-01
+        cfg_with_limits = cfg.to_dict()
+        gpu_types_dict = cfg_with_limits["gpu_types"]
+        assert isinstance(gpu_types_dict, dict)
+        gpu_types_dict["rtx4090"]["power_limit_watts"] = 350
+        seed_machines_config(registry, parse_machines_data(cfg_with_limits))
+
+        # gpu-01 has 2x4090 with node override 300W, gpu-02 has 4x4090 -> Best-Fit picks gpu-01 for 4090-1
+        registry.upsert_node(
+            make_node(
+                "gpu-01",
+                gpus={"rtx4090": 2},
+                power_limit_watts={"rtx4090": 300},
+            )
+        )
         registry.upsert_node(
             make_node("gpu-02", gpus={"rtx4090": 4}, cpu_cores=64, ram_gb=256)
         )
@@ -125,12 +139,18 @@ class TestRequestAndRollback:
         assert res1.desktop_credentials is not None
         assert res1.user_guide_url == core_config.user_guide_url
         assert not any(n.destination == "channel:general" for n in notifier.sent)
+        first_cfg_call = [
+            c
+            for c in hypervisor.calls
+            if c[0] == "configure_guest" and c[2]["vmid"] == res1.vm.vmid
+        ][-1]
+        assert first_cfg_call[2]["gpu_power_limits"] == {"rtx4090": 300}
 
-        # Second request with raw image -> skips SMB credentials and desktop setup
+        # Second request with default image -> configures SMB + power limits, no desktop
         res2 = await request_vm(
             alice,
             "4090-1",
-            image="raw",
+            image="default",
             registry=registry,
             hypervisor=hypervisor,
             smb=smb,
@@ -143,17 +163,35 @@ class TestRequestAndRollback:
         assert res2.status == "running"
         assert res2.is_first_request is False
         assert res2.vm.name == "alice-1"
-        raw_cfg_call = [
+        default_cfg_call = [
             c
             for c in hypervisor.calls
             if c[0] == "configure_guest" and c[2]["vmid"] == res2.vm.vmid
         ][-1]
-        assert raw_cfg_call[2]["image"] == "raw"
-        assert raw_cfg_call[2]["smb_secret"] is None
+        assert default_cfg_call[2]["image"] == "default"
+        assert default_cfg_call[2]["smb_secret"] is not None
+        assert default_cfg_call[2]["gpu_power_limits"] == {"rtx4090": 300}
         assert not any(
             c[0] == "setup_desktop" and c[2]["vmid"] == res2.vm.vmid
             for c in hypervisor.calls
         )
+
+        # raw image is removed and must be rejected
+        with pytest.raises(ValidationError) as exc_raw:
+            await request_vm(
+                alice,
+                "4090-1",
+                image="raw",  # type: ignore[arg-type]
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "default / desktop" in str(exc_raw.value)
 
     async def test_request_vm_max_per_user_queue_fallback_and_no_capable_node(
         self,

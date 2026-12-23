@@ -49,6 +49,9 @@ from mlgate_core.render import (
     render_expiring_dm,
     render_extend_vm_reply,
     render_git_sync_admin,
+    render_gpu_power_limit_check_failed_alert,
+    render_gpu_power_limit_reset_alert,
+    render_gpu_power_limit_reset_dm,
     render_list_keys_reply,
     render_maintenance_reply,
     render_node_sync_admin,
@@ -83,6 +86,8 @@ from mlgate_core.types import (
     DestroyVmResult,
     ExtendVmResult,
     GpuMetric,
+    GpuPowerLimitCheckResult,
+    GpuPowerLimitEntry,
     KeyLineResult,
     ListKeysResult,
     MaintenanceResult,
@@ -642,6 +647,53 @@ class TestRenderAllUseCaseRepliesAndChannels:
                 BackupResult(local_ok=False, remote_ok=True, local_error="disk full")
             ).content
         )
+        pl_res = GpuPowerLimitCheckResult(
+            gpus=(
+                GpuPowerLimitEntry(
+                    index=0,
+                    name="NVIDIA GeForce RTX 4090",
+                    target_watts=300,
+                    previous_watts=450.0,
+                    applied_watts=300.0,
+                    changed=True,
+                    reset_ok=True,
+                ),
+            ),
+            config_tampered=True,
+        )
+        pl_alert = render_gpu_power_limit_reset_alert(
+            vm, "alice", pl_res, env_tag="[test]"
+        )
+        assert pl_alert.ephemeral is False
+        assert pl_alert.suppress_mentions is True
+        assert "alice-1" in pl_alert.content
+        assert "450" in pl_alert.content and "300" in pl_alert.content
+        assert "設定ファイル" in pl_alert.content
+        assert pl_alert.content.endswith("[test]")
+
+        pl_dm = render_gpu_power_limit_reset_dm(vm, pl_res, env_tag="[test]")
+        assert pl_dm.suppress_mentions is True
+        assert "alice-1" in pl_dm.content and "300" in pl_dm.content
+
+        pl_tamper_only_dm = render_gpu_power_limit_reset_dm(
+            vm,
+            GpuPowerLimitCheckResult(
+                gpus=(
+                    GpuPowerLimitEntry(0, "RTX 4090", 300, 300.0, 300.0, False, True),
+                ),
+                config_tampered=True,
+            ),
+            env_tag="[test]",
+        )
+        assert "設定ファイル" in pl_tamper_only_dm.content
+        assert "/etc/mlgate/power-limit.json" in pl_tamper_only_dm.content
+
+        pl_fail = render_gpu_power_limit_check_failed_alert(
+            vm, "alice", "@everyone " + ("x" * 2500), env_tag="[test]"
+        )
+        assert pl_fail.suppress_mentions is True
+        assert len(pl_fail.content) < 2000
+        assert "alice-1" in pl_fail.content
         conf = render_confirm_prompt("確認", "続行？", "ok", "cancel", env_tag="[dev]")
         assert conf.ephemeral is True and (conf.embeds[0].footer or "") == "[dev]"
         assert "❌ boom [test]" == render_error("boom", env_tag="[test]").content

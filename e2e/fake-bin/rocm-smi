@@ -21,6 +21,7 @@ _DEFAULT_PAYLOAD: dict[str, dict[str, object]] = {
         "VRAM Total Used Memory (B)": "1073741824",
         "Temperature (Sensor edge) (C)": "46.0",
         "Average Graphics Package Power (W)": "68.0",
+        "Max Graphics Package Power (W)": "160.0",
         "PIDs": [],
     }
 }
@@ -41,11 +42,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--showmeminfo", nargs="*", default=None)
     parser.add_argument("--showtemp", action="store_true")
     parser.add_argument("--showpower", action="store_true")
+    parser.add_argument("--showmaxpower", action="store_true")
     parser.add_argument("--showpids", action="store_true")
     parser.add_argument("--showproductname", action="store_true")
+    parser.add_argument("-d", "--device", default=None)
+    parser.add_argument("--setpoweroverdrive", default=None)
     args, _ = parser.parse_known_args(argv)
 
     payload = _load_payload()
+    if args.setpoweroverdrive is not None:
+        watts = float(args.setpoweroverdrive)
+        target_card = f"card{args.device}" if args.device is not None else None
+        for card, info in payload.items():
+            if target_card is None or card == target_card:
+                info["Max Graphics Package Power (W)"] = f"{watts:.1f}"
+        override = os.environ.get("MLGATE_FAKE_ROCM_FILE")
+        state_path = Path(override) if override else DEFAULT_STATE_FILE
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return 0
     if args.json:
         print(json.dumps(payload, indent=2))
         return 0

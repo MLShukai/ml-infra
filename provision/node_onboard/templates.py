@@ -10,10 +10,12 @@ from mlgate_core.types import VmImage
 from provision.node_onboard.scripts import (
     load_desktop_init_script,
     load_gpu_metrics_script,
+    load_gpu_power_limit_script,
     load_guest_init_script,
     render_cloud_init_disable_default_user,
     render_gpu_metrics_service,
     render_gpu_metrics_timer,
+    render_gpu_power_limit_service,
     render_nvidia_modprobe_conf,
     render_sshd_dropin,
 )
@@ -33,15 +35,8 @@ class TemplateSpec:
     vmid: int
     name: str
     image: VmImage
-    vendor: GpuVendor | None
+    vendor: GpuVendor
 
-
-_RAW_TEMPLATE = TemplateSpec(
-    vmid=9000,
-    name="tpl-debian-raw",
-    image="raw",
-    vendor=None,
-)
 
 _VENDOR_TEMPLATES: dict[GpuVendor, tuple[TemplateSpec, TemplateSpec]] = {
     "nvidia": (
@@ -79,7 +74,7 @@ def select_required_templates(
     node_def: NodeDef,
     gpu_types: Mapping[str, GpuTypeDef],
 ) -> tuple[TemplateSpec, ...]:
-    """Return only the templates required by ``node_def``'s GPU vendor(s) plus ``raw``."""
+    """Return only the templates required by ``node_def``'s GPU vendor(s)."""
     vendors: set[GpuVendor] = set()
     for gpu_type in node_def.gpus:
         gdef = gpu_types.get(gpu_type)
@@ -89,7 +84,7 @@ def select_required_templates(
             )
         vendors.add(gdef.vendor)
 
-    specs: list[TemplateSpec] = [_RAW_TEMPLATE]
+    specs: list[TemplateSpec] = []
     for vendor in ("nvidia", "amd"):
         if vendor in vendors:
             specs.extend(_VENDOR_TEMPLATES[vendor])
@@ -119,66 +114,62 @@ def _render_customize_script(spec: TemplateSpec) -> str:
         "apt-get install -y qemu-guest-agent openssh-server cloud-init",
         "systemctl enable qemu-guest-agent",
         "systemctl enable ssh || systemctl enable sshd || true",
+        "if [ -f /etc/apt/sources.list.d/debian.sources ]; then "
+        "sed -i -E 's/^Components:.*$/Components: main contrib non-free non-free-firmware/' "
+        "/etc/apt/sources.list.d/debian.sources; "
+        "elif [ -f /etc/apt/sources.list ]; then "
+        "sed -i -E 's/(trixie(-updates|-security)?[[:space:]]+)main.*$/\\1main contrib non-free non-free-firmware/' "
+        "/etc/apt/sources.list; fi",
+        "apt-get update",
+        "apt-get install -y --no-install-recommends "
+        "ca-certificates curl wget git git-lfs gnupg lsb-release "
+        "tmux vim htop nvtop jq rsync unzip build-essential "
+        "cifs-utils prometheus-node-exporter python3",
+        "install -d -m 0755 /var/lib/prometheus/node-exporter",
+        "curl -fsSL -o /tmp/uv-install.sh https://astral.sh/uv/install.sh "
+        "&& env UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh "
+        "&& rm -f /tmp/uv-install.sh",
+        "install -d -m 0755 /etc/apt/keyrings",
+        "curl -fsSL -o /tmp/docker.asc https://download.docker.com/linux/debian/gpg "
+        "&& gpg --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc "
+        "&& rm -f /tmp/docker.asc",
+        'echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] '
+        'https://download.docker.com/linux/debian trixie stable" '
+        "> /etc/apt/sources.list.d/docker.list",
+        "apt-get update",
+        "apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin",
+        "systemctl enable docker prometheus-node-exporter mlgate-gpu-metrics.timer mlgate-gpu-power-limit.service",
     ]
-    if spec.image != "raw":
+    if spec.vendor == "nvidia":
         lines.extend(
             [
-                "if [ -f /etc/apt/sources.list.d/debian.sources ]; then "
-                "sed -i -E 's/^Components:.*$/Components: main contrib non-free non-free-firmware/' "
-                "/etc/apt/sources.list.d/debian.sources; "
-                "elif [ -f /etc/apt/sources.list ]; then "
-                "sed -i -E 's/(trixie(-updates|-security)?[[:space:]]+)main.*$/\\1main contrib non-free non-free-firmware/' "
-                "/etc/apt/sources.list; fi",
+                "apt-get install -y linux-headers-amd64 dkms",
+                "curl -fsSL -o /tmp/cuda-keyring.deb "
+                "https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb "
+                "&& dpkg -i /tmp/cuda-keyring.deb && rm -f /tmp/cuda-keyring.deb",
                 "apt-get update",
-                "apt-get install -y --no-install-recommends "
-                "ca-certificates curl wget git git-lfs gnupg lsb-release "
-                "tmux vim htop nvtop jq rsync unzip build-essential "
-                "cifs-utils prometheus-node-exporter python3",
-                "install -d -m 0755 /var/lib/prometheus/node-exporter",
-                "curl -fsSL -o /tmp/uv-install.sh https://astral.sh/uv/install.sh "
-                "&& env UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh "
-                "&& rm -f /tmp/uv-install.sh",
-                "install -d -m 0755 /etc/apt/keyrings",
-                "curl -fsSL -o /tmp/docker.asc https://download.docker.com/linux/debian/gpg "
-                "&& gpg --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc "
-                "&& rm -f /tmp/docker.asc",
-                'echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] '
-                'https://download.docker.com/linux/debian trixie stable" '
-                "> /etc/apt/sources.list.d/docker.list",
+                "apt-get install -y nvidia-open",
+                'for kver in /lib/modules/*; do [ -d "$kver/build" ] && dkms autoinstall -k "$(basename "$kver")" || true; done',
+                "systemctl enable nvidia-persistenced || true",
+                "curl -fsSL -o /tmp/nvctk.asc https://nvidia.github.io/libnvidia-container/gpgkey "
+                "&& gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg /tmp/nvctk.asc "
+                "&& rm -f /tmp/nvctk.asc",
+                "curl -fsSL -o /tmp/nvctk.list https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list "
+                "&& sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' /tmp/nvctk.list "
+                "> /etc/apt/sources.list.d/nvidia-container-toolkit.list "
+                "&& rm -f /tmp/nvctk.list",
                 "apt-get update",
-                "apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin",
-                "systemctl enable docker prometheus-node-exporter mlgate-gpu-metrics.timer",
+                "apt-get install -y nvidia-container-toolkit",
+                "nvidia-ctk runtime configure --runtime=docker",
             ]
         )
-        if spec.vendor == "nvidia":
-            lines.extend(
-                [
-                    "apt-get install -y linux-headers-amd64 dkms",
-                    "curl -fsSL -o /tmp/cuda-keyring.deb "
-                    "https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb "
-                    "&& dpkg -i /tmp/cuda-keyring.deb && rm -f /tmp/cuda-keyring.deb",
-                    "apt-get update",
-                    "apt-get install -y nvidia-open",
-                    'for kver in /lib/modules/*; do [ -d "$kver/build" ] && dkms autoinstall -k "$(basename "$kver")" || true; done',
-                    "curl -fsSL -o /tmp/nvctk.asc https://nvidia.github.io/libnvidia-container/gpgkey "
-                    "&& gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg /tmp/nvctk.asc "
-                    "&& rm -f /tmp/nvctk.asc",
-                    "curl -fsSL -o /tmp/nvctk.list https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list "
-                    "&& sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' /tmp/nvctk.list "
-                    "> /etc/apt/sources.list.d/nvidia-container-toolkit.list "
-                    "&& rm -f /tmp/nvctk.list",
-                    "apt-get update",
-                    "apt-get install -y nvidia-container-toolkit",
-                    "nvidia-ctk runtime configure --runtime=docker",
-                ]
-            )
-        elif spec.vendor == "amd":
-            lines.extend(
-                [
-                    "apt-get install -y firmware-amd-graphics rocm-smi amd-smi || "
-                    "apt-get install -y firmware-amd-graphics rocm-smi",
-                ]
-            )
+    elif spec.vendor == "amd":
+        lines.extend(
+            [
+                "apt-get install -y firmware-amd-graphics rocm-smi amd-smi || "
+                "apt-get install -y firmware-amd-graphics rocm-smi",
+            ]
+        )
     if spec.image == "desktop":
         lines.extend(
             [
@@ -237,6 +228,18 @@ async def _stage_host_assets(runner: SshRunner) -> None:
         mode="0644",
     )
     await write_remote_file(
+        runner,
+        f"{_STAGE_DIR}/mlgate-gpu-power-limit",
+        load_gpu_power_limit_script(),
+        mode="0755",
+    )
+    await write_remote_file(
+        runner,
+        f"{_STAGE_DIR}/mlgate-gpu-power-limit.service",
+        render_gpu_power_limit_service(),
+        mode="0644",
+    )
+    await write_remote_file(
         runner, f"{_STAGE_DIR}/99-mlgate-sshd.conf", render_sshd_dropin(), mode="0644"
     )
     await write_remote_file(
@@ -271,56 +274,46 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
     await write_remote_file(
         runner, customize_script, _render_customize_script(spec), mode="0755"
     )
-    if spec.image == "raw":
-        await run_checked(
-            runner,
-            f"cp -f {shlex.quote(_BASE_IMG_PATH)} {shlex.quote(work_img)}",
-            error_context=f"Failed to copy base Debian 13 cloud image for {spec.name}",
-        )
-    else:
-        await run_checked(
-            runner,
-            (
-                f"qemu-img create -f qcow2 {shlex.quote(work_img)} 20G && "
-                f"virt-resize --expand /dev/sda1 {shlex.quote(_BASE_IMG_PATH)} "
-                f"{shlex.quote(work_img)}"
-            ),
-            error_context=f"Failed to resize base Debian 13 cloud image for {spec.name}",
-        )
-
-    virt_cmd = ["virt-customize"]
-    if spec.image != "raw":
-        virt_cmd.extend(["--memsize", "4096"])
-    virt_cmd.extend(
-        [
-            "-a",
-            shlex.quote(work_img),
-            "--copy-in",
-            f"{_STAGE_DIR}/mlgate-guest-init:/usr/local/sbin",
-            "--copy-in",
-            f"{_STAGE_DIR}/99-mlgate-cloud.cfg:/etc/cloud/cloud.cfg.d",
-            "--copy-in",
-            f"{_STAGE_DIR}/99-mlgate-sshd.conf:/etc/ssh/sshd_config.d",
-        ]
+    await run_checked(
+        runner,
+        (
+            f"qemu-img create -f qcow2 {shlex.quote(work_img)} 20G && "
+            f"virt-resize --expand /dev/sda1 {shlex.quote(_BASE_IMG_PATH)} "
+            f"{shlex.quote(work_img)}"
+        ),
+        error_context=f"Failed to resize base Debian 13 cloud image for {spec.name}",
     )
-    if spec.image != "raw":
+
+    virt_cmd = [
+        "virt-customize",
+        "--memsize",
+        "4096",
+        "-a",
+        shlex.quote(work_img),
+        "--copy-in",
+        f"{_STAGE_DIR}/mlgate-guest-init:/usr/local/sbin",
+        "--copy-in",
+        f"{_STAGE_DIR}/mlgate-gpu-metrics:/usr/local/sbin",
+        "--copy-in",
+        f"{_STAGE_DIR}/mlgate-gpu-metrics.service:/etc/systemd/system",
+        "--copy-in",
+        f"{_STAGE_DIR}/mlgate-gpu-metrics.timer:/etc/systemd/system",
+        "--copy-in",
+        f"{_STAGE_DIR}/mlgate-gpu-power-limit:/usr/local/sbin",
+        "--copy-in",
+        f"{_STAGE_DIR}/mlgate-gpu-power-limit.service:/etc/systemd/system",
+        "--copy-in",
+        f"{_STAGE_DIR}/99-mlgate-cloud.cfg:/etc/cloud/cloud.cfg.d",
+        "--copy-in",
+        f"{_STAGE_DIR}/99-mlgate-sshd.conf:/etc/ssh/sshd_config.d",
+    ]
+    if spec.vendor == "nvidia":
         virt_cmd.extend(
             [
                 "--copy-in",
-                f"{_STAGE_DIR}/mlgate-gpu-metrics:/usr/local/sbin",
-                "--copy-in",
-                f"{_STAGE_DIR}/mlgate-gpu-metrics.service:/etc/systemd/system",
-                "--copy-in",
-                f"{_STAGE_DIR}/mlgate-gpu-metrics.timer:/etc/systemd/system",
+                f"{_STAGE_DIR}/nvidia-mlgate.conf:/etc/modprobe.d",
             ]
         )
-        if spec.vendor == "nvidia":
-            virt_cmd.extend(
-                [
-                    "--copy-in",
-                    f"{_STAGE_DIR}/nvidia-mlgate.conf:/etc/modprobe.d",
-                ]
-            )
     if spec.image == "desktop":
         virt_cmd.extend(
             [

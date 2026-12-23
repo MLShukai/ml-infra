@@ -680,6 +680,7 @@ class TestHttpxProxmoxHypervisor:
             smb_ip="192.168.250.3",
             smb_secret="s3cr3t",
             regenerate_identity=True,
+            gpu_power_limits={"rtx4090": 300},
         )
         guest_exec = next(b for m, p, b in calls if p.endswith("/agent/exec"))
         assert "extra-args" not in guest_exec
@@ -697,6 +698,7 @@ class TestHttpxProxmoxHypervisor:
             "smb_ip": "192.168.250.3",
             "smb_secret": "s3cr3t",
             "regenerate_identity": True,
+            "gpu_power_limits": {"rtx4090": 300},
         }
 
         calls.clear()
@@ -719,6 +721,109 @@ class TestHttpxProxmoxHypervisor:
         assert creds.rdp_port == 3389
         assert creds.sunshine_port == 47989
         assert creds.sunshine_web_port == 47990
+
+    async def test_enforce_gpu_power_limits_executes_qga_and_parses_result(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+        payload = {
+            "gpus": [
+                {
+                    "index": 0,
+                    "name": "NVIDIA GeForce RTX 4090",
+                    "target_watts": 300,
+                    "previous_watts": 450.0,
+                    "applied_watts": 300.0,
+                    "changed": True,
+                    "reset_ok": True,
+                    "error": None,
+                }
+            ],
+            "config_tampered": False,
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if path.endswith("/agent/exec"):
+                return httpx.Response(200, json={"data": {"pid": 5150}})
+            if path.endswith("/agent/exec-status"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "exited": 1,
+                            "exitcode": 0,
+                            "out-data": json.dumps(payload),
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        res = await hv.enforce_gpu_power_limits(
+            _sample_node(),
+            vmid=105,
+            gpu_power_limits={"rtx4090": 300},
+        )
+        assert not any(p.endswith("/agent/ping") for _, p, _ in calls)
+        exec_body = next(b for _, p, b in calls if p.endswith("/agent/exec"))
+        assert exec_body["command"] == [
+            "/usr/local/sbin/mlgate-gpu-power-limit",
+            "--enforce",
+            "--json-stdin",
+        ]
+        assert json.loads(str(exec_body["input-data"])) == {"limits": {"rtx4090": 300}}
+        assert res.config_tampered is False
+        assert len(res.gpus) == 1
+        assert res.gpus[0].target_watts == 300
+        assert res.gpus[0].previous_watts == 450.0
+        assert res.gpus[0].applied_watts == 300.0
+        assert res.gpus[0].changed is True
+        assert res.gpus[0].reset_ok is True
+
+    @pytest.mark.parametrize(
+        "bad_out",
+        [
+            "",
+            "not-json",
+            "{}",
+            json.dumps({"gpus": [], "config_tampered": False}),
+            json.dumps(
+                {"gpus": [{"index": 0, "target_watts": 300}], "config_tampered": False}
+            ),
+        ],
+    )
+    async def test_enforce_gpu_power_limits_rejects_malformed_or_empty_output(
+        self, tmp_path: Path, bad_out: str
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/agent/exec"):
+                return httpx.Response(200, json={"data": {"pid": 5151}})
+            if path.endswith("/agent/exec-status"):
+                return httpx.Response(
+                    200,
+                    json={"data": {"exited": 1, "exitcode": 0, "out-data": bad_out}},
+                )
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        with pytest.raises(ExternalServiceError):
+            await hv.enforce_gpu_power_limits(
+                _sample_node(),
+                vmid=105,
+                gpu_power_limits={"rtx4090": 300},
+            )
 
     async def test_get_node_storage_filters_tracked_pools(self, tmp_path: Path):
         def handler(_request: httpx.Request) -> httpx.Response:

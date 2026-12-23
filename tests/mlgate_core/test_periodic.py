@@ -2,14 +2,18 @@
 
 from datetime import timedelta
 
+from mlgate_core.machines import parse_machines_data
 from mlgate_core.types import (
     AlertRuleFile,
     BackupResult,
     CoreConfig,
     GitSyncState,
+    GpuPowerLimitCheckResult,
+    GpuPowerLimitEntry,
     NodeStorageMetric,
     UpdateResult,
 )
+from mlgate_core.usecases._common import record_vm_power_limit_target
 from mlgate_core.usecases.periodic import run_1h_tasks, run_1m_tasks, run_5m_tasks
 from tests.mlgate_core.conftest import (
     FakeBackupRunner,
@@ -212,6 +216,447 @@ class TestPeriodic1mTasks:
         assert len(general_fallbacks) == 1
         assert "<@d-bob>" in general_fallbacks[0].message.content
         assert "192.168.249.10" not in general_fallbacks[0].message.content
+
+    async def test_1m_gpu_power_limit_enforcement_reset_and_alerts(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        raw_cfg = sample_machines_config().to_dict()
+        gpu_types = raw_cfg["gpu_types"]
+        assert isinstance(gpu_types, dict)
+        gpu_types["rtx4090"]["power_limit_watts"] = 350
+        seed_machines_config(registry, parse_machines_data(raw_cfg))
+
+        now = clock.now()
+        registry.upsert_node(
+            make_node("gpu-01", gpus={"rtx4090": 2}, power_limit_watts={"rtx4090": 300})
+        )
+        registry.upsert_node(make_node("gpu-02", gpus={"rtx4090": 2}))
+        registry.upsert_node(make_node("amd-set", gpus={"radeon-pro": 1, "mi100": 1}))
+
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now,
+        )
+
+        # VM1 on gpu-01: power limit changed (450W -> reset to 300W) -> warning + DM + event
+        vm_changed = registry.create_vm(
+            name="alice-changed",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=101,
+            ip="192.168.249.11",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=7200,
+            queued_at=None,
+            started_at=now - timedelta(minutes=10),
+            expires_at=now + timedelta(hours=2),
+            created_at=now - timedelta(minutes=10),
+        )
+        hypervisor.vm_statuses[("gpu-01", 101)] = "running"
+        record_vm_power_limit_target(registry, vm_changed.id, {"rtx4090": 300})
+        hypervisor.power_limit_results[("gpu-01", 101)] = GpuPowerLimitCheckResult(
+            gpus=(
+                GpuPowerLimitEntry(
+                    index=0,
+                    name="NVIDIA GeForce RTX 4090",
+                    target_watts=300,
+                    previous_watts=450.0,
+                    applied_watts=300.0,
+                    changed=True,
+                    reset_ok=True,
+                ),
+            ),
+            config_tampered=False,
+        )
+
+        # VM2 on gpu-02: QGA failure -> alert once, dedup on next tick, re-alert after recovery
+        vm_qga_fail = registry.create_vm(
+            name="alice-qga-fail",
+            user_id=alice.id,
+            node="gpu-02",
+            vmid=102,
+            ip="192.168.249.12",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=7200,
+            queued_at=None,
+            started_at=now - timedelta(minutes=10),
+            expires_at=now + timedelta(hours=2),
+            created_at=now - timedelta(minutes=10),
+        )
+        hypervisor.vm_statuses[("gpu-02", 102)] = "running"
+        hypervisor.fail_vmids.add(("enforce_gpu_power_limits", "gpu-02", 102))
+
+        # VM3 on amd-set: no power limits configured -> enforcement skipped
+        registry.create_vm(
+            name="alice-unlimited",
+            user_id=alice.id,
+            node="amd-set",
+            vmid=103,
+            ip="192.168.249.13",
+            flavor="radeon-set",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0", "gpu-1"),
+            requested_duration_s=7200,
+            queued_at=None,
+            started_at=now - timedelta(minutes=10),
+            expires_at=now + timedelta(hours=2),
+            created_at=now - timedelta(minutes=10),
+        )
+        hypervisor.vm_statuses[("amd-set", 103)] = "running"
+
+        res1 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        assert res1.power_limits_checked == 2
+        assert res1.power_limits_reset == 1
+        assert res1.power_limit_warnings == 2
+
+        enforce_calls = [
+            c for c in hypervisor.calls if c[0] == "enforce_gpu_power_limits"
+        ]
+        assert {(c[1], c[2]["vmid"]) for c in enforce_calls} == {
+            ("gpu-01", 101),
+            ("gpu-02", 102),
+        }
+        gpu01_call = next(c for c in enforce_calls if c[1] == "gpu-01")
+        assert gpu01_call[2]["gpu_power_limits"] == {"rtx4090": 300}
+        gpu02_call = next(c for c in enforce_calls if c[1] == "gpu-02")
+        assert gpu02_call[2]["gpu_power_limits"] == {"rtx4090": 350}
+
+        alert_msgs = [
+            n
+            for n in notifier.sent
+            if n.destination == "channel:alerts" and n.kind == "gpu_power_limit_changed"
+        ]
+        assert len(alert_msgs) == 1
+        assert "alice-changed" in alert_msgs[0].message.content
+        assert "450" in alert_msgs[0].message.content
+        assert "300" in alert_msgs[0].message.content
+
+        dm_msgs = [
+            n
+            for n in notifier.sent
+            if n.destination == "dm:d-alice" and n.kind == "gpu_power_limit_changed"
+        ]
+        assert len(dm_msgs) == 1
+        assert "300" in dm_msgs[0].message.content
+
+        fail_alerts = [
+            n
+            for n in notifier.sent
+            if n.destination == "channel:alerts"
+            and n.kind == "gpu_power_limit_check_failed"
+        ]
+        assert len(fail_alerts) == 1
+        assert "alice-qga-fail" in fail_alerts[0].message.content
+
+        events = registry.list_events()
+        assert any(
+            e.kind == "vm_gpu_power_limit_changed" and e.vm_id == vm_changed.id
+            for e in events
+        )
+
+        # Second tick: vm_changed is now compliant; vm_qga_fail still failing -> deduped (no new alert)
+        notifier.sent.clear()
+        hypervisor.power_limit_results[("gpu-01", 101)] = GpuPowerLimitCheckResult(
+            gpus=(
+                GpuPowerLimitEntry(
+                    index=0,
+                    name="NVIDIA GeForce RTX 4090",
+                    target_watts=300,
+                    previous_watts=300.0,
+                    applied_watts=300.0,
+                    changed=False,
+                    reset_ok=True,
+                ),
+            ),
+            config_tampered=False,
+        )
+        res2 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res2.power_limits_checked == 2
+        assert res2.power_limits_reset == 0
+        assert res2.power_limit_warnings == 0
+        assert not any(n.kind == "gpu_power_limit_check_failed" for n in notifier.sent)
+
+        # Third tick: vm_qga_fail recovers, then fails on fourth tick -> alerts again
+        hypervisor.fail_vmids.discard(("enforce_gpu_power_limits", "gpu-02", 102))
+        await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        notifier.sent.clear()
+        hypervisor.fail_vmids.add(("enforce_gpu_power_limits", "gpu-02", 102))
+        res4 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res4.power_limit_warnings == 1
+        assert any(
+            n.kind == "gpu_power_limit_check_failed"
+            and "alice-qga-fail" in n.message.content
+            for n in notifier.sent
+        )
+
+        # Fifth tick: admin lowers gpu-01 target 300W -> 280W -> quiet update without warning
+        notifier.sent.clear()
+        hypervisor.fail_vmids.discard(("enforce_gpu_power_limits", "gpu-02", 102))
+        registry.upsert_node(
+            make_node("gpu-01", gpus={"rtx4090": 2}, power_limit_watts={"rtx4090": 280})
+        )
+        hypervisor.power_limit_results[("gpu-01", 101)] = GpuPowerLimitCheckResult(
+            gpus=(
+                GpuPowerLimitEntry(
+                    index=0,
+                    name="NVIDIA GeForce RTX 4090",
+                    target_watts=280,
+                    previous_watts=300.0,
+                    applied_watts=280.0,
+                    changed=True,
+                    reset_ok=True,
+                ),
+            ),
+            config_tampered=True,
+        )
+        res5 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res5.power_limit_warnings == 0
+        assert not any(n.kind == "gpu_power_limit_changed" for n in notifier.sent)
+
+        # Sixth tick: admin changes 280W -> 260W while user had ALREADY raised GPU to 450W
+        # -> MUST still warn because previous_watts (450W) != old target (280W)
+        notifier.sent.clear()
+        registry.upsert_node(
+            make_node("gpu-01", gpus={"rtx4090": 2}, power_limit_watts={"rtx4090": 260})
+        )
+        hypervisor.power_limit_results[("gpu-01", 101)] = GpuPowerLimitCheckResult(
+            gpus=(
+                GpuPowerLimitEntry(
+                    index=0,
+                    name="NVIDIA GeForce RTX 4090",
+                    target_watts=260,
+                    previous_watts=450.0,
+                    applied_watts=260.0,
+                    changed=True,
+                    reset_ok=True,
+                ),
+            ),
+            config_tampered=True,
+        )
+        res6 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res6.power_limit_warnings == 1
+        assert any(n.kind == "gpu_power_limit_changed" for n in notifier.sent)
+        _ = vm_qga_fail
+
+    async def test_1m_gpu_power_limit_rollout_fail_closed_and_failure_transition(
+        self,
+        registry: FakeRegistry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        raw_cfg = sample_machines_config().to_dict()
+        gpu_types = raw_cfg["gpu_types"]
+        assert isinstance(gpu_types, dict)
+        gpu_types["rtx4090"]["power_limit_watts"] = 350
+        seed_machines_config(registry, parse_machines_data(raw_cfg))
+
+        now = clock.now()
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now,
+        )
+
+        # Pre-existing 2-GPU VM with no saved target yet -> first rollout applies quietly
+        vm = registry.create_vm(
+            name="alice-dual",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=201,
+            ip="192.168.249.21",
+            flavor="4090-2",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0", "gpu-1"),
+            requested_duration_s=7200,
+            queued_at=None,
+            started_at=now - timedelta(minutes=10),
+            expires_at=now + timedelta(hours=2),
+            created_at=now - timedelta(minutes=10),
+        )
+        hypervisor.vm_statuses[("gpu-01", 201)] = "running"
+        hypervisor.power_limit_results[("gpu-01", 201)] = GpuPowerLimitCheckResult(
+            gpus=(
+                GpuPowerLimitEntry(0, "RTX 4090", 350, 450.0, 350.0, True, True),
+                GpuPowerLimitEntry(1, "RTX 4090", 350, 450.0, 350.0, True, True),
+            ),
+            config_tampered=True,
+        )
+        r_rollout = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_rollout.power_limit_warnings == 0
+
+        # Missing GPU entry (1 returned for 2-GPU flavor) -> fail-closed alert
+        notifier.sent.clear()
+        hypervisor.power_limit_results[("gpu-01", 201)] = GpuPowerLimitCheckResult(
+            gpus=(GpuPowerLimitEntry(0, "RTX 4090", 350, 350.0, 350.0, False, True),),
+            config_tampered=False,
+        )
+        r_short = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_short.power_limit_warnings == 1
+        assert any(
+            n.kind == "gpu_power_limit_check_failed" and "不足" in n.message.content
+            for n in notifier.sent
+        )
+
+        # Transition from exec_error to reset_failed -> MUST alert again and record error
+        notifier.sent.clear()
+        hypervisor.power_limit_results[("gpu-01", 201)] = GpuPowerLimitCheckResult(
+            gpus=(
+                GpuPowerLimitEntry(
+                    0, "RTX 4090", 350, 450.0, 450.0, True, False, "NVML error"
+                ),
+                GpuPowerLimitEntry(1, "RTX 4090", 350, 350.0, 350.0, False, True),
+            ),
+            config_tampered=False,
+        )
+        r_reset_fail = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_reset_fail.power_limit_warnings == 1
+        assert any(
+            "power_limit_reset:alice-dual" in err for _, err in r_reset_fail.errors
+        )
+        assert any(
+            n.kind == "gpu_power_limit_changed" and "リセット失敗" in n.message.content
+            for n in notifier.sent
+        )
+
+        # Config-only tamper after recovery -> warns & DMs owner
+        notifier.sent.clear()
+        hypervisor.power_limit_results[("gpu-01", 201)] = GpuPowerLimitCheckResult(
+            gpus=(
+                GpuPowerLimitEntry(0, "RTX 4090", 350, 350.0, 350.0, False, True),
+                GpuPowerLimitEntry(1, "RTX 4090", 350, 350.0, 350.0, False, True),
+            ),
+            config_tampered=True,
+        )
+        r_tamper_only = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_tamper_only.power_limit_warnings == 1
+        assert r_tamper_only.power_limits_reset == 0
+        dm = next(
+            n
+            for n in notifier.sent
+            if n.destination == "dm:d-alice" and n.kind == "gpu_power_limit_changed"
+        )
+        assert "設定ファイル" in dm.message.content
+        _ = vm
 
 
 class TestPeriodic5mAnd1hTasks:

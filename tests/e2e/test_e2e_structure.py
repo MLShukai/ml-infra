@@ -139,7 +139,7 @@ class TestE2eStructure:
                         f"Production subnet reference at {path}:{line_no}: {line}"
                     )
 
-    def test_provision_builds_all_four_templates(self):
+    def test_provision_builds_all_three_templates(self):
         first_boot = (E2E_DIR / "first-boot.sh").read_text(encoding="utf-8")
         prov = (E2E_DIR / "provision-cluster.sh").read_text(encoding="utf-8")
         assert "debian-13-generic-amd64.qcow2" in first_boot
@@ -148,8 +148,9 @@ class TestE2eStructure:
         assert "debian-13-generic-amd64.qcow2" in prov
         assert "virt-resize --expand /dev/sda1" in prov
         assert "noble-server-cloudimg" not in prov
+        assert "tpl-debian-raw" not in prov
+        assert "tpl-ubuntu-raw" not in prov
         for tpl_id, tpl_name in (
-            ("9000", "tpl-debian-raw"),
             ("9001", "tpl-debian-default-nvidia"),
             ("9011", "tpl-debian-default-amd"),
             ("9002", "tpl-debian-desktop-nvidia"),
@@ -161,6 +162,7 @@ class TestE2eStructure:
             "mlgate-guest-init",
             "mlgate-desktop-init",
             "mlgate-gpu-metrics",
+            "mlgate-gpu-power-limit",
             "nvidia-smi",
             "rocm-smi",
         ):

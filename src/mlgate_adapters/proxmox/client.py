@@ -16,6 +16,8 @@ from mlgate_core.errors import ExternalServiceError
 from mlgate_core.machines import ExtraPoolDef, ExtraPoolName, FlavorDef
 from mlgate_core.types import (
     DesktopCredentials,
+    GpuPowerLimitCheckResult,
+    GpuPowerLimitEntry,
     Node,
     NodeGpuInfo,
     NodeInventory,
@@ -313,7 +315,11 @@ class HttpxProxmoxHypervisor:
         *,
         extra_args: Sequence[str] = (),
         input_data: str | None = None,
+        timeout_s: float | None = None,
     ) -> tuple[str, str]:
+        poll_timeout = (
+            self._qga_poll_timeout_s if timeout_s is None else max(1.0, timeout_s)
+        )
         body: dict[str, object] = {"command": [command, *extra_args]}
         if input_data is not None:
             body["input-data"] = input_data
@@ -360,7 +366,7 @@ class HttpxProxmoxHypervisor:
                 return out_str, err_str
 
             elapsed = max(loop.time() - start, slept)
-            if elapsed >= self._qga_poll_timeout_s:
+            if elapsed >= poll_timeout:
                 raise ExternalServiceError(
                     f"QGA command '{command}' timed out on VM {vmid}"
                 )
@@ -779,19 +785,20 @@ class HttpxProxmoxHypervisor:
         smb_ip: str,
         smb_secret: str | None,
         regenerate_identity: bool = False,
+        gpu_power_limits: Mapping[str, int] | None = None,
     ) -> None:
         """Run ``mlgate-guest-init`` via QGA with secrets passed over stdin."""
-        payload = json.dumps(
-            {
-                "username": username,
-                "uid": uid,
-                "image": image,
-                "smb_ip": smb_ip,
-                "smb_secret": smb_secret,
-                "regenerate_identity": regenerate_identity,
-            },
-            sort_keys=True,
-        )
+        body: dict[str, object] = {
+            "username": username,
+            "uid": uid,
+            "image": image,
+            "smb_ip": smb_ip,
+            "smb_secret": smb_secret,
+            "regenerate_identity": regenerate_identity,
+        }
+        if gpu_power_limits is not None:
+            body["gpu_power_limits"] = dict(gpu_power_limits)
+        payload = json.dumps(body, sort_keys=True)
         async with self._open_client(node) as client:
             await self._wait_for_qga(client, node.name, vmid)
             await self._qga_exec(
@@ -802,6 +809,106 @@ class HttpxProxmoxHypervisor:
                 extra_args=["--json-stdin"],
                 input_data=payload,
             )
+
+    async def enforce_gpu_power_limits(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        gpu_power_limits: Mapping[str, int],
+    ) -> GpuPowerLimitCheckResult:
+        """Check and re-apply GPU power limits via QGA without long ping waits."""
+        payload = json.dumps({"limits": dict(gpu_power_limits)}, sort_keys=True)
+        async with self._open_client(node) as client:
+            out_data, _ = await self._qga_exec(
+                client,
+                node.name,
+                vmid,
+                "/usr/local/sbin/mlgate-gpu-power-limit",
+                extra_args=["--enforce", "--json-stdin"],
+                input_data=payload,
+                timeout_s=min(self._qga_poll_timeout_s, 15.0),
+            )
+        if not out_data.strip():
+            raise ExternalServiceError(
+                f"mlgate-gpu-power-limit returned empty output on VM {vmid}"
+            )
+        try:
+            parsed_obj = cast(object, json.loads(out_data))
+        except ValueError as exc:
+            raise ExternalServiceError(
+                f"mlgate-gpu-power-limit returned invalid JSON on VM {vmid}: {exc}"
+            ) from exc
+        if not isinstance(parsed_obj, Mapping):
+            raise ExternalServiceError(
+                f"mlgate-gpu-power-limit returned non-object payload on VM {vmid}"
+            )
+        parsed = cast(Mapping[str, object], parsed_obj)
+        raw_tampered = parsed.get("config_tampered")
+        if not isinstance(raw_tampered, bool):
+            raise ExternalServiceError(
+                f"mlgate-gpu-power-limit response missing boolean 'config_tampered' on VM {vmid}"
+            )
+        config_tampered = raw_tampered
+        raw_gpus = parsed.get("gpus")
+        if not isinstance(raw_gpus, list) or not raw_gpus:
+            raise ExternalServiceError(
+                f"mlgate-gpu-power-limit returned empty or invalid 'gpus' list on VM {vmid}"
+            )
+        entries: list[GpuPowerLimitEntry] = []
+        for raw_entry in cast(list[object], raw_gpus):
+            if not isinstance(raw_entry, Mapping):
+                raise ExternalServiceError(
+                    f"mlgate-gpu-power-limit returned non-object GPU entry on VM {vmid}"
+                )
+            item = cast(Mapping[str, object], raw_entry)
+            raw_idx = item.get("index")
+            raw_target = item.get("target_watts")
+            raw_changed = item.get("changed")
+            raw_reset_ok = item.get("reset_ok")
+            if (
+                not isinstance(raw_idx, int)
+                or isinstance(raw_idx, bool)
+                or not isinstance(raw_target, int)
+                or isinstance(raw_target, bool)
+                or raw_target < 1
+                or not isinstance(raw_changed, bool)
+                or not isinstance(raw_reset_ok, bool)
+            ):
+                raise ExternalServiceError(
+                    f"mlgate-gpu-power-limit returned malformed GPU entry on VM {vmid}"
+                )
+            raw_prev = item.get("previous_watts")
+            prev_w = (
+                float(raw_prev)
+                if isinstance(raw_prev, int | float) and not isinstance(raw_prev, bool)
+                else None
+            )
+            raw_applied = item.get("applied_watts")
+            applied_w = (
+                float(raw_applied)
+                if isinstance(raw_applied, int | float)
+                and not isinstance(raw_applied, bool)
+                else None
+            )
+            raw_err = item.get("error")
+            err = str(raw_err) if raw_err is not None and str(raw_err) else None
+            entries.append(
+                GpuPowerLimitEntry(
+                    index=raw_idx,
+                    name=str(item.get("name") or f"GPU {raw_idx}"),
+                    target_watts=raw_target,
+                    previous_watts=prev_w,
+                    applied_watts=applied_w,
+                    changed=raw_changed,
+                    reset_ok=raw_reset_ok,
+                    error=err,
+                )
+            )
+        return GpuPowerLimitCheckResult(
+            gpus=tuple(entries),
+            config_tampered=config_tampered,
+        )
 
     async def setup_desktop(
         self,
