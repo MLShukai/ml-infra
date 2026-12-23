@@ -23,7 +23,7 @@ variable "node_name" {
 }
 
 variable "template_vm_id" {
-  description = "Ubuntu 24.04 cloud-init base template VM ID for infra VMs"
+  description = "Debian 13 cloud-init base template VM ID for infra VMs"
   type        = number
   default     = 9900
 }

@@ -58,7 +58,7 @@
 
 | アカウント | 用途 | 権限 |
 |---|---|---|
-| `<username>`（利用者の登録名） | 研究・開発作業 | UID / GID はレジストリ採番の `users.uid`（§5.1）。`sudo NOPASSWD: ALL`、`docker` グループ所属。本人の登録済み SSH 公開鍵のみを配置する（パスワード SSH ログイン無効、OS 既定の `ubuntu` アカウントは作成しない） |
+| `<username>`（利用者の登録名） | 研究・開発作業 | UID / GID はレジストリ採番の `users.uid`（§5.1）。`sudo NOPASSWD: ALL`、`docker` グループ所属。本人の登録済み SSH 公開鍵のみを配置する（パスワード SSH ログイン無効、OS 既定の `debian` アカウントは作成しない） |
 
 - 管理者はインフラ網（`192.168.200.0/24`）と全 Proxmox ノードの管理操作、および他人の VM に対する `/shutdown`・`/destroy` 権限を持つが、利用者のゲスト VM 内に管理者の個人アカウントや SSH 鍵は注入しない（緊急保守は Proxmox コンソールまたは QEMU Guest Agent で行う）
 
@@ -151,7 +151,7 @@ CREATE TABLE events (
 
 - **UID / GID の統一と非再利用**:
   - `/register` 時に **`20000` から `59999` までの連番で `uid` を採番し、個人グループの GID も同じ番号とする**
-  - この `uid` は **① `ml-smb` コンテナ内の POSIX ユーザー（＝UGREEN NAS 実ファイル上の所有者 UID）** と **② その利用者が作るすべてのゲスト VM 内の `<username>` アカウントの UID / GID** の両方で共通して使う（Ubuntu 既定の UID `1000` 等との衝突も防ぐ）
+  - この `uid` は **① `ml-smb` コンテナ内の POSIX ユーザー（＝UGREEN NAS 実ファイル上の所有者 UID）** と **② その利用者が作るすべてのゲスト VM 内の `<username>` アカウントの UID / GID** の両方で共通して使う（Debian 既定の UID `1000` 等との衝突も防ぐ）
   - **削除完了（`deleted = 1`）後も `uid` は絶対に再利用しない**。削除された利用者が過去に共有領域 `~/datasets` に残したデータセットのファイル所有権（削除権限）が、後から登録された別人に誤って引き継がれるのを防ぐためである（同じ `username` で再登録した場合は新しい `uid` が振られる）
 - **ユーザー名**: `^[a-z][a-z0-9_-]{1,20}$`（`root` `ubuntu` `debian` `admin` `gop` `mlgate` `nobody` 等のシステム予約語は不可。削除予定の間はその名前を再取得できない）
 - **VM 名**: 利用者が `name` に `my-exp` を指定した場合、正式名は `<username>-my-exp`（既に `<username>-` で始まっていればそのまま、`^[a-z][a-z0-9-]{2,40}$`）とする。省略時は `<username>-1`、`<username>-2` のように未使用の最小連番を振る

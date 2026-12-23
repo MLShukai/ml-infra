@@ -80,8 +80,8 @@ def render_sshd_dropin() -> str:
     )
 
 
-def render_cloud_init_disable_ubuntu_user() -> str:
-    """Return cloud-init drop-in disabling the default ``ubuntu`` user."""
+def render_cloud_init_disable_default_user() -> str:
+    """Return cloud-init drop-in disabling the default OS cloud user (e.g. ``debian``)."""
     return (
         "#cloud-config\n"
         "# Managed by ml-gate: cloud-init uses ciuser from Proxmox API instead\n"

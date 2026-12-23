@@ -1,4 +1,4 @@
-"""Ubuntu 24.04 LTS Proxmox VM template selection and idempotent builder."""
+"""Debian 13 (Trixie) Proxmox VM template selection and idempotent builder."""
 
 import shlex
 from collections.abc import Mapping
@@ -12,7 +12,7 @@ from provision.node_onboard.scripts import (
     load_gpu_metrics_script,
     load_gpu_power_limit_script,
     load_guest_init_script,
-    render_cloud_init_disable_ubuntu_user,
+    render_cloud_init_disable_default_user,
     render_gpu_metrics_service,
     render_gpu_metrics_timer,
     render_gpu_power_limit_service,
@@ -21,10 +21,10 @@ from provision.node_onboard.scripts import (
 )
 from provision.node_onboard.ssh import SshRunner, run_checked, write_remote_file
 
-_UBUNTU_2404_IMG_URL = (
-    "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+_DEBIAN_13_IMG_URL = (
+    "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
 )
-_BASE_IMG_PATH = "/var/lib/vz/template/iso/noble-server-cloudimg-amd64.img"
+_BASE_IMG_PATH = "/var/lib/vz/template/iso/debian-13-generic-amd64.qcow2"
 _STAGE_DIR = "/var/lib/mlgate-templates"
 
 
@@ -42,13 +42,13 @@ _VENDOR_TEMPLATES: dict[GpuVendor, tuple[TemplateSpec, TemplateSpec]] = {
     "nvidia": (
         TemplateSpec(
             vmid=9001,
-            name="tpl-ubuntu-default-nvidia",
+            name="tpl-debian-default-nvidia",
             image="default",
             vendor="nvidia",
         ),
         TemplateSpec(
             vmid=9002,
-            name="tpl-ubuntu-desktop-nvidia",
+            name="tpl-debian-desktop-nvidia",
             image="desktop",
             vendor="nvidia",
         ),
@@ -56,13 +56,13 @@ _VENDOR_TEMPLATES: dict[GpuVendor, tuple[TemplateSpec, TemplateSpec]] = {
     "amd": (
         TemplateSpec(
             vmid=9011,
-            name="tpl-ubuntu-default-amd",
+            name="tpl-debian-default-amd",
             image="default",
             vendor="amd",
         ),
         TemplateSpec(
             vmid=9012,
-            name="tpl-ubuntu-desktop-amd",
+            name="tpl-debian-desktop-amd",
             image="desktop",
             vendor="amd",
         ),
@@ -114,6 +114,13 @@ def _render_customize_script(spec: TemplateSpec) -> str:
         "apt-get install -y qemu-guest-agent openssh-server cloud-init",
         "systemctl enable qemu-guest-agent",
         "systemctl enable ssh || systemctl enable sshd || true",
+        "if [ -f /etc/apt/sources.list.d/debian.sources ]; then "
+        "sed -i -E 's/^Components:.*$/Components: main contrib non-free non-free-firmware/' "
+        "/etc/apt/sources.list.d/debian.sources; "
+        "elif [ -f /etc/apt/sources.list ]; then "
+        "sed -i -E 's/(trixie(-updates|-security)?[[:space:]]+)main.*$/\\1main contrib non-free non-free-firmware/' "
+        "/etc/apt/sources.list; fi",
+        "apt-get update",
         "apt-get install -y --no-install-recommends "
         "ca-certificates curl wget git git-lfs gnupg lsb-release "
         "tmux vim htop nvtop jq rsync unzip build-essential "
@@ -123,11 +130,11 @@ def _render_customize_script(spec: TemplateSpec) -> str:
         "&& env UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh "
         "&& rm -f /tmp/uv-install.sh",
         "install -d -m 0755 /etc/apt/keyrings",
-        "curl -fsSL -o /tmp/docker.asc https://download.docker.com/linux/ubuntu/gpg "
+        "curl -fsSL -o /tmp/docker.asc https://download.docker.com/linux/debian/gpg "
         "&& gpg --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc "
         "&& rm -f /tmp/docker.asc",
         'echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] '
-        'https://download.docker.com/linux/ubuntu noble stable" '
+        'https://download.docker.com/linux/debian trixie stable" '
         "> /etc/apt/sources.list.d/docker.list",
         "apt-get update",
         "apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin",
@@ -136,8 +143,13 @@ def _render_customize_script(spec: TemplateSpec) -> str:
     if spec.vendor == "nvidia":
         lines.extend(
             [
-                "apt-get install -y nvidia-driver-580-open nvidia-utils-580 || "
-                "apt-get install -y nvidia-driver-570-open",
+                "apt-get install -y linux-headers-amd64 dkms",
+                "curl -fsSL -o /tmp/cuda-keyring.deb "
+                "https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb "
+                "&& dpkg -i /tmp/cuda-keyring.deb && rm -f /tmp/cuda-keyring.deb",
+                "apt-get update",
+                "apt-get install -y nvidia-open",
+                'for kver in /lib/modules/*; do [ -d "$kver/build" ] && dkms autoinstall -k "$(basename "$kver")" || true; done',
                 "systemctl enable nvidia-persistenced || true",
                 "curl -fsSL -o /tmp/nvctk.asc https://nvidia.github.io/libnvidia-container/gpgkey "
                 "&& gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg /tmp/nvctk.asc "
@@ -154,8 +166,8 @@ def _render_customize_script(spec: TemplateSpec) -> str:
     elif spec.vendor == "amd":
         lines.extend(
             [
-                "apt-get install -y rocm-smi-lib amdgpu-dkms || "
-                "apt-get install -y rocm-smi-lib",
+                "apt-get install -y firmware-amd-graphics rocm-smi amd-smi || "
+                "apt-get install -y firmware-amd-graphics rocm-smi",
             ]
         )
     if spec.image == "desktop":
@@ -165,16 +177,20 @@ def _render_customize_script(spec: TemplateSpec) -> str:
                 "apt-get update",
                 "apt-get install -y --no-install-recommends "
                 "gdm3 gnome-session gnome-shell nautilus gnome-terminal "
-                "gnome-remote-desktop firefox openssl libgl1:i386",
-                "curl -fsSL -o /tmp/sunshine.deb "
-                "https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-ubuntu-24.04-amd64.deb "
-                "&& apt-get install -y /tmp/sunshine.deb && rm -f /tmp/sunshine.deb "
-                "|| true",
+                "gnome-remote-desktop firefox-esr openssl libgl1:i386",
+                r'SUNSHINE_URL="$(curl -fsSL https://api.github.com/repos/LizardByte/Sunshine/releases/latest '
+                r"| jq -r '.assets[] | select(.name | test(\"debian[-]?trixie[_-]amd64\\.deb$\")) | .browser_download_url' "
+                r'| head -n 1)" '
+                r'&& [ -n "$SUNSHINE_URL" ] '
+                r'&& curl -fsSL -o /tmp/sunshine.deb "$SUNSHINE_URL" '
+                r"&& apt-get install -y /tmp/sunshine.deb && rm -f /tmp/sunshine.deb "
+                r"|| true",
             ]
         )
 
     lines.extend(
         [
+            "apt-get clean",
             "cloud-init clean --logs || true",
             "truncate -s 0 /etc/machine-id",
             "rm -f /etc/ssh/ssh_host_*",
@@ -229,7 +245,7 @@ async def _stage_host_assets(runner: SshRunner) -> None:
     await write_remote_file(
         runner,
         f"{_STAGE_DIR}/99-mlgate-cloud.cfg",
-        render_cloud_init_disable_ubuntu_user(),
+        render_cloud_init_disable_default_user(),
         mode="0644",
     )
     await write_remote_file(
@@ -260,12 +276,18 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
     )
     await run_checked(
         runner,
-        f"cp -f {shlex.quote(_BASE_IMG_PATH)} {shlex.quote(work_img)}",
-        error_context=f"Failed to copy base Ubuntu cloud image for {spec.name}",
+        (
+            f"qemu-img create -f qcow2 {shlex.quote(work_img)} 20G && "
+            f"virt-resize --expand /dev/sda1 {shlex.quote(_BASE_IMG_PATH)} "
+            f"{shlex.quote(work_img)}"
+        ),
+        error_context=f"Failed to resize base Debian 13 cloud image for {spec.name}",
     )
 
     virt_cmd = [
         "virt-customize",
+        "--memsize",
+        "4096",
         "-a",
         shlex.quote(work_img),
         "--copy-in",
@@ -350,7 +372,7 @@ async def ensure_templates(
     node_def: NodeDef,
     gpu_types: Mapping[str, GpuTypeDef],
 ) -> tuple[TemplateSpec, ...]:
-    """Idempotently build Ubuntu 24.04 VM templates required for ``node_def``."""
+    """Idempotently build Debian 13 VM templates required for ``node_def``."""
     specs = select_required_templates(node_def, gpu_types)
 
     missing_specs: list[TemplateSpec] = []
@@ -374,9 +396,9 @@ async def ensure_templates(
         (
             f"install -d -m 0755 /var/lib/vz/template/iso && "
             f"(test -s {shlex.quote(_BASE_IMG_PATH)} "
-            f"|| curl -fsSL -o {shlex.quote(_BASE_IMG_PATH)} {shlex.quote(_UBUNTU_2404_IMG_URL)})"
+            f"|| curl -fsSL -o {shlex.quote(_BASE_IMG_PATH)} {shlex.quote(_DEBIAN_13_IMG_URL)})"
         ),
-        error_context="Failed to download Ubuntu 24.04 Cloud Image",
+        error_context="Failed to download Debian 13 Cloud Image",
     )
     await _stage_host_assets(runner)
 

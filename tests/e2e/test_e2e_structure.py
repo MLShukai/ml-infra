@@ -140,12 +140,20 @@ class TestE2eStructure:
                     )
 
     def test_provision_builds_all_three_templates(self):
+        first_boot = (E2E_DIR / "first-boot.sh").read_text(encoding="utf-8")
         prov = (E2E_DIR / "provision-cluster.sh").read_text(encoding="utf-8")
+        assert "debian-13-generic-amd64.qcow2" in first_boot
+        assert "e2e-infra-debian-13" in first_boot
+        assert "noble-server-cloudimg" not in first_boot
+        assert "debian-13-generic-amd64.qcow2" in prov
+        assert "virt-resize --expand /dev/sda1" in prov
+        assert "noble-server-cloudimg" not in prov
+        assert "tpl-debian-raw" not in prov
         assert "tpl-ubuntu-raw" not in prov
         for tpl_id, tpl_name in (
-            ("9001", "tpl-ubuntu-default-nvidia"),
-            ("9011", "tpl-ubuntu-default-amd"),
-            ("9002", "tpl-ubuntu-desktop-nvidia"),
+            ("9001", "tpl-debian-default-nvidia"),
+            ("9011", "tpl-debian-default-amd"),
+            ("9002", "tpl-debian-desktop-nvidia"),
         ):
             assert re.search(rf"\b{tpl_id}\b.*\b{re.escape(tpl_name)}\b", prov), (
                 f"Missing template build for {tpl_id} {tpl_name}"

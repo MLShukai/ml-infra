@@ -47,6 +47,7 @@ from provision.node_onboard import (
     merge_kernel_cmdline,
     parse_rpool_devices,
     render_blacklist_conf,
+    render_cloud_init_disable_default_user,
     render_vfio_conf,
     select_required_templates,
     select_vfio_pci_ids,
@@ -926,19 +927,43 @@ class TestInventoryValidation:
 
 
 class TestTemplateSelectionAndBuild:
+    def test_render_cloud_init_disable_default_user(self):
+        cfg = render_cloud_init_disable_default_user()
+        assert "users: []" in cfg
+        assert "disable_root: true" in cfg
+
     @pytest.mark.parametrize(
-        ("gpus", "expected_ids"),
+        ("gpus", "expected_ids", "expected_names"),
         [
-            ({"rtx-4090": 2}, (9001, 9002)),
-            ({"radeon-pro-r9700": 1, "rx-9060xt": 1}, (9011, 9012)),
+            (
+                {"rtx-4090": 2},
+                (9001, 9002),
+                (
+                    "tpl-debian-default-nvidia",
+                    "tpl-debian-desktop-nvidia",
+                ),
+            ),
+            (
+                {"radeon-pro-r9700": 1, "rx-9060xt": 1},
+                (9011, 9012),
+                (
+                    "tpl-debian-default-amd",
+                    "tpl-debian-desktop-amd",
+                ),
+            ),
         ],
     )
-    def test_select_required_templates_by_vendor(self, gpus, expected_ids):
+    def test_select_required_templates_by_vendor(
+        self, gpus, expected_ids, expected_names
+    ):
         _, node_def = _sample_node(gpus=gpus)
         specs = select_required_templates(node_def, _gpu_types())
         assert tuple(s.vmid for s in specs) == expected_ids
+        assert tuple(s.name for s in specs) == expected_names
 
     async def test_ensure_templates_builds_and_is_idempotent(self):
+        sh_bin = shutil.which("sh")
+        assert sh_bin is not None
         runner = FakeSshRunner()
         _, node_def = _sample_node(gpus={"rtx-4090": 1})
 
@@ -946,6 +971,61 @@ class TestTemplateSelectionAndBuild:
         assert [s.vmid for s in specs] == [9001, 9002]
         assert set(runner.vms) == {9001, 9002}
         assert all(runner.vms[v]["template"] is True for v in (9001, 9002))
+
+        download_cmds = [
+            cmd for cmd, _ in runner.commands if "debian-13-generic-amd64.qcow2" in cmd
+        ]
+        assert any(
+            "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
+            in cmd
+            for cmd in download_cmds
+        )
+
+        vc_cmds = [
+            cmd for cmd, _ in runner.commands if cmd.startswith("virt-customize ")
+        ]
+        assert len(vc_cmds) == 2
+        assert all("--memsize 4096" in cmd for cmd in vc_cmds)
+
+        resize_cmds = [
+            cmd for cmd, _ in runner.commands if "virt-resize --expand /dev/sda1" in cmd
+        ]
+        assert len(resize_cmds) == 2
+        assert all(
+            "qemu-img create -f qcow2" in cmd and "20G" in cmd for cmd in resize_cmds
+        )
+
+        for vmid in (9001, 9002):
+            script = runner.files[f"/var/lib/mlgate-templates/customize-{vmid}.sh"]
+            assert "apt-get clean" in script
+            assert "ubuntu" not in script.lower()
+            assert "noble" not in script.lower()
+            proc = subprocess.run(
+                [sh_bin, "-n"],
+                input=script,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"sh -n failed for {vmid}: {proc.stderr}"
+
+        default_nvidia = runner.files["/var/lib/mlgate-templates/customize-9001.sh"]
+        assert "main contrib non-free non-free-firmware" in default_nvidia
+        assert "https://download.docker.com/linux/debian/gpg" in default_nvidia
+        assert (
+            "https://download.docker.com/linux/debian trixie stable" in default_nvidia
+        )
+        assert "linux-headers-amd64" in default_nvidia
+        assert "debian13/x86_64/cuda-keyring_1.1-1_all.deb" in default_nvidia
+        assert "nvidia-open" in default_nvidia
+        assert "dkms autoinstall" in default_nvidia
+        assert "nvidia-container-toolkit" in default_nvidia
+
+        desktop_nvidia = runner.files["/var/lib/mlgate-templates/customize-9002.sh"]
+        assert "firefox-esr" in desktop_nvidia
+        assert "libgl1:i386" in desktop_nvidia
+        assert "LizardByte/Sunshine/releases/latest" in desktop_nvidia
+        assert "trixie" in desktop_nvidia
 
         create_cmds = [
             cmd for cmd, _ in runner.commands if cmd.startswith("qm create ")
@@ -971,6 +1051,56 @@ class TestTemplateSelectionAndBuild:
         await ensure_templates(runner, node_def, _gpu_types())
         second_cmds = [cmd for cmd, _ in runner.commands[cmds_before:]]
         assert not any(cmd.startswith("qm create ") for cmd in second_cmds)
+
+    async def test_ensure_templates_builds_amd_debian_packages(self):
+        sh_bin = shutil.which("sh")
+        assert sh_bin is not None
+        runner = FakeSshRunner()
+        _, node_def = _sample_node(gpus={"radeon-pro-r9700": 1, "rx-9060xt": 1})
+
+        specs = await ensure_templates(runner, node_def, _gpu_types())
+        assert [s.vmid for s in specs] == [9011, 9012]
+
+        default_amd = runner.files["/var/lib/mlgate-templates/customize-9011.sh"]
+        assert "firmware-amd-graphics" in default_amd
+        assert "rocm-smi" in default_amd
+        assert "amd-smi" in default_amd
+        assert "rocm-smi-lib" not in default_amd
+        assert "amdgpu-dkms" not in default_amd
+        assert "ubuntu" not in default_amd.lower()
+
+        for vmid in (9011, 9012):
+            script = runner.files[f"/var/lib/mlgate-templates/customize-{vmid}.sh"]
+            proc = subprocess.run(
+                [sh_bin, "-n"],
+                input=script,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"sh -n failed for {vmid}: {proc.stderr}"
+
+    async def test_ensure_templates_rebuilds_legacy_ubuntu_templates(self):
+        runner = FakeSshRunner()
+        runner.vms = {
+            9001: {
+                "name": "tpl-ubuntu-default-nvidia",
+                "template": True,
+                "status": "stopped",
+            },
+            9002: {
+                "name": "tpl-ubuntu-desktop-nvidia",
+                "template": True,
+                "status": "stopped",
+            },
+        }
+        _, node_def = _sample_node(gpus={"rtx-4090": 1})
+
+        await ensure_templates(runner, node_def, _gpu_types())
+
+        assert runner.vms[9001]["name"] == "tpl-debian-default-nvidia"
+        assert runner.vms[9002]["name"] == "tpl-debian-desktop-nvidia"
+        assert all(runner.vms[v]["template"] is True for v in (9001, 9002))
 
 
 class TestProxmoxNodeProvisioner:
