@@ -139,10 +139,10 @@ class TestE2eStructure:
                         f"Production subnet reference at {path}:{line_no}: {line}"
                     )
 
-    def test_provision_builds_all_four_templates(self):
+    def test_provision_builds_all_three_templates(self):
         prov = (E2E_DIR / "provision-cluster.sh").read_text(encoding="utf-8")
+        assert "tpl-ubuntu-raw" not in prov
         for tpl_id, tpl_name in (
-            ("9000", "tpl-ubuntu-raw"),
             ("9001", "tpl-ubuntu-default-nvidia"),
             ("9011", "tpl-ubuntu-default-amd"),
             ("9002", "tpl-ubuntu-desktop-nvidia"),
@@ -154,6 +154,7 @@ class TestE2eStructure:
             "mlgate-guest-init",
             "mlgate-desktop-init",
             "mlgate-gpu-metrics",
+            "mlgate-gpu-power-limit",
             "nvidia-smi",
             "rocm-smi",
         ):

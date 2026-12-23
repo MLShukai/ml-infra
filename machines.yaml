@@ -1,12 +1,12 @@
 # Declarative Proxmox VE node, GPU type, and VM flavor definitions (see specs/01_resources.md §5.2).
 
 gpu_types:
-  rtx-4060: { vendor: nvidia, vram_gb: 8 }
-  rtx-5070ti: { vendor: nvidia, vram_gb: 16 }
-  rtx-4090: { vendor: nvidia, vram_gb: 24 }
-  rtx-3070: { vendor: nvidia, vram_gb: 8 }
-  radeon-pro-r9700: { vendor: amd, vram_gb: 32 }
-  rx-9060xt: { vendor: amd, vram_gb: 16 }
+  rtx-4060: { vendor: nvidia, vram_gb: 8, power_limit_watts: 115 }
+  rtx-5070ti: { vendor: nvidia, vram_gb: 16, power_limit_watts: 250 }
+  rtx-4090: { vendor: nvidia, vram_gb: 24, power_limit_watts: 350 }
+  rtx-3070: { vendor: nvidia, vram_gb: 8, power_limit_watts: 180 }
+  radeon-pro-r9700: { vendor: amd, vram_gb: 32, power_limit_watts: 250 }
+  rx-9060xt: { vendor: amd, vram_gb: 16, power_limit_watts: 150 }
 
 nodes: {}
   # Example node entries (uncomment and fill real MAC / disk IDs when onboarding):
@@ -25,6 +25,7 @@ nodes: {}
   #     hdd: { device: "/dev/disk/by-id/ata-10tb-...", kind: lvmthin, vm_quota_gb: 2000 }
   #   allow_flavors: [4060-2]
   #   gpus: { rtx-4060: 2 }
+  #   power_limit_watts: { rtx-4060: 100 } # Optional per-node override (PSU budget)
   #
   # pve-radeon-a:
   #   ip: 192.168.200.24

@@ -144,6 +144,7 @@ def _encode_node_spec(node: Node) -> str:
         },
         "allow_flavors": list(node.allow_flavors),
         "pci_devices": list(node.pci_devices),
+        "power_limit_watts": dict(node.power_limit_watts),
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
@@ -156,6 +157,7 @@ def _decode_node_spec(
     dict[ExtraPoolName, ExtraPoolDef],
     tuple[str, ...],
     tuple[str, ...],
+    dict[str, int],
 ]:
     loaded = cast(object, json.loads(raw_json or "{}"))
     if not isinstance(loaded, Mapping):
@@ -216,7 +218,27 @@ def _decode_node_spec(
         raise TypeError("Expected list for nodes.spec_json.pci_devices")
     pci_devices = tuple(str(item) for item in cast(list[object], raw_pci))
 
-    return install_disk, gpus, extra_pools, allow_flavors, pci_devices
+    raw_pl = spec.get("power_limit_watts", {})
+    if not isinstance(raw_pl, Mapping):
+        raise TypeError("Expected mapping for nodes.spec_json.power_limit_watts")
+    power_limit_watts: dict[str, int] = {}
+    for gkey, gval in cast(Mapping[object, object], raw_pl).items():
+        if (
+            not isinstance(gkey, str)
+            or not isinstance(gval, int)
+            or isinstance(gval, bool)
+        ):
+            raise TypeError("Invalid entry in nodes.spec_json.power_limit_watts")
+        power_limit_watts[gkey] = gval
+
+    return (
+        install_disk,
+        gpus,
+        extra_pools,
+        allow_flavors,
+        pci_devices,
+        power_limit_watts,
+    )
 
 
 def _row_to_user(row: sqlite3.Row) -> User:
@@ -248,9 +270,14 @@ def _row_to_ssh_key(row: sqlite3.Row) -> SshKey:
 def _row_to_node(row: sqlite3.Row) -> Node:
     inv_raw = _row_opt_str(row, "inventory")
     inventory = NodeInventory.from_json(inv_raw) if inv_raw is not None else None
-    install_disk, gpus, extra_pools, allow_flavors, pci_devices = _decode_node_spec(
-        _row_str(row, "spec_json")
-    )
+    (
+        install_disk,
+        gpus,
+        extra_pools,
+        allow_flavors,
+        pci_devices,
+        power_limit_watts,
+    ) = _decode_node_spec(_row_str(row, "spec_json"))
     return Node(
         name=_row_str(row, "name"),
         ip=_row_str(row, "ip"),
@@ -266,6 +293,7 @@ def _row_to_node(row: sqlite3.Row) -> Node:
         extra_pools=extra_pools,
         allow_flavors=allow_flavors,
         pci_devices=pci_devices,
+        power_limit_watts=power_limit_watts,
     )
 
 

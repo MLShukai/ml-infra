@@ -660,8 +660,8 @@ class TestCliUserAndVmLifecycle:
             assert upd_res["is_update"] is True
             assert upd_res["ts_email_changed"] is True
 
-            # request --image raw
-            code_raw, out_raw, _ = _run_cli(
+            # request --image raw is rejected (raw image removed)
+            code_raw, _, err_raw = _run_cli(
                 [
                     "--as",
                     "2099",
@@ -673,12 +673,8 @@ class TestCliUserAndVmLifecycle:
                 ],
                 harness,
             )
-            assert code_raw == 0
-            raw_vm = cast(
-                dict[str, object],
-                cast(dict[str, object], json.loads(out_raw))["result"],
-            )
-            assert cast(dict[str, object], raw_vm["vm"])["image"] == "raw"
+            assert code_raw != 0
+            assert "raw" in err_raw or "invalid choice" in err_raw
         finally:
             harness.runtime.close()
 

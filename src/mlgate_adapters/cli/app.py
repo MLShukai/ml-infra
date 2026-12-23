@@ -361,7 +361,7 @@ def _build_parser() -> argparse.ArgumentParser:
     req_p.add_argument("--duration", default=None)
     req_p.add_argument(
         "--image",
-        choices=("default", "desktop", "raw"),
+        choices=("default", "desktop"),
         default="default",
     )
     req_p.add_argument("--name", default=None)

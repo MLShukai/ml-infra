@@ -1,6 +1,7 @@
 """Tests for ``provision.node_onboard`` and guest helper shell scripts."""
 
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -22,6 +23,7 @@ from mlgate_core.machines import (
 from mlgate_core.types import (
     CoreConfig,
     DesktopCredentials,
+    GpuPowerLimitCheckResult,
     Node,
     NodeGpuInfo,
     NodeInventory,
@@ -39,6 +41,7 @@ from provision.node_onboard import (
     ensure_templates,
     load_desktop_init_script,
     load_gpu_metrics_script,
+    load_gpu_power_limit_script,
     load_guest_init_script,
     merge_etc_modules,
     merge_kernel_cmdline,
@@ -562,8 +565,29 @@ class FakeHypervisor:
         smb_ip: str,
         smb_secret: str | None,
         regenerate_identity: bool = False,
+        gpu_power_limits: Mapping[str, int] | None = None,
     ) -> None:
-        _ = (node, vmid, username, uid, image, smb_ip, smb_secret, regenerate_identity)
+        _ = (
+            node,
+            vmid,
+            username,
+            uid,
+            image,
+            smb_ip,
+            smb_secret,
+            regenerate_identity,
+            gpu_power_limits,
+        )
+
+    async def enforce_gpu_power_limits(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        gpu_power_limits: Mapping[str, int],
+    ) -> GpuPowerLimitCheckResult:
+        _ = (node, vmid, gpu_power_limits)
+        return GpuPowerLimitCheckResult()
 
     async def setup_desktop(
         self, node: Node, *, vmid: int, username: str
@@ -905,8 +929,8 @@ class TestTemplateSelectionAndBuild:
     @pytest.mark.parametrize(
         ("gpus", "expected_ids"),
         [
-            ({"rtx-4090": 2}, (9000, 9001, 9002)),
-            ({"radeon-pro-r9700": 1, "rx-9060xt": 1}, (9000, 9011, 9012)),
+            ({"rtx-4090": 2}, (9001, 9002)),
+            ({"radeon-pro-r9700": 1, "rx-9060xt": 1}, (9011, 9012)),
         ],
     )
     def test_select_required_templates_by_vendor(self, gpus, expected_ids):
@@ -919,19 +943,28 @@ class TestTemplateSelectionAndBuild:
         _, node_def = _sample_node(gpus={"rtx-4090": 1})
 
         specs = await ensure_templates(runner, node_def, _gpu_types())
-        assert [s.vmid for s in specs] == [9000, 9001, 9002]
-        assert set(runner.vms) == {9000, 9001, 9002}
-        assert all(runner.vms[v]["template"] is True for v in (9000, 9001, 9002))
+        assert [s.vmid for s in specs] == [9001, 9002]
+        assert set(runner.vms) == {9001, 9002}
+        assert all(runner.vms[v]["template"] is True for v in (9001, 9002))
 
         create_cmds = [
             cmd for cmd, _ in runner.commands if cmd.startswith("qm create ")
         ]
-        assert len(create_cmds) == 3
+        assert len(create_cmds) == 2
         assert all(
             "--machine q35" in cmd and "--bios ovmf" in cmd for cmd in create_cmds
         )
         set_cmds = [cmd for cmd, _ in runner.commands if cmd.startswith("qm set ")]
         assert all("discard=on" in cmd for cmd in set_cmds)
+        # GPU power-limit helper and service are staged and enabled
+        assert "/var/lib/mlgate-templates/mlgate-gpu-power-limit" in runner.files
+        assert (
+            "/var/lib/mlgate-templates/mlgate-gpu-power-limit.service" in runner.files
+        )
+        virt_cmds = [
+            cmd for cmd, _ in runner.commands if cmd.startswith("virt-customize ")
+        ]
+        assert all("mlgate-gpu-power-limit" in cmd for cmd in virt_cmds)
 
         # Second run skips existing templates
         cmds_before = len(runner.commands)
@@ -1002,7 +1035,7 @@ class TestProxmoxNodeProvisioner:
         # Pools & templates & firewall created; smoke VM cleaned up
         assert runner.zfs_pools == {"fast": "/dev/nvme1n1"}
         assert runner.lvm_vgs == {"hdd": "/dev/sda"}
-        assert set(runner.vms) == {9000, 9001, 9002}
+        assert set(runner.vms) == {9001, 9002}
         assert "enable: 1" in runner.files["/etc/pve/firewall/cluster.fw"]
         assert (
             "192.168.250.2 -p tcp -dport 9100"
@@ -1021,7 +1054,7 @@ class TestProxmoxNodeProvisioner:
         )
         assert steps2 == steps
         assert runner.reboot_count == 1
-        assert set(runner.vms) == {9000, 9001, 9002}
+        assert set(runner.vms) == {9001, 9002}
 
 
 class TestShellHelpers:
@@ -1031,6 +1064,7 @@ class TestShellHelpers:
             "mlgate-guest-init.sh",
             "mlgate-desktop-init.sh",
             "mlgate-gpu-metrics.sh",
+            "mlgate-gpu-power-limit.sh",
         ],
     )
     def test_shell_scripts_pass_bash_syntax_check(self, filename):
@@ -1050,12 +1084,14 @@ class TestShellHelpers:
         )
         assert proc.returncode == 0, proc.stderr
 
-    def test_guest_init_script_covers_uid_mounts_raw_and_identity(self):
+    def test_guest_init_script_covers_uid_mounts_power_limit_and_identity(self):
         content = load_guest_init_script()
         assert "20000 <= uid <= 59999" in content
         assert "NOPASSWD: ALL" in content
         assert "for grp in docker render video" in content
-        assert 'if [[ "$IMAGE" == "raw" ]]; then' in content
+        assert '"raw"' not in content
+        assert "gpu_power_limits" in content
+        assert "mlgate-gpu-power-limit" in content
         assert "mkfs.ext4" in content
         assert "chmod 0555" in content
         assert "/root/.nas-credentials" in content
@@ -1087,8 +1123,335 @@ class TestShellHelpers:
             "mlgate_gpu_memory_total_bytes",
             "mlgate_gpu_temperature_celsius",
             "mlgate_gpu_power_watts",
+            "mlgate_gpu_power_limit_watts",
+            "mlgate_gpu_power_limit_target_watts",
         ):
             assert metric in content
+
+    def test_gpu_power_limit_script_enforce_detects_drift_config_update_and_tamper(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+
+        script_path = tmp_path / "mlgate-gpu-power-limit"
+        script_path.write_text(load_gpu_power_limit_script(), encoding="utf-8")
+        script_path.chmod(0o755)
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        state_file = tmp_path / "fake-nvidia.json"
+        state_file.write_text(
+            json.dumps(
+                {
+                    "gpus": [
+                        {
+                            "index": 0,
+                            "name": "NVIDIA GeForce RTX 4090",
+                            "power_limit_w": 450.0,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_nv = fake_bin / "nvidia-smi"
+        fake_nv.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "state_path = Path(os.environ['FAKE_NV_STATE'])\n"
+            "data = json.loads(state_path.read_text())\n"
+            "args = sys.argv[1:]\n"
+            "if '-pm' in args:\n"
+            "    sys.exit(0)\n"
+            "if '-pl' in args:\n"
+            "    pl = float(args[args.index('-pl') + 1])\n"
+            "    idx = int(args[args.index('-i') + 1]) if '-i' in args else None\n"
+            "    for g in data['gpus']:\n"
+            "        if idx is None or g['index'] == idx:\n"
+            "            g['power_limit_w'] = pl\n"
+            "    state_path.write_text(json.dumps(data))\n"
+            "    sys.exit(0)\n"
+            "if any(a.startswith('--query-gpu=') for a in args):\n"
+            "    for g in data['gpus']:\n"
+            "        print(f\"{g['index']}, {g['name']}, {g['power_limit_w']:.2f}\")\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        fake_nv.chmod(0o755)
+
+        cfg_file = tmp_path / "power-limit.json"
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["FAKE_NV_STATE"] = str(state_file)
+        env["MLGATE_POWER_LIMIT_CONFIG"] = str(cfg_file)
+
+        # 1. Initial apply from config file
+        cfg_file.write_text(json.dumps({"limits": {"rtx-4090": 350}}), encoding="utf-8")
+        proc_apply = subprocess.run(
+            [bash_bin, str(script_path), "--apply"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_apply.returncode == 0, proc_apply.stderr
+        assert json.loads(state_file.read_text())["gpus"][0]["power_limit_w"] == 350.0
+
+        # 2. Enforce with matching limit -> changed=False
+        proc_ok = subprocess.run(
+            [bash_bin, str(script_path), "--enforce", "--json-stdin"],
+            input=json.dumps({"limits": {"rtx-4090": 350}}),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_ok.returncode == 0, proc_ok.stderr
+        out_ok = json.loads(proc_ok.stdout)
+        assert out_ok["config_tampered"] is False
+        assert out_ok["gpus"][0]["changed"] is False
+        assert out_ok["gpus"][0]["applied_watts"] == 350.0
+
+        # 3. User raises GPU power limit back to 450W -> detected, reset to 350W, changed=True
+        state_file.write_text(
+            json.dumps(
+                {
+                    "gpus": [
+                        {
+                            "index": 0,
+                            "name": "NVIDIA GeForce RTX 4090",
+                            "power_limit_w": 450.0,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc_drift = subprocess.run(
+            [bash_bin, str(script_path), "--enforce", "--json-stdin"],
+            input=json.dumps({"limits": {"rtx-4090": 350}}),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_drift.returncode == 0, proc_drift.stderr
+        out_drift = json.loads(proc_drift.stdout)
+        assert out_drift["gpus"][0]["changed"] is True
+        assert out_drift["gpus"][0]["previous_watts"] == 450.0
+        assert out_drift["gpus"][0]["applied_watts"] == 350.0
+        assert out_drift["gpus"][0]["reset_ok"] is True
+        assert json.loads(state_file.read_text())["gpus"][0]["power_limit_w"] == 350.0
+
+        # 4. User tampers BOTH config file (350 -> 450) and GPU power limit (350 -> 450)
+        #    -> script MUST report both config_tampered=True and changed=True and reset to 350W
+        cfg_file.write_text(json.dumps({"limits": {"rtx-4090": 450}}), encoding="utf-8")
+        state_file.write_text(
+            json.dumps(
+                {
+                    "gpus": [
+                        {
+                            "index": 0,
+                            "name": "NVIDIA GeForce RTX 4090",
+                            "power_limit_w": 450.0,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc_both = subprocess.run(
+            [bash_bin, str(script_path), "--enforce", "--json-stdin"],
+            input=json.dumps({"limits": {"rtx-4090": 350}}),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_both.returncode == 0, proc_both.stderr
+        out_both = json.loads(proc_both.stdout)
+        assert out_both["config_tampered"] is True
+        assert out_both["gpus"][0]["changed"] is True
+        assert out_both["gpus"][0]["applied_watts"] == 350.0
+        assert json.loads(cfg_file.read_text())["limits"] == {"rtx-4090": 350}
+
+        # 5. User deletes config file -> config_tampered=True and file restored
+        cfg_file.unlink()
+        proc_tamper = subprocess.run(
+            [bash_bin, str(script_path), "--enforce", "--json-stdin"],
+            input=json.dumps({"limits": {"rtx-4090": 350}}),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_tamper.returncode == 0, proc_tamper.stderr
+        out_tamper = json.loads(proc_tamper.stdout)
+        assert out_tamper["config_tampered"] is True
+        assert cfg_file.is_file()
+
+        # 6. Zero GPUs detected -> non-zero exit so host raises alert
+        state_file.write_text(json.dumps({"gpus": []}), encoding="utf-8")
+        proc_zero = subprocess.run(
+            [bash_bin, str(script_path), "--enforce", "--json-stdin"],
+            input=json.dumps({"limits": {"rtx-4090": 350}}),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_zero.returncode != 0
+
+    def test_gpu_power_limit_script_heterogeneous_amd_and_nvidia_matching(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+        script_path = tmp_path / "mlgate-gpu-power-limit"
+        script_path.write_text(load_gpu_power_limit_script(), encoding="utf-8")
+        script_path.chmod(0o755)
+
+        # 1. Heterogeneous AMD (Radeon AI PRO R9700 + RX 9060 XT) via fake rocm-smi
+        # Isolate PATH so a real host nvidia-smi cannot shadow the fake rocm-smi.
+        python3_bin = shutil.which("python3")
+        assert python3_bin is not None
+        amd_bin = tmp_path / "amd_bin"
+        amd_bin.mkdir()
+        (amd_bin / "python3").symlink_to(python3_bin)
+        amd_state = tmp_path / "fake-rocm.json"
+        amd_args_log = tmp_path / "rocm-args.log"
+        amd_state.write_text(
+            json.dumps(
+                {
+                    "card0": {
+                        "Card series": "AMD Radeon AI PRO R9700",
+                        "Max Graphics Package Power (W)": "300.0",
+                    },
+                    "card1": {
+                        "Card series": "AMD Radeon RX 9060 XT",
+                        "Max Graphics Package Power (W)": "160.0",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_rocm = amd_bin / "rocm-smi"
+        fake_rocm.write_text(
+            f"#!{python3_bin}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "state_path = Path(os.environ['FAKE_ROCM_STATE'])\n"
+            "log_path = Path(os.environ['FAKE_ROCM_LOG'])\n"
+            "args = sys.argv[1:]\n"
+            "with log_path.open('a') as fh:\n"
+            "    fh.write(' '.join(args) + '\\n')\n"
+            "data = json.loads(state_path.read_text())\n"
+            "if '--setpoweroverdrive' in args:\n"
+            "    assert '--autorespond' in args and 'YES' in args\n"
+            "    w = float(args[args.index('--setpoweroverdrive') + 1])\n"
+            "    d = args[args.index('-d') + 1]\n"
+            "    data[f'card{d}']['Max Graphics Package Power (W)'] = f'{w:.1f}'\n"
+            "    state_path.write_text(json.dumps(data))\n"
+            "    sys.exit(0)\n"
+            "print(json.dumps(data))\n",
+            encoding="utf-8",
+        )
+        fake_rocm.chmod(0o755)
+
+        amd_cfg = tmp_path / "amd-power-limit.json"
+        amd_env = dict(os.environ)
+        amd_env["PATH"] = str(amd_bin)
+        amd_env["FAKE_ROCM_STATE"] = str(amd_state)
+        amd_env["FAKE_ROCM_LOG"] = str(amd_args_log)
+        amd_env["MLGATE_POWER_LIMIT_CONFIG"] = str(amd_cfg)
+
+        proc_amd = subprocess.run(
+            [bash_bin, str(script_path), "--enforce", "--json-stdin"],
+            input=json.dumps({"limits": {"radeon-pro-r9700": 250, "rx-9060xt": 150}}),
+            env=amd_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_amd.returncode == 0, proc_amd.stderr
+        amd_out = json.loads(proc_amd.stdout)
+        by_idx = {g["index"]: g for g in amd_out["gpus"]}
+        assert by_idx[0]["target_watts"] == 250
+        assert by_idx[0]["applied_watts"] == 250.0
+        assert by_idx[1]["target_watts"] == 150
+        assert by_idx[1]["applied_watts"] == 150.0
+
+        # 2. Heterogeneous NVIDIA (RTX 4090 + RTX 5070 Ti) must not misclassify 5070 Ti as 4090
+        nv_bin = tmp_path / "nv_bin"
+        nv_bin.mkdir()
+        nv_state = tmp_path / "fake-nv-het.json"
+        nv_state.write_text(
+            json.dumps(
+                {
+                    "gpus": [
+                        {
+                            "index": 0,
+                            "name": "NVIDIA GeForce RTX 4090",
+                            "power_limit_w": 450.0,
+                        },
+                        {
+                            "index": 1,
+                            "name": "NVIDIA GeForce RTX 5070 Ti",
+                            "power_limit_w": 300.0,
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_nv = nv_bin / "nvidia-smi"
+        fake_nv.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "state_path = Path(os.environ['FAKE_NV_STATE'])\n"
+            "data = json.loads(state_path.read_text())\n"
+            "args = sys.argv[1:]\n"
+            "if '-pm' in args:\n"
+            "    sys.exit(0)\n"
+            "if '-pl' in args:\n"
+            "    pl = float(args[args.index('-pl') + 1])\n"
+            "    idx = int(args[args.index('-i') + 1])\n"
+            "    for g in data['gpus']:\n"
+            "        if g['index'] == idx:\n"
+            "            g['power_limit_w'] = pl\n"
+            "    state_path.write_text(json.dumps(data))\n"
+            "    sys.exit(0)\n"
+            "for g in data['gpus']:\n"
+            "    print(f\"{g['index']}, {g['name']}, {g['power_limit_w']:.2f}\")\n",
+            encoding="utf-8",
+        )
+        fake_nv.chmod(0o755)
+
+        nv_cfg = tmp_path / "nv-power-limit.json"
+        nv_env = dict(os.environ)
+        nv_env["PATH"] = f"{nv_bin}:/usr/bin:/bin"
+        nv_env["FAKE_NV_STATE"] = str(nv_state)
+        nv_env["MLGATE_POWER_LIMIT_CONFIG"] = str(nv_cfg)
+
+        proc_nv = subprocess.run(
+            [bash_bin, str(script_path), "--enforce", "--json-stdin"],
+            input=json.dumps({"limits": {"rtx-4090": 350, "rtx-5070ti": 250}}),
+            env=nv_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_nv.returncode == 0, proc_nv.stderr
+        nv_out = json.loads(proc_nv.stdout)
+        nv_by_idx = {g["index"]: g for g in nv_out["gpus"]}
+        assert nv_by_idx[0]["target_watts"] == 350
+        assert nv_by_idx[0]["applied_watts"] == 350.0
+        assert nv_by_idx[1]["target_watts"] == 250
+        assert nv_by_idx[1]["applied_watts"] == 250.0
 
     def test_json_stdin_heredoc_preserves_outer_stdin(self, tmp_path: Path):
         bash_bin = shutil.which("bash")
@@ -1101,9 +1464,12 @@ class TestShellHelpers:
             + len("\nPYEOF\n")
         ]
         env_out = tmp_path / "guest.env"
+        pl_cfg_out = tmp_path / "power-limit.json"
         guest_runner = tmp_path / "run_guest_parse.sh"
         guest_runner.write_text(
-            f"#!/usr/bin/env bash\nset -euo pipefail\nTMP_ENV={shlex.quote(str(env_out))}\n{guest_block}",
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"export MLGATE_POWER_LIMIT_CONFIG={shlex.quote(str(pl_cfg_out))}\n"
+            f"TMP_ENV={shlex.quote(str(env_out))}\n{guest_block}",
             encoding="utf-8",
         )
         proc1 = subprocess.run(
@@ -1112,10 +1478,11 @@ class TestShellHelpers:
                 {
                     "username": "alice",
                     "uid": 20001,
-                    "image": "raw",
+                    "image": "default",
                     "smb_ip": "192.168.250.11",
                     "smb_secret": None,
                     "regenerate_identity": True,
+                    "gpu_power_limits": {"rtx-4090": 350},
                 }
             ),
             capture_output=True,
@@ -1127,6 +1494,28 @@ class TestShellHelpers:
         assert "USERNAME=alice" in parsed_env
         assert "TARGET_UID=20001" in parsed_env
         assert "REGENERATE_IDENTITY=1" in parsed_env
+        assert "HAS_GPU_POWER_LIMITS=1" in parsed_env
+        assert json.loads(pl_cfg_out.read_text(encoding="utf-8")) == {
+            "limits": {"rtx-4090": 350}
+        }
+
+        # raw image must be rejected by guest-init
+        proc_raw = subprocess.run(
+            [bash_bin, str(guest_runner)],
+            input=json.dumps(
+                {
+                    "username": "alice",
+                    "uid": 20001,
+                    "image": "raw",
+                    "smb_ip": "192.168.250.11",
+                    "smb_secret": None,
+                }
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_raw.returncode != 0
 
         desk_content = load_desktop_init_script()
         desk_block = desk_content[

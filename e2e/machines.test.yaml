@@ -2,8 +2,8 @@
 # Never put production subnet IPs or real hardware secrets here.
 
 gpu_types:
-  rtx-4090: { vendor: nvidia, vram_gb: 24 }
-  rx-9060xt: { vendor: amd, vram_gb: 16 }
+  rtx-4090: { vendor: nvidia, vram_gb: 24, power_limit_watts: 350 }
+  rx-9060xt: { vendor: amd, vram_gb: 16, power_limit_watts: 150 }
 
 nodes:
   pve-e2e-a:

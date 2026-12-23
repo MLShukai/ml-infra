@@ -11,7 +11,7 @@ from mlgate_core.errors import (
     StateError,
     ValidationError,
 )
-from mlgate_core.machines import FlavorDef
+from mlgate_core.machines import FlavorDef, resolve_gpu_power_limits
 from mlgate_core.ports import (
     Clock,
     Hypervisor,
@@ -64,10 +64,12 @@ from mlgate_core.types import (
 )
 from mlgate_core.usecases._common import (
     actor_display_name,
+    clear_vm_power_limit_state,
     effective_config,
     get_machines_config,
     max_vms_per_user,
     rebuild_tailscale_acl,
+    record_vm_power_limit_target,
     require_actor_user,
     require_admin_actor,
     send_background_dm,
@@ -136,9 +138,7 @@ def _node_supports_flavor_in_principle(
     return all(node.gpus.get(gt, 0) >= cnt for gt, cnt in flavor.gpus.items())
 
 
-async def _ensure_smb_secret(smb: SmbGateway, user: User, image: VmImage) -> str | None:
-    if image == "raw":
-        return None
+async def _ensure_smb_secret(smb: SmbGateway, user: User) -> str:
     secret = await smb.get_user_secret(user.username)
     if secret is None:
         creds = await smb.ensure_user(user.username, user.uid)
@@ -217,7 +217,10 @@ async def dispatch_queue(
             ssh_keys = [k.key for k in registry.list_ssh_keys(owner.id)]
             ip_cidr = f"{vm.ip}/{prefix_len}"
             try:
-                smb_secret = await _ensure_smb_secret(smb, owner, vm.image)
+                smb_secret = await _ensure_smb_secret(smb, owner)
+                gpu_power_limits = resolve_gpu_power_limits(
+                    action.node, machines_cfg.gpu_types, flavor
+                )
                 await hypervisor.create_vm(
                     action.node,
                     vmid=vmid,
@@ -242,6 +245,7 @@ async def dispatch_queue(
                     smb_ip=cfg.smb_ip,
                     smb_secret=smb_secret,
                     regenerate_identity=False,
+                    gpu_power_limits=gpu_power_limits or None,
                 )
                 if vm.image == "desktop":
                     desktop_creds = await hypervisor.setup_desktop(
@@ -284,11 +288,15 @@ async def dispatch_queue(
                 expiring_notified=False,
                 needs_identity_regen=False,
             )
+            record_vm_power_limit_target(registry, updated_vm.id, gpu_power_limits)
         else:
             assert vm.vmid is not None
             started_on_hypervisor = False
             try:
-                smb_secret = await _ensure_smb_secret(smb, owner, vm.image)
+                smb_secret = await _ensure_smb_secret(smb, owner)
+                gpu_power_limits = resolve_gpu_power_limits(
+                    action.node, machines_cfg.gpu_types, flavor
+                )
                 await hypervisor.start_vm(
                     action.node,
                     vmid=vm.vmid,
@@ -305,6 +313,7 @@ async def dispatch_queue(
                     smb_ip=cfg.smb_ip,
                     smb_secret=smb_secret,
                     regenerate_identity=vm.needs_identity_regen,
+                    gpu_power_limits=gpu_power_limits or None,
                 )
                 if vm.image == "desktop":
                     desktop_creds = await hypervisor.setup_desktop(
@@ -350,6 +359,7 @@ async def dispatch_queue(
                 expiring_notified=False,
                 needs_identity_regen=False,
             )
+            record_vm_power_limit_target(registry, updated_vm.id, gpu_power_limits)
 
         dispatched.append(updated_vm)
         registry.record_event(
@@ -408,10 +418,8 @@ async def request_vm(
     cfg = effective_config(config)
     user = require_actor_user(actor, registry)
 
-    if image not in {"default", "desktop", "raw"}:
-        raise ValidationError(
-            f"イメージ '{image}' は無効です（default / desktop / raw）"
-        )
+    if image not in {"default", "desktop"}:
+        raise ValidationError(f"イメージ '{image}' は無効です（default / desktop）")
 
     machines_cfg = get_machines_config(registry)
     flavor = machines_cfg.flavors.get(flavor_name.strip())
@@ -499,7 +507,10 @@ async def request_vm(
 
         desktop_creds: DesktopCredentials | None = None
         try:
-            smb_secret = await _ensure_smb_secret(smb, user, image)
+            smb_secret = await _ensure_smb_secret(smb, user)
+            gpu_power_limits = resolve_gpu_power_limits(
+                node, machines_cfg.gpu_types, flavor
+            )
             await hypervisor.create_vm(
                 node,
                 vmid=vmid,
@@ -524,6 +535,7 @@ async def request_vm(
                 smb_ip=cfg.smb_ip,
                 smb_secret=smb_secret,
                 regenerate_identity=False,
+                gpu_power_limits=gpu_power_limits or None,
             )
             if image == "desktop":
                 desktop_creds = await hypervisor.setup_desktop(
@@ -539,6 +551,7 @@ async def request_vm(
 
         await rebuild_tailscale_acl(registry, tailscale, cfg)
         await sync_prometheus_targets(registry, metrics)
+        record_vm_power_limit_target(registry, vm.id, gpu_power_limits)
 
         dm_blocked = False
         if is_first_request:
@@ -727,6 +740,7 @@ async def shutdown_vm(
         expires_at=None,
         expiring_notified=False,
     )
+    clear_vm_power_limit_state(registry, updated.id)
 
     await notifier.send(
         Notification(
@@ -879,7 +893,10 @@ async def start_vm(
         started_on_hypervisor = False
         desktop_creds: DesktopCredentials | None = None
         try:
-            smb_secret = await _ensure_smb_secret(smb, user, vm.image)
+            smb_secret = await _ensure_smb_secret(smb, user)
+            gpu_power_limits = resolve_gpu_power_limits(
+                node, machines_cfg.gpu_types, flavor
+            )
             await hypervisor.start_vm(
                 node,
                 vmid=vm.vmid,
@@ -896,6 +913,7 @@ async def start_vm(
                 smb_ip=cfg.smb_ip,
                 smb_secret=smb_secret,
                 regenerate_identity=vm.needs_identity_regen,
+                gpu_power_limits=gpu_power_limits or None,
             )
             if vm.image == "desktop":
                 desktop_creds = await hypervisor.setup_desktop(
@@ -927,6 +945,7 @@ async def start_vm(
             raise
         await rebuild_tailscale_acl(registry, tailscale, cfg)
         await sync_prometheus_targets(registry, metrics)
+        record_vm_power_limit_target(registry, updated.id, gpu_power_limits)
 
         dm_blocked = False
         if desktop_creds is not None:
@@ -1275,6 +1294,7 @@ async def destroy_vm(
         started_at=None,
         expires_at=None,
     )
+    clear_vm_power_limit_state(registry, updated.id)
 
     dispatched: list[Vm] = []
     if prev_state == "running":

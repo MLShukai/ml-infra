@@ -1,6 +1,7 @@
 """Shared internal helpers for ``mlgate_core.usecases``."""
 
-from collections.abc import Set as AbstractSet
+import json
+from collections.abc import Mapping, Set as AbstractSet
 
 from mlgate_core.errors import PermissionDeniedError
 from mlgate_core.machines import MachinesConfig
@@ -186,3 +187,35 @@ def max_vms_per_user(registry: Registry) -> int:
         "vm.max_per_user", registry.list_settings(key="vm.max_per_user")
     )
     return int(val)
+
+
+def power_limit_fail_state_key(vm_id: int) -> str:
+    """Return ``bot_state`` key tracking alert dedup for GPU power-limit failures."""
+    return f"power_limit_fail_alerted:{vm_id}"
+
+
+def power_limit_target_state_key(vm_id: int) -> str:
+    """Return ``bot_state`` key tracking the last applied GPU power-limit target."""
+    return f"power_limit_target:{vm_id}"
+
+
+def encode_power_limits(limits: Mapping[str, int]) -> str:
+    """Canonical JSON representation of a ``{gpu_type: watts}`` map."""
+    return json.dumps(dict(limits), sort_keys=True)
+
+
+def record_vm_power_limit_target(
+    registry: Registry, vm_id: int, limits: Mapping[str, int]
+) -> None:
+    """Persist the latest host-trusted GPU power-limit target for ``vm_id``."""
+    registry.set_bot_state(
+        power_limit_target_state_key(vm_id),
+        encode_power_limits(limits) if limits else None,
+    )
+    registry.set_bot_state(power_limit_fail_state_key(vm_id), None)
+
+
+def clear_vm_power_limit_state(registry: Registry, vm_id: int) -> None:
+    """Clear per-VM GPU power-limit tracking keys when a VM stops or is destroyed."""
+    registry.set_bot_state(power_limit_fail_state_key(vm_id), None)
+    registry.set_bot_state(power_limit_target_state_key(vm_id), None)

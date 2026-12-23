@@ -24,7 +24,7 @@ type VmState = Literal[
     "start_queued",
     "destroyed",
 ]
-type VmImage = Literal["default", "desktop", "raw"]
+type VmImage = Literal["default", "desktop"]
 type UserStatus = Literal["active", "pending_deletion", "deleted"]
 type NodeVisualStatus = Literal["down", "maintenance", "free", "partial", "full"]
 type ConfigScopeKind = Literal["global", "flavor", "node"]
@@ -273,6 +273,7 @@ class Node:
     )
     allow_flavors: tuple[str, ...] = ()
     pci_devices: tuple[str, ...] = ()
+    power_limit_watts: dict[str, int] = field(default_factory=dict[str, int])
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +310,28 @@ class DesktopCredentials:
     sunshine_port: int = 47989
     sunshine_web_port: int = 47990
     password: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GpuPowerLimitEntry:
+    """Enforcement result for a single GPU inside a running guest VM."""
+
+    index: int
+    name: str
+    target_watts: int
+    previous_watts: float | None
+    applied_watts: float | None
+    changed: bool
+    reset_ok: bool
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GpuPowerLimitCheckResult:
+    """Outcome of checking and enforcing GPU power limits on one running VM."""
+
+    gpus: tuple[GpuPowerLimitEntry, ...] = ()
+    config_tampered: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -971,6 +994,9 @@ class Periodic1mResult:
     missing_synced: int = 0
     dispatched: int = 0
     storage_published: int = 0
+    power_limits_checked: int = 0
+    power_limits_reset: int = 0
+    power_limit_warnings: int = 0
     status_sync: StatusBoardSyncResult | None = None
     errors: tuple[tuple[str, str], ...] = ()
 

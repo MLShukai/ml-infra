@@ -52,6 +52,7 @@ def _node_spec_changed(existing: Node, spec: NodeDef) -> bool:
         or existing.extra_pools != spec.extra_pools
         or existing.allow_flavors != spec.allow_flavors
         or existing.pci_devices != spec.pci_devices
+        or existing.power_limit_watts != spec.power_limit_watts
     )
 
 
@@ -176,6 +177,7 @@ async def sync_machines_from_yaml(
                     extra_pools=dict(spec.extra_pools),
                     allow_flavors=spec.allow_flavors,
                     pci_devices=spec.pci_devices,
+                    power_limit_watts=dict(spec.power_limit_watts),
                 )
             )
             added.append(name)
@@ -210,6 +212,7 @@ async def sync_machines_from_yaml(
                     extra_pools=dict(spec.extra_pools),
                     allow_flavors=spec.allow_flavors,
                     pci_devices=spec.pci_devices,
+                    power_limit_watts=dict(spec.power_limit_watts),
                 )
             )
             updated.append(name)
@@ -283,6 +286,7 @@ async def onboard_node(
             extra_pools=dict(node.extra_pools),
             allow_flavors=node.allow_flavors,
             pci_devices=node.pci_devices,
+            power_limit_watts=dict(node.power_limit_watts),
         )
 
     target_name = node.name

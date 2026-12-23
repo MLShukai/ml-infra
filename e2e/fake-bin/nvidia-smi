@@ -23,6 +23,7 @@ _DEFAULT_PAYLOAD: dict[str, object] = {
             "memory_total_mib": 24576,
             "temperature_c": 42,
             "power_draw_w": 55.2,
+            "power_limit_w": 450.0,
         },
         {
             "index": 1,
@@ -33,6 +34,7 @@ _DEFAULT_PAYLOAD: dict[str, object] = {
             "memory_total_mib": 24576,
             "temperature_c": 36,
             "power_draw_w": 22.0,
+            "power_limit_w": 450.0,
         },
     ],
     "compute_apps": [],
@@ -61,6 +63,7 @@ def _load_payload() -> dict[str, object]:
                     "memory_total_mib": 24576,
                     "temperature_c": 38,
                     "power_draw_w": 25.0,
+                    "power_limit_w": 450.0,
                 }
             )
         payload["gpus"] = gpus[:count]
@@ -78,6 +81,7 @@ def _gpu_field(gpu: dict[str, object], driver_version: str, field: str) -> str:
         "memory.total": gpu.get("memory_total_mib", 24576),
         "temperature.gpu": gpu.get("temperature_c", 40),
         "power.draw": gpu.get("power_draw_w", 30.0),
+        "power.limit": gpu.get("power_limit_w", 450.0),
         "driver_version": driver_version,
     }
     return str(mapping.get(field.strip(), "0"))
@@ -89,12 +93,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--query-compute-apps", default=None)
     parser.add_argument("--format", default="")
     parser.add_argument("-L", "--list-gpus", action="store_true")
+    parser.add_argument("-pm", "--persistence-mode", default=None)
+    parser.add_argument("-pl", "--power-limit", default=None)
+    parser.add_argument("-i", "--id", default=None)
     args, _ = parser.parse_known_args(argv)
 
     payload = _load_payload()
     driver_version = str(payload.get("driver_version", "580.65.06"))
     gpus = payload.get("gpus", [])
     apps = payload.get("compute_apps", [])
+
+    if args.power_limit is not None:
+        new_pl = float(args.power_limit)
+        target_idx = int(args.id) if args.id is not None and args.id.isdigit() else None
+        for gpu in gpus:  # type: ignore[union-attr]
+            if target_idx is None or int(gpu.get("index", 0)) == target_idx:
+                gpu["power_limit_w"] = new_pl
+        override = os.environ.get("MLGATE_FAKE_GPU_FILE")
+        state_path = Path(override) if override else DEFAULT_STATE_FILE
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return 0
+
+    if args.persistence_mode is not None:
+        return 0
 
     if args.list_gpus:
         for gpu in gpus:  # type: ignore[union-attr]

@@ -91,6 +91,7 @@ def _sample_node(
         },
         allow_flavors=("4090-1", "4090-2"),
         pci_devices=("0000:01:00.0", "0000:02:00.0"),
+        power_limit_watts={"rtx4090": 300},
     )
 
 
@@ -348,6 +349,7 @@ class TestSqliteNodesAndInstallLock:
             assert loaded.gpus == {"rtx4090": 2}
             assert loaded.extra_pools == node.extra_pools
             assert loaded.allow_flavors == ("4090-1", "4090-2")
+            assert loaded.power_limit_watts == {"rtx4090": 300}
             assert loaded.pci_devices == ("0000:01:00.0", "0000:02:00.0")
 
             # Verify update_node_state(..., onboard_step=None) clears onboard_step

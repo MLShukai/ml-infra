@@ -9,10 +9,12 @@ from provision.node_onboard.onboard import (
 from provision.node_onboard.scripts import (
     load_desktop_init_script,
     load_gpu_metrics_script,
+    load_gpu_power_limit_script,
     load_guest_init_script,
     render_cloud_init_disable_ubuntu_user,
     render_gpu_metrics_service,
     render_gpu_metrics_timer,
+    render_gpu_power_limit_service,
     render_nvidia_modprobe_conf,
     render_sshd_dropin,
 )
@@ -55,6 +57,7 @@ __all__ = [
     "ensure_templates",
     "load_desktop_init_script",
     "load_gpu_metrics_script",
+    "load_gpu_power_limit_script",
     "load_guest_init_script",
     "merge_etc_modules",
     "merge_grub_cmdline",
@@ -64,6 +67,7 @@ __all__ = [
     "render_cloud_init_disable_ubuntu_user",
     "render_gpu_metrics_service",
     "render_gpu_metrics_timer",
+    "render_gpu_power_limit_service",
     "render_nvidia_modprobe_conf",
     "render_sshd_dropin",
     "render_vfio_conf",

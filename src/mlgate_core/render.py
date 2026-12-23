@@ -21,6 +21,7 @@ from mlgate_core.types import (
     EmbedFieldSpec,
     EmbedSpec,
     ExtendVmResult,
+    GpuPowerLimitCheckResult,
     ListKeysResult,
     MaintenanceResult,
     Node,
@@ -1582,6 +1583,130 @@ def render_backup_failed_alert(
         parts.append(f"遠隔 SFTP: {result.remote_error or '失敗'}")
     content = f"🚨 `ml-gate` バックアップ失敗: {' / '.join(parts)}"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+_MAX_ALERT_MESSAGE_LEN = 1800
+
+
+def _format_watts(val: float | None) -> str:
+    if val is None:
+        return "不明"
+    return f"{int(round(val))}W" if abs(val - round(val)) < 0.05 else f"{val:.1f}W"
+
+
+def _sanitize_guest_text(raw: str, *, max_len: int = 120) -> str:
+    cleaned = " ".join(raw.replace("`", "'").split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 3] + "..."
+
+
+def _truncate_alert(content: str, max_len: int = _MAX_ALERT_MESSAGE_LEN) -> str:
+    if len(content) <= max_len:
+        return content
+    return content[: max_len - 3] + "..."
+
+
+def render_gpu_power_limit_reset_alert(
+    vm: Vm,
+    owner_username: str,
+    result: GpuPowerLimitCheckResult,
+    *,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render ``#ml-alerts`` warning when a VM's GPU power limit drifted or was tampered with."""
+    lines = [
+        f"⚠️ GPU 電力制限の変更を検知しました: `{vm.name}` "
+        f"(node: `{vm.node or '-'}`, owner: `@{owner_username}`)"
+    ]
+    if result.config_tampered:
+        lines.append(
+            "- 設定ファイル (`/etc/mlgate/power-limit.json`) の削除または改ざんを検知し、復元しました。"
+        )
+    for entry in result.gpus:
+        if not entry.changed and entry.reset_ok:
+            continue
+        safe_name = _sanitize_guest_text(entry.name, max_len=80)
+        if entry.reset_ok:
+            lines.append(
+                f"- GPU {entry.index} (`{safe_name}`): "
+                f"`{_format_watts(entry.previous_watts)}` → `{entry.target_watts}W` へリセット済み"
+            )
+        else:
+            safe_err = _sanitize_guest_text(entry.error or "不明なエラー", max_len=160)
+            lines.append(
+                f"- GPU {entry.index} (`{safe_name}`): "
+                f"`{_format_watts(entry.previous_watts)}` → `{entry.target_watts}W` リセット失敗 "
+                f"({safe_err})"
+            )
+    return _apply_env_tag(
+        DiscordMessage(
+            content=_truncate_alert("\n".join(lines)),
+            ephemeral=False,
+            suppress_mentions=True,
+        ),
+        env_tag,
+    )
+
+
+def render_gpu_power_limit_reset_dm(
+    vm: Vm,
+    result: GpuPowerLimitCheckResult,
+    *,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render owner DM warning when GPU power limit was changed and reset."""
+    has_gpu_drift = any(entry.changed or not entry.reset_ok for entry in result.gpus)
+    if has_gpu_drift:
+        header = f"⚠️ VM `{vm.name}` の GPU 電力制限が変更されていたため、規定値へリセットしました。"
+    else:
+        header = f"⚠️ VM `{vm.name}` の GPU 電力制限設定ファイルが変更・削除されていたため、復元しました。"
+    lines = [
+        header,
+        "電源容量保護のため、GPU の電力制限（Power Limit）および設定ファイルは変更しないでください。",
+    ]
+    if result.config_tampered and not has_gpu_drift:
+        lines.append("- 対象: `/etc/mlgate/power-limit.json`")
+    for entry in result.gpus:
+        if entry.changed or not entry.reset_ok:
+            safe_name = _sanitize_guest_text(entry.name, max_len=80)
+            lines.append(
+                f"- GPU {entry.index} (`{safe_name}`): "
+                f"`{_format_watts(entry.previous_watts)}` → `{entry.target_watts}W`"
+            )
+    return _apply_env_tag(
+        DiscordMessage(
+            content=_truncate_alert("\n".join(lines)),
+            ephemeral=False,
+            suppress_mentions=True,
+        ),
+        env_tag,
+    )
+
+
+def render_gpu_power_limit_check_failed_alert(
+    vm: Vm,
+    owner_username: str,
+    error: str,
+    *,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render ``#ml-alerts`` warning when GPU power limit enforcement cannot run on a VM."""
+    safe_err = _sanitize_guest_text(error, max_len=300)
+    content = (
+        f"⚠️ GPU 電力制限の監視・適用に失敗しました: `{vm.name}` "
+        f"(node: `{vm.node or '-'}`, owner: `@{owner_username}`)\n"
+        f"- 理由: {safe_err}\n"
+        "- `qemu-guest-agent` や `/usr/local/sbin/mlgate-gpu-power-limit` の状態を確認してください。"
+    )
+    return _apply_env_tag(
+        DiscordMessage(
+            content=_truncate_alert(content),
+            ephemeral=False,
+            suppress_mentions=True,
+        ),
+        env_tag,
+    )
 
 
 def _short_sha(sha: str | None) -> str:

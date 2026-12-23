@@ -41,7 +41,7 @@ if not isinstance(uid, int) or isinstance(uid, bool) or not (20000 <= uid <= 599
     raise SystemExit(f"Invalid uid (must be 20000..59999): {uid!r}")
 
 image = str(data.get("image", "default")).strip()
-if image not in {"default", "desktop", "raw"}:
+if image not in {"default", "desktop"}:
     raise SystemExit(f"Invalid image: {image!r}")
 
 smb_ip = str(data.get("smb_ip", "")).strip()
@@ -54,8 +54,47 @@ if smb_secret is not None and not isinstance(smb_secret, str):
 
 regenerate_identity = bool(data.get("regenerate_identity", False))
 
+raw_power_limits = data.get("gpu_power_limits")
+has_gpu_power_limits = False
+pl_path = Path(
+    os.environ.get("MLGATE_POWER_LIMIT_CONFIG", "/etc/mlgate/power-limit.json")
+)
+if raw_power_limits is not None:
+    if not isinstance(raw_power_limits, dict):
+        raise SystemExit("gpu_power_limits must be a mapping or null")
+    validated_limits: dict[str, int] = {}
+    for raw_gt, raw_w in raw_power_limits.items():
+        if not isinstance(raw_gt, str) or not raw_gt.strip():
+            raise SystemExit(f"Invalid GPU type in gpu_power_limits: {raw_gt!r}")
+        if not isinstance(raw_w, int) or isinstance(raw_w, bool) or raw_w < 1:
+            raise SystemExit(f"Invalid watts in gpu_power_limits[{raw_gt!r}]: {raw_w!r}")
+        validated_limits[raw_gt.strip()] = raw_w
+    if validated_limits:
+        pl_path.parent.mkdir(parents=True, exist_ok=True)
+        pl_fd, pl_tmp_name = tempfile.mkstemp(
+            prefix=".power-limit-", dir=str(pl_path.parent)
+        )
+        pl_tmp_path = Path(pl_tmp_name)
+        try:
+            os.chmod(pl_tmp_path, 0o644)
+            with os.fdopen(pl_fd, "w", encoding="utf-8") as fh:
+                json.dump({"limits": validated_limits}, fh, sort_keys=True)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(pl_tmp_path, 0o644)
+            os.replace(pl_tmp_path, pl_path)
+            has_gpu_power_limits = True
+        except BaseException:
+            pl_tmp_path.unlink(missing_ok=True)
+            raise
+    else:
+        pl_path.unlink(missing_ok=True)
+else:
+    pl_path.unlink(missing_ok=True)
+
 has_smb_secret = False
-if image != "raw" and isinstance(smb_secret, str) and smb_secret != "":
+if isinstance(smb_secret, str) and smb_secret != "":
     cred_path = Path("/root/.nas-credentials")
     cred_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".nas-cred-", dir=str(cred_path.parent))
@@ -79,6 +118,7 @@ lines = [
     f"IMAGE={shlex.quote(image)}",
     f"SMB_IP={shlex.quote(smb_ip)}",
     f"HAS_SMB_SECRET={'1' if has_smb_secret else '0'}",
+    f"HAS_GPU_POWER_LIMITS={'1' if has_gpu_power_limits else '0'}",
     f"REGENERATE_IDENTITY={'1' if regenerate_identity else '0'}",
 ]
 env_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -123,13 +163,11 @@ fi
 mv -f "$SUDOERS_TMP" /etc/sudoers.d/90-mlgate-user
 
 # 3. Supplementary groups for GPU/Docker workloads
-if [[ "$IMAGE" != "raw" ]]; then
-    for grp in docker render video; do
-        if getent group "$grp" >/dev/null 2>&1; then
-            usermod -aG "$grp" "$USERNAME"
-        fi
-    done
-fi
+for grp in docker render video; do
+    if getent group "$grp" >/dev/null 2>&1; then
+        usermod -aG "$grp" "$USERNAME"
+    fi
+done
 
 # 4. Regenerate machine-id and SSH host keys after /clone -> first /start
 if [[ "$REGENERATE_IDENTITY" == "1" ]]; then
@@ -143,9 +181,13 @@ if [[ "$REGENERATE_IDENTITY" == "1" ]]; then
     systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
 fi
 
-# 5. Raw image stops here (no ~/fast, ~/hdd, ~/nas, ~/datasets, or .nas-credentials)
-if [[ "$IMAGE" == "raw" ]]; then
-    exit 0
+# 5. Apply configured GPU power limits immediately on startup
+if [[ "$HAS_GPU_POWER_LIMITS" == "1" ]]; then
+    if [[ ! -x /usr/local/sbin/mlgate-gpu-power-limit ]]; then
+        echo "mlgate-gpu-power-limit is missing or not executable" >&2
+        exit 1
+    fi
+    /usr/local/sbin/mlgate-gpu-power-limit --apply
 fi
 
 upsert_fstab() {

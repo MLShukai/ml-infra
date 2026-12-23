@@ -29,6 +29,16 @@ groups:
         annotations:
           summary: "GPU {{ $labels.gpu }} temperature exceeds 85C on {{ $labels.vm }}"
 
+      - alert: GpuPowerLimitExceeded
+        expr: >
+          (mlgate_gpu_power_limit_watts - mlgate_gpu_power_limit_target_watts) > 2
+          or (mlgate_gpu_power_watts - mlgate_gpu_power_limit_target_watts) > 15
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU {{ $labels.gpu }} power or limit exceeds configured cap on {{ $labels.vm }}"
+
       - alert: BackupStale
         expr: (time() - mlgate_backup_last_success_timestamp_seconds) > 7200
         for: 5m

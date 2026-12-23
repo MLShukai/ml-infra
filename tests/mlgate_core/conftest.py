@@ -26,6 +26,8 @@ from mlgate_core.types import (
     DesktopCredentials,
     DiscordMessage,
     GitSyncState,
+    GpuPowerLimitCheckResult,
+    GpuPowerLimitEntry,
     InspectedKey,
     Node,
     NodeGpuInfo,
@@ -514,6 +516,7 @@ class FakeHypervisor:
         self.node_storage: dict[str, tuple[NodeStorageMetric, ...]] = {}
         self.vm_disks: dict[tuple[str, int], VmDiskUsage] = {}
         self.probed_inventories: dict[str, NodeInventory] = {}
+        self.power_limit_results: dict[tuple[str, int], GpuPowerLimitCheckResult] = {}
         self.fail_methods: set[tuple[str, str]] = set()
         self.fail_vmids: set[tuple[str, str, int]] = set()
 
@@ -701,6 +704,7 @@ class FakeHypervisor:
         smb_ip: str,
         smb_secret: str | None,
         regenerate_identity: bool = False,
+        gpu_power_limits: Mapping[str, int] | None = None,
     ) -> None:
         self.calls.append(
             (
@@ -714,10 +718,52 @@ class FakeHypervisor:
                     "smb_ip": smb_ip,
                     "smb_secret": smb_secret,
                     "regenerate_identity": regenerate_identity,
+                    "gpu_power_limits": (
+                        dict(gpu_power_limits) if gpu_power_limits is not None else None
+                    ),
                 },
             )
         )
         self._maybe_fail("configure_guest", node.name, vmid)
+
+    async def enforce_gpu_power_limits(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        gpu_power_limits: Mapping[str, int],
+    ) -> GpuPowerLimitCheckResult:
+        self.calls.append(
+            (
+                "enforce_gpu_power_limits",
+                node.name,
+                {
+                    "vmid": vmid,
+                    "gpu_power_limits": dict(gpu_power_limits),
+                },
+            )
+        )
+        self._maybe_fail("enforce_gpu_power_limits", node.name, vmid)
+        if (node.name, vmid) in self.power_limit_results:
+            return self.power_limit_results[(node.name, vmid)]
+        vm_entry = self.vms.get((node.name, vmid), {})
+        raw_gpus = vm_entry.get("gpus")
+        count = len(raw_gpus) if isinstance(raw_gpus, list) and raw_gpus else 1
+        default_w = next(iter(gpu_power_limits.values()), 300)
+        return GpuPowerLimitCheckResult(
+            gpus=tuple(
+                GpuPowerLimitEntry(
+                    index=i,
+                    name=f"Fake GPU {i}",
+                    target_watts=default_w,
+                    previous_watts=float(default_w),
+                    applied_watts=float(default_w),
+                    changed=False,
+                    reset_ok=True,
+                )
+                for i in range(count)
+            )
+        )
 
     async def setup_desktop(
         self,
@@ -1134,6 +1180,7 @@ def make_node(
     extra_pools: dict[ExtraPoolName, ExtraPoolDef] | None = None,
     allow_flavors: tuple[str, ...] = (),
     pci_devices: tuple[str, ...] = (),
+    power_limit_watts: Mapping[str, int] | None = None,
     cpu_cores: int = 32,
     ram_gb: int = 128,
     iommu_isolated: bool = True,
@@ -1166,6 +1213,7 @@ def make_node(
         extra_pools=dict(extra_pools) if extra_pools else {},
         allow_flavors=allow_flavors,
         pci_devices=pci_devices,
+        power_limit_watts=dict(power_limit_watts) if power_limit_watts else {},
     )
 
 
