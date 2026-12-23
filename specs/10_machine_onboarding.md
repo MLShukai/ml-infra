@@ -31,6 +31,7 @@ proxmox-auto-install-assistant prepare-iso proxmox-ve.iso \
 1. 対象マシンの BIOS / UEFI で次を設定する
    - 仮想化支援と IOMMU（Intel VT-x & VT-d / AMD SVM & IOMMU）を **Enabled**
    - `Above 4G Decoding` を **Enabled**
+   - `Secure Boot` を **Disabled**（RTX 3000 / 4000 系ノードでホスト側 `gpu-unlock` DKMS モジュールを読み込むため必須）
    - ブート優先順位を「内蔵システム SSD 優先（OS 未導入時のみ USB ブート、またはワンタイムブートメニューで USB 選択）」にする
 2. LAN ケーブル（`192.168.200.0/22`）と共通 USB メモリを挿して電源を入れる
 
@@ -52,7 +53,7 @@ Proxmox VE のインストールが終わり再起動すると、`first-boot` �
 |---|---|---|
 | 1 | API トークン発行と基本設定 | SSH で接続して `ml-gate` 専用の Proxmox API トークンを発行し、不要なサブスクリプション警告の抑止・Debian / Proxmox no-subscription リポジトリ・NTP を構成する |
 | 2 | 追加ストレージプールの構成（`extra_pools` がある場合） | `install_disk`（OS ルート・`rpool`）と同一または使用中のデバイスでないことを `lsblk` / `blkid` で厳格に検証した上で、`fast`（2TB SSD 等 → ZFS プール `fast`）や `hdd`（10TB HDD 等 → LVM-thin プール `hdd`）を冪等に作成し、`pvesm` で Proxmox ストレージに登録する |
-| 3 | IOMMU・VFIO 構成 | カーネル引数（`iommu=pt`）と `vfio-pci` モジュール、ホスト側での対象 GPU ドライバのブラックリスト（BMC の ASPEED VGA は除外）を設定し、更新があれば再起動して復帰を待つ |
+| 3 | IOMMU・VFIO・`gpu-unlock` 構成 | カーネル引数（`iommu=pt`）と `vfio-pci` モジュール、ホスト側での対象 GPU ドライバのブラックリスト（BMC の ASPEED VGA は除外）を設定する。`machines.yaml` で `gpu_unlock: true` の RTX 3000 / 4000 系 GPU を搭載するノードでは、あわせてホスト側に `Zagitta/gpu-unlock`（固定コミットから `.deb` ビルド・導入）を入れ、`lspci -Dnn` で抽出した対象 PCI アドレスを `gpu_unlock.targets=...` と `softdep vfio-pci pre: gpu_unlock` で構成する。更新があれば initramfs / ブートローダーを更新して 1 回再起動し、復帰後に対象ノードでは `/sys/module/gpu_unlock` の読み込みを検証する |
 | 4 | ハードウェアと IOMMU の自動検出・検証 | Proxmox API（`/nodes/{node}/status`・`/hardware/pci`）から CPU コア数・RAM 容量・全 GPU の PCI アドレスを収集して `machines.yaml` の `gpus` 枚数宣言と照合し、そのノードで許可される Flavor の割り当て単位ごとに IOMMU グループが他の無関係な PCI デバイスと分離されていることを検証して `nodes.inventory` に保存する |
 | 5 | Proxmox Firewall と監視の設定 | ノードの Firewall を有効化し、テナント VM 用の横通信遮断ルール（ゲートウェイ `.200.1` と `ml-smb` `.200.3:445` 以外の LAN 内通信を DROP）および `prometheus-node-exporter` を設定する |
 | 6 | ゲスト VM テンプレートの構築 | そのノードの GPU ベンダーに対応する Debian 13 テンプレート（`default`=`9001`/`9011`、`desktop`=`9002`/`9012`）を `local-zfs` 上に自動ビルドしてテンプレート化する（`03_vm_templates.md`） |

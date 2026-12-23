@@ -494,6 +494,7 @@ class ProxmoxNodeProvisioner:
             runner,
             node_def,
             wait_for_recovery=lambda: self._wait_for_node_recovery(runner, node),
+            gpu_types=gpu_types,
         )
 
         _emit("inventory")

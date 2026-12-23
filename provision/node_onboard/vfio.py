@@ -1,11 +1,15 @@
 """IOMMU & VFIO configuration with explicit BMC/ASPEED/Matrox exclusion."""
 
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Literal
 
 from mlgate_core.errors import StateError
-from mlgate_core.machines import NodeDef
+from mlgate_core.machines import GpuTypeDef, NodeDef, node_wants_gpu_unlock
+from provision.node_onboard.gpu_unlock import (
+    ensure_gpu_unlock_installed,
+    select_gpu_unlock_targets,
+)
 from provision.node_onboard.ssh import SshRunner, run_checked, write_remote_file
 
 _REQUIRED_MODULES: tuple[str, ...] = ("vfio", "vfio_iommu_type1", "vfio_pci")
@@ -54,9 +58,12 @@ def detect_cpu_vendor(cpuinfo_text: str) -> Literal["intel", "amd"]:
 
 
 def merge_kernel_cmdline(
-    current: str, cpu_vendor: Literal["intel", "amd"]
+    current: str,
+    cpu_vendor: Literal["intel", "amd"],
+    *,
+    gpu_unlock_targets: Sequence[str] = (),
 ) -> tuple[str, bool]:
-    """Ensure ``<vendor>_iommu=on`` and ``iommu=pt`` are in a kernel cmdline string."""
+    """Ensure IOMMU flags and optional ``gpu_unlock.targets=`` in a kernel cmdline string."""
     iommu_flag = "intel_iommu=on" if cpu_vendor == "intel" else "amd_iommu=on"
     opposite_prefix = "amd_iommu=" if cpu_vendor == "intel" else "intel_iommu="
     tokens = [tok for tok in current.strip().split() if tok]
@@ -66,25 +73,36 @@ def merge_kernel_cmdline(
         if not tok.startswith(opposite_prefix)
         and not tok.startswith(f"{iommu_flag.split('=', 1)[0]}=")
         and not tok.startswith("iommu=")
+        and not tok.startswith("gpu_unlock.targets=")
     ]
     desired = [*filtered, iommu_flag, "iommu=pt"]
+    normalized_targets = [t.strip().lower() for t in gpu_unlock_targets if t.strip()]
+    if normalized_targets:
+        desired.append(f"gpu_unlock.targets={','.join(normalized_targets)}")
     new_line = " ".join(desired)
     old_norm = " ".join(tokens)
     return (new_line + "\n", new_line != old_norm)
 
 
 def merge_grub_cmdline(
-    grub_text: str, cpu_vendor: Literal["intel", "amd"]
+    grub_text: str,
+    cpu_vendor: Literal["intel", "amd"],
+    *,
+    gpu_unlock_targets: Sequence[str] = (),
 ) -> tuple[str, bool]:
     """Update ``GRUB_CMDLINE_LINUX_DEFAULT`` idempotently."""
     match = _GRUB_CMDLINE_RE.search(grub_text)
     if match is None:
-        new_cmdline, _ = merge_kernel_cmdline("", cpu_vendor)
+        new_cmdline, _ = merge_kernel_cmdline(
+            "", cpu_vendor, gpu_unlock_targets=gpu_unlock_targets
+        )
         appended = f'{grub_text.rstrip()}\nGRUB_CMDLINE_LINUX_DEFAULT="{new_cmdline.strip()}"\n'
         return appended.lstrip("\n"), True
 
     existing_val = match.group(3)
-    merged_val, changed = merge_kernel_cmdline(existing_val, cpu_vendor)
+    merged_val, changed = merge_kernel_cmdline(
+        existing_val, cpu_vendor, gpu_unlock_targets=gpu_unlock_targets
+    )
     if not changed:
         return grub_text, False
 
@@ -175,11 +193,13 @@ def select_vfio_pci_ids(
     return tuple(ids)
 
 
-def render_vfio_conf(pci_ids: Sequence[str]) -> str:
+def render_vfio_conf(pci_ids: Sequence[str], *, gpu_unlock: bool = False) -> str:
     """Render ``/etc/modprobe.d/mlgate-vfio.conf`` binding GPU IDs to ``vfio-pci``."""
     lines = ["# Managed by ml-gate node onboarding"]
     if pci_ids:
         lines.append(f"options vfio-pci ids={','.join(pci_ids)}")
+    if gpu_unlock:
+        lines.append("softdep vfio-pci pre: gpu_unlock")
     lines.extend(
         [
             "softdep nouveau pre: vfio-pci",
@@ -198,13 +218,23 @@ async def _read_optional_remote_file(runner: SshRunner, path: str) -> str | None
     return res.stdout
 
 
+async def _verify_gpu_unlock_loaded(runner: SshRunner, node_name: str) -> None:
+    res = await runner.run("test -d /sys/module/gpu_unlock")
+    if res.exit_status != 0:
+        raise StateError(
+            f"Node '{node_name}' rebooted without loading kernel module 'gpu_unlock'; "
+            "verify Secure Boot is disabled and initramfs includes gpu_unlock"
+        )
+
+
 async def configure_vfio(
     runner: SshRunner,
     node_def: NodeDef,
     *,
     wait_for_recovery: Callable[[], Awaitable[None]],
+    gpu_types: Mapping[str, GpuTypeDef] | None = None,
 ) -> bool:
-    """Configure IOMMU, VFIO modules, blacklists, and ``vfio-pci`` bindings.
+    """Configure IOMMU, VFIO modules, blacklists, ``vfio-pci``, and optional host ``gpu_unlock``.
 
     Returns ``True`` if configuration changed and the host was rebooted.
     """
@@ -215,19 +245,41 @@ async def configure_vfio(
     )
     cpu_vendor = detect_cpu_vendor(cpuinfo_res.stdout)
 
+    lspci_res = await run_checked(
+        runner,
+        "lspci -Dnn",
+        error_context="Failed to enumerate PCI devices via lspci",
+    )
+    pci_ids = select_vfio_pci_ids(lspci_res.stdout, pci_devices=node_def.pci_devices)
+    wants_unlock = (
+        node_wants_gpu_unlock(node_def, gpu_types) if gpu_types is not None else False
+    )
+    unlock_targets = (
+        select_gpu_unlock_targets(lspci_res.stdout, pci_devices=node_def.pci_devices)
+        if wants_unlock
+        else ()
+    )
+    changed_gpu_unlock = (
+        await ensure_gpu_unlock_installed(runner) if unlock_targets else False
+    )
+
     changed_cmdline = False
     used_systemd_boot = False
     cmdline_content = await _read_optional_remote_file(runner, "/etc/kernel/cmdline")
     if cmdline_content is not None:
         used_systemd_boot = True
-        new_cmdline, changed_cmdline = merge_kernel_cmdline(cmdline_content, cpu_vendor)
+        new_cmdline, changed_cmdline = merge_kernel_cmdline(
+            cmdline_content, cpu_vendor, gpu_unlock_targets=unlock_targets
+        )
         if changed_cmdline:
             await write_remote_file(runner, "/etc/kernel/cmdline", new_cmdline)
     else:
         grub_content = await _read_optional_remote_file(runner, "/etc/default/grub")
         if grub_content is None:
             raise StateError("Neither /etc/kernel/cmdline nor /etc/default/grub found")
-        new_grub, changed_cmdline = merge_grub_cmdline(grub_content, cpu_vendor)
+        new_grub, changed_cmdline = merge_grub_cmdline(
+            grub_content, cpu_vendor, gpu_unlock_targets=unlock_targets
+        )
         if changed_cmdline:
             await write_remote_file(runner, "/etc/default/grub", new_grub)
 
@@ -246,13 +298,7 @@ async def configure_vfio(
             runner, "/etc/modprobe.d/mlgate-blacklist.conf", blacklist_content
         )
 
-    lspci_res = await run_checked(
-        runner,
-        "lspci -Dnn",
-        error_context="Failed to enumerate PCI devices via lspci",
-    )
-    pci_ids = select_vfio_pci_ids(lspci_res.stdout, pci_devices=node_def.pci_devices)
-    vfio_content = render_vfio_conf(pci_ids)
+    vfio_content = render_vfio_conf(pci_ids, gpu_unlock=bool(unlock_targets))
     existing_vfio = await _read_optional_remote_file(
         runner, "/etc/modprobe.d/mlgate-vfio.conf"
     )
@@ -263,30 +309,37 @@ async def configure_vfio(
         )
 
     any_changed = (
-        changed_cmdline or changed_modules or changed_blacklist or changed_vfio
+        changed_cmdline
+        or changed_modules
+        or changed_blacklist
+        or changed_vfio
+        or changed_gpu_unlock
     )
     if not any_changed:
+        if unlock_targets:
+            await _verify_gpu_unlock_loaded(runner, node_def.name)
         return False
-
-    if changed_cmdline:
-        if used_systemd_boot:
-            await run_checked(
-                runner,
-                "proxmox-boot-tool refresh",
-                error_context="Failed to refresh proxmox-boot-tool",
-            )
-        else:
-            await run_checked(
-                runner,
-                "update-grub",
-                error_context="Failed to update GRUB configuration",
-            )
 
     await run_checked(
         runner,
         "update-initramfs -u -k all",
         error_context="Failed to rebuild initramfs after VFIO configuration",
     )
+    if used_systemd_boot:
+        await run_checked(
+            runner,
+            "proxmox-boot-tool refresh",
+            error_context="Failed to refresh proxmox-boot-tool",
+        )
+    elif changed_cmdline:
+        await run_checked(
+            runner,
+            "update-grub",
+            error_context="Failed to update GRUB configuration",
+        )
+
     await runner.run("nohup sh -c 'sleep 1 && systemctl reboot' >/dev/null 2>&1 &")
     await wait_for_recovery()
+    if unlock_targets:
+        await _verify_gpu_unlock_loaded(runner, node_def.name)
     return True
