@@ -291,3 +291,66 @@ if [[ "$HAS_SMB_SECRET" == "1" && -n "$SMB_IP" ]]; then
         done
     done
 fi
+
+write_home_guide() {
+    local fast_status="なし"
+    local hdd_status="なし"
+    local nas_status="未設定"
+    local datasets_status="未設定"
+
+    if mountpoint -q "${HOME_DIR}/fast"; then
+        fast_status="利用可能"
+    fi
+    if mountpoint -q "${HOME_DIR}/hdd"; then
+        hdd_status="利用可能"
+    fi
+    if mountpoint -q "${HOME_DIR}/nas"; then
+        nas_status="利用可能"
+    elif [[ "$HAS_SMB_SECRET" == "1" && -n "$SMB_IP" ]]; then
+        nas_status="自動マウント設定済み"
+    fi
+    if mountpoint -q "${HOME_DIR}/datasets"; then
+        datasets_status="利用可能"
+    elif [[ "$HAS_SMB_SECRET" == "1" && -n "$SMB_IP" ]]; then
+        datasets_status="自動マウント設定済み"
+    fi
+
+    local tmp_guide
+    tmp_guide="$(mktemp "${HOME_DIR}/.README.txt.XXXXXX")"
+    if ! (
+        set -euo pipefail
+        printf '# ML VM ガイド (%s / %s / 自動生成)\n\n' "$USERNAME" "$IMAGE"
+        cat <<'EOF'
+  ~ (/)      : OS・コード (/destroy で消える / /clone で複製)
+EOF
+        printf '  ~/fast     : 高速 SSD (/destroy で消える / /clone は空) [%s]\n' "$fast_status"
+        printf '  ~/hdd      : 大容量 HDD (/destroy で消える / /clone は空) [%s]\n' "$hdd_status"
+        printf '  ~/nas      : 個人用永続 NAS (常に残る / 複数 VM 共有可) [%s]\n' "$nas_status"
+        printf '  ~/datasets : 共有データセット (常に残る / 編集削除は本人のみ) [%s]\n\n' "$datasets_status"
+        cat <<'EOF'
+* 重要な成果物は ~/nas へ保存。sudo / apt / Docker / reboot 利用可。
+EOF
+        if [[ "$IMAGE" == "desktop" ]]; then
+            cat <<'EOF'
+* GUI (RDP / Sunshine) のパスワード確認・再発行は Discord の /desktop。
+EOF
+        fi
+        if [[ "$HAS_GPU_POWER_LIMITS" == "1" ]]; then
+            cat <<'EOF'
+* GPU 電力制限が適用・監視されています (制限値は変更不可)。
+EOF
+        fi
+        cat <<'EOF'
+* コマンド・詳細: #ml-readme / https://github.com/MLShukai/ml-infra/blob/main/docs/user-guide.md
+EOF
+    ) > "$tmp_guide"; then
+        rm -f "$tmp_guide"
+        return 1
+    fi
+
+    chmod 0644 "$tmp_guide"
+    chown "${TARGET_UID}:${TARGET_UID}" "$tmp_guide"
+    mv -f "$tmp_guide" "${HOME_DIR}/README.txt"
+}
+
+write_home_guide

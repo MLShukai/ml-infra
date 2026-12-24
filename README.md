@@ -1,47 +1,47 @@
 # ml-infra
 
-Machine learning cluster management infrastructure for on-demand GPU VMs on standalone Proxmox VE nodes (`ml-gate` control plane, `ml-smb` Samba gateway, unattended node provisioning, monitoring, and Proxmox E2E test environment).
+単体 Proxmox VE ノード上でオンデマンド GPU VM を運用するための機械学習クラスタ管理インフラです（`ml-gate` コントロールプレーン、`ml-smb` Samba ゲートウェイ、無人ノードプロビジョニング、監視、Proxmox E2E 試験環境）。
 
 [![Test](https://github.com/MLShukai/ml-infra/actions/workflows/test.yml/badge.svg)](https://github.com/MLShukai/ml-infra/actions/workflows/test.yml)
 [![Type Check](https://github.com/MLShukai/ml-infra/actions/workflows/type-check.yml/badge.svg)](https://github.com/MLShukai/ml-infra/actions/workflows/type-check.yml)
 [![Format & Lint](https://github.com/MLShukai/ml-infra/actions/workflows/pre-commit.yml/badge.svg)](https://github.com/MLShukai/ml-infra/actions/workflows/pre-commit.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/MLShukai/ml-infra/blob/main/LICENSE)
 
-## Contents
+## 目次
 
-- [Overview](#overview)
-- [Architecture](#architecture)
-- [Setup & Containerized Development](#setup--containerized-development)
-- [Commands & CLI](#commands--cli)
-- [User & Operator Guides](#user--operator-guides)
-- [Contributing](#contributing)
+- [概要](#%E6%A6%82%E8%A6%81)
+- [構成](#%E6%A7%8B%E6%88%90)
+- [セットアップとコンテナ開発](#%E3%82%BB%E3%83%83%E3%83%88%E3%82%A2%E3%83%83%E3%83%97%E3%81%A8%E3%82%B3%E3%83%B3%E3%83%86%E3%83%8A%E9%96%8B%E7%99%BA)
+- [コマンドとCLI](#%E3%82%B3%E3%83%9E%E3%83%B3%E3%83%89%E3%81%A8cli)
+- [利用者と運用者のガイド](#%E5%88%A9%E7%94%A8%E8%80%85%E3%81%A8%E9%81%8B%E7%94%A8%E8%80%85%E3%81%AE%E3%82%AC%E3%82%A4%E3%83%89)
+- [開発への参加](#%E9%96%8B%E7%99%BA%E3%81%B8%E3%81%AE%E5%8F%82%E5%8A%A0)
 
-## Overview
+## 概要
 
-`ml-infra` lets team members and external researchers request isolated GPU VMs via Discord, connect directly over a Tailscale Subnet Router (SSH, VSCode, RDP, and Sunshine), and persist work across 3-tier local storage (`~/`, `~/fast`, `~/hdd`) and shared NAS shares (`~/nas`, `~/datasets`).
+`ml-infra` を使うと、チームメンバーや外部の研究者が Discord から独立した GPU VM を申請し、Tailscale Subnet Router 経由で直接接続（SSH、VSCode、RDP、Sunshine）できます。作業データは 3 階層のローカルストレージ（`~/`、`~/fast`、`~/hdd`）と共有 NAS（`~/nas`、`~/datasets`）に保存できます。
 
-- **Control plane (`ml-gate`, `192.168.200.2`)**: Pure domain logic (`src/mlgate_core/`) decoupled from Discord, CLI (`mlgatectl`), HTTP unattended installer (`POST /pve-install`, `POST /pve-firstboot`), daemon scheduler (`ml-gate`), SQLite WAL registry, Proxmox VE REST API v2, SSH, Tailscale API, Prometheus/Alertmanager, and `restic` backups (`src/mlgate_adapters/`).
-- **Standalone Proxmox VE GPU nodes (`192.168.200.20–199`)**: Independent Proxmox VE hosts (no Corosync cluster) with VFIO PCIe GPU passthrough, ZFS (`local-zfs`, `fast`) + LVM-thin (`hdd`) pools, host-enforced Proxmox Firewall isolation, and prebuilt Debian 13 (Trixie) templates (`default`, `desktop`).
-- **Leased VMs (`192.168.201.1–192.168.203.254`)**: Per-user VMs with immutable IP allocation, full `sudo`, Cloud-Init + QEMU Guest Agent initialization, and direct home mounts (`~/fast`, `~/hdd`, `~/nas`, `~/datasets`).
-- **Samba gateway (`ml-smb`, `192.168.200.3`)**: Dedicated Debian Samba Docker container (`provision/smb_container/`) on the UGREEN NAS (macvlan 10GbE), serving per-user `~/nas` and Sticky-Bit-protected `~/datasets`.
-- **Provisioning & E2E**: Shared unattended Proxmox VE ISO builder (`provision/pve_iso/`), automated node onboarding (`provision/node_onboard/`), Prometheus/Alertmanager templates (`provision/templates/`, `alerts/`), and a disposable Proxmox VE E2E suite covering 10 scenarios (`e2e/`, `compose.e2e.yaml`, `tests/e2e/`).
-- **Documentation & specs**: End-user guide in [`docs/user-guide.md`](docs/user-guide.md), operator setup guide in [`docs/operator-setup.md`](docs/operator-setup.md), unattended Proxmox VE installation guide in [`docs/os-install.md`](docs/os-install.md), and Japanese design specifications in [`specs/`](specs/).
+- コントロールプレーン（`ml-gate`、`192.168.200.2`）: 純粋なドメインロジック（`src/mlgate_core/`）を Discord、CLI（`mlgatectl`）、HTTP 無人インストーラ（`POST /pve-install`、`POST /pve-firstboot`）、常駐スケジューラ（`ml-gate`）、SQLite WAL レジストリ、Proxmox VE REST API v2、SSH、Tailscale API、Prometheus/Alertmanager、`restic` バックアップの各アダプタ（`src/mlgate_adapters/`）から分離しています。
+- 単体 Proxmox VE GPU ノード（`192.168.200.20–199`）: Corosync クラスタを組まない独立した Proxmox VE ホスト群で、VFIO PCIe GPU パススルー、ZFS（`local-zfs`、`fast`）と LVM-thin（`hdd`）のプール、ホスト側で強制する Proxmox Firewall による隔離、構築済みの Debian 13（Trixie）テンプレート（`default`、`desktop`）を備えます。
+- 貸し出し VM（`192.168.201.1–192.168.203.254`）: ユーザーごとの VM として、不変の IP 割り当て、完全な `sudo` 権限、Cloud-Init と QEMU Guest Agent による初期化、ホームディレクトリ直下へのマウント（`~/fast`、`~/hdd`、`~/nas`、`~/datasets`）を備えます。
+- Samba ゲートウェイ（`ml-smb`、`192.168.200.3`）: UGREEN NAS 上で稼働する専用の Debian Samba Docker コンテナ（`provision/smb_container/`、macvlan 10GbE）で、ユーザーごとの `~/nas` と Sticky Bit で保護された `~/datasets` を提供します。
+- プロビジョニングと E2E: 共用の無人 Proxmox VE ISO ビルダー（`provision/pve_iso/`）、ノードの自動オンボード（`provision/node_onboard/`）、Prometheus/Alertmanager テンプレート（`provision/templates/`、`alerts/`）、10 シナリオを扱う使い捨て Proxmox VE E2E スイート（`e2e/`、`compose.e2e.yaml`、`tests/e2e/`）を含みます。
+- ドキュメントと仕様書: 利用者ガイドを [`docs/user-guide.md`](docs/user-guide.md)、運用者セットアップガイドを [`docs/operator-setup.md`](docs/operator-setup.md)、Proxmox VE 無人インストールガイドを [`docs/os-install.md`](docs/os-install.md)、日本語の設計仕様書を [`specs/`](specs/) に用意しています。
 
-## Architecture
+## 構成
 
-| Path                   | Role                                                                                                                                                                                                           |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/mlgate_core/`     | Pure domain types, `machines.yaml` parser, Best-Fit & FIFO queue scheduler, validation, `answer.toml` renderer, ports, use cases, and pure `render(...) -> DiscordMessage` (Python stdlib only)                |
-| `src/mlgate_adapters/` | Discord Bot/Views/Modals, `mlgatectl` CLI, `ml-gate` daemon, `http_install` server, SQLite WAL registry, Proxmox VE REST API client, `ml-smb` SSH client, Tailscale API, Prometheus, `restic` backup, git sync |
-| `provision/`           | Unattended PVE ISO builder (`pve_iso/`), `ml-smb` Docker container (`smb_container/`), node onboarding & Debian 13 template builder (`node_onboard/`), and monitoring templates (`templates/`)                 |
-| `e2e/`                 | Disposable Proxmox VE E2E automation (`pve-base.sh`, `e2e-up.sh`, `e2e-down.sh`), OpenTofu definitions (`t-gate`, `t-smb`), `machines.test.yaml`, and fake `nvidia-smi` / `rocm-smi`                           |
-| `config/`              | Environment TOML files (`dev.toml`, `test.toml`, `prod.toml`); secrets live only in env vars (`.env` / `/etc/ml-gate/env`)                                                                                     |
-| `alerts/`              | Git-managed Prometheus alert rules (`mlgate.rules.yml`)                                                                                                                                                        |
-| `tests/`               | Unit, render snapshot, adapter contract, layer/hook, provisioning, installer, and 10 `@pytest.mark.e2e` Proxmox scenarios                                                                                      |
+| パス                   | 役割                                                                                                                                                                                                                                       |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `src/mlgate_core/`     | 純粋なドメイン型、`machines.yaml` パーサー、Best-Fit および FIFO キューのスケジューラ、バリデーション、`answer.toml` レンダラ、ポート、ユースケース、純粋関数 `render(...) -> DiscordMessage`（Python 標準ライブラリのみ）                 |
+| `src/mlgate_adapters/` | Discord Bot / Views / Modals、`mlgatectl` CLI、`ml-gate` デーモン、`http_install` サーバー、SQLite WAL レジストリ、Proxmox VE REST API クライアント、`ml-smb` SSH クライアント、Tailscale API、Prometheus、`restic` バックアップ、git 同期 |
+| `provision/`           | 無人 PVE ISO ビルダー（`pve_iso/`）、`ml-smb` Docker コンテナ（`smb_container/`）、ノードのオンボードと Debian 13 テンプレートビルダー（`node_onboard/`）、監視テンプレート（`templates/`）                                                |
+| `e2e/`                 | 使い捨て Proxmox VE E2E 自動化（`pve-base.sh`、`e2e-up.sh`、`e2e-down.sh`）、OpenTofu 定義（`t-gate`、`t-smb`）、`machines.test.yaml`、偽の `nvidia-smi` / `rocm-smi`                                                                      |
+| `config/`              | 環境別 TOML ファイル（`dev.toml`、`test.toml`、`prod.toml`）。秘密情報は環境変数（`.env` / `/etc/ml-gate/env`）のみに配置                                                                                                                  |
+| `alerts/`              | Git 管理の Prometheus アラートルール（`mlgate.rules.yml`）                                                                                                                                                                                 |
+| `tests/`               | 単体・render スナップショット・アダプタ契約・レイヤー・フック・プロビジョニング・インストーラの各テスト、および 10 件の `@pytest.mark.e2e` Proxmox シナリオ                                                                                |
 
-## Setup & Containerized Development
+## セットアップとコンテナ開発
 
-All development, tests, type checking, and pre-commit formatting run inside the `dev` container defined in [`compose.dev.yaml`](compose.dev.yaml):
+開発、テスト、型チェック、pre-commit による整形はすべて [`compose.dev.yaml`](compose.dev.yaml) で定義された `dev` コンテナ内で実行します。
 
 ```sh
 git clone https://github.com/MLShukai/ml-infra.git
@@ -51,53 +51,53 @@ docker compose -f compose.dev.yaml up -d dev
 docker compose -f compose.dev.yaml exec dev just run
 ```
 
-For local bare-metal tooling (Python 3.12+, [uv](https://docs.astral.sh/uv/), [just](https://just.systems/)):
+ローカルのベアメタル環境（Python 3.12 以上、[uv](https://docs.astral.sh/uv/)、[just](https://just.systems/)）でツールを整える場合は、次を実行します。
 
 ```sh
 just setup   # uv venv --clear, uv sync, pre-commit install
 ```
 
-## Commands & CLI
+## コマンドとCLI
 
-| Recipe / Command          | Description                                                                               |
-| ------------------------- | ----------------------------------------------------------------------------------------- |
-| `just setup`              | Recreate `.venv/`, install dependencies and pre-commit                                    |
-| `just format`             | Run all pre-commit hooks (ruff, mdformat, codespell, ...)                                 |
-| `just test`               | Run pytest with coverage                                                                  |
-| `just test-fast`          | Run pytest excluding `slow` and `e2e` tests                                               |
-| `just type`               | Run pyright (strict on `src/`, standard elsewhere)                                        |
-| `just run`                | Run `format`, `test`, and `type` (gate before commit)                                     |
-| `just clean`              | Remove build, coverage, and cache artifacts                                               |
-| `just pve-base`           | Build the disposable Proxmox VE base image inside `compose.e2e.yaml`                      |
-| `just e2e-up`             | Start `compose.e2e.yaml`, boot disposable PVE, deploy `t-gate`/`t-smb`, and onboard       |
-| `just e2e-test`           | Execute all 10 Proxmox `@pytest.mark.e2e` scenarios inside the `e2e` container            |
-| `just e2e-down`           | Collect E2E logs, stop the disposable PVE VM, and tear down `compose.e2e.yaml`            |
-| `./install.sh`            | Stage-based idempotent `ml-gate` host installer (`bootstrap` / `nas` / `monitoring`...)   |
-| `just gate-bootstrap`     | Run `./install.sh bootstrap` (preflight, apt packages, `uv` venv, SSH keys, env)          |
-| `just gate-nas`           | Mount `/nas-admin` and verify `no_root_squash` (`./install.sh nas`)                       |
-| `just gate-backup-init`   | Verify SFTP access and initialize local & remote `restic` repos                           |
-| `just gate-monitoring`    | Configure and restart Prometheus, Node Exporter, and Alertmanager                         |
-| `just gate-check`         | Validate config, Tailscale OAuth, NAS mount, `restic` backup, and Discord readiness       |
-| `just gate-enable`        | Enable and start `ml-gate.service` once Discord is configured                             |
-| `just gate-discord ...`   | Show or hot-switch active Discord profile (`dev` / `prod` / `status`)                     |
-| `just pve-iso`            | Build unattended Proxmox VE installer ISO via `provision/pve_iso/build_iso.sh`            |
-| `just ctl ...`            | Run `mlgatectl` with `/etc/ml-gate/env` loaded under `sudo`                               |
-| `just ts-up` / `ts-down`  | Start/stop Docker Tailscale + local WireGuard L3 gateway (`compose.tailscale-proxy.yaml`) |
-| `just ts-wg-up` / `down`  | Toggle host WireGuard tunnel via `wg-quick` (Linux / macOS CLI)                           |
-| `uv run mlgatectl --help` | Control-plane CLI (`check-config`, user/key/VM/config/node ops, `tick`, `backup`)         |
-| `uv run ml-gate --help`   | Control-plane daemon (HTTP install server, periodic scheduler, and Discord bot)           |
+| レシピ / コマンド         | 説明                                                                                                |
+| ------------------------- | --------------------------------------------------------------------------------------------------- |
+| `just setup`              | `.venv/` を再作成し、依存関係と pre-commit を導入                                                   |
+| `just format`             | すべての pre-commit フック（ruff、mdformat、codespell など）を実行                                  |
+| `just test`               | カバレッジ付きで pytest を実行                                                                      |
+| `just test-fast`          | `slow` と `e2e` を除いて pytest を実行                                                              |
+| `just type`               | pyright を実行（`src/` は strict、それ以外は standard）                                             |
+| `just run`                | `format`、`test`、`type` を順に実行（コミット前の確認）                                             |
+| `just clean`              | ビルド、カバレッジ、キャッシュの生成物を削除                                                        |
+| `just pve-base`           | `compose.e2e.yaml` 内で使い捨て Proxmox VE ベースイメージを構築                                     |
+| `just e2e-up`             | `compose.e2e.yaml` と使い捨て PVE を起動し、`t-gate` / `t-smb` の配備とオンボードを実行             |
+| `just e2e-test`           | `e2e` コンテナ内で全 10 件の Proxmox `@pytest.mark.e2e` シナリオを実行                              |
+| `just e2e-down`           | E2E ログを回収し、使い捨て PVE VM の停止と `compose.e2e.yaml` の終了を実行                          |
+| `./install.sh`            | ステージ単位の冪等な `ml-gate` ホスト用インストーラ（`bootstrap` / `nas` / `monitoring` など）      |
+| `just gate-bootstrap`     | `./install.sh bootstrap` を実行（事前チェック、apt パッケージ、`uv` 仮想環境、SSH 鍵、環境変数）    |
+| `just gate-nas`           | `/nas-admin` をマウントし、`no_root_squash` を検証（`./install.sh nas`）                            |
+| `just gate-backup-init`   | SFTP 接続を確認し、ローカルおよびリモートの `restic` リポジトリを初期化                             |
+| `just gate-monitoring`    | Prometheus、Node Exporter、Alertmanager を設定して再起動                                            |
+| `just gate-check`         | 設定、Tailscale OAuth、NAS マウント、`restic` バックアップ、Discord の準備状態を検証                |
+| `just gate-enable`        | Discord 設定後に `ml-gate.service` を有効化して起動                                                 |
+| `just gate-discord ...`   | 有効な Discord プロファイルの表示または切り替え（`dev` / `prod` / `status`）                        |
+| `just pve-iso`            | `provision/pve_iso/build_iso.sh` で無人 Proxmox VE インストーラ ISO を生成                          |
+| `just ctl ...`            | `/etc/ml-gate/env` を読み込んで `sudo` 配下で `mlgatectl` を実行                                    |
+| `just ts-up` / `ts-down`  | Docker Tailscale + ローカル WireGuard L3 ゲートウェイ（`compose.tailscale-proxy.yaml`）を起動・停止 |
+| `just ts-wg-up` / `down`  | `wg-quick` でホストの WireGuard トンネルを切り替え（Linux / macOS CLI）                             |
+| `uv run mlgatectl --help` | コントロールプレーン CLI（`check-config`、ユーザー・鍵・VM・設定・ノード操作、`tick`、`backup`）    |
+| `uv run ml-gate --help`   | コントロールプレーンデーモン（HTTP インストールサーバー、定期スケジューラ、Discord Bot）            |
 
-For Proxmox E2E automation, use the `justfile` recipes (`just pve-base`, `just e2e-up`, `just e2e-test`, `just e2e-down`), which automatically delegate into [`compose.e2e.yaml`](compose.e2e.yaml) when run on a host with `just` (see [`specs/07_test_environment.md`](specs/07_test_environment.md)). When `just` is not installed on the host, invoke them inside the container (for example, `docker compose -f compose.e2e.yaml run --rm -T e2e just pve-base`, or `docker compose -f compose.e2e.yaml up -d --build e2e` followed by `docker compose -f compose.e2e.yaml exec -T e2e just e2e-up`, `just e2e-test`, and `just e2e-down`, then `docker compose -f compose.e2e.yaml down`).
+Proxmox E2E の自動化には `justfile` のレシピ（`just pve-base`、`just e2e-up`、`just e2e-test`、`just e2e-down`）を使います。ホストに `just` が入っている場合は、[`compose.e2e.yaml`](compose.e2e.yaml) 側へ自動で委譲されます。詳細は [`specs/07_test_environment.md`](specs/07_test_environment.md) を参照してください。ホストに `just` が入っていない場合は、コンテナ内から実行してください。例えば `docker compose -f compose.e2e.yaml run --rm -T e2e just pve-base` を実行するか、`docker compose -f compose.e2e.yaml up -d --build e2e` のあとに `docker compose -f compose.e2e.yaml exec -T e2e just e2e-up`、`just e2e-test`、`just e2e-down` を順に実行し、最後に `docker compose -f compose.e2e.yaml down` で終了します。
 
-## User & Operator Guides
+## 利用者と運用者のガイド
 
-- **End-user guide**: [`docs/user-guide.md`](docs/user-guide.md) (SSH key setup, `/register` and Tailnet switching, optional client-side Docker Tailscale + local WireGuard L3 gateway [`compose.tailscale-proxy.yaml`](compose.tailscale-proxy.yaml) for direct `192.168.201.x` access to ping/SSH/VSCode/browser/RDP/Sunshine without switching the host Tailnet, `/request`, storage lifetimes, VM lifecycle, and troubleshooting), the minimal `#ml-readme` auto-synced message in [`docs/discord-readme.md`](docs/discord-readme.md), and the 1-screen Discord pinned summary in [`specs/12_user_guide.md`](specs/12_user_guide.md).
-- **Operator setup**: [`docs/operator-setup.md`](docs/operator-setup.md) (`install.sh`, `provision/smb_container/`, `just gate-*` / `just ctl`) and [`docs/os-install.md`](docs/os-install.md) (shared-USB unattended Proxmox VE installation).
+- 利用者ガイド: [`docs/user-guide.md`](docs/user-guide.md) に、SSH 鍵の設定、`/register` と Tailnet の切り替え、`/request`、ストレージの寿命、VM のライフサイクル、トラブルシューティングをまとめています。ホストの Tailnet を切り替えずに `192.168.201.x` へ ping・SSH・VSCode・ブラウザ・RDP・Sunshine で直接接続できる、任意のクライアント側 Docker Tailscale + ローカル WireGuard L3 ゲートウェイ（[`compose.tailscale-proxy.yaml`](compose.tailscale-proxy.yaml)）も含みます。このほか、`#ml-readme` に自動同期される最小限の案内は [`docs/discord-readme.md`](docs/discord-readme.md)、Discord ピン留め用の 1 画面サマリーは [`specs/12_user_guide.md`](specs/12_user_guide.md) にあります。
+- 運用者セットアップ: [`docs/operator-setup.md`](docs/operator-setup.md)（`install.sh`、`provision/smb_container/`、`just gate-*` / `just ctl`）と [`docs/os-install.md`](docs/os-install.md)（共用 USB による Proxmox VE 無人インストール）があります。
 
-## Contributing
+## 開発への参加
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for project layout, architectural rules, testing strategy, and Git workflow.
+プロジェクト構成、設計ルール、テスト戦略、Git 運用については [CONTRIBUTING.md](CONTRIBUTING.md) を参照してください。
 
-## License
+## ライセンス
 
-MIT. See [LICENSE](LICENSE).
+MIT。詳細は [LICENSE](LICENSE) を参照してください。
