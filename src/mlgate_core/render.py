@@ -149,15 +149,19 @@ def _format_down_elapsed(down_since_seconds: int | None) -> str:
     return f"{minutes}分前から応答なし"
 
 
+def _to_jst(dt: datetime) -> datetime:
+    aware = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+    return aware.astimezone(_JST)
+
+
 def _format_dt(dt: datetime | None) -> str:
     if dt is None:
         return "—"
-    return dt.strftime("%Y-%m-%d %H:%M UTC")
+    return _to_jst(dt).strftime("%Y-%m-%d %H:%M JST")
 
 
 def _format_collected_time(dt: datetime) -> str:
-    aware = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
-    return f"{aware.astimezone(_JST).strftime('%H:%M')} JST"
+    return _to_jst(dt).strftime("%H:%M JST")
 
 
 def _format_gpu_quota_bracket(entry: NodeStatusEntry) -> str:

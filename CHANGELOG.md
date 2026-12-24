@@ -50,6 +50,8 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Formatted all user-facing Discord/CLI timestamps in JST (`src/mlgate_core/render.py`)**:
+  - Updated `_format_dt` (via shared `_to_jst` helper with `_format_collected_time`) to convert UTC timestamps to Japan Standard Time (`YYYY-MM-DD HH:MM JST`) instead of printing raw UTC across VM lease expiry notices (`/request`, `/start`, `/extend`, queued-start DM, expiring-soon DM, `#ml-activity`), scheduled user deletion notices (`/delete`, `#ml-admin`), and SSH key listings (`/key list`), while keeping internal storage, `Clock`, and `--json` payloads in UTC.
 - **Fixed Discord `#ml-status` / `/status` interaction timeouts and UTC timestamp footer (`src/mlgate_adapters/discord/`, `src/mlgate_core/`)**:
   - Added `thinking=True` to `interaction.response.defer(ephemeral=True, thinking=True)` in `#ml-status` board interactions (`_reply_board_mine`, `_reply_board_detail`) and `RegisterModal.on_submit` so component and modal interactions acknowledge with an ephemeral thinking state instead of `DEFERRED_UPDATE_MESSAGE`.
   - Converted `/status` refresh/pagination buttons and node-detail select menu into persistent `DynamicItem` handlers (`StatusRefreshButton`, `StatusRefreshSelect`) registered on `MlgateDiscordBot` and raised `StatusRefreshView` timeout from `300s` to `900s`, eliminating silent timeouts after 5 minutes or bot restarts.
