@@ -293,8 +293,8 @@ if [[ "$HAS_SMB_SECRET" == "1" && -n "$SMB_IP" ]]; then
 fi
 
 write_home_guide() {
-    local fast_status="このノードにはなし"
-    local hdd_status="このノードにはなし"
+    local fast_status="なし"
+    local hdd_status="なし"
     local nas_status="未設定"
     local datasets_status="未設定"
 
@@ -319,48 +319,29 @@ write_home_guide() {
     tmp_guide="$(mktemp "${HOME_DIR}/.README.txt.XXXXXX")"
     if ! (
         set -euo pipefail
+        printf '# ML VM ガイド (%s / %s / 自動生成)\n\n' "$USERNAME" "$IMAGE"
         cat <<'EOF'
-========================================================================
+  ~ (/)      : OS・コード (/destroy で消える / /clone で複製)
 EOF
-        printf 'ML VM ガイド (%s / %s)\n' "$USERNAME" "$IMAGE"
+        printf '  ~/fast     : 高速 SSD (/destroy で消える / /clone は空) [%s]\n' "$fast_status"
+        printf '  ~/hdd      : 大容量 HDD (/destroy で消える / /clone は空) [%s]\n' "$hdd_status"
+        printf '  ~/nas      : 個人用永続 NAS (常に残る / 複数 VM 共有可) [%s]\n' "$nas_status"
+        printf '  ~/datasets : 共有データセット (常に残る / 編集削除は本人のみ) [%s]\n\n' "$datasets_status"
         cat <<'EOF'
-========================================================================
-
-[ディレクトリとデータの寿命]
-  ~ (/)      : OS・コード・仮想環境・Docker
-               (/shutdown: 残る | /clone: コピー | /destroy: 消える)
-EOF
-        printf '  ~/fast     : 高速追加 SSD・展開済みデータ向け [%s]\n' "$fast_status"
-        printf '               (/shutdown: 残る | /clone: 空で作成 | /destroy: 消える)\n'
-        printf '  ~/hdd      : 大容量 HDD・ログ・一時保存向け [%s]\n' "$hdd_status"
-        printf '               (/shutdown: 残る | /clone: 空で作成 | /destroy: 消える)\n'
-        printf '  ~/nas      : 自分専用の永続 NAS・複数 VM 共有可 [%s]\n' "$nas_status"
-        printf '               (/shutdown・/destroy でも残る / 日次スナップショットあり)\n'
-        printf '  ~/datasets : 全員共有のデータセット置き場 [%s]\n' "$datasets_status"
-        cat <<'EOF'
-               (全員読取・追加可 / 変更・削除は配置本人のみ / 常に残る)
-
-* 消えて困るコード・成果物は ~/nas に保存してください。
-* ローカル領域 (~ / ~/fast / ~/hdd) は実使用量のみ消費する薄型割当です。
-
-[基本メモ]
-* Debian 13。sudo (パスワードなし)・apt・Docker・sudo reboot / poweroff 可。
+* 重要な成果物は ~/nas へ保存。sudo / apt / Docker / reboot 利用可。
 EOF
         if [[ "$IMAGE" == "desktop" ]]; then
             cat <<'EOF'
-* GUI 環境 (RDP / Sunshine) のパスワード確認・再発行は Discord の /desktop。
+* GUI (RDP / Sunshine) のパスワード確認・再発行は Discord の /desktop。
 EOF
         fi
         if [[ "$HAS_GPU_POWER_LIMITS" == "1" ]]; then
             cat <<'EOF'
-* この VM には GPU 電力制限が自動適用・監視されています (制限値は変更不可)。
+* GPU 電力制限が適用・監視されています (制限値は変更不可)。
 EOF
         fi
         cat <<'EOF'
-* Discord コマンド一覧は #ml-readme、詳細ガイドは以下を参照してください:
-  https://github.com/MLShukai/ml-infra/blob/main/docs/user-guide.md
-
-※ このファイルは VM 起動時に ml-gate により自動生成されます。
+* コマンド・詳細: #ml-readme / https://github.com/MLShukai/ml-infra/blob/main/docs/user-guide.md
 EOF
     ) > "$tmp_guide"; then
         rm -f "$tmp_guide"

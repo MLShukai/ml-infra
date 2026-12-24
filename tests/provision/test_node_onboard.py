@@ -935,9 +935,9 @@ class TestExecutableGuestScripts:
         fast_line = next(line for line in default_text.splitlines() if "~/fast" in line)
         hdd_line = next(line for line in default_text.splitlines() if "~/hdd" in line)
         nas_line = next(line for line in default_text.splitlines() if "~/nas" in line)
-        assert "利用可能" in fast_line
-        assert "このノードにはなし" in hdd_line
-        assert "利用可能" in nas_line
+        assert "[利用可能]" in fast_line
+        assert "[なし]" in hdd_line
+        assert "[利用可能]" in nas_line
         assert "/desktop" not in default_text
         assert "GPU 電力制限" not in default_text
         assert "#ml-readme" in default_text
@@ -958,9 +958,9 @@ class TestExecutableGuestScripts:
         )
         hdd_line_2 = next(line for line in desktop_text.splitlines() if "~/hdd" in line)
         nas_line_2 = next(line for line in desktop_text.splitlines() if "~/nas" in line)
-        assert "このノードにはなし" in fast_line_2
-        assert "利用可能" in hdd_line_2
-        assert "自動マウント設定済み" in nas_line_2
+        assert "[なし]" in fast_line_2
+        assert "[利用可能]" in hdd_line_2
+        assert "[自動マウント設定済み]" in nas_line_2
         assert "/desktop" in desktop_text
         assert "GPU 電力制限" in desktop_text
 
