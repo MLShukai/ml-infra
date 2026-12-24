@@ -9,7 +9,7 @@ gpu_types:
   rx-9060xt: { vendor: amd, vram_gb: 16 }
 
 nodes:
-  pve-3070-a:
+  pve-3070:
     ip: 192.168.200.201
     mac: "98:03:9b:c7:1e:d4"
     install_disk: "/dev/disk/by-id/nvme-KIOXIA-EXCERIA_PLUS_G3_SSD_3GLKS1BUZ4KB"
