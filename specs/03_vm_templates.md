@@ -44,7 +44,7 @@
 
 ## 4. Cloud-Init ＋ QEMU Guest Agent による起動時構成とホーム直下マウント
 
-日常の VM 操作で Proxmox ホストへの SSH（`cicustom` snippet ファイル転送）を必要とせず **Proxmox REST API だけで完結** させるため、標準 Cloud-Init パラメータと QEMU Guest Agent（テンプレート組み込みの冪等ヘルパー `/usr/local/sbin/mlgate-guest-init`）を組み合わせて構成する。
+日常の VM 操作で Proxmox ホストへの SSH（`cicustom` snippet ファイル転送）を必要とせず **Proxmox REST API だけで完結** させるため、標準 Cloud-Init パラメータと QEMU Guest Agent（テンプレート組み込み＋実行前に QGA `file-write` で最新同期する冪等ヘルパー `/usr/local/sbin/mlgate-guest-init`）を組み合わせて構成する。
 
 1. **Proxmox 標準 Cloud-Init API パラメータ**:
    - 固定 IP（`ipconfig0: ip=192.168.201.x/22,gw=192.168.200.1`）、DNS（`nameserver: 192.168.200.1`）、ホスト名（`<username>-<slug>`）、初期ユーザー（`ciuser: <username>`）、登録済み全 SSH 公開鍵（`sshkeys`）を設定する（テンプレート側で既定の `debian` ユーザー作成は無効化しておく）

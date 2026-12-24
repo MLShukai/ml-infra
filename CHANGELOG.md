@@ -48,6 +48,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Prevented QGA timeout when formatting multi-TB thin `extra_pools` disks (`provision/node_onboard/mlgate-guest-init.sh`, `src/mlgate_adapters/proxmox/client.py`)**:
+  - Updated `mkfs.ext4` in `mlgate-guest-init.sh` to use `-O sparse_super2 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard,packed_meta_blocks=1`, packing metadata at the start of the disk and eliminating thousands of 8 MiB zero-filled LVM-thin chunk allocations (~34 GiB → ~72 MiB on an 8.5 TiB disk) that caused `/request` to exceed the 120s QGA timeout.
+  - Synced the latest `mlgate-guest-init.sh` onto guest VMs via Proxmox QGA `POST /agent/file-write` immediately before `configure_guest` executes `/usr/local/sbin/mlgate-guest-init`, so fixes apply immediately to existing Proxmox templates without requiring a full template rebuild.
 - **Fixed `GitSelfUpdater` spuriously rolling back during self-restart (`src/mlgate_adapters/git/updater.py`)**:
   - Pass `--no-block` to `systemctl restart ml-gate.service` and accept `SIGTERM` exit codes (`-15` / `143`) so systemd terminating the cgroup during self-restart no longer triggers a rollback to the previous commit and marks the new commit in `last_failed_commit`.
   - Pass `--no-dev` to `uv sync --frozen` during self-update and rollback to match `install.sh`.

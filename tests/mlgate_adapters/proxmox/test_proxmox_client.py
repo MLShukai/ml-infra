@@ -18,6 +18,7 @@ from mlgate_core.errors import ExternalServiceError
 from mlgate_core.machines import ExtraPoolDef, FlavorDef
 from mlgate_core.scheduler import build_vm_firewall_rules
 from mlgate_core.types import CoreConfig, Node, NodeGpuInfo
+from provision.node_onboard.scripts import load_guest_init_script
 
 
 async def _instant_sleep(_seconds: float) -> None:
@@ -953,7 +954,24 @@ class TestHttpxProxmoxHypervisor:
             regenerate_identity=True,
             gpu_power_limits={"rtx4090": 300},
         )
-        guest_exec = next(b for m, p, b in calls if p.endswith("/agent/exec"))
+        file_write_idx = next(
+            i
+            for i, (m, p, _) in enumerate(calls)
+            if m == "POST" and p.endswith("/agent/file-write")
+        )
+        guest_exec_idx = next(
+            i
+            for i, (m, p, _) in enumerate(calls)
+            if m == "POST" and p.endswith("/agent/exec")
+        )
+        assert file_write_idx < guest_exec_idx
+        file_write_body = calls[file_write_idx][2]
+        assert file_write_body == {
+            "file": "/usr/local/sbin/mlgate-guest-init",
+            "content": load_guest_init_script(),
+            "encode": 1,
+        }
+        guest_exec = calls[guest_exec_idx][2]
         assert "extra-args" not in guest_exec
         assert guest_exec["command"] == [
             "/usr/local/sbin/mlgate-guest-init",

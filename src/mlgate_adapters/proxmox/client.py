@@ -26,6 +26,7 @@ from mlgate_core.types import (
     VmDiskUsage,
     VmImage,
 )
+from provision.node_onboard.scripts import load_guest_init_script
 
 type ClientFactory = Callable[[Node, PveNodeToken], httpx.AsyncClient]
 type SleepFn = Callable[[float], Awaitable[None]]
@@ -371,6 +372,25 @@ class HttpxProxmoxHypervisor:
                 )
             await self._sleep(self._qga_poll_interval_s)
             slept += self._qga_poll_interval_s
+
+    async def _qga_write_file(
+        self,
+        client: httpx.AsyncClient,
+        node_name: str,
+        vmid: int,
+        file_path: str,
+        content: str,
+    ) -> None:
+        await self._request_data(
+            client,
+            "POST",
+            f"/nodes/{node_name}/qemu/{vmid}/agent/file-write",
+            json_body={
+                "file": file_path,
+                "content": content,
+                "encode": 1,
+            },
+        )
 
     async def _qga_exec(
         self,
@@ -958,7 +978,7 @@ class HttpxProxmoxHypervisor:
         regenerate_identity: bool = False,
         gpu_power_limits: Mapping[str, int] | None = None,
     ) -> None:
-        """Run ``mlgate-guest-init`` via QGA with secrets passed over stdin."""
+        """Sync and run ``mlgate-guest-init`` via QGA with secrets passed over stdin."""
         body: dict[str, object] = {
             "username": username,
             "uid": uid,
@@ -972,6 +992,13 @@ class HttpxProxmoxHypervisor:
         payload = json.dumps(body, sort_keys=True)
         async with self._open_client(node) as client:
             await self._wait_for_qga(client, node.name, vmid)
+            await self._qga_write_file(
+                client,
+                node.name,
+                vmid,
+                "/usr/local/sbin/mlgate-guest-init",
+                load_guest_init_script(),
+            )
             await self._qga_exec(
                 client,
                 node.name,
