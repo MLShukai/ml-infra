@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal, Self, cast, override
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, SecretStr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -149,6 +149,15 @@ class GitConfig(BaseModel):
     self_update_enabled: bool = False
 
 
+class TemplatesConfig(BaseModel):
+    """Scheduled VM base-image template rebuild settings."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    auto_rebuild_enabled: bool = False
+    rebuild_hour_utc: int | None = Field(default=19, ge=0, le=23)
+
+
 class DocsConfig(BaseModel):
     """Documentation link references surfaced by Discord commands."""
 
@@ -188,6 +197,7 @@ class AppSettings(BaseSettings):
     ssh: SshConfig = SshConfig()
     backup: BackupConfig = BackupConfig()
     git: GitConfig = GitConfig()
+    templates: TemplatesConfig = TemplatesConfig()
     docs: DocsConfig = DocsConfig()
     network: NetworkConfig = NetworkConfig()
 

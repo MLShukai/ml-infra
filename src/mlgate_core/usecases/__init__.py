@@ -5,6 +5,7 @@ from mlgate_core.usecases.keys import add_keys, list_keys, remove_key
 from mlgate_core.usecases.nodes import (
     maintenance_control,
     onboard_node,
+    rebuild_node_templates,
     retire_node,
     sync_machines_from_yaml,
 )
@@ -12,6 +13,7 @@ from mlgate_core.usecases.periodic import (
     run_1h_tasks,
     run_1m_tasks,
     run_5m_tasks,
+    run_template_rebuild_tasks,
 )
 from mlgate_core.usecases.pve_install import (
     handle_pve_firstboot,
@@ -61,6 +63,7 @@ __all__ = [
     "maintenance_control",
     "onboard_node",
     "process_due_deletions",
+    "rebuild_node_templates",
     "register",
     "remove_key",
     "render_pve_answer_toml",
@@ -71,6 +74,7 @@ __all__ = [
     "run_1h_tasks",
     "run_1m_tasks",
     "run_5m_tasks",
+    "run_template_rebuild_tasks",
     "set_config",
     "shutdown_vm",
     "start_vm",

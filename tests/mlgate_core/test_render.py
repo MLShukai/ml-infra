@@ -30,8 +30,10 @@ from mlgate_core.render import (
     render_status_board_page,
     render_status_detail,
     render_status_list,
+    render_template_rebuild_result,
 )
 from mlgate_core.types import (
+    BuiltTemplateInfo,
     DesktopCredentials,
     DesktopInfoResult,
     GpuMetric,
@@ -42,6 +44,7 @@ from mlgate_core.types import (
     NodeStorageMetric,
     QueueSummaryEntry,
     ReadmeSyncResult,
+    RebuildNodeTemplatesResult,
     RequestVmResult,
     SelectMenuSpec,
     StatusDetailResult,
@@ -511,3 +514,46 @@ class TestRenderGitSyncAdmin:
         assert "CI: 通過済み" in initial.content
         assert "Prometheus アラートルール" not in initial.content
         assert "#ml-readme" not in initial.content
+
+
+class TestRenderTemplateRebuildResult:
+    def test_renders_success_with_gc_details_and_failure_preserving_existing(self):
+        node = make_node("gpu-01")
+        ok_msg = render_template_rebuild_result(
+            RebuildNodeTemplatesResult(
+                node=node,
+                revision="2026-12-24T19:00:00+00:00",
+                active_vmids={"default:nvidia": 9020, "desktop:nvidia": 9021},
+                built_templates=(
+                    BuiltTemplateInfo(
+                        9020, "tpl-debian-default-nvidia-20261224", "default", "nvidia"
+                    ),
+                    BuiltTemplateInfo(
+                        9021, "tpl-debian-desktop-nvidia-20261224", "desktop", "nvidia"
+                    ),
+                ),
+                removed_vmids=(9002,),
+                retained_vmids=(9001,),
+                cleanup_error=None,
+            ),
+            env_tag="[test]",
+        )
+        assert ok_msg.ephemeral is False
+        assert "gpu-01" in ok_msg.content
+        assert "9020" in ok_msg.content and "9021" in ok_msg.content
+        assert "9002" in ok_msg.content
+        assert "9001" in ok_msg.content
+        assert ok_msg.content.endswith("[test]")
+
+        fail_msg = render_template_rebuild_result(
+            RebuildNodeTemplatesResult(
+                node=node,
+                revision="2026-12-24T19:00:00+00:00",
+                error="virt-customize failed",
+            ),
+            env_tag="[dev]",
+        )
+        assert "gpu-01" in fail_msg.content
+        assert "virt-customize failed" in fail_msg.content
+        assert "既存テンプレート" in fail_msg.content
+        assert fail_msg.content.endswith("[dev]")

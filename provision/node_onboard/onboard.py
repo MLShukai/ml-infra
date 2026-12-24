@@ -14,7 +14,14 @@ from mlgate_adapters.proxmox.tokens import PveNodeToken, PveTokenStore
 from mlgate_core.errors import ExternalServiceError, StateError
 from mlgate_core.machines import FlavorDef, GpuTypeDef, NodeDef
 from mlgate_core.ports import Hypervisor
-from mlgate_core.types import CoreConfig, Node, NodeGpuInfo, NodeInventory
+from mlgate_core.types import (
+    CoreConfig,
+    Node,
+    NodeGpuInfo,
+    NodeInventory,
+    TemplateCleanupOutcome,
+    TemplateRebuildOutcome,
+)
 from provision.node_onboard.ssh import (
     AsyncSshRunner,
     SshRunner,
@@ -23,7 +30,11 @@ from provision.node_onboard.ssh import (
     write_remote_file,
 )
 from provision.node_onboard.storage import ensure_extra_pools
-from provision.node_onboard.templates import ensure_templates
+from provision.node_onboard.templates import (
+    cleanup_unused_templates,
+    ensure_templates,
+    rebuild_templates,
+)
 from provision.node_onboard.vfio import configure_vfio
 
 _LOGGER = logging.getLogger("provision.node_onboard")
@@ -590,3 +601,43 @@ class ProxmoxNodeProvisioner:
         _LOGGER.info("[%s] Onboarding completed successfully.", node.name)
 
         return inventory
+
+    async def rebuild_templates(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        gpu_types: Mapping[str, GpuTypeDef],
+        *,
+        active_vmids: Mapping[str, int],
+        revision: str,
+    ) -> TemplateRebuildOutcome:
+        """Build updated Debian 13 templates on unused reserved VMIDs for ``node``."""
+        runner = self._runner_for(node)
+        _LOGGER.info(
+            "[%s] Rebuilding Debian 13 VM templates (rev: %s)...",
+            node.name,
+            revision,
+        )
+        outcome = await rebuild_templates(
+            runner,
+            node_def,
+            gpu_types,
+            active_vmids=active_vmids,
+            revision=revision,
+        )
+        _LOGGER.info(
+            "[%s] Rebuilt templates: %s",
+            node.name,
+            ", ".join(f"{t.vmid}({t.name})" for t in outcome.built_templates),
+        )
+        return outcome
+
+    async def cleanup_unused_templates(
+        self,
+        node: Node,
+        *,
+        active_vmids: Mapping[str, int],
+    ) -> TemplateCleanupOutcome:
+        """Garbage-collect unreferenced old Debian 13 templates on ``node``."""
+        runner = self._runner_for(node)
+        return await cleanup_unused_templates(runner, active_vmids=active_vmids)

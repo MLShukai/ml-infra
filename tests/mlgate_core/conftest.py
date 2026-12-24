@@ -19,6 +19,7 @@ from mlgate_core.ports import Registry
 from mlgate_core.types import (
     AlertRuleFile,
     BackupResult,
+    BuiltTemplateInfo,
     ClusterMetricsSnapshot,
     CoreConfig,
     DesktopCredentials,
@@ -36,6 +37,8 @@ from mlgate_core.types import (
     Notification,
     SmbAccountCredentials,
     TailscaleInvite,
+    TemplateCleanupOutcome,
+    TemplateRebuildOutcome,
     UpdateResult,
     Vm,
     VmDiskUsage,
@@ -510,12 +513,20 @@ class FakeMetricsClient:
 
 
 class FakeNodeProvisioner:
-    """Controllable ``NodeProvisioner`` simulating onboarding steps and inventory."""
+    """Controllable ``NodeProvisioner`` simulating onboarding and template rebuilds."""
 
     def __init__(self) -> None:
         self.inventories: dict[str, NodeInventory] = {}
         self.fail_at_step: str | None = None
         self.calls: list[tuple[str, tuple[str, ...]]] = []
+        self.rebuild_calls: list[tuple[str, dict[str, int], str]] = []
+        self.cleanup_calls: list[tuple[str, dict[str, int]]] = []
+        self.rebuild_outcomes: dict[str, TemplateRebuildOutcome] = {}
+        self.cleanup_outcomes: dict[str, TemplateCleanupOutcome] = {}
+        self.fail_rebuild_nodes: set[str] = set()
+        self.fail_cleanup_nodes: set[str] = set()
+        self.on_rebuild_hook: Callable[[Node], object] | None = None
+        self._next_rotation_vmid = 9020
 
     async def onboard_node(
         self,
@@ -567,6 +578,58 @@ class FakeNodeProvisioner:
         return NodeInventory(
             cpu_cores=32, ram_gb=128, gpus=tuple(gpus), iommu_isolated=True
         )
+
+    async def rebuild_templates(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        gpu_types: Mapping[str, GpuTypeDef],
+        *,
+        active_vmids: Mapping[str, int],
+        revision: str,
+    ) -> TemplateRebuildOutcome:
+        self.rebuild_calls.append((node.name, dict(active_vmids), revision))
+        if self.on_rebuild_hook is not None:
+            self.on_rebuild_hook(node)
+        if node.name in self.fail_rebuild_nodes:
+            raise RuntimeError(f"Simulated template rebuild failure on {node.name}")
+        if node.name in self.rebuild_outcomes:
+            return self.rebuild_outcomes[node.name]
+
+        vendors = sorted(
+            {gpu_types[gt].vendor for gt in node_def.gpus if gt in gpu_types}
+        ) or ["nvidia"]
+        new_vmids: dict[str, int] = {}
+        built: list[BuiltTemplateInfo] = []
+        for vendor in vendors:
+            for image in ("default", "desktop"):
+                vmid = self._next_rotation_vmid
+                self._next_rotation_vmid += 1
+                new_vmids[f"{image}:{vendor}"] = vmid
+                built.append(
+                    BuiltTemplateInfo(
+                        vmid=vmid,
+                        name=f"tpl-debian-{image}-{vendor}-rev",
+                        image=image,
+                        vendor=vendor,
+                    )
+                )
+        return TemplateRebuildOutcome(
+            revision=revision,
+            active_vmids=new_vmids,
+            built_templates=tuple(built),
+        )
+
+    async def cleanup_unused_templates(
+        self,
+        node: Node,
+        *,
+        active_vmids: Mapping[str, int],
+    ) -> TemplateCleanupOutcome:
+        self.cleanup_calls.append((node.name, dict(active_vmids)))
+        if node.name in self.fail_cleanup_nodes:
+            raise RuntimeError(f"Simulated template cleanup failure on {node.name}")
+        return self.cleanup_outcomes.get(node.name, TemplateCleanupOutcome())
 
 
 class FakeNotifier:

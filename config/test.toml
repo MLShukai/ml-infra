@@ -44,6 +44,10 @@ remote = "origin"
 branch = "main"
 self_update_enabled = false
 
+[templates]
+auto_rebuild_enabled = false
+rebuild_hour_utc = 19
+
 [docs]
 
 [network]

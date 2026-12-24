@@ -173,6 +173,17 @@ ______________________________________________________________________
    just ctl node retire <node-name>
    ```
 
+6. **ベースイメージ（Debian 13 VM テンプレート）の定期リビルドと手動即時更新**
+
+   - `config/prod.toml` の `[templates]`（既定: `auto_rebuild_enabled = true`、`rebuild_hour_utc = 19` = JST 04:00 台）および `/config` の `templates.rebuild_interval`（既定: `7d`、`global` / `node` スコープ、`0` で無効化可能）に従い、`ml-gate` が各 `active` ノードのベーステンプレートを 1 台ずつ順次リビルドします。
+   - リビルド時は Debian 公式 `SHA512SUMS` で最新 Cloud Image を確認・更新し、`apt-get dist-upgrade` でセキュリティパッチを当てた新世代テンプレートを予約 VMID 帯（`9000`〜`9099`）の空き VMID に無停止構築します。切替後、既存 VM から参照されなくなった旧世代テンプレートは自動回収されます（既存 VM の停止は不要）。
+   - 緊急のセキュリティパッチ適用などで次回スケジュールを待たずに即時リビルドする場合は次を実行します。
+
+   ```bash
+   just ctl node rebuild-templates <node-name>
+   just ctl node rebuild-templates --all
+   ```
+
 ______________________________________________________________________
 
 ## ステップ 4: Discord Bot・サーバー設定と `ml-gate.service` 有効化（最終ステップ）
@@ -322,10 +333,11 @@ ______________________________________________________________________
 
 `specs/` 内の設計方針に対して採用した既定値です。本番導入前に運用方針と一致するか確認してください。
 
-| 項目                            | 採用した既定値                                                                              | 参照・根拠                                                            |
-| ------------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| Proxmox ノード構成              | 単体 Proxmox VE 独立ノード群（Corosync クラスタなし）                                       | `specs/01_resources.md` §1, `specs/08_core_tools.md`                  |
-| ゲスト VM ベース OS             | Debian 13 (Trixie) Generic Cloud Image（`default`/`desktop`）                               | `specs/03_vm_templates.md` §1–2                                       |
-| `expiring` DM 通知              | 有効、`notify.expiring_before = "1h"`（DM ブロック時は `#ml-general` に秘密情報なしで通知） | `specs/02_user_management_spec.md` §10, `specs/05_discord_spec.md` §5 |
-| Prometheus TSDB（Raspberry Pi） | `PROMETHEUS_TSDB_PATH` に USB SSD または `tmpfs`、保持 `2d`                                 | `specs/04_status_spec.md` §3.1, `install.sh`                          |
-| `ml-gate` 起動方式              | `/etc/systemd/system/ml-gate.service`（`install.sh services` / `just gate-enable`）         | `mlgate_adapters.daemon:main`                                         |
+| 項目                            | 採用した既定値                                                                                 | 参照・根拠                                                            |
+| ------------------------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Proxmox ノード構成              | 単体 Proxmox VE 独立ノード群（Corosync クラスタなし）                                          | `specs/01_resources.md` §1, `specs/08_core_tools.md`                  |
+| ゲスト VM ベース OS             | Debian 13 (Trixie) Generic Cloud Image（`default`/`desktop`）                                  | `specs/03_vm_templates.md` §1–2                                       |
+| `expiring` DM 通知              | 有効、`notify.expiring_before = "1h"`（DM ブロック時は `#ml-general` に秘密情報なしで通知）    | `specs/02_user_management_spec.md` §10, `specs/05_discord_spec.md` §5 |
+| Prometheus TSDB（Raspberry Pi） | `PROMETHEUS_TSDB_PATH` に USB SSD または `tmpfs`、保持 `2d`                                    | `specs/04_status_spec.md` §3.1, `install.sh`                          |
+| `ml-gate` 起動方式              | `/etc/systemd/system/ml-gate.service`（`install.sh services` / `just gate-enable`）            | `mlgate_adapters.daemon:main`                                         |
+| ベースイメージ定期リビルド      | 有効（`prod.toml`）、週 1 回（`templates.rebuild_interval = "7d"`）、JST 04:00 台（UTC 19 時） | `specs/03_vm_templates.md` §5, `config/prod.toml`                     |

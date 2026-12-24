@@ -2,9 +2,11 @@
 
 import json
 from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import datetime
 from typing import cast
 
+from mlgate_core.errors import NotFoundError, StateError
 from mlgate_core.machines import resolve_gpu_power_limits
 from mlgate_core.ports import (
     BackupRunner,
@@ -12,6 +14,7 @@ from mlgate_core.ports import (
     GitSource,
     Hypervisor,
     MetricsClient,
+    NodeProvisioner,
     Notifier,
     Registry,
     SelfUpdater,
@@ -34,7 +37,11 @@ from mlgate_core.render import (
     render_self_update_failed,
     render_self_updated,
 )
-from mlgate_core.scheduler import compute_blocked_gpu_pairs
+from mlgate_core.scheduler import (
+    compute_blocked_gpu_pairs,
+    is_template_rebuild_due,
+    parse_iso_utc,
+)
 from mlgate_core.types import (
     CoreConfig,
     GpuPowerLimitEntry,
@@ -44,7 +51,9 @@ from mlgate_core.types import (
     Periodic1hResult,
     Periodic1mResult,
     Periodic5mResult,
+    PeriodicTemplateRebuildResult,
     ReadmeSyncResult,
+    RebuildNodeTemplatesResult,
     StatusBoardSyncResult,
     SyncMachinesResult,
     UpdateResult,
@@ -59,6 +68,7 @@ from mlgate_core.usecases._common import (
     effective_config,
     encode_power_limits,
     get_machines_config,
+    node_template_rebuild_failed_at_key,
     power_limit_fail_state_key,
     power_limit_target_state_key,
     rebuild_tailscale_acl,
@@ -66,7 +76,11 @@ from mlgate_core.usecases._common import (
     send_background_dm,
     sync_prometheus_targets,
 )
-from mlgate_core.usecases.nodes import retire_node, sync_machines_from_yaml
+from mlgate_core.usecases.nodes import (
+    rebuild_node_templates,
+    retire_node,
+    sync_machines_from_yaml,
+)
 from mlgate_core.usecases.status import sync_readme_channel, sync_status_board
 from mlgate_core.usecases.users import process_due_deletions
 from mlgate_core.usecases.vms import dispatch_queue
@@ -821,4 +835,76 @@ async def run_1h_tasks(
         retried_retired_nodes=retried_retired,
         reconciled_vms=reconciled_vms,
         backup=backup_res,
+    )
+
+
+async def run_template_rebuild_tasks(
+    *,
+    registry: Registry,
+    provisioner: NodeProvisioner,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+    force: bool = False,
+    state_lock: AbstractAsyncContextManager[object] | None = None,
+) -> PeriodicTemplateRebuildResult:
+    """Check active nodes and sequentially rebuild VM templates for due nodes."""
+    cfg = effective_config(config)
+    lock_cm: AbstractAsyncContextManager[object] = (
+        state_lock if state_lock is not None else nullcontext()
+    )
+
+    async with lock_cm:
+        now = clock.now()
+        active_nodes = registry.list_nodes(states=frozenset({"active"}))
+        settings = registry.list_settings(key="templates.rebuild_interval")
+        due_node_names: list[str] = []
+        for node in sorted(active_nodes, key=lambda n: n.name):
+            if force:
+                due_node_names.append(node.name)
+                continue
+            raw_interval, _ = resolve_setting(
+                "templates.rebuild_interval", settings, node=node.name
+            )
+            interval_s = parse_setting_seconds(
+                "templates.rebuild_interval", raw_interval
+            )
+            last_failed_at = parse_iso_utc(
+                registry.get_bot_state(node_template_rebuild_failed_at_key(node.name))
+            )
+            if is_template_rebuild_due(
+                node,
+                now,
+                interval_s=interval_s,
+                rebuild_hour_utc=cfg.templates_rebuild_hour_utc,
+                last_failed_at=last_failed_at,
+            ):
+                due_node_names.append(node.name)
+
+    rebuilt: list[RebuildNodeTemplatesResult] = []
+    failed: list[RebuildNodeTemplatesResult] = []
+    for node_name in due_node_names:
+        try:
+            res = await rebuild_node_templates(
+                node_name,
+                registry=registry,
+                provisioner=provisioner,
+                notifier=notifier,
+                clock=clock,
+                config=cfg,
+                state_lock=state_lock,
+            )
+        except (NotFoundError, StateError):
+            # Node retired or removed while an earlier node was rebuilding; skip safely.
+            continue
+        if res.error is not None:
+            failed.append(res)
+        else:
+            rebuilt.append(res)
+
+    return PeriodicTemplateRebuildResult(
+        checked_nodes=len(active_nodes),
+        due_nodes=tuple(due_node_names),
+        rebuilt=tuple(rebuilt),
+        failed=tuple(failed),
     )

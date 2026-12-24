@@ -1,6 +1,6 @@
 # ゲスト VM テンプレート 仕様書（v2.2 叩き台）
 
-最終更新: 2026-12-16
+最終更新: 2026-12-24
 関連: `01_resources.md`（GPU 種別・3 階層ストレージ）／ `02_user_management_spec.md`（`/request`、`/clone`、ホーム直下マウント）／ `10_machine_onboarding.md`（ノード受け入れ）／ `11_remote_desktop.md`（`desktop` イメージ）
 
 ---
@@ -57,3 +57,19 @@
      - **`~/hdd`**: `extra_pools.hdd` 由来の追加ディスク（`scsi2`）があれば、未フォーマット時のみ `mkfs.ext4` し、`/home/<username>/hdd` にマウントして所有者を `<uid>:<uid>` にする
      - **`~/nas`・`~/datasets`**: `/root/.nas-credentials`（`0600`）を書き込み、`//192.168.200.3/nas` と `//192.168.200.3/datasets` を `uid=<uid>,gid=<uid>,_netdev,nofail,x-systemd.automount` 付きで `/home/<username>/nas`・`/home/<username>/datasets` にマウントする
    - **識別子の固有化（`/clone` 後の初回 `/start` 時）**: `/etc/machine-id` と SSH ホスト鍵を再生成して `sshd` を再読み込みする
+
+## 5. 定期リビルドとパッケージ・セキュリティパッチの最新化
+
+新規作成される VM に常に最新の Debian 13 パッケージ・セキュリティパッチ（`trixie-security` / `trixie-updates`）・GPU ドライバ・Docker・`uv`・ゲストスクリプトが適用されるよう、`ml-gate` が各 `active` ノードのテンプレートを無停止で定期再構築する。
+
+1. **最新イメージ取得とセキュリティパッチ適用**:
+   - リビルド時は Debian 公式 `trixie/latest/SHA512SUMS` で最新 Cloud Image を照合し、差分がある場合のみ一時ファイルへダウンロード・SHA-512 検証のうえ原子的に置換する
+   - `virt-customize` 内で `apt-get dist-upgrade`（非対話・既存設定保持）を実行してカーネルおよび全 OS パッケージへセキュリティパッチを適用し、最新カーネル向けに NVIDIA DKMS モジュールを再ビルドしたうえで `apt-get autoremove -y --purge` と `apt-get clean` を行う
+2. **ZFS Linked Clone 下での無停止世代ローテーションと自動 GC**:
+   - 既存 VM が参照している旧テンプレートは ZFS Linked Clone の依存関係により即時削除できないため、予約 VMID 帯（`9000`〜`9099`）の未使用 VMID へ新世代テンプレート（`tpl-debian-<image>-<vendor>-<YYYYMMDD-HHMMSS>`）を先に完全構築する
+   - 全対象テンプレートのビルド成功後、短時間の排他ロック内でノードのアクティブ VMID マッピングと `nodes.templates_rev` を原子的に切り替える（以降の `/request` は自動的に新世代テンプレートを使用）。ビルド途中で失敗した場合は作りかけの VMID だけを破棄し、既存テンプレートを無傷のまま維持する
+   - 切替後、`zfs list -H -o origin` で依存クローンが 0 件になった旧管理テンプレート（`tpl-debian-*`）のみを自動で `qm destroy` 回収する。参照中の旧テンプレートは既存 VM の `/destroy` 後に次回リビルドで自動回収される
+3. **スケジュール・運用制御**:
+   - 本番（`config/prod.toml`）では `[templates] auto_rebuild_enabled = true`・`rebuild_hour_utc = 19`（JST 04:00 台）とし、開発・試験環境（`dev` / `test`）では既定 `false` とする
+   - リビルド間隔は `/config` の `templates.rebuild_interval`（既定 `7d`、`global` / `node` スコープ、`0` で無効化可能）で調整できる
+   - 10〜30 分かかる SSH / `virt-customize` は `mutation_lock` の外で 1 ノードずつ順次実行するため、リビルド中も Discord コマンドや定期監視を止めない。緊急パッチ時は `mlgatectl node rebuild-templates <node>`（または `--all`）で即時実行できる

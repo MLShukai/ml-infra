@@ -135,6 +135,12 @@ CONFIG_SPECS: dict[str, ConfigKeySpec] = {
         allowed_scopes=frozenset({"global"}),
         value_kind="positive_int",
     ),
+    "templates.rebuild_interval": ConfigKeySpec(
+        key="templates.rebuild_interval",
+        default_value="7d",
+        allowed_scopes=frozenset({"global", "node"}),
+        value_kind="duration_or_zero",
+    ),
 }
 
 

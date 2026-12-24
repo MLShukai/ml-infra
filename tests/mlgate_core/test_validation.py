@@ -155,6 +155,9 @@ class TestDurationsAndConfigSpecs:
     def test_config_value_validation(self):
         assert validate_config_value("vm.max_per_user", " 05 ") == "5"
         assert validate_config_value("notify.expiring_before", "0") == "0"
+        assert validate_config_value("templates.rebuild_interval", "14d") == "14d"
+        assert validate_config_value("templates.rebuild_interval", "0") == "0"
+        assert parse_setting_seconds("templates.rebuild_interval", "7d") == 7 * 86400
         assert parse_setting_seconds("shutdown.timeout", "120s") == 120
         with pytest.raises(ValidationError):
             validate_config_value("vm.max_per_user", "0")
@@ -200,6 +203,23 @@ class TestConfigScopeAndPrecedence:
                 flavor_names=flavors,
                 node_names=nodes,
                 key="shutdown.timeout",
+            )
+        # templates.rebuild_interval allows global & node, rejects flavor
+        assert (
+            normalize_config_scope(
+                "gpu-01",
+                flavor_names=flavors,
+                node_names=nodes,
+                key="templates.rebuild_interval",
+            )
+            == "node:gpu-01"
+        )
+        with pytest.raises(ValidationError):
+            normalize_config_scope(
+                "flavor:4090-1",
+                flavor_names=flavors,
+                node_names=nodes,
+                key="templates.rebuild_interval",
             )
         with pytest.raises(ValidationError):
             normalize_config_scope(

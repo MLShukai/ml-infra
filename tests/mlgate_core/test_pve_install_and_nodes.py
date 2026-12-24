@@ -1,23 +1,29 @@
 """Tests for ``mlgate_core.usecases.pve_install`` and ``mlgate_core.usecases.nodes``."""
 
+import asyncio
 from datetime import timedelta
 
 import pytest
 
-from mlgate_core.errors import NotFoundError, PermissionDeniedError
+from mlgate_core.errors import NotFoundError, PermissionDeniedError, StateError
 from mlgate_core.machines import parse_machines_data
 from mlgate_core.ports import Registry
 from mlgate_core.types import (
     Actor,
     AlertRuleFile,
+    BuiltTemplateInfo,
     CoreConfig,
     NodeInventory,
     PveInstallDisk,
     PveInstallProbe,
+    TemplateCleanupOutcome,
+    TemplateRebuildOutcome,
 )
+from mlgate_core.usecases._common import load_node_template_vmids
 from mlgate_core.usecases.nodes import (
     maintenance_control,
     onboard_node,
+    rebuild_node_templates,
     retire_node,
     sync_machines_from_yaml,
 )
@@ -27,12 +33,17 @@ from mlgate_core.usecases.pve_install import (
     render_pve_answer_toml,
     unlock_node_install,
 )
+from mlgate_core.usecases.vms import request_vm
 from tests.mlgate_core.conftest import (
     FakeClock,
+    FakeHypervisor,
     FakeMetricsClient,
     FakeNodeProvisioner,
     FakeNotifier,
+    FakeSmbGateway,
+    FakeTailscaleClient,
     make_node,
+    seed_machines_config,
 )
 
 
@@ -371,6 +382,7 @@ class TestNodeLifecycleUseCases:
         )
         assert ok_res.error is None
         assert ok_res.node.state == "active"
+        assert ok_res.node.templates_rev == clock.now().isoformat()
         assert provisioner.calls[-1] == ("gpu-01", ("0000:01:00.0", "0000:02:00.0"))
         assert any(n.destination == "channel:activity" for n in notifier.sent)
 
@@ -480,3 +492,202 @@ class TestNodeLifecycleUseCases:
                 clock=clock,
                 config=core_config,
             )
+
+    async def test_rebuild_node_templates_rotates_vmids_releases_lock_and_handles_failures(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        provisioner: FakeNodeProvisioner,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        registry.upsert_node(
+            make_node("gpu-ret", state="retiring", gpus={"rtx4090": 2})
+        )
+
+        # Reject missing or non-active nodes
+        with pytest.raises(NotFoundError):
+            await rebuild_node_templates(
+                "no-such-node",
+                registry=registry,
+                provisioner=provisioner,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        with pytest.raises(StateError):
+            await rebuild_node_templates(
+                "gpu-ret",
+                registry=registry,
+                provisioner=provisioner,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Verify state_lock is NOT held during slow provisioner.rebuild_templates
+        lock = asyncio.Lock()
+        lock_held_during_build: list[bool] = []
+        provisioner.on_rebuild_hook = lambda _node: lock_held_during_build.append(
+            lock.locked()
+        )
+        provisioner.rebuild_outcomes["gpu-01"] = TemplateRebuildOutcome(
+            revision=clock.now().isoformat(),
+            active_vmids={"default:nvidia": 9020, "desktop:nvidia": 9021},
+            built_templates=(
+                BuiltTemplateInfo(
+                    9020, "tpl-debian-default-nvidia-20261216", "default", "nvidia"
+                ),
+                BuiltTemplateInfo(
+                    9021, "tpl-debian-desktop-nvidia-20261216", "desktop", "nvidia"
+                ),
+            ),
+        )
+        provisioner.cleanup_outcomes["gpu-01"] = TemplateCleanupOutcome(
+            removed_vmids=(9002,),
+            retained_vmids=(9001,),
+        )
+
+        res = await rebuild_node_templates(
+            "gpu-01",
+            registry=registry,
+            provisioner=provisioner,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+            state_lock=lock,
+        )
+        assert res.error is None
+        assert res.cleanup_error is None
+        assert lock_held_during_build == [False]
+        assert not lock.locked()
+        assert res.active_vmids == {"default:nvidia": 9020, "desktop:nvidia": 9021}
+        assert res.removed_vmids == (9002,)
+        assert res.retained_vmids == (9001,)
+        assert res.node.templates_rev == clock.now().isoformat()
+        assert load_node_template_vmids(registry, "gpu-01") == {
+            "default:nvidia": 9020,
+            "desktop:nvidia": 9021,
+        }
+        assert provisioner.cleanup_calls == [
+            ("gpu-01", {"default:nvidia": 9020, "desktop:nvidia": 9021})
+        ]
+        assert any(
+            n.destination == "channel:admin" and n.kind == "templates_rebuilt"
+            for n in notifier.sent
+        )
+        assert any(
+            e.kind == "node_templates_rebuilt" and e.node == "gpu-01"
+            for e in registry.list_events()
+        )
+
+        # Subsequent /request uses the newly rotated template VMID (9020)
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=clock.now(),
+        )
+        registry.add_ssh_key(
+            user_id=alice.id,
+            key="ssh-ed25519 AAAAC3TestKey",
+            comment="alice@host",
+            fingerprint="SHA256:fp-alice",
+            added_at=clock.now(),
+        )
+        await request_vm(
+            Actor("d-alice", has_user_role=True, has_admin_role=False),
+            "4090-1",
+            "2h",
+            "default",
+            "box",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        create_call = next(c for c in hypervisor.calls if c[0] == "create_vm")
+        assert create_call[2]["template_vmid"] == 9020
+
+        # Cleanup failure is non-fatal: new templates remain active
+        clock.advance(timedelta(days=7))
+        notifier.sent.clear()
+        provisioner.rebuild_outcomes["gpu-01"] = TemplateRebuildOutcome(
+            revision=clock.now().isoformat(),
+            active_vmids={"default:nvidia": 9022, "desktop:nvidia": 9023},
+            built_templates=(
+                BuiltTemplateInfo(
+                    9022, "tpl-debian-default-nvidia-20261223", "default", "nvidia"
+                ),
+            ),
+        )
+        provisioner.fail_cleanup_nodes.add("gpu-01")
+        res_gc_err = await rebuild_node_templates(
+            "gpu-01",
+            registry=registry,
+            provisioner=provisioner,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_gc_err.error is None
+        assert res_gc_err.cleanup_error is not None
+        assert load_node_template_vmids(registry, "gpu-01") == {
+            "default:nvidia": 9022,
+            "desktop:nvidia": 9023,
+        }
+
+        # Build failure preserves existing active VMIDs & alerts admin + alerts
+        provisioner.fail_cleanup_nodes.discard("gpu-01")
+        provisioner.fail_rebuild_nodes.add("gpu-01")
+        notifier.sent.clear()
+        prev_rev = registry.get_node("gpu-01").templates_rev  # type: ignore[union-attr]
+        clock.advance(timedelta(days=7))
+        res_fail = await rebuild_node_templates(
+            "gpu-01",
+            registry=registry,
+            provisioner=provisioner,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_fail.error is not None
+        assert registry.get_node("gpu-01").templates_rev == prev_rev  # type: ignore[union-attr]
+        assert load_node_template_vmids(registry, "gpu-01") == {
+            "default:nvidia": 9022,
+            "desktop:nvidia": 9023,
+        }
+        assert {
+            n.destination for n in notifier.sent if n.kind == "templates_rebuild_failed"
+        } == {"channel:admin", "channel:alerts"}
+
+        # Node transitions to retiring mid-build -> commit aborted safely
+        provisioner.fail_rebuild_nodes.discard("gpu-01")
+        provisioner.on_rebuild_hook = lambda _n: registry.update_node_state(
+            "gpu-01", "retiring"
+        )
+        res_mid_retire = await rebuild_node_templates(
+            "gpu-01",
+            registry=registry,
+            provisioner=provisioner,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_mid_retire.error is not None
+        assert load_node_template_vmids(registry, "gpu-01") == {
+            "default:nvidia": 9022,
+            "desktop:nvidia": 9023,
+        }

@@ -447,3 +447,51 @@ class TestCliMutationLock:
             assert not harness.runtime.mutation_lock.locked()
         finally:
             harness.runtime.close()
+
+    def test_node_rebuild_templates_and_tick_templates_cli_contracts(
+        self, tmp_path: Path
+    ):
+        harness = _make_harness(tmp_path)
+        lock_during_build: list[bool] = []
+        prov = harness.runtime.provisioner
+        assert isinstance(prov, FakeNodeProvisioner)
+        prov.on_rebuild_hook = lambda _node: lock_during_build.append(
+            harness.runtime.mutation_lock.locked()
+        )
+        try:
+            # Non-admin denied
+            code_denied, out_denied, _ = _run_cli(
+                ["--as", "1001", "--json", "node", "rebuild-templates", "gpu-01"],
+                harness,
+            )
+            assert code_denied == 1
+            assert json.loads(out_denied)["error_type"] == "PermissionDeniedError"
+
+            # Single-node manual rebuild succeeds without holding mutation_lock during build
+            code_one, out_one, _ = _run_cli(
+                ["--json", "node", "rebuild-templates", "gpu-01"], harness
+            )
+            assert code_one == 0
+            payload_one = json.loads(out_one)
+            assert payload_one["ok"] is True
+            assert payload_one["result"]["node"]["name"] == "gpu-01"
+            assert lock_during_build == [False]
+            assert not harness.runtime.mutation_lock.locked()
+
+            # --all rebuilds all active nodes
+            code_all, out_all, _ = _run_cli(
+                ["--json", "node", "rebuild-templates", "--all"], harness
+            )
+            assert code_all == 0
+            payload_all = json.loads(out_all)
+            assert payload_all["ok"] is True
+            assert len(payload_all["result"]["rebuilt"]) >= 1
+
+            # tick templates --force works via tick entrypoint
+            code_tick, out_tick, _ = _run_cli(
+                ["--json", "tick", "templates", "--force"], harness
+            )
+            assert code_tick == 0
+            assert json.loads(out_tick)["ok"] is True
+        finally:
+            harness.runtime.close()

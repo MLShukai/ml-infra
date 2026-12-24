@@ -1,6 +1,6 @@
 """Tests for ``mlgate_core.scheduler``."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -11,6 +11,7 @@ from mlgate_core.scheduler import (
     allocate_vmid,
     build_vm_firewall_rules,
     compute_blocked_gpu_pairs,
+    is_template_rebuild_due,
     plan_queue_dispatch,
     resolve_template_vmid,
     select_best_fit_node,
@@ -353,6 +354,25 @@ class TestTemplateAndFirewallHelpers:
         assert (
             resolve_template_vmid("desktop", flavors["radeon-set"], gpu_types) == 9012
         )
+        # Active rotated VMIDs take precedence per (image, vendor), others fall back
+        assert (
+            resolve_template_vmid(
+                "default",
+                flavors["4090-1"],
+                gpu_types,
+                active_vmids={"default:nvidia": 9020},
+            )
+            == 9020
+        )
+        assert (
+            resolve_template_vmid(
+                "desktop",
+                flavors["4090-1"],
+                gpu_types,
+                active_vmids={"default:nvidia": 9020},
+            )
+            == 9002
+        )
 
         mixed = FlavorDef(
             name="mixed",
@@ -363,6 +383,73 @@ class TestTemplateAndFirewallHelpers:
         )
         with pytest.raises(ValidationError):
             resolve_template_vmid("default", mixed, gpu_types)
+
+    def test_is_template_rebuild_due_checks_state_interval_hour_rev_and_cooldown(self):
+        now = datetime(2026, 12, 24, 19, 10, 0, tzinfo=UTC)
+        interval_7d = 7 * 86400
+
+        def _node_with_rev(rev: str | None, state: str = "active"):
+            base = make_node("gpu-01", state=state)  # type: ignore[arg-type]
+            return base.__class__(
+                name=base.name,
+                ip=base.ip,
+                mac=base.mac,
+                state=base.state,
+                install_locked=base.install_locked,
+                maintenance=base.maintenance,
+                onboard_step=base.onboard_step,
+                inventory=base.inventory,
+                templates_rev=rev,
+                install_disk=base.install_disk,
+                gpus=base.gpus,
+                extra_pools=base.extra_pools,
+                allow_flavors=base.allow_flavors,
+                pci_devices=base.pci_devices,
+                power_limit_watts=base.power_limit_watts,
+            )
+
+        assert is_template_rebuild_due(
+            _node_with_rev(None), now, interval_s=interval_7d, rebuild_hour_utc=19
+        )
+        assert is_template_rebuild_due(
+            _node_with_rev("v2"), now, interval_s=interval_7d, rebuild_hour_utc=19
+        )
+        assert not is_template_rebuild_due(
+            _node_with_rev(None, state="retiring"),
+            now,
+            interval_s=interval_7d,
+            rebuild_hour_utc=19,
+        )
+        assert not is_template_rebuild_due(
+            _node_with_rev(None), now, interval_s=0, rebuild_hour_utc=19
+        )
+        assert not is_template_rebuild_due(
+            _node_with_rev(None), now, interval_s=interval_7d, rebuild_hour_utc=20
+        )
+
+        recent = (now - timedelta(days=6, hours=23)).isoformat()
+        stale = (now - timedelta(days=7)).isoformat()
+        assert not is_template_rebuild_due(
+            _node_with_rev(recent), now, interval_s=interval_7d, rebuild_hour_utc=None
+        )
+        assert is_template_rebuild_due(
+            _node_with_rev(stale), now, interval_s=interval_7d, rebuild_hour_utc=None
+        )
+
+        assert not is_template_rebuild_due(
+            _node_with_rev(stale),
+            now,
+            interval_s=interval_7d,
+            rebuild_hour_utc=19,
+            last_failed_at=now - timedelta(hours=2),
+        )
+        assert is_template_rebuild_due(
+            _node_with_rev(stale),
+            now,
+            interval_s=interval_7d,
+            rebuild_hour_utc=19,
+            last_failed_at=now - timedelta(hours=24),
+        )
 
     def test_build_vm_firewall_rules(self, core_config: CoreConfig):
         rules = build_vm_firewall_rules(core_config)
