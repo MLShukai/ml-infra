@@ -8,7 +8,21 @@ gpu_types:
   radeon-pro-r9700: { vendor: amd, vram_gb: 32 }
   rx-9060xt: { vendor: amd, vram_gb: 16 }
 
-nodes: {}
+nodes:
+  pve-3070-a:
+    ip: 192.168.200.201
+    mac: "98:03:9b:c7:1e:d4"
+    install_disk: "/dev/disk/by-id/nvme-KIOXIA-EXCERIA_PLUS_G3_SSD_3GLKS1BUZ4KB"
+    extra_pools:
+      fast:
+        device: "/dev/disk/by-id/nvme-CSSD-M2L2KSFT6KE_2048GB_241500021261"
+        kind: zfs
+        vm_quota_gb: 1800
+      hdd:
+        device: "/dev/disk/by-id/ata-WDC_WD101EFBX-68B0AN0_VH13114M"
+        kind: lvmthin
+        vm_quota_gb: 8500
+    gpus: { rtx-3070: 7 }
   # Example node entries (uncomment and fill real MAC / disk IDs when onboarding):
   # pve-4060-a:
   #   ip: 192.168.200.21
@@ -49,7 +63,8 @@ flavors:
   4090-2: { gpus: { rtx-4090: 2 }, vcpus: 16, ram_gb: 128, disk_gb: 200 }
   4090-4: { gpus: { rtx-4090: 4 }, vcpus: 32, ram_gb: 256, disk_gb: 300 }
   4090-6: { gpus: { rtx-4090: 6 }, vcpus: 48, ram_gb: 384, disk_gb: 400 }
-  3070-1: { gpus: { rtx-3070: 1 }, vcpus: 4, ram_gb: 24, disk_gb: 100 }
-  3070-2: { gpus: { rtx-3070: 2 }, vcpus: 8, ram_gb: 48, disk_gb: 120 }
-  3070-4: { gpus: { rtx-3070: 4 }, vcpus: 16, ram_gb: 96, disk_gb: 180 }
-  3070-8: { gpus: { rtx-3070: 8 }, vcpus: 32, ram_gb: 192, disk_gb: 300 }
+  3070-1: { gpus: { rtx-3070: 1 }, vcpus: 8, ram_gb: 7, disk_gb: 120 }
+  3070-2: { gpus: { rtx-3070: 2 }, vcpus: 16, ram_gb: 14, disk_gb: 120 }
+  3070-4: { gpus: { rtx-3070: 4 }, vcpus: 32, ram_gb: 28, disk_gb: 120 }
+  3070-7: { gpus: { rtx-3070: 7 }, vcpus: 56, ram_gb: 49, disk_gb: 120 }
+  3070-8: { gpus: { rtx-3070: 8 }, vcpus: 60, ram_gb: 56, disk_gb: 120 }

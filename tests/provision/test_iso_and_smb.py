@@ -23,7 +23,9 @@ class TestMachinesYaml:
         assert isinstance(raw, dict)
         cfg = parse_machines_data(cast(dict[str, object], raw))
 
-        assert cfg.nodes == {}
+        assert "pve-3070-a" in cfg.nodes
+        assert cfg.nodes["pve-3070-a"].ip == "192.168.200.201"
+        assert cfg.nodes["pve-3070-a"].mac == "98:03:9b:c7:1e:d4"
         assert set(cfg.gpu_types) == {
             "rtx-4060",
             "rtx-5070ti",
