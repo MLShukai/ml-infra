@@ -230,7 +230,7 @@ class TestHttpInstallServer:
                 assert ok_resp.headers["content-type"].startswith("application/toml")
                 assert 'cidr = "192.168.250.21/22"' in ok_resp.text
                 assert 'filter.ID_NET_NAME_MAC = "enxaabbccddee01"' in ok_resp.text
-                assert 'filter.ID_SERIAL = "test"' in ok_resp.text
+                assert 'filter.ID_SERIAL = "test*"' in ok_resp.text
                 assert 'ordering = "fully-up"' in ok_resp.text
                 assert (
                     "http://192.168.250.2:8880/pve-firstboot?node=pve-test-a"

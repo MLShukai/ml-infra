@@ -36,18 +36,32 @@ def _toml_str(value: str) -> str:
 
 
 def _disk_setup_selector_line(install_disk: str) -> str:
-    prefix = "/dev/disk/by-id/"
-    if install_disk.startswith(prefix):
-        by_id_name = install_disk[len(prefix) :]
-        for bus in ("nvme-", "ata-", "scsi-", "usb-"):
-            if by_id_name.startswith(bus) and not by_id_name.startswith("nvme-eui."):
+    by_id_prefix = "/dev/disk/by-id/"
+    if install_disk.startswith(by_id_prefix):
+        by_id_name = install_disk[len(by_id_prefix) :]
+        if by_id_name.startswith(("nvme-eui.", "nvme-naa.", "nvme-uuid.")):
+            wwn = by_id_name[len("nvme-") :]
+            return f"filter.ID_WWN = {_toml_str(wwn)}"
+        if by_id_name.startswith("wwn-"):
+            wwn = by_id_name[len("wwn-") :]
+            if wwn:
+                return f"filter.ID_WWN_WITH_EXTENSION = {_toml_str(wwn)}"
+        if by_id_name.startswith("nvme-"):
+            serial = by_id_name[len("nvme-") :]
+            if serial:
+                # udev 60-persistent-storage.rules creates nvme-<MODEL>_<SERIAL>
+                # while setting final ID_SERIAL to <MODEL>_<SERIAL>_<NSID>.
+                return f"filter.ID_SERIAL = {_toml_str(f'{serial}*')}"
+        for bus in ("ata-", "scsi-", "virtio-", "usb-"):
+            if by_id_name.startswith(bus):
                 serial = by_id_name[len(bus) :]
                 if serial:
-                    # /dev/disk/by-id replaces spaces in udev ID_SERIAL with '_',
-                    # so wildcard '_' to match either spaces or underscores.
-                    glob_serial = "*".join(part for part in serial.split("_") if part)
-                    if glob_serial:
-                        return f"filter.ID_SERIAL = {_toml_str(glob_serial)}"
+                    return f"filter.ID_SERIAL = {_toml_str(serial)}"
+    by_path_prefix = "/dev/disk/by-path/"
+    if install_disk.startswith(by_path_prefix):
+        path_id = install_disk[len(by_path_prefix) :]
+        if path_id:
+            return f"filter.ID_PATH = {_toml_str(path_id)}"
     return f"disk-list = [{_toml_str(install_disk)}]"
 
 

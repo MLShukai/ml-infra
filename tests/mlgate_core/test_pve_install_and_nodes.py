@@ -55,6 +55,58 @@ class TestPveInstallAndFirstboot:
         locked_toml = render_pve_answer_toml(node, config=core_config)
         assert 'root-password-hashed = "!"' in locked_toml
 
+    @pytest.mark.parametrize(
+        ("install_disk", "expected_line"),
+        [
+            (
+                "/dev/disk/by-id/nvme-KIOXIA-EXCERIA_PLUS_G3_SSD_3GLKS1BUZ4KB",
+                'filter.ID_SERIAL = "KIOXIA-EXCERIA_PLUS_G3_SSD_3GLKS1BUZ4KB*"',
+            ),
+            (
+                "/dev/disk/by-id/nvme-KIOXIA-EXCERIA_PLUS_G3_SSD_3GLKS1BUZ4KB_1",
+                'filter.ID_SERIAL = "KIOXIA-EXCERIA_PLUS_G3_SSD_3GLKS1BUZ4KB_1*"',
+            ),
+            (
+                "/dev/disk/by-id/nvme-CSSD-M2L2KSFT6KE_2048GB_241500021261",
+                'filter.ID_SERIAL = "CSSD-M2L2KSFT6KE_2048GB_241500021261*"',
+            ),
+            (
+                "/dev/disk/by-id/nvme-eui.00000000000000008ce38e0300b8d011",
+                'filter.ID_WWN = "eui.00000000000000008ce38e0300b8d011"',
+            ),
+            (
+                "/dev/disk/by-id/ata-WDC_WD101EFBX-68B0AN0_VH13114M",
+                'filter.ID_SERIAL = "WDC_WD101EFBX-68B0AN0_VH13114M"',
+            ),
+            (
+                "/dev/disk/by-id/wwn-0x5000cca0d8cf7882",
+                'filter.ID_WWN_WITH_EXTENSION = "0x5000cca0d8cf7882"',
+            ),
+            (
+                "/dev/disk/by-path/pci-0000:06:00.0-nvme-1",
+                'filter.ID_PATH = "pci-0000:06:00.0-nvme-1"',
+            ),
+            (
+                "/dev/nvme1n1",
+                'disk-list = ["/dev/nvme1n1"]',
+            ),
+        ],
+    )
+    def test_render_pve_answer_toml_disk_selectors(
+        self,
+        core_config: CoreConfig,
+        install_disk: str,
+        expected_line: str,
+    ):
+        node = make_node(
+            name="pve-disk",
+            ip="192.168.250.31",
+            mac="aa:bb:cc:dd:ee:03",
+            install_disk=install_disk,
+        )
+        toml_text = render_pve_answer_toml(node, config=core_config)
+        assert expected_line in toml_text
+
     async def test_pve_install_200_403_404_and_unlock(
         self,
         registry: FakeRegistry,
