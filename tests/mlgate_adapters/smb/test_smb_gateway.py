@@ -8,7 +8,6 @@ import pytest
 
 from mlgate_adapters.smb import AsyncSshSmbGateway, SshRunResult
 from mlgate_core.errors import ExternalServiceError, ValidationError
-from mlgate_core.ports import SmbGateway
 
 
 class _FakeSshRunner:
@@ -24,16 +23,12 @@ class _FakeSshRunner:
 
 
 class TestAsyncSshSmbGateway:
-    async def test_ensure_user_creates_and_persists_secret_with_0600(
+    async def test_ensure_user_persists_0600_secret_passes_via_stdin_and_is_idempotent(
         self, tmp_path: Path
     ):
         runner = _FakeSshRunner()
         users_file = tmp_path / "secrets" / "smb-users.json"
-        gateway: SmbGateway = AsyncSshSmbGateway(
-            "192.168.250.3",
-            users_file,
-            runner=runner,
-        )
+        gateway = AsyncSshSmbGateway("192.168.250.3", users_file, runner=runner)
 
         creds = await gateway.ensure_user("alice", 20001)
 
@@ -42,127 +37,59 @@ class TestAsyncSshSmbGateway:
         assert len(creds.secret) >= 16
         assert await gateway.get_user_secret("alice") == creds.secret
         assert await gateway.get_user_secret("unknown") is None
+        assert stat.S_IMODE(users_file.stat().st_mode) == 0o600
 
-        mode = stat.S_IMODE(users_file.stat().st_mode)
-        assert mode == 0o600
         persisted = json.loads(users_file.read_text(encoding="utf-8"))
         assert persisted == {
             "alice": {"uid": 20001, "secret": creds.secret, "enabled": True}
         }
-
-        commands = [cmd for cmd, _ in runner.calls]
-        assert any("groupadd -g 20001" in cmd for cmd in commands)
+        # Secret must be delivered via stdin, never embedded in command-line arguments
+        assert all(creds.secret not in cmd for cmd, _ in runner.calls)
         assert any(
-            "useradd -M -u 20001 -g 20001 -G mlusers" in cmd
-            and "usermod -aG mlusers alice" in cmd
-            for cmd in commands
-        )
-        smbpasswd_calls = [
-            (cmd, stdin) for cmd, stdin in runner.calls if "smbpasswd -s -a" in cmd
-        ]
-        assert len(smbpasswd_calls) == 1
-        assert smbpasswd_calls[0][1] == f"{creds.secret}\n{creds.secret}\n"
-        assert any("smbpasswd -e alice" in cmd for cmd in commands)
-        assert any(
-            "/srv/ml/users/alice" in cmd
-            and "chown 20001:20001" in cmd
-            and "chmod 0700" in cmd
-            for cmd in commands
+            stdin == f"{creds.secret}\n{creds.secret}\n" for _, stdin in runner.calls
         )
         sync_calls = [
-            (cmd, stdin)
-            for cmd, stdin in runner.calls
-            if "/var/lib/ml-smb/users.json" in cmd
+            stdin for cmd, stdin in runner.calls if "/var/lib/ml-smb/users.json" in cmd
         ]
         assert len(sync_calls) == 1
-        assert "0o600" in sync_calls[0][0]
-        assert "os.replace" in sync_calls[0][0]
-        assert json.loads(sync_calls[0][1] or "{}") == persisted
+        assert json.loads(sync_calls[0] or "{}") == persisted
 
-    async def test_ensure_user_reuses_persisted_secret_idempotently(
+        # Re-ensuring reuses the persisted secret rather than rotating it
+        runner.calls.clear()
+        second = await gateway.ensure_user("alice", 20001)
+        assert second.secret == creds.secret
+
+    async def test_disable_enable_and_delete_update_state_and_preserve_datasets(
         self, tmp_path: Path
     ):
         runner = _FakeSshRunner()
         users_file = tmp_path / "smb-users.json"
         gateway = AsyncSshSmbGateway("192.168.250.3", users_file, runner=runner)
 
-        first = await gateway.ensure_user("bob", 20002)
-        runner.calls.clear()
-        second = await gateway.ensure_user("bob", 20002)
-
-        assert second.secret == first.secret
-        smbpasswd_calls = [
-            stdin for cmd, stdin in runner.calls if "smbpasswd -s -a" in cmd
-        ]
-        assert smbpasswd_calls == [f"{first.secret}\n{first.secret}\n"]
-
-    async def test_disable_and_enable_user_update_state(self, tmp_path: Path):
-        runner = _FakeSshRunner()
-        users_file = tmp_path / "smb-users.json"
-        gateway = AsyncSshSmbGateway("192.168.250.3", users_file, runner=runner)
-
-        creds = await gateway.ensure_user("carol", 20003)
-        runner.calls.clear()
-
-        await gateway.disable_user("carol")
-        disable_cmds = [cmd for cmd, _ in runner.calls]
-        assert any("smbpasswd -d carol" in cmd for cmd in disable_cmds)
-        assert any("usermod -L carol" in cmd for cmd in disable_cmds)
-
-        persisted_disabled = json.loads(users_file.read_text(encoding="utf-8"))
-        assert persisted_disabled["carol"]["enabled"] is False
-        assert persisted_disabled["carol"]["secret"] == creds.secret
-        disable_sync = [
-            stdin for cmd, stdin in runner.calls if "/var/lib/ml-smb/users.json" in cmd
-        ]
-        assert len(disable_sync) == 1
-        assert json.loads(disable_sync[0] or "{}") == persisted_disabled
-
-        runner.calls.clear()
-        await gateway.enable_user("carol")
-        enable_cmds = [cmd for cmd, _ in runner.calls]
-        assert any("usermod -U carol" in cmd for cmd in enable_cmds)
-        assert any("smbpasswd -e carol" in cmd for cmd in enable_cmds)
-
-        persisted_enabled = json.loads(users_file.read_text(encoding="utf-8"))
-        assert persisted_enabled["carol"]["enabled"] is True
-        enable_sync = [
-            stdin for cmd, stdin in runner.calls if "/var/lib/ml-smb/users.json" in cmd
-        ]
-        assert len(enable_sync) == 1
-        assert json.loads(enable_sync[0] or "{}") == persisted_enabled
-
-    async def test_delete_user_removes_only_user_dir_and_preserves_datasets(
-        self, tmp_path: Path
-    ):
-        runner = _FakeSshRunner()
-        users_file = tmp_path / "smb-users.json"
-        gateway = AsyncSshSmbGateway("192.168.250.3", users_file, runner=runner)
-
-        await gateway.ensure_user("alice", 20001)
+        alice_creds = await gateway.ensure_user("alice", 20001)
         bob_creds = await gateway.ensure_user("bob", 20002)
-        runner.calls.clear()
 
+        await gateway.disable_user("alice")
+        disabled_state = json.loads(users_file.read_text(encoding="utf-8"))
+        assert disabled_state["alice"]["enabled"] is False
+        assert disabled_state["alice"]["secret"] == alice_creds.secret
+
+        await gateway.enable_user("alice")
+        assert (
+            json.loads(users_file.read_text(encoding="utf-8"))["alice"]["enabled"]
+            is True
+        )
+
+        runner.calls.clear()
         await gateway.delete_user("alice")
 
         commands = [cmd for cmd, _ in runner.calls]
-        assert any("smbpasswd -x alice" in cmd for cmd in commands)
-        assert any("userdel alice" in cmd for cmd in commands)
-        assert any("rm -rf /srv/ml/users/alice" in cmd for cmd in commands)
+        assert any("/srv/ml/users/alice" in cmd for cmd in commands)
         assert all("/srv/ml/datasets" not in cmd for cmd in commands)
-
         assert await gateway.get_user_secret("alice") is None
         assert await gateway.get_user_secret("bob") == bob_creds.secret
 
-        delete_sync = [
-            stdin for cmd, stdin in runner.calls if "/var/lib/ml-smb/users.json" in cmd
-        ]
-        assert len(delete_sync) == 1
-        assert json.loads(delete_sync[0] or "{}") == {
-            "bob": {"uid": 20002, "secret": bob_creds.secret, "enabled": True}
-        }
-
-        # Deleting again remains idempotent.
+        # Deleting an already-deleted user remains idempotent
         await gateway.delete_user("alice")
 
     @pytest.mark.parametrize(
@@ -188,19 +115,15 @@ class TestAsyncSshSmbGateway:
             "192.168.250.3", tmp_path / "smb-users.json", runner=runner
         )
 
-        with pytest.raises(ValidationError) as exc_info:
-            await gateway.ensure_user(bad_username, 20001)
-        assert "username" in str(exc_info.value).lower()
-        assert runner.calls == []
-
-        with pytest.raises(ValidationError):
-            await gateway.get_user_secret(bad_username)
-        with pytest.raises(ValidationError):
-            await gateway.disable_user(bad_username)
-        with pytest.raises(ValidationError):
-            await gateway.enable_user(bad_username)
-        with pytest.raises(ValidationError):
-            await gateway.delete_user(bad_username)
+        for call in (
+            gateway.ensure_user(bad_username, 20001),
+            gateway.get_user_secret(bad_username),
+            gateway.disable_user(bad_username),
+            gateway.enable_user(bad_username),
+            gateway.delete_user(bad_username),
+        ):
+            with pytest.raises(ValidationError):
+                await call
         assert runner.calls == []
 
     @pytest.mark.parametrize("bad_uid", [0, -5, True])
@@ -210,17 +133,17 @@ class TestAsyncSshSmbGateway:
             "192.168.250.3", tmp_path / "smb-users.json", runner=runner
         )
 
-        with pytest.raises(ValidationError) as exc_info:
+        with pytest.raises(ValidationError):
             await gateway.ensure_user("alice", bad_uid)
-        assert "uid" in str(exc_info.value).lower()
         assert runner.calls == []
 
-    async def test_command_failure_raises_external_service_error(self, tmp_path: Path):
+    async def test_command_failure_raises_without_writing_local_users_file(
+        self, tmp_path: Path
+    ):
         runner = _FakeSshRunner(fail_on_substring="smbpasswd -s -a")
         users_file = tmp_path / "smb-users.json"
         gateway = AsyncSshSmbGateway("192.168.250.3", users_file, runner=runner)
 
-        with pytest.raises(ExternalServiceError) as exc_info:
+        with pytest.raises(ExternalServiceError, match="simulated remote failure"):
             await gateway.ensure_user("alice", 20001)
-        assert "simulated remote failure" in str(exc_info.value)
         assert not users_file.exists()

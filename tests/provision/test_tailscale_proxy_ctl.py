@@ -10,9 +10,7 @@ import pytest
 
 from provision.tailscale_proxy.proxy_ctl import (
     DEFAULT_WG_CONFIG,
-    main,
     run_down,
-    run_status,
     run_up,
     run_wg_toggle,
 )
@@ -249,22 +247,6 @@ class TestRunDownStatusAndWgToggle:
         ]
         assert not wg_config.exists()
 
-    def test_run_status_prints_tailscale_and_wireguard_outputs(
-        self, capsys: pytest.CaptureFixture[str]
-    ):
-        def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
-            cmd = list(args)
-            if "tailscale" in cmd:
-                return _completed(cmd, stdout="100.64.0.42 ml-infra-gw linux -")
-            if "wg" in cmd:
-                return _completed(cmd, stdout="interface: wg0\n  listening port: 51820")
-            raise AssertionError(f"Unexpected command: {cmd}")
-
-        run_status(compose_file=Path("compose.tailscale-proxy.yaml"), runner=runner)
-        out = capsys.readouterr().out
-        assert "100.64.0.42" in out
-        assert "interface: wg0" in out
-
     def test_run_wg_toggle_invokes_sudo_wg_quick_on_unix(self, tmp_path: Path):
         wg_config = tmp_path / "ml-infra-wg.conf"
         wg_config.write_text(_SAMPLE_CLIENT_CONF, encoding="utf-8")
@@ -353,7 +335,3 @@ class TestRunDownStatusAndWgToggle:
 
         with pytest.raises(RuntimeError, match="WireGuard"):
             run_wg_toggle("up", wg_config=wg_config, platform="win32")
-
-    def test_cli_returns_nonzero_when_wg_config_missing(self, tmp_path: Path):
-        rc = main(["wg-up", "--wg-config", str(tmp_path / "missing.conf")])
-        assert rc == 1

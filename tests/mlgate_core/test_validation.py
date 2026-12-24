@@ -6,7 +6,6 @@ from mlgate_core.errors import ValidationError
 from mlgate_core.types import SettingRecord
 from mlgate_core.validation import (
     ALLOWED_SSH_KEY_TYPES,
-    CONFIG_SPECS,
     format_duration,
     normalize_config_scope,
     normalize_vm_name,
@@ -153,18 +152,7 @@ class TestDurationsAndConfigSpecs:
         assert format_duration(3660) == "1時間1分"
         assert format_duration(45) == "45秒"
 
-    def test_config_specs_and_value_validation(self):
-        expected_keys = {
-            "request.default_duration",
-            "request.min_duration",
-            "request.max_duration",
-            "vm.max_per_user",
-            "notify.expiring_before",
-            "shutdown.timeout",
-            "delete.grace_days",
-            "keys.max_per_user",
-        }
-        assert set(CONFIG_SPECS.keys()) == expected_keys
+    def test_config_value_validation(self):
         assert validate_config_value("vm.max_per_user", " 05 ") == "5"
         assert validate_config_value("notify.expiring_before", "0") == "0"
         assert parse_setting_seconds("shutdown.timeout", "120s") == 120

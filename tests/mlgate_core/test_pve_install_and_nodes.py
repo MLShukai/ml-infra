@@ -6,6 +6,7 @@ import pytest
 
 from mlgate_core.errors import NotFoundError, PermissionDeniedError
 from mlgate_core.machines import parse_machines_data
+from mlgate_core.ports import Registry
 from mlgate_core.types import (
     Actor,
     AlertRuleFile,
@@ -31,7 +32,6 @@ from tests.mlgate_core.conftest import (
     FakeMetricsClient,
     FakeNodeProvisioner,
     FakeNotifier,
-    FakeRegistry,
     make_node,
 )
 
@@ -109,7 +109,7 @@ class TestPveInstallAndFirstboot:
 
     async def test_pve_install_200_403_404_and_unlock(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         notifier: FakeNotifier,
         clock: FakeClock,
         core_config: CoreConfig,
@@ -197,7 +197,7 @@ class TestPveInstallAndFirstboot:
 
     async def test_pve_firstboot_only_triggers_when_installing(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         provisioner: FakeNodeProvisioner,
         metrics: FakeMetricsClient,
         notifier: FakeNotifier,
@@ -258,7 +258,7 @@ class TestPveInstallAndFirstboot:
 class TestNodeLifecycleUseCases:
     async def test_sync_machines_from_yaml_add_update_retire_and_alerts(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         metrics: FakeMetricsClient,
         notifier: FakeNotifier,
         clock: FakeClock,
@@ -343,7 +343,7 @@ class TestNodeLifecycleUseCases:
 
     async def test_onboard_node_passes_pci_filter_and_handles_failures(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         provisioner: FakeNodeProvisioner,
         metrics: FakeMetricsClient,
         notifier: FakeNotifier,
@@ -393,7 +393,7 @@ class TestNodeLifecycleUseCases:
 
     async def test_retire_node_waits_for_vms_then_completes_and_maintenance(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         metrics: FakeMetricsClient,
         notifier: FakeNotifier,
         clock: FakeClock,

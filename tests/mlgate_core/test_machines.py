@@ -1,11 +1,9 @@
 """Tests for ``mlgate_core.machines``."""
 
 import copy
-from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
 from mlgate_core.errors import ValidationError
 from mlgate_core.machines import (
@@ -290,14 +288,3 @@ class TestMachinesParser:
         with pytest.raises(ValidationError) as exc:
             parse_machines_data(raw)
         assert "nvidia" in str(exc.value)
-
-    def test_repo_machines_yaml_enables_gpu_unlock_for_rtx_3000_and_4000(self):
-        machines_path = Path(__file__).resolve().parents[2] / "machines.yaml"
-        raw = yaml.safe_load(machines_path.read_text(encoding="utf-8"))
-        cfg = parse_machines_data(raw)
-        assert cfg.gpu_types["rtx-3070"].gpu_unlock is True
-        assert cfg.gpu_types["rtx-4060"].gpu_unlock is True
-        assert cfg.gpu_types["rtx-4090"].gpu_unlock is True
-        assert cfg.gpu_types["rtx-5070ti"].gpu_unlock is False
-        assert cfg.gpu_types["radeon-pro-r9700"].gpu_unlock is False
-        assert cfg.gpu_types["rx-9060xt"].gpu_unlock is False

@@ -3,12 +3,12 @@
 import pytest
 
 from mlgate_core.errors import PermissionDeniedError, ValidationError
+from mlgate_core.ports import Registry
 from mlgate_core.types import Actor, CoreConfig
 from mlgate_core.usecases.config_ops import list_config, reset_config, set_config
 from tests.mlgate_core.conftest import (
     FakeClock,
     FakeNotifier,
-    FakeRegistry,
     make_node,
     seed_machines_config,
 )
@@ -17,7 +17,7 @@ from tests.mlgate_core.conftest import (
 class TestConfigOpsUseCases:
     async def test_set_list_reset_and_scope_precedence(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         notifier: FakeNotifier,
         clock: FakeClock,
         core_config: CoreConfig,

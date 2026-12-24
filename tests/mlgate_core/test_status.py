@@ -5,6 +5,7 @@ from datetime import timedelta
 import pytest
 
 from mlgate_core.errors import PermissionDeniedError
+from mlgate_core.ports import Registry
 from mlgate_core.types import (
     Actor,
     CoreConfig,
@@ -26,7 +27,6 @@ from tests.mlgate_core.conftest import (
     FakeHypervisor,
     FakeMetricsClient,
     FakeNotifier,
-    FakeRegistry,
     make_node,
     seed_machines_config,
 )
@@ -83,7 +83,7 @@ class TestStatusUseCases:
 
     async def test_status_list_cluster_mine_and_detail(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         metrics: FakeMetricsClient,
         clock: FakeClock,
         core_config: CoreConfig,
@@ -196,7 +196,7 @@ class TestStatusUseCases:
 
     async def test_status_board_sync_pagination_unchanged_edit_repost_and_cleanup(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         metrics: FakeMetricsClient,
         notifier: FakeNotifier,
         clock: FakeClock,
@@ -275,7 +275,7 @@ class TestStatusUseCases:
 
     async def test_status_mine_includes_per_vm_disk_usage_and_survives_unreachable_node(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         metrics: FakeMetricsClient,
         clock: FakeClock,
@@ -383,7 +383,7 @@ class TestStatusUseCases:
 
     async def test_status_users_admin_only_aggregates_all_users_disks_and_paginates(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         metrics: FakeMetricsClient,
         clock: FakeClock,

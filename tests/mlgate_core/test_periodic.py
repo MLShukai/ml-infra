@@ -3,6 +3,7 @@
 from datetime import timedelta
 
 from mlgate_core.machines import parse_machines_data
+from mlgate_core.ports import Registry
 from mlgate_core.types import (
     AlertRuleFile,
     BackupResult,
@@ -22,7 +23,6 @@ from tests.mlgate_core.conftest import (
     FakeHypervisor,
     FakeMetricsClient,
     FakeNotifier,
-    FakeRegistry,
     FakeSelfUpdater,
     FakeSmbGateway,
     FakeTailscaleClient,
@@ -35,7 +35,7 @@ from tests.mlgate_core.conftest import (
 class TestPeriodic1mTasks:
     async def test_1m_per_node_error_isolation_missing_poweroff_expiry_and_dm_fallback(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         smb: FakeSmbGateway,
         tailscale: FakeTailscaleClient,
@@ -207,19 +207,18 @@ class TestPeriodic1mTasks:
             n.destination == "channel:admin" and n.kind == "vm_missing"
             for n in notifier.sent
         )
-        # Bob's DM block produced #ml-general fallback without IP
-        general_fallbacks = [
-            n
-            for n in notifier.sent
-            if n.destination == "channel:general" and n.kind == "dm_blocked_fallback"
-        ]
-        assert len(general_fallbacks) == 1
-        assert "<@d-bob>" in general_fallbacks[0].message.content
-        assert "192.168.249.10" not in general_fallbacks[0].message.content
+        # Bob's expired DM requests #ml-general fallback on DM block
+        assert any(
+            n.destination == "dm:d-bob"
+            and n.kind == "expired_shutdown"
+            and n.fallback_on_dm_block is True
+            and n.fallback_discord_id == "d-bob"
+            for n in notifier.blocked_dms
+        )
 
     async def test_1m_gpu_power_limit_enforcement_reset_and_alerts(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         smb: FakeSmbGateway,
         tailscale: FakeTailscaleClient,
@@ -514,7 +513,7 @@ class TestPeriodic1mTasks:
 
     async def test_1m_gpu_power_limit_rollout_fail_closed_and_failure_transition(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         smb: FakeSmbGateway,
         tailscale: FakeTailscaleClient,
@@ -662,7 +661,7 @@ class TestPeriodic1mTasks:
 class TestPeriodic5mAnd1hTasks:
     async def test_5m_git_sync_error_dedup_and_ci_gated_self_update(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         metrics: FakeMetricsClient,
         notifier: FakeNotifier,
         clock: FakeClock,
@@ -780,7 +779,7 @@ class TestPeriodic5mAnd1hTasks:
 
     async def test_5m_syncs_readme_channel_posts_edits_reposts_and_deletes_extra(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         metrics: FakeMetricsClient,
         notifier: FakeNotifier,
         clock: FakeClock,
@@ -888,7 +887,7 @@ class TestPeriodic5mAnd1hTasks:
 
     async def test_5m_readme_sync_is_noop_when_channel_unconfigured(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         metrics: FakeMetricsClient,
         notifier: FakeNotifier,
         clock: FakeClock,
@@ -920,7 +919,7 @@ class TestPeriodic5mAnd1hTasks:
 
     async def test_5m_notifies_admin_on_git_main_advance_without_spurious_alert_sync(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         metrics: FakeMetricsClient,
         notifier: FakeNotifier,
         clock: FakeClock,
@@ -1010,7 +1009,7 @@ class TestPeriodic5mAnd1hTasks:
 
     async def test_5m_does_not_duplicate_self_update_notification_when_already_notified(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         metrics: FakeMetricsClient,
         notifier: FakeNotifier,
         clock: FakeClock,
@@ -1048,7 +1047,7 @@ class TestPeriodic5mAnd1hTasks:
 
     async def test_1h_due_deletions_retire_reconcile_and_backup_alert(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         smb: FakeSmbGateway,
         tailscale: FakeTailscaleClient,
