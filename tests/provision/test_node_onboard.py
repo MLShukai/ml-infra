@@ -766,3 +766,91 @@ class TestExecutableGuestScripts:
         amd_by_idx = {g["index"]: g for g in json.loads(proc_amd.stdout)["gpus"]}
         assert amd_by_idx[0]["applied_watts"] == 250.0
         assert amd_by_idx[1]["applied_watts"] == 150.0
+
+    def test_guest_init_script_fits_proxmox_qga_file_write_limit(self):
+        # Proxmox VE /agent/file-write enforces a 60 KiB maxLength on content.
+        assert len(load_guest_init_script().encode("utf-8")) <= 60 * 1024
+
+    def test_guest_init_ext4_format_limits_thin_chunk_amplification(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        sbin_path = f"{os.environ.get('PATH', '')}:/usr/sbin:/sbin"
+        mkfs_bin = shutil.which("mkfs.ext4", path=sbin_path)
+        fsck_bin = shutil.which("e2fsck", path=sbin_path)
+        blkid_bin = shutil.which("blkid", path=sbin_path)
+        assert bash_bin is not None
+        if mkfs_bin is None or fsck_bin is None or blkid_bin is None:
+            pytest.skip("e2fsprogs/blkid binaries are required")
+
+        # Extract the real mount_extra_ext4 function from mlgate-guest-init.sh and
+        # run its mkfs.ext4 path against an 8.5 TiB sparse image (matching an
+        # LVM-thin pool with 8 MiB chunks).
+        guest_content = load_guest_init_script()
+        fn_start = guest_content.index("mount_extra_ext4() {")
+        fn_end = guest_content.index("\n}\n", fn_start) + len("\n}\n")
+        mount_fn = guest_content[fn_start:fn_end]
+
+        img = tmp_path / "hdd-8500g.img"
+        size_bytes = 8500 * 1024**3
+        with img.open("wb") as fh:
+            fh.truncate(size_bytes)
+
+        runner = tmp_path / "run_format.sh"
+        runner.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"HOME_DIR={shlex.quote(str(tmp_path / 'home'))}\n"
+            "TARGET_UID=20001\n"
+            f"find_scsi_disk() {{ echo {shlex.quote(str(img))}; }}\n"
+            "mountpoint() { return 0; }\n"
+            "upsert_fstab() { :; }\n"
+            "mount() { :; }\n"
+            "chown() { :; }\n"
+            "chmod() { :; }\n"
+            f"{mount_fn}"
+            'mount_extra_ext4 2 "hdd"\n',
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [bash_bin, str(runner)],
+            env={**os.environ, "PATH": sbin_path},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+        # Count distinct 8 MiB chunks touched via SEEK_DATA / SEEK_HOLE.
+        chunk_bytes = 8 * 1024 * 1024
+        touched_chunks: set[int] = set()
+        fd = os.open(img, os.O_RDONLY)
+        try:
+            pos = 0
+            while pos < size_bytes:
+                try:
+                    data_start = os.lseek(fd, pos, os.SEEK_DATA)
+                except OSError:
+                    break
+                try:
+                    hole_start = os.lseek(fd, data_start, os.SEEK_HOLE)
+                except OSError:
+                    hole_start = size_bytes
+                for chunk in range(
+                    data_start // chunk_bytes, (hole_start - 1) // chunk_bytes + 1
+                ):
+                    touched_chunks.add(chunk)
+                pos = hole_start
+        finally:
+            os.close(fd)
+
+        assert len(touched_chunks) <= 64, (
+            f"mkfs.ext4 touched {len(touched_chunks)} 8 MiB chunks "
+            f"({len(touched_chunks) * 8} MiB on LVM-thin)"
+        )
+        fsck = subprocess.run(
+            [fsck_bin, "-fn", str(img)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert fsck.returncode == 0, fsck.stderr

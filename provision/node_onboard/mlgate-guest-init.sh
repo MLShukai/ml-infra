@@ -240,7 +240,12 @@ mount_extra_ext4() {
         return 0
     fi
     if ! blkid -o value -s TYPE "$dev" >/dev/null 2>&1; then
-        mkfs.ext4 -F -m 1 "$dev"
+        # Pack metadata at the start of the disk and skip full-device discard/journal
+        # zeroing so multi-TB LVM-thin/ZFS volumes format in seconds without triggering
+        # thousands of zero-filled thin chunks.
+        mkfs.ext4 -F -m 1 -O sparse_super2 \
+            -E lazy_itable_init=1,lazy_journal_init=1,nodiscard,packed_meta_blocks=1 \
+            "$dev"
     fi
     local uuid
     uuid="$(blkid -o value -s UUID "$dev")"
