@@ -1,7 +1,7 @@
 # テストスイートの棚卸し・非本質テストの排除とリファクタリング
 
-作成日: 2026-12-24  
-ブランチ: `refactor/2026-12-24/prune-non-substantive-tests`  
+作成日: 2026-12-24
+ブランチ: `refactor/2026-12-24/prune-non-substantive-tests`
 worktree: `.agents/worktrees/prune-non-substantive-tests`
 
 ## 段階 1: 計画
