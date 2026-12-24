@@ -215,7 +215,7 @@ async def ensure_gpu_unlock_installed(
     )
     await run_checked(
         runner,
-        'DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends '
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
         '"proxmox-headers-$(uname -r)" proxmox-default-headers '
         "|| DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
         '"pve-headers-$(uname -r)" pve-headers',
