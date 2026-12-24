@@ -43,7 +43,11 @@ def _disk_setup_selector_line(install_disk: str) -> str:
             if by_id_name.startswith(bus) and not by_id_name.startswith("nvme-eui."):
                 serial = by_id_name[len(bus) :]
                 if serial:
-                    return f"filter.ID_SERIAL = {_toml_str(serial)}"
+                    # /dev/disk/by-id replaces spaces in udev ID_SERIAL with '_',
+                    # so wildcard '_' to match either spaces or underscores.
+                    glob_serial = "*".join(part for part in serial.split("_") if part)
+                    if glob_serial:
+                        return f"filter.ID_SERIAL = {_toml_str(glob_serial)}"
     return f"disk-list = [{_toml_str(install_disk)}]"
 
 
