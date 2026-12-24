@@ -20,12 +20,14 @@ from provision.node_onboard.scripts import (
     load_gpu_metrics_script,
     load_gpu_power_limit_script,
     load_guest_init_script,
+    load_virtual_display_script,
     render_cloud_init_disable_default_user,
     render_gpu_metrics_service,
     render_gpu_metrics_timer,
     render_gpu_power_limit_service,
     render_nvidia_modprobe_conf,
     render_sshd_dropin,
+    render_virtual_display_service,
 )
 from provision.node_onboard.ssh import (
     SshRunner,
@@ -294,14 +296,15 @@ def _render_customize_script(spec: TemplateSpec) -> str:
                 "apt-get update",
                 "apt-get install -y --no-install-recommends "
                 "gdm3 gnome-session gnome-shell nautilus gnome-terminal "
-                "gnome-remote-desktop firefox-esr openssl libgl1:i386",
-                r'SUNSHINE_URL="$(curl -fsSL https://api.github.com/repos/LizardByte/Sunshine/releases/latest '
-                r"| jq -r '.assets[] | select(.name | test(\"debian[-]?trixie[_-]amd64\\.deb$\")) | .browser_download_url' "
-                r'| head -n 1)" '
-                r'&& [ -n "$SUNSHINE_URL" ] '
-                r'&& curl -fsSL -o /tmp/sunshine.deb "$SUNSHINE_URL" '
-                r"&& apt-get install -y /tmp/sunshine.deb && rm -f /tmp/sunshine.deb "
-                r"|| true",
+                "gnome-remote-desktop firefox-esr openssl libcap2-bin dconf-cli "
+                "libgl1:i386",
+                'SUNSHINE_URL="$(curl -fsSL https://api.github.com/repos/LizardByte/Sunshine/releases/latest '
+                "| jq -r '.assets[] | select(.name | test(\"debian[-]?trixie[_-]amd64\\\\.deb$\")) | .browser_download_url' "
+                '| head -n 1)" '
+                '&& [ -n "$SUNSHINE_URL" ] '
+                '&& curl -fsSL -o /tmp/sunshine.deb "$SUNSHINE_URL" '
+                "&& apt-get install -y /tmp/sunshine.deb && rm -f /tmp/sunshine.deb",
+                "systemctl enable mlgate-virtual-display.service",
             ]
         )
 
@@ -326,6 +329,18 @@ async def _stage_host_assets(runner: SshRunner) -> None:
         f"{_STAGE_DIR}/mlgate-desktop-init",
         load_desktop_init_script(),
         mode="0755",
+    )
+    await write_remote_file(
+        runner,
+        f"{_STAGE_DIR}/mlgate-virtual-display",
+        load_virtual_display_script(),
+        mode="0755",
+    )
+    await write_remote_file(
+        runner,
+        f"{_STAGE_DIR}/mlgate-virtual-display.service",
+        render_virtual_display_service(),
+        mode="0644",
     )
     await write_remote_file(
         runner,
@@ -437,6 +452,10 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
             [
                 "--copy-in",
                 f"{_STAGE_DIR}/mlgate-desktop-init:/usr/local/sbin",
+                "--copy-in",
+                f"{_STAGE_DIR}/mlgate-virtual-display:/usr/local/sbin",
+                "--copy-in",
+                f"{_STAGE_DIR}/mlgate-virtual-display.service:/etc/systemd/system",
             ]
         )
     virt_cmd.extend(["--run", shlex.quote(customize_script)])

@@ -15,6 +15,29 @@ def load_desktop_init_script() -> str:
     return (_SCRIPT_DIR / "mlgate-desktop-init.sh").read_text(encoding="utf-8")
 
 
+def load_virtual_display_script() -> str:
+    """Return contents of ``mlgate-virtual-display.sh``."""
+    return (_SCRIPT_DIR / "mlgate-virtual-display.sh").read_text(encoding="utf-8")
+
+
+def render_virtual_display_service() -> str:
+    """Return systemd oneshot service unit enabling the headless DRM virtual display."""
+    return (
+        "[Unit]\n"
+        "Description=Configure ml-gate headless DRM virtual display\n"
+        "After=sys-kernel-debug.mount systemd-udev-settle.service\n"
+        "Before=display-manager.service gdm.service gdm3.service\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "ExecStart=/usr/local/sbin/mlgate-virtual-display\n"
+        "RemainAfterExit=yes\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=graphical.target\n"
+    )
+
+
 def load_gpu_metrics_script() -> str:
     """Return contents of ``mlgate-gpu-metrics.sh``."""
     return (_SCRIPT_DIR / "mlgate-gpu-metrics.sh").read_text(encoding="utf-8")

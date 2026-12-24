@@ -33,6 +33,7 @@ from provision.node_onboard import (
     load_desktop_init_script,
     load_gpu_power_limit_script,
     load_guest_init_script,
+    load_virtual_display_script,
     merge_etc_modules,
     merge_grub_cmdline,
     merge_kernel_cmdline,
@@ -549,6 +550,7 @@ class TestExecutableGuestScripts:
         [
             "mlgate-guest-init.sh",
             "mlgate-desktop-init.sh",
+            "mlgate-virtual-display.sh",
             "mlgate-gpu-metrics.sh",
             "mlgate-gpu-power-limit.sh",
         ],
@@ -838,6 +840,149 @@ class TestExecutableGuestScripts:
     def test_guest_init_script_fits_proxmox_qga_file_write_limit(self):
         # Proxmox VE /agent/file-write enforces a 60 KiB maxLength on content.
         assert len(load_guest_init_script().encode("utf-8")) <= 60 * 1024
+        assert len(load_desktop_init_script().encode("utf-8")) <= 60 * 1024
+        assert len(load_virtual_display_script().encode("utf-8")) <= 60 * 1024
+
+    def test_virtual_display_script_prefers_boot_vga_and_is_idempotent(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+
+        script_path = tmp_path / "mlgate-virtual-display"
+        script_path.write_text(load_virtual_display_script(), encoding="utf-8")
+        script_path.chmod(0o755)
+
+        drm_sysfs = tmp_path / "sys" / "class" / "drm"
+        dri_debugfs = tmp_path / "debug" / "dri"
+        edid_path = tmp_path / "firmware" / "edid" / "mlgate-1920x1080.bin"
+
+        # card0 (boot_vga=0) with DP-1, card1 (boot_vga=1) with DP-4
+        (drm_sysfs / "card0" / "device").mkdir(parents=True)
+        (drm_sysfs / "card0" / "device" / "boot_vga").write_text(
+            "0\n", encoding="utf-8"
+        )
+        (drm_sysfs / "card0-DP-1").mkdir(parents=True)
+        (drm_sysfs / "card0-DP-1" / "status").write_text(
+            "disconnected\n", encoding="utf-8"
+        )
+        (dri_debugfs / "0" / "DP-1").mkdir(parents=True)
+        (dri_debugfs / "0" / "DP-1" / "edid_override").write_bytes(b"")
+
+        (drm_sysfs / "card1" / "device").mkdir(parents=True)
+        (drm_sysfs / "card1" / "device" / "boot_vga").write_text(
+            "1\n", encoding="utf-8"
+        )
+        (drm_sysfs / "card1-DP-4").mkdir(parents=True)
+        (drm_sysfs / "card1-DP-4" / "status").write_text(
+            "disconnected\n", encoding="utf-8"
+        )
+        (dri_debugfs / "1" / "DP-4").mkdir(parents=True)
+        (dri_debugfs / "1" / "DP-4" / "edid_override").write_bytes(b"")
+
+        env = {
+            **os.environ,
+            "MLGATE_DRM_SYSFS": str(drm_sysfs),
+            "MLGATE_DRI_DEBUGFS": str(dri_debugfs),
+            "MLGATE_EDID_PATH": str(edid_path),
+        }
+        proc1 = subprocess.run(
+            [bash_bin, str(script_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc1.returncode == 0, proc1.stderr
+        assert proc1.stdout.strip() == "forced:card1-DP-4"
+
+        edid = (dri_debugfs / "1" / "DP-4" / "edid_override").read_bytes()
+        assert len(edid) == 128
+        assert edid[:8] == b"\x00\xff\xff\xff\xff\xff\xff\x00"
+        assert sum(edid) % 256 == 0
+        assert (drm_sysfs / "card1-DP-4" / "status").read_text(
+            encoding="utf-8"
+        ) == "on\n"
+        assert (drm_sysfs / "card0-DP-1" / "status").read_text(
+            encoding="utf-8"
+        ) == "disconnected\n"
+
+        # Once connected, re-running is a no-op.
+        (drm_sysfs / "card1-DP-4" / "status").write_text(
+            "connected\n", encoding="utf-8"
+        )
+        proc2 = subprocess.run(
+            [bash_bin, str(script_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        assert proc2.stdout.strip() == "already_connected:card1-DP-4"
+
+    def test_desktop_template_customize_script_valid_shell_and_sunshine_jq_filter(
+        self, tmp_path: Path
+    ):
+        from provision.node_onboard import templates as tpl_mod
+
+        sh_bin = shutil.which("sh")
+        assert sh_bin is not None
+        spec = TemplateSpec(
+            vmid=9002,
+            name="tpl-debian-desktop-nvidia",
+            image="desktop",
+            vendor="nvidia",
+        )
+        script_text = tpl_mod._render_customize_script(spec)  # pyright: ignore[reportPrivateUsage]
+        script_file = tmp_path / "customize-9002.sh"
+        script_file.write_text(script_text, encoding="utf-8")
+
+        syntax = subprocess.run(
+            [sh_bin, "-n", str(script_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert syntax.returncode == 0, syntax.stderr
+
+        sunshine_line = next(
+            line for line in script_text.splitlines() if "SUNSHINE_URL=" in line
+        )
+        assert "|| true" not in sunshine_line
+
+        jq_bin = shutil.which("jq")
+        if jq_bin is not None:
+            # Extract the jq invocation from the SUNSHINE_URL pipeline and run it
+            # against a real LizardByte/Sunshine release asset listing.
+            release_json = json.dumps(
+                {
+                    "assets": [
+                        {
+                            "name": "sunshine_2026.914.233613-1+ubuntu24.04_amd64.deb",
+                            "browser_download_url": "https://example.invalid/ubuntu.deb",
+                        },
+                        {
+                            "name": "sunshine_2026.914.233613-1+debiantrixie_arm64.deb",
+                            "browser_download_url": "https://example.invalid/arm64.deb",
+                        },
+                        {
+                            "name": "sunshine_2026.914.233613-1+debiantrixie_amd64.deb",
+                            "browser_download_url": "https://example.invalid/trixie-amd64.deb",
+                        },
+                    ]
+                }
+            )
+            jq_segment = sunshine_line.split("| jq ", 1)[1].split("| head", 1)[0]
+            proc = subprocess.run(
+                [sh_bin, "-c", f"jq {jq_segment}"],
+                input=release_json,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            assert proc.stdout.strip() == "https://example.invalid/trixie-amd64.deb"
 
     def test_guest_init_ext4_format_limits_thin_chunk_amplification(
         self, tmp_path: Path

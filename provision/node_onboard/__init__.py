@@ -18,12 +18,14 @@ from provision.node_onboard.scripts import (
     load_gpu_metrics_script,
     load_gpu_power_limit_script,
     load_guest_init_script,
+    load_virtual_display_script,
     render_cloud_init_disable_default_user,
     render_gpu_metrics_service,
     render_gpu_metrics_timer,
     render_gpu_power_limit_service,
     render_nvidia_modprobe_conf,
     render_sshd_dropin,
+    render_virtual_display_service,
 )
 from provision.node_onboard.ssh import AsyncSshRunner, SshResult, SshRunner
 from provision.node_onboard.storage import (
@@ -97,6 +99,7 @@ __all__ = [
     "load_gpu_metrics_script",
     "load_gpu_power_limit_script",
     "load_guest_init_script",
+    "load_virtual_display_script",
     "merge_etc_modules",
     "merge_grub_cmdline",
     "merge_kernel_cmdline",
@@ -113,6 +116,7 @@ __all__ = [
     "render_nvidia_modprobe_conf",
     "render_sshd_dropin",
     "render_vfio_conf",
+    "render_virtual_display_service",
     "select_gpu_unlock_targets",
     "select_required_templates",
     "select_vfio_pci_ids",
