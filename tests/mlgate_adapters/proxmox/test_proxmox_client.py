@@ -1,5 +1,6 @@
 """Contract tests for ``mlgate_adapters.proxmox`` using ``httpx.MockTransport``."""
 
+import base64
 import json
 import stat
 import urllib.parse
@@ -966,10 +967,13 @@ class TestHttpxProxmoxHypervisor:
         )
         assert file_write_idx < guest_exec_idx
         file_write_body = calls[file_write_idx][2]
+        expected_b64 = base64.b64encode(
+            load_guest_init_script().encode("utf-8")
+        ).decode("ascii")
         assert file_write_body == {
             "file": "/usr/local/sbin/mlgate-guest-init",
-            "content": load_guest_init_script(),
-            "encode": 1,
+            "content": expected_b64,
+            "encode": 0,
         }
         guest_exec = calls[guest_exec_idx][2]
         assert "extra-args" not in guest_exec

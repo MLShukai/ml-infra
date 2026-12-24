@@ -1,6 +1,7 @@
 """Proxmox VE REST API v2 and QEMU Guest Agent implementation of ``Hypervisor``."""
 
 import asyncio
+import base64
 import json
 import re
 import secrets
@@ -381,14 +382,18 @@ class HttpxProxmoxHypervisor:
         file_path: str,
         content: str,
     ) -> None:
+        # Pre-encode UTF-8 bytes as ASCII base64 (encode=0) because Proxmox's
+        # PVE/API2/Qemu/Agent.pm calls MIME::Base64::encode_base64 on decoded
+        # JSON strings when encode=1, failing with 500 on non-ASCII characters.
+        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
         await self._request_data(
             client,
             "POST",
             f"/nodes/{node_name}/qemu/{vmid}/agent/file-write",
             json_body={
                 "file": file_path,
-                "content": content,
-                "encode": 1,
+                "content": encoded,
+                "encode": 0,
             },
         )
 

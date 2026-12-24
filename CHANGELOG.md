@@ -50,6 +50,8 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Fixed Proxmox QGA `agent/file-write` 500 wide-character error on UTF-8 guest scripts (`src/mlgate_adapters/proxmox/client.py`)**:
+  - Pre-encode `content` as ASCII Base64 and pass `encode=0` to `POST /nodes/{node}/qemu/{vmid}/agent/file-write`, avoiding Proxmox VE's `PVE/API2/Qemu/Agent.pm` `Wide character in subroutine entry` error when syncing `mlgate-guest-init.sh` containing non-ASCII characters (such as the Japanese `~/README.txt` guide) during `/request` and `/start`.
 - **Sized LVM-thin `hdd` pool metadata and repair headroom during node onboarding (`provision/node_onboard/storage.py`)**:
   - Added `compute_lvmthin_layout` (mirroring Proxmox VE's `PVE::API2::Disks::LVMThin` sizing: 1% metadata clamped to 1–16 GiB on production disks, minus 3x metadata for `tmeta`, `pmspare`, and `lvconvert --repair`, 4 MiB extent aligned) and updated `_ensure_lvmthin_hdd_pool` to pass explicit `-L` and `--poolmetadatasize` to `lvcreate`, preventing multi-TB HDDs from falling back to oversized 8 MiB thin chunks with zero VG free space.
 - **Prevented QGA timeout when formatting multi-TB thin `extra_pools` disks (`provision/node_onboard/mlgate-guest-init.sh`, `src/mlgate_adapters/proxmox/client.py`)**:
