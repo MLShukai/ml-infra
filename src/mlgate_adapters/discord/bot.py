@@ -8,15 +8,18 @@ import discord
 from discord import app_commands
 
 from mlgate_adapters.discord.commands import register_commands
+from mlgate_adapters.discord.translator import send_interaction_message
 from mlgate_adapters.discord.views import (
     StatusBoardDetailSelect,
     StatusBoardView,
+    StatusRefreshButton,
+    StatusRefreshSelect,
     build_discord_notifier_callbacks,
 )
 from mlgate_adapters.git.source import read_repo_head_info
 from mlgate_adapters.notify.discord_notifier import DiscordNotifier
 from mlgate_adapters.runtime import RuntimeContainer
-from mlgate_core.render import render_admin_startup
+from mlgate_core.render import render_admin_startup, render_error
 from mlgate_core.types import Notification
 
 __all__ = ["MlgateDiscordBot"]
@@ -37,6 +40,7 @@ class MlgateDiscordBot(discord.Client):
         super().__init__(intents=resolved_intents)
         self._runtime = runtime
         self._tree = app_commands.CommandTree(self)
+        self._tree.on_error = self._on_app_command_error
         register_commands(self._tree, runtime)
         self._notifier_bound = False
         self._persistent_views_added = False
@@ -69,8 +73,27 @@ class MlgateDiscordBot(discord.Client):
         if self._persistent_views_added:
             return
         self.add_view(StatusBoardView(self._runtime))
-        self.add_dynamic_items(StatusBoardDetailSelect)
+        self.add_dynamic_items(
+            StatusBoardDetailSelect,
+            StatusRefreshButton,
+            StatusRefreshSelect,
+        )
         self._persistent_views_added = True
+
+    async def _on_app_command_error(
+        self,
+        interaction: discord.Interaction,
+        error: app_commands.AppCommandError,
+    ) -> None:
+        _LOGGER.exception("Slash command invocation failed", exc_info=error)
+        msg = render_error(
+            f"コマンド処理中にエラーが発生しました: {error}",
+            env_tag=self._runtime.settings.env_tag,
+        )
+        try:
+            await send_interaction_message(interaction, msg)
+        except (discord.HTTPException, discord.NotFound):
+            pass
 
     @override
     async def setup_hook(self) -> None:

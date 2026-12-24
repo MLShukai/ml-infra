@@ -1,5 +1,6 @@
 """Periodic 1m, 5m, and 1h background orchestration use cases."""
 
+import asyncio
 import json
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager, nullcontext
@@ -640,7 +641,7 @@ async def run_5m_tasks(
 ) -> Periodic5mResult:
     """Run 5-minute git sync (``machines.yaml`` / ``alerts/``) and optional self-update."""
     cfg = effective_config(config)
-    git_state = git_source.fetch_and_check()
+    git_state = await asyncio.to_thread(git_source.fetch_and_check)
 
     if git_state.error:
         last_failed = registry.get_bot_state(LAST_FAILED_COMMIT_KEY)

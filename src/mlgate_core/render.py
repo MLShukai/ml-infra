@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime, timedelta, timezone
 
 from mlgate_core.types import (
     ActionRowSpec,
@@ -75,6 +75,7 @@ _COLOR_INFO = 0x3498DB
 _COLOR_SUCCESS = 0x2ECC71
 _COLOR_WARNING = 0xF39C12
 _COLOR_DANGER = 0xE74C3C
+_JST = timezone(timedelta(hours=9), "JST")
 
 _DM_BLOCKED_WARNING = (
     "\n\n⚠️ **注意**: DM を送信できませんでした。"
@@ -152,6 +153,11 @@ def _format_dt(dt: datetime | None) -> str:
     if dt is None:
         return "—"
     return dt.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _format_collected_time(dt: datetime) -> str:
+    aware = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+    return f"{aware.astimezone(_JST).strftime('%H:%M')} JST"
 
 
 def _format_gpu_quota_bracket(entry: NodeStatusEntry) -> str:
@@ -314,7 +320,7 @@ def render_status_board_page(
         title=f"ML クラスタ稼働状況{page_suffix}",
         description=body,
         color=_COLOR_INFO,
-        footer=f"取得: {collected_at.strftime('%H:%M')}",
+        footer=f"取得: {_format_collected_time(collected_at)}",
     )
     rows: list[ActionRowSpec] = [
         ActionRowSpec(
@@ -426,7 +432,7 @@ def render_status_list(
             title=f"あなたの VM（{len(result.my_vms)} / 上限 {result.vm_limit} 台）",
             description=body,
             color=_COLOR_INFO,
-            footer=f"取得: {result.collected_at.strftime('%H:%M')}",
+            footer=f"取得: {_format_collected_time(result.collected_at)}",
         )
         rows = (
             ActionRowSpec(
@@ -545,7 +551,7 @@ def render_status_list(
             title=f"全ユーザー VM・ディスク使用状況{page_suffix}",
             description="\n".join(lines),
             color=_COLOR_INFO,
-            footer=f"取得: {result.collected_at.strftime('%H:%M')}",
+            footer=f"取得: {_format_collected_time(result.collected_at)}",
         )
         user_buttons: list[ButtonSpec] = [
             ButtonSpec(
@@ -595,7 +601,7 @@ def render_status_list(
         title=f"ML クラスタ稼働状況{page_suffix}",
         description=body,
         color=_COLOR_INFO,
-        footer=f"取得: {result.collected_at.strftime('%H:%M')}",
+        footer=f"取得: {_format_collected_time(result.collected_at)}",
     )
 
     buttons: list[ButtonSpec] = [
@@ -740,7 +746,7 @@ def render_status_detail(
         title=f"{icon} {n.name}（{status_label}）",
         color=_COLOR_INFO,
         fields=tuple(fields),
-        footer=f"取得: {result.collected_at.strftime('%H:%M')}",
+        footer=f"取得: {_format_collected_time(result.collected_at)}",
     )
     row = ActionRowSpec(
         components=(

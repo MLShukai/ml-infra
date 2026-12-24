@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Self, cast, override
+from typing import Any, Self, cast, override
 
 import discord
 
@@ -25,7 +25,6 @@ from mlgate_core.types import (
     ButtonSpec,
     ButtonStyle,
     DiscordMessage,
-    SelectMenuSpec,
 )
 from mlgate_core.usecases.status import get_status_detail, get_status_list
 
@@ -33,6 +32,8 @@ __all__ = [
     "ConfirmView",
     "StatusBoardDetailSelect",
     "StatusBoardView",
+    "StatusRefreshButton",
+    "StatusRefreshSelect",
     "StatusRefreshView",
     "build_discord_notifier_callbacks",
 ]
@@ -72,31 +73,6 @@ class _CallbackButton(discord.ui.Button[discord.ui.View]):
         await self._handler(interaction)
 
 
-class _CallbackSelect(discord.ui.Select[discord.ui.View]):
-    def __init__(
-        self,
-        *,
-        custom_id: str,
-        placeholder: str | None,
-        options: list[discord.SelectOption],
-        row: int | None = None,
-        handler: Callable[
-            [discord.Interaction, discord.ui.Select[discord.ui.View]], Awaitable[None]
-        ],
-    ) -> None:
-        super().__init__(
-            custom_id=custom_id,
-            placeholder=placeholder,
-            options=options,
-            row=row,
-        )
-        self._handler = handler
-
-    @override
-    async def callback(self, interaction: discord.Interaction) -> None:
-        await self._handler(interaction, self)
-
-
 def _apply_env_tag_text(text: str, env_tag: str) -> str:
     tag = env_tag.strip()
     if not tag or text.endswith(tag):
@@ -118,84 +94,29 @@ def _selected_values(
     return []
 
 
-def _add_specs_to_view(
-    view: discord.ui.View,
-    message: DiscordMessage,
-    *,
-    button_callback_factory: Callable[
-        [ButtonSpec], Callable[[discord.Interaction], Awaitable[None]] | None
-    ],
-    select_callback_factory: Callable[
-        [SelectMenuSpec],
-        Callable[
-            [discord.Interaction, discord.ui.Select[discord.ui.View]], Awaitable[None]
-        ]
-        | None,
-    ],
+def _runtime_from_interaction(
+    interaction: discord.Interaction, owner_name: str
+) -> RuntimeContainer:
+    runtime_obj = cast(object, getattr(interaction.client, "runtime", None))
+    if not isinstance(runtime_obj, RuntimeContainer):
+        raise RuntimeError(f"{owner_name} requires interaction.client.runtime")
+    return runtime_obj
+
+
+async def _handle_view_error(
+    runtime: RuntimeContainer,
+    interaction: discord.Interaction,
+    error: Exception,
 ) -> None:
-    current_row = 0
-    for row_spec in message.components:
-        row_used = 0
-        for comp in row_spec.components:
-            if isinstance(comp, ButtonSpec):
-                if row_used >= 5:
-                    current_row += 1
-                    row_used = 0
-                btn_cb = button_callback_factory(comp)
-                btn: discord.ui.Button[discord.ui.View] = (
-                    _CallbackButton(
-                        label=comp.label,
-                        custom_id=comp.custom_id,
-                        style=_BUTTON_STYLE_MAP[comp.style],
-                        disabled=comp.disabled,
-                        row=current_row,
-                        handler=btn_cb,
-                    )
-                    if btn_cb is not None
-                    else discord.ui.Button(
-                        label=comp.label,
-                        custom_id=comp.custom_id,
-                        style=_BUTTON_STYLE_MAP[comp.style],
-                        disabled=comp.disabled,
-                        row=current_row,
-                    )
-                )
-                view.add_item(btn)
-                row_used += 1
-            else:
-                if row_used > 0:
-                    current_row += 1
-                    row_used = 0
-                options = [
-                    discord.SelectOption(
-                        label=opt.label,
-                        value=opt.value,
-                        description=opt.description,
-                        default=opt.default,
-                    )
-                    for opt in comp.options
-                ]
-                sel_cb = select_callback_factory(comp)
-                sel: discord.ui.Select[discord.ui.View] = (
-                    _CallbackSelect(
-                        custom_id=comp.custom_id,
-                        placeholder=comp.placeholder,
-                        options=options,
-                        row=current_row,
-                        handler=sel_cb,
-                    )
-                    if sel_cb is not None
-                    else discord.ui.Select(
-                        custom_id=comp.custom_id,
-                        placeholder=comp.placeholder,
-                        options=options,
-                        row=current_row,
-                    )
-                )
-                view.add_item(sel)
-                current_row += 1
-        if row_used > 0:
-            current_row += 1
+    _LOGGER.exception("Discord view interaction failed", exc_info=error)
+    msg = render_error(
+        f"操作の処理中にエラーが発生しました: {error}",
+        env_tag=runtime.settings.env_tag,
+    )
+    try:
+        await send_interaction_message(interaction, msg)
+    except (discord.HTTPException, discord.NotFound):
+        pass
 
 
 class ConfirmView(discord.ui.View):
@@ -307,6 +228,207 @@ class ConfirmView(discord.ui.View):
                 pass
 
 
+async def _handle_status_button(
+    runtime: RuntimeContainer,
+    interaction: discord.Interaction,
+    custom_id: str,
+) -> None:
+    if not interaction.response.is_done():
+        await interaction.response.defer()
+    actor = actor_from_interaction(interaction, runtime.settings)
+    try:
+        if custom_id.startswith("status:detail:"):
+            node_name = custom_id.removeprefix("status:detail:")
+            detail = await get_status_detail(
+                actor,
+                node_name,
+                registry=runtime.registry,
+                metrics=runtime.metrics,
+                clock=runtime.clock,
+                config=runtime.core_config,
+            )
+            reply = render_status_detail(detail, env_tag=runtime.settings.env_tag)
+        else:
+            parts = custom_id.split(":")
+            selector = parts[2] if len(parts) >= 3 else "all"
+            page_idx = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+            status_res = await get_status_list(
+                actor,
+                selector,
+                page=page_idx,
+                registry=runtime.registry,
+                metrics=runtime.metrics,
+                clock=runtime.clock,
+                hypervisor=runtime.hypervisor,
+                config=runtime.core_config,
+            )
+            reply = render_status_list(status_res, env_tag=runtime.settings.env_tag)
+    except MlgateError as exc:
+        await edit_interaction_message(
+            interaction,
+            render_error(str(exc), env_tag=runtime.settings.env_tag),
+            clear_view=True,
+        )
+        return
+    except Exception as exc:
+        _LOGGER.exception("Status refresh failed")
+        await edit_interaction_message(
+            interaction,
+            render_error(
+                f"ステータス更新に失敗しました: {exc}",
+                env_tag=runtime.settings.env_tag,
+            ),
+            clear_view=True,
+        )
+        return
+
+    new_view = StatusRefreshView(runtime, reply)
+    await edit_interaction_message(interaction, reply, view=new_view)
+
+
+async def _handle_status_select(
+    runtime: RuntimeContainer,
+    interaction: discord.Interaction,
+    values: list[str],
+) -> None:
+    if not interaction.response.is_done():
+        await interaction.response.defer()
+    if not values:
+        return
+    actor = actor_from_interaction(interaction, runtime.settings)
+    try:
+        detail = await get_status_detail(
+            actor,
+            values[0],
+            registry=runtime.registry,
+            metrics=runtime.metrics,
+            clock=runtime.clock,
+            config=runtime.core_config,
+        )
+        reply = render_status_detail(detail, env_tag=runtime.settings.env_tag)
+    except MlgateError as exc:
+        await edit_interaction_message(
+            interaction,
+            render_error(str(exc), env_tag=runtime.settings.env_tag),
+            clear_view=True,
+        )
+        return
+    except Exception as exc:
+        _LOGGER.exception("Status detail select failed")
+        await edit_interaction_message(
+            interaction,
+            render_error(
+                f"ノード詳細の取得に失敗しました: {exc}",
+                env_tag=runtime.settings.env_tag,
+            ),
+            clear_view=True,
+        )
+        return
+
+    new_view = StatusRefreshView(runtime, reply)
+    await edit_interaction_message(interaction, reply, view=new_view)
+
+
+class StatusRefreshButton(
+    discord.ui.DynamicItem[discord.ui.Button[discord.ui.View]],
+    template=r"^status:(?:(?:refresh|page):(?:all|mine|users):\d+|detail:.+)$",
+):
+    """Dynamic button for ephemeral ``/status`` refresh, pagination, and node detail."""
+
+    def __init__(
+        self,
+        runtime: RuntimeContainer,
+        *,
+        label: str,
+        custom_id: str,
+        style: discord.ButtonStyle = discord.ButtonStyle.primary,
+        disabled: bool = False,
+        row: int | None = None,
+    ) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                custom_id=custom_id,
+                style=style,
+                disabled=disabled,
+            ),
+            row=row,
+        )
+        self._runtime = runtime
+
+    @classmethod
+    @override
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item[discord.ui.View],
+        match: re.Match[str],
+    ) -> Self:
+        runtime = _runtime_from_interaction(interaction, "StatusRefreshButton")
+        custom_id = match.group(0)
+        if isinstance(item, discord.ui.Button):
+            return cls(
+                runtime,
+                label=item.label or "更新",
+                custom_id=custom_id,
+                style=item.style,
+                disabled=item.disabled,
+            )
+        return cls(runtime, label="更新", custom_id=custom_id)
+
+    @override
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await _handle_status_button(self._runtime, interaction, self.custom_id)
+
+
+class StatusRefreshSelect(
+    discord.ui.DynamicItem[discord.ui.Select[discord.ui.View]],
+    template=r"^status:select$",
+):
+    """Dynamic node-detail select menu for ephemeral ``/status`` responses."""
+
+    def __init__(
+        self,
+        runtime: RuntimeContainer,
+        *,
+        placeholder: str = "詳細を見るノードを選択",
+        options: list[discord.SelectOption] | None = None,
+        row: int | None = None,
+    ) -> None:
+        super().__init__(
+            discord.ui.Select(
+                custom_id="status:select",
+                placeholder=placeholder,
+                options=options or [],
+            ),
+            row=row,
+        )
+        self._runtime = runtime
+
+    @classmethod
+    @override
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Item[discord.ui.View],
+        match: re.Match[str],
+    ) -> Self:
+        _ = match
+        runtime = _runtime_from_interaction(interaction, "StatusRefreshSelect")
+        if isinstance(item, discord.ui.Select):
+            return cls(
+                runtime,
+                placeholder=item.placeholder or "詳細を見るノードを選択",
+                options=list(item.options),
+            )
+        return cls(runtime)
+
+    @override
+    async def callback(self, interaction: discord.Interaction) -> None:
+        values = _selected_values(self.item, interaction)
+        await _handle_status_select(self._runtime, interaction, values)
+
+
 class StatusRefreshView(discord.ui.View):
     """Ephemeral ``/status`` view supporting ``[更新]``, pagination, and node detail."""
 
@@ -318,7 +440,7 @@ class StatusRefreshView(discord.ui.View):
         mode: str = "all",
         target: str | None = None,
         page: int = 0,
-        timeout: float = 300.0,
+        timeout: float | None = 900.0,
     ) -> None:
         super().__init__(timeout=timeout)
         self._runtime = runtime
@@ -328,149 +450,111 @@ class StatusRefreshView(discord.ui.View):
                 if target is not None
                 else f"status:refresh:{mode}:{page}"
             )
-            btn: discord.ui.Button[discord.ui.View] = _CallbackButton(
-                label="更新",
-                custom_id=custom_id,
-                style=discord.ButtonStyle.primary,
-                handler=self._make_button_callback(custom_id),
+            self.add_item(
+                StatusRefreshButton(
+                    runtime,
+                    label="更新",
+                    custom_id=custom_id,
+                    style=discord.ButtonStyle.primary,
+                )
             )
-            self.add_item(btn)
             return
 
-        _add_specs_to_view(
-            self,
-            message,
-            button_callback_factory=lambda spec: self._make_button_callback(
-                spec.custom_id
-            ),
-            select_callback_factory=lambda spec: self._make_select_callback(
-                spec.custom_id
-            ),
-        )
+        current_row = 0
+        for row_spec in message.components:
+            row_used = 0
+            for comp in row_spec.components:
+                if isinstance(comp, ButtonSpec):
+                    if row_used >= 5:
+                        current_row += 1
+                        row_used = 0
+                    if StatusRefreshButton.__discord_ui_compiled_template__.fullmatch(
+                        comp.custom_id
+                    ):
+                        self.add_item(
+                            StatusRefreshButton(
+                                runtime,
+                                label=comp.label,
+                                custom_id=comp.custom_id,
+                                style=_BUTTON_STYLE_MAP[comp.style],
+                                disabled=comp.disabled,
+                                row=current_row,
+                            )
+                        )
+                    else:
+                        self.add_item(
+                            _CallbackButton(
+                                label=comp.label,
+                                custom_id=comp.custom_id,
+                                style=_BUTTON_STYLE_MAP[comp.style],
+                                disabled=comp.disabled,
+                                row=current_row,
+                                handler=self._make_fallback_button_handler(
+                                    comp.custom_id
+                                ),
+                            )
+                        )
+                    row_used += 1
+                else:
+                    if row_used > 0:
+                        current_row += 1
+                        row_used = 0
+                    options = [
+                        discord.SelectOption(
+                            label=opt.label,
+                            value=opt.value,
+                            description=opt.description,
+                            default=opt.default,
+                        )
+                        for opt in comp.options
+                    ]
+                    if comp.custom_id == "status:select":
+                        self.add_item(
+                            StatusRefreshSelect(
+                                runtime,
+                                placeholder=comp.placeholder,
+                                options=options,
+                                row=current_row,
+                            )
+                        )
+                    else:
+                        self.add_item(
+                            discord.ui.Select(
+                                custom_id=comp.custom_id,
+                                placeholder=comp.placeholder,
+                                options=options,
+                                row=current_row,
+                            )
+                        )
+                    current_row += 1
+            if row_used > 0:
+                current_row += 1
 
-    def _make_button_callback(
+    def _make_fallback_button_handler(
         self, custom_id: str
     ) -> Callable[[discord.Interaction], Awaitable[None]]:
         async def _callback(interaction: discord.Interaction) -> None:
-            if not interaction.response.is_done():
-                await interaction.response.defer()
-            actor = actor_from_interaction(interaction, self._runtime.settings)
-            try:
-                if custom_id.startswith("status:detail:"):
-                    node_name = custom_id.removeprefix("status:detail:")
-                    detail = await get_status_detail(
-                        actor,
-                        node_name,
-                        registry=self._runtime.registry,
-                        metrics=self._runtime.metrics,
-                        clock=self._runtime.clock,
-                        config=self._runtime.core_config,
-                    )
-                    reply = render_status_detail(
-                        detail, env_tag=self._runtime.settings.env_tag
-                    )
-                else:
-                    parts = custom_id.split(":")
-                    selector = parts[2] if len(parts) >= 3 else "all"
-                    page_idx = (
-                        int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
-                    )
-                    status_res = await get_status_list(
-                        actor,
-                        selector,
-                        page=page_idx,
-                        registry=self._runtime.registry,
-                        metrics=self._runtime.metrics,
-                        clock=self._runtime.clock,
-                        hypervisor=self._runtime.hypervisor,
-                        config=self._runtime.core_config,
-                    )
-                    reply = render_status_list(
-                        status_res, env_tag=self._runtime.settings.env_tag
-                    )
-            except MlgateError as exc:
-                await edit_interaction_message(
-                    interaction,
-                    render_error(str(exc), env_tag=self._runtime.settings.env_tag),
-                    clear_view=True,
-                )
-                return
-            except Exception as exc:
-                _LOGGER.exception("Status refresh failed")
-                await edit_interaction_message(
-                    interaction,
-                    render_error(
-                        f"ステータス更新に失敗しました: {exc}",
-                        env_tag=self._runtime.settings.env_tag,
-                    ),
-                    clear_view=True,
-                )
-                return
-
-            new_view = StatusRefreshView(self._runtime, reply)
-            await edit_interaction_message(interaction, reply, view=new_view)
+            await _handle_status_button(self._runtime, interaction, custom_id)
 
         return _callback
 
-    def _make_select_callback(
-        self, custom_id: str
-    ) -> Callable[
-        [discord.Interaction, discord.ui.Select[discord.ui.View]], Awaitable[None]
-    ]:
-        _ = custom_id
-
-        async def _callback(
-            interaction: discord.Interaction,
-            select: discord.ui.Select[discord.ui.View],
-        ) -> None:
-            if not interaction.response.is_done():
-                await interaction.response.defer()
-            values = _selected_values(select, interaction)
-            if not values:
-                return
-            actor = actor_from_interaction(interaction, self._runtime.settings)
-            try:
-                detail = await get_status_detail(
-                    actor,
-                    values[0],
-                    registry=self._runtime.registry,
-                    metrics=self._runtime.metrics,
-                    clock=self._runtime.clock,
-                    config=self._runtime.core_config,
-                )
-                reply = render_status_detail(
-                    detail, env_tag=self._runtime.settings.env_tag
-                )
-            except MlgateError as exc:
-                await edit_interaction_message(
-                    interaction,
-                    render_error(str(exc), env_tag=self._runtime.settings.env_tag),
-                    clear_view=True,
-                )
-                return
-            except Exception as exc:
-                _LOGGER.exception("Status detail select failed")
-                await edit_interaction_message(
-                    interaction,
-                    render_error(
-                        f"ノード詳細の取得に失敗しました: {exc}",
-                        env_tag=self._runtime.settings.env_tag,
-                    ),
-                    clear_view=True,
-                )
-                return
-
-            new_view = StatusRefreshView(self._runtime, reply)
-            await edit_interaction_message(interaction, reply, view=new_view)
-
-        return _callback
+    @override
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item[Any],
+        /,
+    ) -> None:
+        _ = item
+        await _handle_view_error(self._runtime, interaction, error)
 
 
 async def _reply_board_mine(
     runtime: RuntimeContainer, interaction: discord.Interaction
 ) -> None:
     if not interaction.response.is_done():
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
     actor = actor_from_interaction(interaction, runtime.settings)
     try:
         result = await get_status_list(
@@ -509,7 +593,7 @@ async def _reply_board_detail(
     node_name: str,
 ) -> None:
     if not interaction.response.is_done():
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
     actor = actor_from_interaction(interaction, runtime.settings)
     try:
         detail = await get_status_detail(
@@ -575,11 +659,7 @@ class StatusBoardDetailSelect(
         item: discord.ui.Item[discord.ui.View],
         match: re.Match[str],
     ) -> Self:
-        runtime_obj = cast(object, getattr(interaction.client, "runtime", None))
-        if not isinstance(runtime_obj, RuntimeContainer):
-            raise RuntimeError(
-                "StatusBoardDetailSelect requires interaction.client.runtime"
-            )
+        runtime_obj = _runtime_from_interaction(interaction, "StatusBoardDetailSelect")
         page = int(match.group("page"))
         if isinstance(item, discord.ui.Select):
             return cls(
@@ -594,6 +674,8 @@ class StatusBoardDetailSelect(
     async def callback(self, interaction: discord.Interaction) -> None:
         values = _selected_values(self.item, interaction)
         if not values:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
             return
         await _reply_board_detail(self._runtime, interaction, values[0])
 
@@ -704,6 +786,17 @@ class StatusBoardView(discord.ui.View):
 
     async def _handle_mine(self, interaction: discord.Interaction) -> None:
         await _reply_board_mine(self._runtime, interaction)
+
+    @override
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item[Any],
+        /,
+    ) -> None:
+        _ = item
+        await _handle_view_error(self._runtime, interaction, error)
 
 
 def _has_custom_id_prefix(message: DiscordMessage, prefix: str) -> bool:

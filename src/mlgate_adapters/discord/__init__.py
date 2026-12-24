@@ -8,6 +8,8 @@ from mlgate_adapters.discord.views import (
     ConfirmView,
     StatusBoardDetailSelect,
     StatusBoardView,
+    StatusRefreshButton,
+    StatusRefreshSelect,
     StatusRefreshView,
     build_discord_notifier_callbacks,
 )
@@ -18,6 +20,8 @@ __all__ = [
     "RegisterModal",
     "StatusBoardDetailSelect",
     "StatusBoardView",
+    "StatusRefreshButton",
+    "StatusRefreshSelect",
     "StatusRefreshView",
     "actor_from_interaction",
     "build_discord_notifier_callbacks",

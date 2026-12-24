@@ -15,6 +15,9 @@ from mlgate_adapters.discord import (
     RegisterModal,
     StatusBoardDetailSelect,
     StatusBoardView,
+    StatusRefreshButton,
+    StatusRefreshSelect,
+    StatusRefreshView,
     actor_from_interaction,
     build_discord_notifier_callbacks,
     to_discord_kwargs,
@@ -78,6 +81,7 @@ class _FakeHttpResponse:
 class _FakeInteractionResponse:
     def __init__(self) -> None:
         self._done = False
+        self.defer_calls: list[tuple[bool, bool]] = []
         self.sent_messages: list[dict[str, Any]] = []
         self.edited_messages: list[dict[str, Any]] = []
         self.modals: list[discord.ui.Modal] = []
@@ -86,7 +90,7 @@ class _FakeInteractionResponse:
         return self._done
 
     async def defer(self, *, ephemeral: bool = False, thinking: bool = False) -> None:
-        _ = (ephemeral, thinking)
+        self.defer_calls.append((ephemeral, thinking))
         self._done = True
 
     async def send_message(self, **kwargs: Any) -> None:
@@ -452,12 +456,14 @@ class TestDiscordUiGuardsAndPersistence:
             )
             ix_mine = _FakeInteraction(alice)
             await mine_btn.callback(_as_interaction(ix_mine))
+            assert ix_mine.response.defer_calls == [(True, True)]
             assert ix_mine.last_payload()["ephemeral"] is True
             assert ix_mine.original_edits == []
 
             # No-role user gets ephemeral error
             stranger = _FakeInteraction(_member(10, "stranger", user_role=False))
             await mine_btn.callback(_as_interaction(stranger))
+            assert stranger.response.defer_calls == [(True, True)]
             assert stranger.last_payload()["ephemeral"] is True
             assert "❌" in _payload_text(stranger.last_payload())
 
@@ -487,8 +493,88 @@ class TestDiscordUiGuardsAndPersistence:
                         _as_interaction(ix), {"values": ["gpu-01"]}
                     )
                     await rebuilt.callback(_as_interaction(ix))
+                    assert ix.response.defer_calls == [(True, True)]
                     assert ix.last_payload()["ephemeral"] is True
                     assert "gpu-01" in _payload_text(ix.last_payload())
+            finally:
+                await restarted_bot.close()
+        finally:
+            runtime.close()
+
+    async def test_status_refresh_dynamic_items_survive_restart_and_refresh_all_modes(
+        self,
+    ):
+        runtime, clock, _ = _make_runtime()
+        try:
+            admin = _member(11, "alice", user_role=True, admin_role=True)
+            runtime.registry.create_user(
+                discord_id="11",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=True,
+                created_at=clock.now(),
+            )
+            refresh_view = StatusRefreshView(runtime)
+            assert refresh_view.timeout is not None and refresh_view.timeout >= 900.0
+            assert all(
+                isinstance(child, StatusRefreshButton)
+                for child in refresh_view.children
+            )
+
+            restarted_bot = MlgateDiscordBot(runtime)
+            await restarted_bot.setup_hook()
+            try:
+                for custom_id, expected_text in (
+                    ("status:refresh:all:0", "ML クラスタ稼働状況"),
+                    ("status:refresh:mine:0", "あなたの VM"),
+                    ("status:page:users:0", "全ユーザー VM・ディスク使用状況"),
+                    ("status:detail:gpu-01", "gpu-01"),
+                ):
+                    match = (
+                        StatusRefreshButton.__discord_ui_compiled_template__.fullmatch(
+                            custom_id
+                        )
+                    )
+                    assert isinstance(match, re.Match)
+                    base_btn = discord.ui.Button(
+                        label="更新",
+                        custom_id=custom_id,
+                        style=discord.ButtonStyle.primary,
+                    )
+                    ix = _FakeInteraction(admin, client=restarted_bot)
+                    rebuilt_btn = await StatusRefreshButton.from_custom_id(
+                        _as_interaction(ix),
+                        cast(discord.ui.Item[discord.ui.View], base_btn),
+                        match,
+                    )
+                    await rebuilt_btn.callback(_as_interaction(ix))
+                    assert ix.response.defer_calls == [(False, False)]
+                    assert expected_text in _payload_text(ix.last_payload())
+
+                sel_match = (
+                    StatusRefreshSelect.__discord_ui_compiled_template__.fullmatch(
+                        "status:select"
+                    )
+                )
+                assert isinstance(sel_match, re.Match)
+                base_sel = discord.ui.Select(
+                    custom_id="status:select",
+                    placeholder="詳細を見るノードを選択",
+                    options=[discord.SelectOption(label="gpu-01", value="gpu-01")],
+                )
+                ix_sel = _FakeInteraction(admin, client=restarted_bot)
+                rebuilt_sel = await StatusRefreshSelect.from_custom_id(
+                    _as_interaction(ix_sel),
+                    cast(discord.ui.Item[discord.ui.View], base_sel),
+                    sel_match,
+                )
+                rebuilt_sel._refresh_state(  # type: ignore[arg-type]
+                    _as_interaction(ix_sel), {"values": ["gpu-01"]}
+                )
+                await rebuilt_sel.callback(_as_interaction(ix_sel))
+                assert ix_sel.response.defer_calls == [(False, False)]
+                assert "gpu-01" in _payload_text(ix_sel.last_payload())
             finally:
                 await restarted_bot.close()
         finally:
@@ -527,6 +613,7 @@ class TestDiscordBotBoundaries:
             modal.ts_email._value = "alice@example.com"  # type: ignore[attr-defined]
             ix_submit = _FakeInteraction(alice)
             await modal.on_submit(_as_interaction(ix_submit))
+            assert ix_submit.response.defer_calls == [(True, True)]
             assert ix_submit.last_payload()["ephemeral"] is True
             assert "ダイレクトメッセージを受け取れる設定" in _payload_text(
                 ix_submit.last_payload()
@@ -609,6 +696,21 @@ class TestDiscordBotBoundaries:
                     ),
                 )
                 await bot.on_message(cast(discord.Message, err_msg))
+        finally:
+            await bot.close()
+            runtime.close()
+
+    async def test_app_command_error_handler_replies_ephemeral_when_unresponded(self):
+        runtime, _, _ = _make_runtime()
+        bot = MlgateDiscordBot(runtime)
+        try:
+            ix = _FakeInteraction(_member(11, "alice", user_role=True))
+            await bot.tree.on_error(
+                _as_interaction(ix),
+                discord.app_commands.AppCommandError("boom"),
+            )
+            assert ix.last_payload()["ephemeral"] is True
+            assert "❌" in _payload_text(ix.last_payload())
         finally:
             await bot.close()
             runtime.close()

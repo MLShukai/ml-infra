@@ -1,5 +1,6 @@
 """Tests for ``mlgate_core.usecases.periodic``."""
 
+import threading
 from datetime import timedelta
 
 from mlgate_core.machines import parse_machines_data
@@ -665,6 +666,41 @@ class TestPeriodic1mTasks:
 
 
 class TestPeriodic5mAnd1hTasks:
+    async def test_5m_runs_git_fetch_off_event_loop(
+        self,
+        registry: Registry,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        loop_thread_id = threading.get_ident()
+        fetch_thread_ids: list[int] = []
+        cfg = sample_machines_config()
+
+        class _ThreadRecordingGitSource:
+            def fetch_and_check(self) -> GitSyncState:
+                fetch_thread_ids.append(threading.get_ident())
+                return GitSyncState(
+                    commit_sha="sha-thread",
+                    machines_config=cfg,
+                    alerts=(),
+                    machines_yaml_hash="mh",
+                    alerts_hash="ah",
+                )
+
+        res = await run_5m_tasks(
+            git_source=_ThreadRecordingGitSource(),
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res.git_synced is True
+        assert len(fetch_thread_ids) == 1
+        assert fetch_thread_ids[0] != loop_thread_id
+
     async def test_5m_git_sync_error_dedup_and_ci_gated_self_update(
         self,
         registry: Registry,
