@@ -388,7 +388,8 @@ async def ensure_templates(
     await run_checked(
         runner,
         "command -v virt-customize >/dev/null 2>&1 "
-        "|| (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y libguestfs-tools)",
+        "|| (apt-get update -o DPkg::Lock::Timeout=180 "
+        "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y libguestfs-tools)",
         error_context="Failed to ensure libguestfs-tools on Proxmox host",
     )
     await run_checked(

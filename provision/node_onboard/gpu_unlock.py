@@ -208,16 +208,17 @@ async def ensure_gpu_unlock_installed(
 
     await run_checked(
         runner,
-        "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y "
+        "apt-get update -o DPkg::Lock::Timeout=180 "
+        "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y "
         "--no-install-recommends git make build-essential dpkg-dev debhelper "
         "dh-sequence-dkms dkms python3 zstd xz-utils ca-certificates",
         error_context="Failed to install gpu-unlock build dependencies on Proxmox host",
     )
     await run_checked(
         runner,
-        "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
+        "DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y --no-install-recommends "
         '"proxmox-headers-$(uname -r)" proxmox-default-headers '
-        "|| DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
+        "|| DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y --no-install-recommends "
         '"pve-headers-$(uname -r)" pve-headers',
         error_context="Failed to install Proxmox kernel headers for gpu-unlock DKMS",
     )
@@ -252,7 +253,7 @@ async def ensure_gpu_unlock_installed(
     q_deb_dir = shlex.quote(f"{_SRC_DIR}/build/deb")
     await run_checked(
         runner,
-        f"DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "
+        f"DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y --reinstall "
         f"{q_deb_dir}/gpu-unlock-firmware_*.deb {q_deb_dir}/gpu-unlock-dkms_*.deb",
         error_context="Failed to install gpu-unlock Debian packages",
     )

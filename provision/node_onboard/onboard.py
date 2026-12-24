@@ -291,13 +291,29 @@ class ProxmoxNodeProvisioner:
             "/etc/apt/sources.list.d/ceph.sources; do "
             'if [ -f "$f" ]; then mv -f "$f" "${f}.disabled"; fi; done'
         )
-        no_sub_line = f"deb http://download.proxmox.com/debian/pve {codename} pve-no-subscription\n"
-        await write_remote_file(
-            runner,
-            "/etc/apt/sources.list.d/pve-no-subscription.list",
-            no_sub_line,
-            mode="0644",
-        )
+        if codename == "bookworm":
+            no_sub_line = f"deb http://download.proxmox.com/debian/pve {codename} pve-no-subscription\n"
+            await write_remote_file(
+                runner,
+                "/etc/apt/sources.list.d/pve-no-subscription.list",
+                no_sub_line,
+                mode="0644",
+            )
+        else:
+            await runner.run("rm -f /etc/apt/sources.list.d/pve-no-subscription.list")
+            no_sub_sources = (
+                "Types: deb\n"
+                "URIs: http://download.proxmox.com/debian/pve\n"
+                f"Suites: {codename}\n"
+                "Components: pve-no-subscription\n"
+                "Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg\n"
+            )
+            await write_remote_file(
+                runner,
+                "/etc/apt/sources.list.d/pve-no-subscription.sources",
+                no_sub_sources,
+                mode="0644",
+            )
         no_nag_apt = (
             'DPkg::Post-Invoke { "dpkg -V proxmox-widget-toolkit 2>/dev/null '
             "| grep -q '/proxmoxlib\\.js' || sed -i -E "
@@ -320,7 +336,8 @@ class ProxmoxNodeProvisioner:
         await run_checked(
             runner,
             "command -v chronyd >/dev/null 2>&1 "
-            "|| (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y chrony)",
+            "|| (apt-get update -o DPkg::Lock::Timeout=180 "
+            "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y chrony)",
             error_context="Failed to install chrony NTP service",
         )
         await run_checked(
@@ -382,7 +399,8 @@ class ProxmoxNodeProvisioner:
         await run_checked(
             runner,
             "command -v prometheus-node-exporter >/dev/null 2>&1 "
-            "|| (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y prometheus-node-exporter)",
+            "|| (apt-get update -o DPkg::Lock::Timeout=180 "
+            "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y prometheus-node-exporter)",
             error_context="Failed to install prometheus-node-exporter",
         )
         await run_checked(
