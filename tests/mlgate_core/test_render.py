@@ -1,6 +1,6 @@
 """Contract tests for pure ``mlgate_core.render`` invariants and formatting."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -18,15 +18,22 @@ from mlgate_core.render import (
     render_activity_vm_started,
     render_activity_vm_stopped,
     render_activity_vms_stopped_for_delete,
+    render_admin_delete_scheduled,
     render_confirm_prompt,
+    render_delete_user_reply,
     render_desktop_reply,
     render_dm_blocked_fallback,
     render_error,
+    render_expiring_dm,
+    render_extend_vm_reply,
     render_git_sync_admin,
     render_gpu_power_limit_check_failed_alert,
     render_gpu_power_limit_reset_alert,
+    render_list_keys_reply,
+    render_queued_started_dm,
     render_readme_pages,
     render_request_vm_reply,
+    render_start_vm_reply,
     render_status_board_page,
     render_status_detail,
     render_status_list,
@@ -34,11 +41,14 @@ from mlgate_core.render import (
 )
 from mlgate_core.types import (
     BuiltTemplateInfo,
+    DeleteUserResult,
     DesktopCredentials,
     DesktopInfoResult,
+    ExtendVmResult,
     GpuMetric,
     GpuPowerLimitCheckResult,
     GpuPowerLimitEntry,
+    ListKeysResult,
     NodeHostMetrics,
     NodeStatusEntry,
     NodeStorageMetric,
@@ -47,6 +57,8 @@ from mlgate_core.types import (
     RebuildNodeTemplatesResult,
     RequestVmResult,
     SelectMenuSpec,
+    SshKey,
+    StartVmResult,
     StatusDetailResult,
     StatusListResult,
     SyncMachinesResult,
@@ -380,6 +392,104 @@ class TestRenderStatusContracts:
         )
         for msg in (board, cluster, mine, users, detail):
             assert msg.embeds[0].footer == expected_footer
+
+
+class TestRenderJstTimestamps:
+    @pytest.mark.parametrize(
+        ("dt", "expected"),
+        [
+            (datetime(2026, 12, 24, 12, 55, 0, tzinfo=UTC), "2026-12-24 21:55 JST"),
+            (datetime(2026, 12, 24, 16, 5, 0, tzinfo=UTC), "2026-12-25 01:05 JST"),
+            (
+                datetime(2026, 12, 25, 1, 5, 0, tzinfo=timezone(timedelta(hours=9))),
+                "2026-12-25 01:05 JST",
+            ),
+            (datetime(2026, 12, 24, 16, 5, 0), "2026-12-25 01:05 JST"),
+        ],
+    )
+    def test_all_datetime_messages_render_in_jst(self, dt: datetime, expected: str):
+        user = User(1, "d1", "alice", 20000, "alice@example.com", False, dt)
+        vm = Vm(
+            id=1,
+            name="alice-1",
+            user_id=1,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=dt,
+            expires_at=dt,
+            expiring_notified=False,
+            created_at=dt,
+        )
+        key = SshKey(
+            id=1,
+            user_id=1,
+            key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest alice@laptop",
+            comment="alice@laptop",
+            fingerprint="SHA256:abc",
+            added_at=dt,
+        )
+
+        messages = [
+            render_request_vm_reply(
+                RequestVmResult(vm=vm, user=user, status="running")
+            ),
+            render_start_vm_reply(StartVmResult(vm=vm, status="running")),
+            render_extend_vm_reply(
+                ExtendVmResult(vm=vm, old_expires_at=dt, new_expires_at=dt)
+            ),
+            render_queued_started_dm(vm, "alice"),
+            render_expiring_dm(vm),
+            render_activity_vm_started(vm, "alice", "4090-1"),
+            render_activity_vm_extended("alice-1", "alice", dt),
+            render_delete_user_reply(
+                DeleteUserResult(
+                    user=user,
+                    delete_at=dt,
+                    stopped_vms=(),
+                    cancelled_queues=(),
+                    smb_disabled=True,
+                )
+            ),
+            render_admin_delete_scheduled(user, dt),
+            render_list_keys_reply(ListKeysResult(user=user, keys=(key,))),
+        ]
+
+        for msg in messages:
+            assert expected in msg.content
+            assert "UTC" not in msg.content
+
+    def test_missing_expiry_renders_dash(self, clock: FakeClock):
+        now = clock.now()
+        user = User(1, "d1", "alice", 20000, "alice@example.com", False, now)
+        vm = Vm(
+            id=1,
+            name="alice-1",
+            user_id=1,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now,
+            expires_at=None,
+            expiring_notified=False,
+            created_at=now,
+        )
+        msg = render_request_vm_reply(
+            RequestVmResult(vm=vm, user=user, status="running")
+        )
+        assert "- 期限: —" in msg.content
 
 
 class TestRenderSafetyInvariants:
