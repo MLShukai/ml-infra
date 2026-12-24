@@ -268,6 +268,11 @@ class MlgateDaemon:
     ) -> None:
         self._runtime = runtime
         self._scheduler = SchedulerLoop(runtime) if scheduler is None else scheduler
+        pve_password = (
+            runtime.settings.pve_admin_password.get_secret_value()
+            if runtime.settings.pve_admin_password is not None
+            else None
+        )
         self._http_server = (
             HttpInstallServer(
                 host=runtime.settings.http_install.host,
@@ -279,6 +284,7 @@ class MlgateDaemon:
                 clock=runtime.clock,
                 core_config=runtime.core_config,
                 mutation_lock=runtime.mutation_lock,
+                root_password=pve_password,
             )
             if http_server is None
             else http_server

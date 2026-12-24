@@ -161,6 +161,7 @@ class HttpInstallServer:
         core_config: CoreConfig | None = None,
         mutation_lock: asyncio.Lock | None = None,
         root_password_hash: str = "!",
+        root_password: str | None = None,
         max_body_bytes: int = _DEFAULT_MAX_BODY_BYTES,
         read_timeout_s: float = _DEFAULT_READ_TIMEOUT_S,
     ) -> None:
@@ -174,6 +175,7 @@ class HttpInstallServer:
         self._core_config = core_config
         self._mutation_lock = mutation_lock
         self._root_password_hash = root_password_hash
+        self._root_password = root_password
         self._max_body_bytes = max_body_bytes
         self._read_timeout_s = read_timeout_s
         self._server: asyncio.Server | None = None
@@ -423,6 +425,7 @@ class HttpInstallServer:
                     notifier=self._notifier,
                     config=self._core_config,
                     root_password_hash=self._root_password_hash,
+                    root_password=self._root_password,
                 )
 
             if resp.status_code == 200:

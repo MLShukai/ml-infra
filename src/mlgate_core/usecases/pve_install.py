@@ -51,11 +51,25 @@ def _disk_setup_selector_line(install_disk: str) -> str:
     return f"disk-list = [{_toml_str(install_disk)}]"
 
 
+def _root_password_line(
+    *,
+    root_password_hash: str = "!",
+    root_password: str | None = None,
+) -> str:
+    if root_password is not None and root_password.strip():
+        value = root_password.strip()
+        if value.startswith("$"):
+            return f"root-password-hashed = {_toml_str(value)}"
+        return f"root-password = {_toml_str(value)}"
+    return f"root-password-hashed = {_toml_str(root_password_hash)}"
+
+
 def render_pve_answer_toml(
     node: Node,
     *,
     config: CoreConfig,
     root_password_hash: str = "!",
+    root_password: str | None = None,
 ) -> str:
     """Render Proxmox ``answer.toml`` targeting only ``node.install_disk``."""
     prefix_len = ipaddress.IPv4Network(config.vm_subnet_cidr, strict=False).prefixlen
@@ -85,7 +99,10 @@ def render_pve_answer_toml(
         f"fqdn = {_toml_str(f'{node.name}.ml.local')}",
         'mailto = "admin@ml.local"',
         'timezone = "Asia/Tokyo"',
-        f"root-password-hashed = {_toml_str(root_password_hash)}",
+        _root_password_line(
+            root_password_hash=root_password_hash,
+            root_password=root_password,
+        ),
         f"root-ssh-keys = {ssh_keys}",
         "",
         *net_lines,
@@ -111,6 +128,7 @@ async def handle_pve_install(
     notifier: Notifier,
     config: CoreConfig | None = None,
     root_password_hash: str = "!",
+    root_password: str | None = None,
 ) -> PveInstallResponse:
     """Handle ``POST /pve-install`` with atomic install-lock check-and-set."""
     cfg = effective_config(config)
@@ -129,6 +147,7 @@ async def handle_pve_install(
                 node,
                 config=cfg,
                 root_password_hash=root_password_hash,
+                root_password=root_password,
             )
             await notifier.send(
                 Notification(

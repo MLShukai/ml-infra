@@ -23,6 +23,7 @@ from mlgate_core.usecases.nodes import (
 from mlgate_core.usecases.pve_install import (
     handle_pve_firstboot,
     handle_pve_install,
+    render_pve_answer_toml,
     unlock_node_install,
 )
 from tests.mlgate_core.conftest import (
@@ -36,6 +37,24 @@ from tests.mlgate_core.conftest import (
 
 
 class TestPveInstallAndFirstboot:
+    def test_render_pve_answer_toml_root_password_modes(self, core_config: CoreConfig):
+        node = make_node(name="pve-pw", ip="192.168.250.30", mac="aa:bb:cc:dd:ee:02")
+
+        plain_toml = render_pve_answer_toml(
+            node, config=core_config, root_password="secret-password"
+        )
+        assert 'root-password = "secret-password"' in plain_toml
+        assert "root-password-hashed" not in plain_toml
+
+        hashed_toml = render_pve_answer_toml(
+            node, config=core_config, root_password="$6$salt$hashvalue"
+        )
+        assert 'root-password-hashed = "$6$salt$hashvalue"' in hashed_toml
+        assert "\nroot-password = " not in hashed_toml
+
+        locked_toml = render_pve_answer_toml(node, config=core_config)
+        assert 'root-password-hashed = "!"' in locked_toml
+
     async def test_pve_install_200_403_404_and_unlock(
         self,
         registry: FakeRegistry,
