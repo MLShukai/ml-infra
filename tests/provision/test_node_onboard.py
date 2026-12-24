@@ -857,6 +857,128 @@ class TestExecutableGuestScripts:
         )
         assert fsck.returncode == 0, fsck.stderr
 
+    def test_guest_init_write_home_guide_reflects_mounts_image_and_idempotency(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+
+        guest_content = load_guest_init_script()
+        fn_start = guest_content.index("write_home_guide() {")
+        fn_end = guest_content.index("\n}\n", fn_start) + len("\n}\n")
+        guide_fn = guest_content[fn_start:fn_end]
+
+        home_dir = tmp_path / "home" / "alice"
+        home_dir.mkdir(parents=True)
+        chown_log = tmp_path / "chown.log"
+
+        def _run_guide(
+            *,
+            image: str,
+            mounted: tuple[str, ...],
+            smb_ip: str,
+            has_smb_secret: int,
+            has_gpu_power_limits: int,
+        ) -> str:
+            chown_log.write_text("", encoding="utf-8")
+            mounted_cases = " | ".join(
+                shlex.quote(str(home_dir / name)) for name in mounted
+            )
+            mountpoint_body = (
+                f'case "$2" in {mounted_cases}) return 0 ;; *) return 1 ;; esac'
+                if mounted_cases
+                else "return 1"
+            )
+            runner = tmp_path / "run_guide.sh"
+            runner.write_text(
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                "USERNAME=alice\n"
+                "TARGET_UID=20001\n"
+                f"HOME_DIR={shlex.quote(str(home_dir))}\n"
+                f"IMAGE={shlex.quote(image)}\n"
+                f"SMB_IP={shlex.quote(smb_ip)}\n"
+                f"HAS_SMB_SECRET={has_smb_secret}\n"
+                f"HAS_GPU_POWER_LIMITS={has_gpu_power_limits}\n"
+                f"mountpoint() {{ {mountpoint_body}; }}\n"
+                f'chown() {{ printf "%s\\n" "$*" >> {shlex.quote(str(chown_log))}; }}\n'
+                f"{guide_fn}"
+                "write_home_guide\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [bash_bin, str(runner)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            assert proc.stderr == ""
+            guide_path = home_dir / "README.txt"
+            assert guide_path.is_file()
+            assert (guide_path.stat().st_mode & 0o777) == 0o644
+            assert list(home_dir.glob(".README.txt.*")) == []
+            assert "20001:20001" in chown_log.read_text(encoding="utf-8")
+            return guide_path.read_text(encoding="utf-8")
+
+        # 1. default image, ~/fast + SMB mounted, no ~/hdd, no power limits
+        default_text = _run_guide(
+            image="default",
+            mounted=("fast", "nas", "datasets"),
+            smb_ip="192.168.250.3",
+            has_smb_secret=1,
+            has_gpu_power_limits=0,
+        )
+        assert "alice" in default_text
+        assert "default" in default_text
+        for path_label in ("~/fast", "~/hdd", "~/nas", "~/datasets"):
+            assert path_label in default_text
+        fast_line = next(line for line in default_text.splitlines() if "~/fast" in line)
+        hdd_line = next(line for line in default_text.splitlines() if "~/hdd" in line)
+        nas_line = next(line for line in default_text.splitlines() if "~/nas" in line)
+        assert "[利用可能]" in fast_line
+        assert "[なし]" in hdd_line
+        assert "[利用可能]" in nas_line
+        assert "/desktop" not in default_text
+        assert "GPU 電力制限" not in default_text
+        assert "#ml-readme" in default_text
+        assert "docs/user-guide.md" in default_text
+
+        # 2. Re-run on same home dir with desktop image, ~/hdd mounted, SMB automount
+        #    configured (not yet mounted), and GPU power limits enabled
+        desktop_text = _run_guide(
+            image="desktop",
+            mounted=("hdd",),
+            smb_ip="192.168.250.3",
+            has_smb_secret=1,
+            has_gpu_power_limits=1,
+        )
+        assert "desktop" in desktop_text
+        fast_line_2 = next(
+            line for line in desktop_text.splitlines() if "~/fast" in line
+        )
+        hdd_line_2 = next(line for line in desktop_text.splitlines() if "~/hdd" in line)
+        nas_line_2 = next(line for line in desktop_text.splitlines() if "~/nas" in line)
+        assert "[なし]" in fast_line_2
+        assert "[利用可能]" in hdd_line_2
+        assert "[自動マウント設定済み]" in nas_line_2
+        assert "/desktop" in desktop_text
+        assert "GPU 電力制限" in desktop_text
+
+        # 3. SMB unconfigured -> ~/nas & ~/datasets reported as not configured
+        no_smb_text = _run_guide(
+            image="default",
+            mounted=(),
+            smb_ip="",
+            has_smb_secret=0,
+            has_gpu_power_limits=0,
+        )
+        nas_line_3 = next(line for line in no_smb_text.splitlines() if "~/nas" in line)
+        ds_line_3 = next(
+            line for line in no_smb_text.splitlines() if "~/datasets" in line
+        )
+        assert "未設定" in nas_line_3
+        assert "未設定" in ds_line_3
+
 
 class TestLvmThinLayout:
     @pytest.mark.parametrize(
