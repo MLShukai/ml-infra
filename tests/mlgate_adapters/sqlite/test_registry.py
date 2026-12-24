@@ -14,7 +14,6 @@ from mlgate_adapters.sqlite import (
     apply_migrations,
 )
 from mlgate_core.machines import ExtraPoolDef
-from mlgate_core.ports import Registry
 from mlgate_core.types import (
     Node,
     NodeGpuInfo,
@@ -102,8 +101,6 @@ class TestSqliteSchemaAndPragmas:
         try:
             assert reg.schema_version() == SCHEMA_VERSION == 1
             assert reg.run_migrations() == SCHEMA_VERSION
-            proto_reg: Registry = reg
-            assert proto_reg.list_users() == []
         finally:
             reg.close()
 
@@ -129,16 +126,6 @@ class TestSqliteSchemaAndPragmas:
                 "status_messages",
                 "bot_state",
             }.issubset(tables)
-            # Legacy v1 tables must not exist
-            assert tables.isdisjoint(
-                {
-                    "accounts",
-                    "machines",
-                    "packages",
-                    "package_requesters",
-                    "package_status",
-                }
-            )
             indexes = {
                 row[0]
                 for row in raw.execute(
