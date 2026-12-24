@@ -1,25 +1,17 @@
-"""Tests for ``ConsoleNotifier``, ``MemoryNotifier``, and ``DiscordNotifier``."""
+"""Contract tests for ``MemoryNotifier`` and ``DiscordNotifier``."""
 
-import io
 from dataclasses import dataclass, field
 
 import discord
 
 from mlgate_adapters.config import DiscordConfig
-from mlgate_adapters.notify import (
-    ConsoleNotifier,
-    DiscordNotifier,
-    MemoryNotifier,
-)
+from mlgate_adapters.notify import DiscordNotifier, MemoryNotifier
 from mlgate_core.types import (
     ActionRowSpec,
     ButtonSpec,
     DiscordMessage,
-    EmbedFieldSpec,
     EmbedSpec,
     Notification,
-    SelectMenuSpec,
-    SelectOptionSpec,
 )
 
 
@@ -141,53 +133,7 @@ class _FakeDiscordClient:
         return self.users[user_id]
 
 
-class TestConsoleAndMemoryNotifiers:
-    async def test_console_notifier_writes_send_edit_delete_and_test_dm(self):
-        buf = io.StringIO()
-        notifier = ConsoleNotifier(stream=buf)
-
-        msg = DiscordMessage(
-            content="hello",
-            embeds=(
-                EmbedSpec(
-                    title="Title",
-                    description="Body",
-                    fields=(EmbedFieldSpec("Field", "Value"),),
-                    footer="Footer",
-                ),
-            ),
-            components=(
-                ActionRowSpec((ButtonSpec("OK", "btn:ok"),)),
-                ActionRowSpec(
-                    (
-                        SelectMenuSpec(
-                            "sel:node",
-                            "Select",
-                            (SelectOptionSpec("n1", "n1"),),
-                        ),
-                    )
-                ),
-            ),
-        )
-        msg_id = await notifier.send(
-            Notification(destination="channel:admin", kind="info", message=msg)
-        )
-        assert msg_id == "console-1"
-        assert (
-            await notifier.edit(
-                "channel:admin", msg_id, DiscordMessage(content="edited")
-            )
-            is True
-        )
-        assert await notifier.delete_message("channel:admin", msg_id) is True
-        assert await notifier.test_dm("12345") is True
-
-        output = buf.getvalue()
-        assert "[NOTIFY console-1]" in output
-        assert "[EDIT console-1]" in output
-        assert "[DELETE console-1]" in output
-        assert "[TEST_DM] target=dm:12345 ok=true" in output
-
+class TestMemoryNotifier:
     async def test_memory_notifier_handles_dm_block_and_fallback(self):
         notifier = MemoryNotifier(blocked_dm_targets={"200"}, env_tag="[test]")
 
@@ -342,28 +288,3 @@ class TestDiscordNotifier:
         act_am = activity_ch.sent_calls[0]["allowed_mentions"]
         assert isinstance(act_am, discord.AllowedMentions)
         assert act_am.users is False
-
-    async def test_discord_notifier_routes_channel_readme(self):
-        client = _FakeDiscordClient()
-        readme_ch = _FakeChannel()
-        client.channels[555] = readme_ch
-
-        notifier = DiscordNotifier(client, DiscordConfig(channel_readme=555))
-        msg_id = await notifier.send(
-            Notification(
-                destination="channel:readme",
-                kind="readme",
-                message=DiscordMessage(content="# Guide", suppress_mentions=True),
-            )
-        )
-        assert msg_id == "100"
-        assert (
-            await notifier.edit(
-                "channel:readme",
-                "100",
-                DiscordMessage(content="# Guide v2", suppress_mentions=True),
-            )
-            is True
-        )
-        assert await notifier.delete_message("channel:readme", "100") is True
-        assert readme_ch.messages[100].deleted is True

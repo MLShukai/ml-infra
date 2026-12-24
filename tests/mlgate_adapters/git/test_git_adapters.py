@@ -1,12 +1,11 @@
-"""Tests for ``LocalGitSource``, ``GitSelfUpdater``, and ``ResticBackupRunner``."""
+"""Tests for ``LocalGitSource`` and ``GitSelfUpdater``."""
 
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import override
 
 import httpx
 
-from mlgate_adapters.git import GitSelfUpdater, LocalGitSource, ResticBackupRunner
+from mlgate_adapters.git import GitSelfUpdater, LocalGitSource
 from mlgate_adapters.git.backup import CommandOutput
 from mlgate_adapters.notify import MemoryNotifier
 from mlgate_adapters.sqlite.registry import SqliteRegistry
@@ -36,14 +35,6 @@ nodes:
         vm_quota_gb: 200
     allow_flavors: [4090-1]
 """
-
-
-class _StaticClock:
-    def __init__(self, now: datetime) -> None:
-        self._now = now
-
-    def now(self) -> datetime:
-        return self._now
 
 
 class _FakeCmdRunner:
@@ -343,21 +334,3 @@ class TestGitSelfUpdater:
         }
         assert all("ml-gate" in n.message.content for n in notifier.sent)
         assert all("ml-gates" not in n.message.content for n in notifier.sent)
-
-    async def test_backup_runner_integrates_with_sqlite_registry(self, tmp_path: Path):
-        reg = SqliteRegistry(tmp_path / "registry.db")
-        cmd = _FakeCmdRunner()
-        runner = ResticBackupRunner(
-            registry=reg,
-            snapshot_dir=tmp_path / "snapshot",
-            local_repo=tmp_path / "local-repo",
-            clock=_StaticClock(datetime(2026, 12, 16, 12, 0, tzinfo=UTC)),
-            cmd_runner=cmd,  # type: ignore[arg-type]
-        )
-        try:
-            res = await runner.run_backup()
-        finally:
-            reg.close()
-
-        assert res.local_ok is True
-        assert res.remote_ok is False

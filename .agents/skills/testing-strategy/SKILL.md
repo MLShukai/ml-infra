@@ -60,11 +60,14 @@ provision/<pkg>/...              ↔ tests/provision/test_...
 - 標準ライブラリや外部ライブラリ自身の動作追試
 - 例外メッセージの完全一致
 - 内部 private 関数をモックして戻り値を追試するテスト
+- 設定ファイル・Dockerfile・`compose.*.yaml`・`justfile`・シェルスクリプト・YAML の文言やキーをそのまま追試する静的ミラー / grep テスト（変更検出器）
+- 外部 OS・CLI ツール（Proxmox ホストの `qm`/`zpool`/`apt`、`install.sh` 周辺の `systemctl`/`restic`/`mountpoint` 等）の挙動をテスト内で勝手に仮定・シミュレートし、その自作出力を検証するテスト
+- コア層で検証済みの全ユースケースをアダプタ（Discord / CLI）越しにそのまま再演する重複テスト
 
 ## モック方針
 
-- 外部 I/O は `mlgate_core` が定義する差し替え口に対する**軽量な偽物（Fake）**で置き換える（インメモリ・呼び出し記録付き）
-- 内部の private 関数や `sqlite3` 自体はモックしない（SQLite は一時ファイルまたは `:memory:` の実 SQLite を使う）
+- 外部 I/O は `mlgate_core` が定義する差し替え口に対する**軽量な偽物（Fake）**で置き換える（インメモリ・呼び出し記録付き）。ただし Fake 側にプロダクション相当のロジック（通知フォールバック生成など）を再実装してそれを検証する循環テストを書かない
+- 内部の private 関数や `sqlite3` 自体はモックしない（SQLite は一時ファイルまたは `:memory:` の実 SQLite を使う）。実バイナリがローカルで決定的に実行できる場合（例: `ssh-keygen`）もモックせず実バイナリで検証する
 
 ## 関連
 

@@ -1,4 +1,4 @@
-"""Tests for ``HttpxMetricsClient`` and ``alerts/mlgate.rules.yml``."""
+"""Tests for ``HttpxMetricsClient``."""
 
 import json
 from datetime import UTC, datetime, timedelta
@@ -6,12 +6,9 @@ from pathlib import Path
 
 import httpx
 import pytest
-import yaml
 
 from mlgate_adapters.prometheus import HttpxMetricsClient
 from mlgate_core.types import AlertRuleFile, Node, NodeStorageMetric, Vm
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 class _StaticClock:
@@ -406,44 +403,3 @@ class TestHttpxMetricsClientQueriesAndAlerts:
             await client_with_reload.aclose()
 
         assert reloads == ["http://prometheus.local/-/reload"]
-
-
-class TestV2AlertRulesYaml:
-    def test_alerts_mlgate_rules_yml_defines_v2_rules(self):
-        rules_path = REPO_ROOT / "alerts" / "mlgate.rules.yml"
-        raw = yaml.safe_load(rules_path.read_text(encoding="utf-8"))
-        assert isinstance(raw, dict)
-        groups = raw["groups"]
-        assert len(groups) == 1
-        rules_by_name = {r["alert"]: r for r in groups[0]["rules"]}
-
-        assert set(rules_by_name) == {
-            "NodeDown",
-            "NodeStorageHigh",
-            "GpuTemperatureHigh",
-            "GpuPowerLimitExceeded",
-            "BackupStale",
-        }
-        assert 'job="pve_node"' in rules_by_name["NodeDown"]["expr"]
-        assert 'maintenance="false"' in rules_by_name["NodeDown"]["expr"]
-        assert rules_by_name["NodeDown"]["for"] == "5m"
-        assert rules_by_name["NodeDown"]["labels"]["severity"] == "critical"
-
-        storage_expr = rules_by_name["NodeStorageHigh"]["expr"]
-        assert 'job="pve_node"' in storage_expr
-        assert "mlgate_node_storage_used_bytes" in storage_expr
-        assert "0.85" in storage_expr
-        assert rules_by_name["NodeStorageHigh"]["labels"]["severity"] == "warning"
-
-        assert (
-            "mlgate_gpu_temperature_celsius > 85"
-            in rules_by_name["GpuTemperatureHigh"]["expr"]
-        )
-        assert rules_by_name["GpuTemperatureHigh"]["labels"]["severity"] == "warning"
-
-        assert (
-            "mlgate_backup_last_success_timestamp_seconds"
-            in rules_by_name["BackupStale"]["expr"]
-        )
-        assert "7200" in rules_by_name["BackupStale"]["expr"]
-        assert rules_by_name["BackupStale"]["labels"]["severity"] == "critical"

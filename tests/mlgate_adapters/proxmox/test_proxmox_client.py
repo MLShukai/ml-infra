@@ -16,7 +16,6 @@ from mlgate_adapters.proxmox import (
 )
 from mlgate_core.errors import ExternalServiceError
 from mlgate_core.machines import ExtraPoolDef, FlavorDef
-from mlgate_core.ports import Hypervisor
 from mlgate_core.scheduler import build_vm_firewall_rules
 from mlgate_core.types import CoreConfig, Node, NodeGpuInfo
 
@@ -147,10 +146,6 @@ class TestPveTokenStore:
 
 
 class TestHttpxProxmoxHypervisor:
-    def test_implements_hypervisor_protocol(self, tmp_path: Path):
-        hv: Hypervisor = HttpxProxmoxHypervisor(_token_store(tmp_path))
-        assert hv is not None
-
     async def test_create_vm_full_flow_with_upid_and_qga_polling(self, tmp_path: Path):
         calls: list[tuple[str, str, dict[str, object]]] = []
         task_polls = 0
@@ -994,9 +989,6 @@ class TestHttpxProxmoxHypervisor:
         assert creds.username == "alice"
         assert creds.ip == "192.168.249.15"
         assert creds.password == desk_stdin["password"]
-        assert creds.rdp_port == 3389
-        assert creds.sunshine_port == 47989
-        assert creds.sunshine_web_port == 47990
 
     async def test_enforce_gpu_power_limits_executes_qga_and_parses_result(
         self, tmp_path: Path

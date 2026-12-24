@@ -12,6 +12,7 @@ from mlgate_core.errors import (
     ValidationError,
 )
 from mlgate_core.machines import parse_machines_data
+from mlgate_core.ports import Registry
 from mlgate_core.types import Actor, CoreConfig
 from mlgate_core.usecases.users import register
 from mlgate_core.usecases.vms import (
@@ -30,7 +31,6 @@ from tests.mlgate_core.conftest import (
     FakeKeyInspector,
     FakeMetricsClient,
     FakeNotifier,
-    FakeRegistry,
     FakeSmbGateway,
     FakeTailscaleClient,
     make_node,
@@ -42,7 +42,7 @@ async def _register_user(
     discord_id: str,
     username: str,
     *,
-    registry: FakeRegistry,
+    registry: Registry,
     key_inspector: FakeKeyInspector,
     smb: FakeSmbGateway,
     tailscale: FakeTailscaleClient,
@@ -71,7 +71,7 @@ async def _register_user(
 class TestRequestAndRollback:
     async def test_request_best_fit_default_desktop_dm_block_and_rejects_raw(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
@@ -195,7 +195,7 @@ class TestRequestAndRollback:
 
     async def test_request_vm_max_per_user_queue_fallback_and_no_capable_node(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
@@ -301,7 +301,7 @@ class TestRequestAndRollback:
 
     async def test_request_vm_partial_failure_rolls_back_proxmox_ip_and_acl(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
@@ -350,7 +350,7 @@ class TestRequestAndRollback:
 class TestVmLifecycleStartExtendCloneDestroy:
     async def test_shutdown_start_with_flavor_change_identity_regen_and_guards(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
@@ -523,7 +523,7 @@ class TestVmLifecycleStartExtendCloneDestroy:
 
     async def test_start_queued_cancel_via_shutdown_and_extend_conflicts(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
@@ -671,7 +671,7 @@ class TestVmLifecycleStartExtendCloneDestroy:
 
     async def test_clone_destroy_and_desktop_control(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
@@ -873,7 +873,7 @@ class TestVmLifecycleStartExtendCloneDestroy:
 class TestDispatchQueueRollback:
     async def test_dispatch_queue_rolls_back_failed_item_and_continues_other_nodes(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
@@ -990,7 +990,7 @@ class TestDispatchQueueRollback:
 class TestPartialFailureRollbackRegressions:
     async def test_start_vm_configure_guest_failure_shuts_down_vm_and_detaches_gpus(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
@@ -1063,7 +1063,7 @@ class TestPartialFailureRollbackRegressions:
 
     async def test_dispatch_queue_start_queued_configure_guest_failure_shuts_down_vm(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
@@ -1127,7 +1127,7 @@ class TestPartialFailureRollbackRegressions:
 
     async def test_clone_vm_partial_failure_cleans_up_orphaned_proxmox_vm(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,

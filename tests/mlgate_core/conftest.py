@@ -1,12 +1,12 @@
 """Deterministic in-memory fakes and fixtures for ``tests/mlgate_core``."""
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 import pytest
 
+from mlgate_adapters.sqlite import SqliteRegistry
 from mlgate_core.machines import (
     ExtraPoolDef,
     ExtraPoolName,
@@ -15,11 +15,9 @@ from mlgate_core.machines import (
     MachinesConfig,
     NodeDef,
 )
-from mlgate_core.render import render_dm_blocked_fallback
+from mlgate_core.ports import Registry
 from mlgate_core.types import (
-    UNSET,
     AlertRuleFile,
-    AuditEvent,
     BackupResult,
     ClusterMetricsSnapshot,
     CoreConfig,
@@ -36,19 +34,13 @@ from mlgate_core.types import (
     NodeState,
     NodeStorageMetric,
     Notification,
-    SettingRecord,
     SmbAccountCredentials,
-    SshKey,
-    StatusMessageRecord,
     TailscaleInvite,
-    UnsetType,
     UpdateResult,
-    User,
     Vm,
     VmDiskUsage,
     VmImage,
     VmMetrics,
-    VmState,
 )
 from mlgate_core.usecases._common import MACHINES_CONFIG_STATE_KEY
 
@@ -65,443 +57,6 @@ class FakeClock:
     def advance(self, delta: timedelta) -> datetime:
         self._now = self._now + delta
         return self._now
-
-
-class FakeRegistry:
-    """In-memory ``Registry`` implementation mirroring v2 SQLite constraints."""
-
-    def __init__(self) -> None:
-        self._users: dict[int, User] = {}
-        self._next_user_id = 1
-        self._next_uid = 20000
-        self._ssh_keys: dict[int, SshKey] = {}
-        self._next_key_id = 1
-        self._nodes: dict[str, Node] = {}
-        self._vms: dict[int, Vm] = {}
-        self._next_vm_id = 1
-        self._settings: dict[tuple[str, str], SettingRecord] = {}
-        self._events: list[AuditEvent] = []
-        self._next_event_id = 1
-        self._status_messages: dict[tuple[str, int], StatusMessageRecord] = {}
-        self._bot_state: dict[str, str] = {}
-
-    # Users
-    def get_user_by_discord_id(self, discord_id: str) -> User | None:
-        for user in self._users.values():
-            if user.discord_id == discord_id and not user.deleted:
-                return user
-        return None
-
-    def get_user_by_username(self, username: str) -> User | None:
-        for user in self._users.values():
-            if user.username == username and not user.deleted:
-                return user
-        return None
-
-    def get_user_by_id(self, user_id: int) -> User | None:
-        return self._users.get(user_id)
-
-    def list_users(self, *, include_deleted: bool = False) -> list[User]:
-        return [u for u in self._users.values() if include_deleted or not u.deleted]
-
-    def list_due_deletions(self, now: datetime) -> list[User]:
-        return [
-            u
-            for u in self._users.values()
-            if not u.deleted and u.delete_at is not None and u.delete_at <= now
-        ]
-
-    def allocate_next_uid(self) -> int:
-        uid = self._next_uid
-        self._next_uid += 1
-        return uid
-
-    def ensure_uid_floor(self, min_next_uid: int) -> None:
-        if min_next_uid > self._next_uid:
-            self._next_uid = min_next_uid
-
-    def create_user(
-        self,
-        *,
-        discord_id: str,
-        username: str,
-        uid: int,
-        ts_email: str,
-        is_admin: bool,
-        created_at: datetime,
-    ) -> User:
-        user = User(
-            id=self._next_user_id,
-            discord_id=discord_id,
-            username=username,
-            uid=uid,
-            ts_email=ts_email,
-            is_admin=is_admin,
-            created_at=created_at,
-        )
-        self._users[user.id] = user
-        self._next_user_id += 1
-        self.ensure_uid_floor(uid + 1)
-        return user
-
-    def update_user_ts_email(self, user_id: int, ts_email: str) -> User:
-        updated = replace(self._users[user_id], ts_email=ts_email)
-        self._users[user_id] = updated
-        return updated
-
-    def update_user_admin(self, user_id: int, is_admin: bool) -> User:
-        updated = replace(self._users[user_id], is_admin=is_admin)
-        self._users[user_id] = updated
-        return updated
-
-    def schedule_user_deletion(self, user_id: int, delete_at: datetime) -> User:
-        updated = replace(self._users[user_id], delete_at=delete_at)
-        self._users[user_id] = updated
-        return updated
-
-    def restore_user(self, user_id: int) -> User:
-        updated = replace(
-            self._users[user_id], delete_at=None, deleted=False, deleted_at=None
-        )
-        self._users[user_id] = updated
-        return updated
-
-    def mark_user_deleted(self, user_id: int, deleted_at: datetime) -> User:
-        updated = replace(self._users[user_id], deleted=True, deleted_at=deleted_at)
-        self._users[user_id] = updated
-        return updated
-
-    # SSH keys
-    def list_ssh_keys(self, user_id: int) -> list[SshKey]:
-        return [k for k in self._ssh_keys.values() if k.user_id == user_id]
-
-    def add_ssh_key(
-        self,
-        *,
-        user_id: int,
-        key: str,
-        comment: str | None,
-        fingerprint: str,
-        added_at: datetime,
-    ) -> SshKey:
-        rec = SshKey(
-            id=self._next_key_id,
-            user_id=user_id,
-            key=key,
-            comment=comment,
-            fingerprint=fingerprint,
-            added_at=added_at,
-        )
-        self._ssh_keys[rec.id] = rec
-        self._next_key_id += 1
-        return rec
-
-    def delete_ssh_key(self, key_id: int) -> None:
-        self._ssh_keys.pop(key_id, None)
-
-    def delete_user_ssh_keys(self, user_id: int) -> None:
-        for kid in [k.id for k in self._ssh_keys.values() if k.user_id == user_id]:
-            del self._ssh_keys[kid]
-
-    # Nodes
-    def get_node(self, name: str) -> Node | None:
-        return self._nodes.get(name)
-
-    def get_node_by_mac(self, mac: str) -> Node | None:
-        cleaned = mac.strip().lower()
-        for node in self._nodes.values():
-            if node.mac and node.mac.lower() == cleaned:
-                return node
-        return None
-
-    def list_nodes(self, *, states: frozenset[NodeState] | None = None) -> list[Node]:
-        items = list(self._nodes.values())
-        if states is not None:
-            items = [n for n in items if n.state in states]
-        return sorted(items, key=lambda n: n.name)
-
-    def upsert_node(self, node: Node) -> Node:
-        self._nodes[node.name] = node
-        return node
-
-    def update_node_state(
-        self,
-        name: str,
-        state: NodeState,
-        *,
-        onboard_step: str | None = None,
-    ) -> Node:
-        n = self._nodes[name]
-        updated = replace(
-            n,
-            state=state,
-            onboard_step=onboard_step,
-        )
-        self._nodes[name] = updated
-        return updated
-
-    def set_node_install_locked(self, name: str, locked: bool) -> Node:
-        updated = replace(self._nodes[name], install_locked=locked)
-        self._nodes[name] = updated
-        return updated
-
-    def set_node_maintenance(self, name: str, maintenance: bool) -> Node:
-        updated = replace(self._nodes[name], maintenance=maintenance)
-        self._nodes[name] = updated
-        return updated
-
-    def update_node_inventory(self, name: str, inventory: NodeInventory) -> Node:
-        updated = replace(self._nodes[name], inventory=inventory)
-        self._nodes[name] = updated
-        return updated
-
-    def update_node_templates_rev(self, name: str, templates_rev: str) -> Node:
-        updated = replace(self._nodes[name], templates_rev=templates_rev)
-        self._nodes[name] = updated
-        return updated
-
-    def atomic_lock_node_for_install(
-        self, mac: str
-    ) -> tuple[Literal["ok", "locked", "unknown"], Node | None]:
-        node = self.get_node_by_mac(mac)
-        if node is None:
-            return "unknown", None
-        if node.install_locked:
-            return "locked", node
-        updated = replace(node, install_locked=True, state="installing")
-        self._nodes[node.name] = updated
-        return "ok", updated
-
-    # VMs
-    def get_vm_by_id(self, vm_id: int) -> Vm | None:
-        return self._vms.get(vm_id)
-
-    def get_vm_by_name(self, name: str) -> Vm | None:
-        for vm in self._vms.values():
-            if vm.name == name and vm.state != "destroyed":
-                return vm
-        return None
-
-    def list_vms(
-        self,
-        *,
-        user_id: int | None = None,
-        node: str | None = None,
-        states: frozenset[VmState] | None = None,
-        include_destroyed: bool = False,
-    ) -> list[Vm]:
-        items = list(self._vms.values())
-        if not include_destroyed:
-            items = [v for v in items if v.state != "destroyed"]
-        if user_id is not None:
-            items = [v for v in items if v.user_id == user_id]
-        if node is not None:
-            items = [v for v in items if v.node == node]
-        if states is not None:
-            items = [v for v in items if v.state in states]
-        return sorted(items, key=lambda v: v.id)
-
-    def list_live_vm_ips(self) -> set[str]:
-        return {v.ip for v in self._vms.values() if v.state != "destroyed"}
-
-    def list_live_vmids(self, node: str) -> set[int]:
-        return {
-            v.vmid
-            for v in self._vms.values()
-            if v.state != "destroyed" and v.node == node and v.vmid is not None
-        }
-
-    def create_vm(
-        self,
-        *,
-        name: str,
-        user_id: int,
-        node: str | None,
-        vmid: int | None,
-        ip: str,
-        flavor: str,
-        image: VmImage,
-        state: VmState,
-        assigned_gpus: tuple[str, ...] | None,
-        requested_duration_s: int,
-        queued_at: datetime | None,
-        started_at: datetime | None,
-        expires_at: datetime | None,
-        created_at: datetime,
-        needs_identity_regen: bool = False,
-    ) -> Vm:
-        vm = Vm(
-            id=self._next_vm_id,
-            name=name,
-            user_id=user_id,
-            node=node,
-            vmid=vmid,
-            ip=ip,
-            flavor=flavor,
-            image=image,
-            state=state,
-            assigned_gpus=assigned_gpus,
-            requested_duration_s=requested_duration_s,
-            queued_at=queued_at,
-            started_at=started_at,
-            expires_at=expires_at,
-            expiring_notified=False,
-            created_at=created_at,
-            destroyed_at=None,
-            needs_identity_regen=needs_identity_regen,
-        )
-        self._vms[vm.id] = vm
-        self._next_vm_id += 1
-        return vm
-
-    def update_vm(
-        self,
-        vm_id: int,
-        *,
-        node: str | None | UnsetType = UNSET,
-        vmid: int | None | UnsetType = UNSET,
-        flavor: str | UnsetType = UNSET,
-        state: VmState | UnsetType = UNSET,
-        assigned_gpus: tuple[str, ...] | None | UnsetType = UNSET,
-        requested_duration_s: int | UnsetType = UNSET,
-        queued_at: datetime | None | UnsetType = UNSET,
-        started_at: datetime | None | UnsetType = UNSET,
-        expires_at: datetime | None | UnsetType = UNSET,
-        expiring_notified: bool | UnsetType = UNSET,
-        destroyed_at: datetime | None | UnsetType = UNSET,
-        needs_identity_regen: bool | UnsetType = UNSET,
-    ) -> Vm:
-        vm = self._vms[vm_id]
-        updated = Vm(
-            id=vm.id,
-            name=vm.name,
-            user_id=vm.user_id,
-            node=vm.node if isinstance(node, UnsetType) else node,
-            vmid=vm.vmid if isinstance(vmid, UnsetType) else vmid,
-            ip=vm.ip,
-            flavor=vm.flavor if isinstance(flavor, UnsetType) else flavor,
-            image=vm.image,
-            state=vm.state if isinstance(state, UnsetType) else state,
-            assigned_gpus=(
-                vm.assigned_gpus
-                if isinstance(assigned_gpus, UnsetType)
-                else assigned_gpus
-            ),
-            requested_duration_s=(
-                vm.requested_duration_s
-                if isinstance(requested_duration_s, UnsetType)
-                else requested_duration_s
-            ),
-            queued_at=vm.queued_at if isinstance(queued_at, UnsetType) else queued_at,
-            started_at=(
-                vm.started_at if isinstance(started_at, UnsetType) else started_at
-            ),
-            expires_at=(
-                vm.expires_at if isinstance(expires_at, UnsetType) else expires_at
-            ),
-            expiring_notified=(
-                vm.expiring_notified
-                if isinstance(expiring_notified, UnsetType)
-                else expiring_notified
-            ),
-            created_at=vm.created_at,
-            destroyed_at=(
-                vm.destroyed_at if isinstance(destroyed_at, UnsetType) else destroyed_at
-            ),
-            needs_identity_regen=(
-                vm.needs_identity_regen
-                if isinstance(needs_identity_regen, UnsetType)
-                else needs_identity_regen
-            ),
-        )
-        self._vms[vm_id] = updated
-        return updated
-
-    def delete_vm_record(self, vm_id: int) -> None:
-        self._vms.pop(vm_id, None)
-
-    # Settings
-    def list_settings(
-        self, *, key: str | None = None, scope: str | None = None
-    ) -> list[SettingRecord]:
-        return [
-            r
-            for r in self._settings.values()
-            if (key is None or r.key == key) and (scope is None or r.scope == scope)
-        ]
-
-    def set_setting(
-        self,
-        *,
-        key: str,
-        scope: str,
-        value: str,
-        updated_by: int | None,
-        updated_at: datetime,
-    ) -> SettingRecord:
-        rec = SettingRecord(
-            key=key,
-            scope=scope,
-            value=value,
-            updated_by=updated_by,
-            updated_at=updated_at,
-        )
-        self._settings[(key, scope)] = rec
-        return rec
-
-    def delete_setting(self, key: str, scope: str) -> bool:
-        return self._settings.pop((key, scope), None) is not None
-
-    # Events
-    def record_event(
-        self,
-        *,
-        at: datetime,
-        kind: str,
-        user_id: int | None = None,
-        vm_id: int | None = None,
-        node: str | None = None,
-        payload: dict[str, object] | None = None,
-    ) -> AuditEvent:
-        ev = AuditEvent(
-            id=self._next_event_id,
-            at=at,
-            kind=kind,
-            user_id=user_id,
-            vm_id=vm_id,
-            node=node,
-            payload=payload,
-        )
-        self._events.append(ev)
-        self._next_event_id += 1
-        return ev
-
-    def list_events(self, *, limit: int = 100) -> list[AuditEvent]:
-        return list(reversed(self._events))[:limit]
-
-    # Status messages & bot state
-    def get_status_message(
-        self, channel_id: str, page_index: int
-    ) -> StatusMessageRecord | None:
-        return self._status_messages.get((channel_id, page_index))
-
-    def list_status_messages(self, channel_id: str) -> list[StatusMessageRecord]:
-        return [r for r in self._status_messages.values() if r.channel_id == channel_id]
-
-    def upsert_status_message(self, record: StatusMessageRecord) -> None:
-        self._status_messages[(record.channel_id, record.page_index)] = record
-
-    def delete_status_message(self, channel_id: str, page_index: int) -> None:
-        self._status_messages.pop((channel_id, page_index), None)
-
-    def get_bot_state(self, key: str) -> str | None:
-        return self._bot_state.get(key)
-
-    def set_bot_state(self, key: str, value: str | None) -> None:
-        if value is None:
-            self._bot_state.pop(key, None)
-        else:
-            self._bot_state[key] = value
 
 
 class FakeHypervisor:
@@ -1015,10 +570,11 @@ class FakeNodeProvisioner:
 
 
 class FakeNotifier:
-    """In-memory ``Notifier`` with configurable DM-block simulation and `#ml-general` fallback."""
+    """In-memory ``Notifier`` recording deliveries and configurable DM-block rejections."""
 
     def __init__(self) -> None:
         self.sent: list[Notification] = []
+        self.blocked_dms: list[Notification] = []
         self.edited: list[tuple[str, str, DiscordMessage]] = []
         self.dm_allowed: dict[str, bool] = {}
         self.deleted_messages: set[str] = set()
@@ -1032,17 +588,7 @@ class FakeNotifier:
         if notification.destination.startswith("dm:"):
             target_id = notification.destination.removeprefix("dm:")
             if not self.dm_allowed.get(target_id, True):
-                if notification.fallback_on_dm_block:
-                    fallback_id = notification.fallback_discord_id or target_id
-                    self.sent.append(
-                        Notification(
-                            destination="channel:general",
-                            kind="dm_blocked_fallback",
-                            message=render_dm_blocked_fallback(fallback_id),
-                            target_user_discord_id=fallback_id,
-                        )
-                    )
-                    self._next_msg_id += 1
+                self.blocked_dms.append(notification)
                 return None
         self.sent.append(notification)
         msg_id = f"msg-{self._next_msg_id}"
@@ -1276,7 +822,7 @@ def sample_machines_config() -> MachinesConfig:
 
 
 def seed_machines_config(
-    registry: FakeRegistry, cfg: MachinesConfig | None = None
+    registry: Registry, cfg: MachinesConfig | None = None
 ) -> MachinesConfig:
     """Persist ``MachinesConfig`` JSON into ``registry`` ``bot_state``."""
     resolved = cfg or sample_machines_config()
@@ -1290,8 +836,12 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def registry() -> FakeRegistry:
-    return FakeRegistry()
+def registry() -> Iterator[SqliteRegistry]:
+    reg = SqliteRegistry(":memory:")
+    try:
+        yield reg
+    finally:
+        reg.close()
 
 
 @pytest.fixture
@@ -1373,36 +923,3 @@ def gpu_types(machines_config: MachinesConfig) -> dict[str, GpuTypeDef]:
 @pytest.fixture
 def flavors(machines_config: MachinesConfig) -> dict[str, FlavorDef]:
     return machines_config.flavors
-
-
-@pytest.fixture
-def nodes() -> dict[str, Node]:
-    return {
-        "gpu-01": make_node(
-            "gpu-01",
-            ip="192.168.250.21",
-            mac="aa:bb:cc:dd:ee:01",
-            gpus={"rtx4090": 2},
-            extra_pools={
-                "fast": ExtraPoolDef(
-                    name="fast", device="/dev/nvme1n1", kind="zfs", vm_quota_gb=200
-                )
-            },
-        ),
-        "gpu-02": make_node(
-            "gpu-02",
-            ip="192.168.250.22",
-            mac="aa:bb:cc:dd:ee:02",
-            gpus={"rtx4090": 4},
-            cpu_cores=64,
-            ram_gb=256,
-        ),
-        "amd-set": make_node(
-            "amd-set",
-            ip="192.168.250.23",
-            mac="aa:bb:cc:dd:ee:03",
-            install_disk="/dev/sda",
-            gpus={"radeon-pro": 1, "mi100": 1},
-            allow_flavors=("radeon-set",),
-        ),
-    }
