@@ -1,6 +1,7 @@
 """Control-plane self-updater implementing ``mlgate_core.ports.SelfUpdater``."""
 
 import asyncio
+import signal
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import cast
@@ -15,6 +16,9 @@ from mlgate_core.types import DiscordMessage, Node, Notification, UpdateResult
 
 _LAST_FAILED_COMMIT_KEY = "last_failed_commit"
 _LAST_UPDATED_COMMIT_KEY = "last_updated_commit"
+_SELF_RESTART_OK_CODES: frozenset[int] = frozenset(
+    {0, -int(signal.SIGTERM), 128 + int(signal.SIGTERM)}
+)
 type SmokeCheckFn = Callable[[], Awaitable[bool]]
 
 
@@ -164,12 +168,12 @@ class GitSelfUpdater:
 
             sync_res = await asyncio.to_thread(
                 self._cmd.run,
-                ["uv", "sync", "--frozen"],
+                ["uv", "sync", "--frozen", "--no-dev"],
                 cwd=self._repo_dir,
             )
             if sync_res.returncode != 0:
                 err = sync_res.stderr.strip() or sync_res.stdout.strip()
-                raise RuntimeError(f"uv sync --frozen failed: {err}")
+                raise RuntimeError(f"uv sync --frozen --no-dev failed: {err}")
 
             self._registry.run_migrations()
 
@@ -190,14 +194,19 @@ class GitSelfUpdater:
             )
 
             if self._restart_service:
+                # Use --no-block so systemctl queues the restart and returns
+                # immediately instead of being killed by systemd's SIGTERM to
+                # this cgroup and triggering a spurious rollback. Also treat
+                # SIGTERM exit codes as a successful self-restart race.
                 restart_res = await asyncio.to_thread(
                     self._cmd.run,
-                    ["systemctl", "restart", self._service_name],
+                    ["systemctl", "restart", "--no-block", self._service_name],
                 )
-                if restart_res.returncode != 0:
+                if restart_res.returncode not in _SELF_RESTART_OK_CODES:
                     err = restart_res.stderr.strip() or restart_res.stdout.strip()
                     raise RuntimeError(
-                        f"systemctl restart {self._service_name} failed: {err}"
+                        f"systemctl restart {self._service_name} failed "
+                        f"(rc={restart_res.returncode}): {err}"
                     )
 
         except Exception as exc:
@@ -208,7 +217,7 @@ class GitSelfUpdater:
                 )
                 await asyncio.to_thread(
                     self._cmd.run,
-                    ["uv", "sync", "--frozen"],
+                    ["uv", "sync", "--frozen", "--no-dev"],
                     cwd=self._repo_dir,
                 )
             await asyncio.to_thread(self._registry.restore_from, backup_path)

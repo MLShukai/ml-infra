@@ -48,6 +48,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Fixed `GitSelfUpdater` spuriously rolling back during self-restart (`src/mlgate_adapters/git/updater.py`)**:
+  - Pass `--no-block` to `systemctl restart ml-gate.service` and accept `SIGTERM` exit codes (`-15` / `143`) so systemd terminating the cgroup during self-restart no longer triggers a rollback to the previous commit and marks the new commit in `last_failed_commit`.
+  - Pass `--no-dev` to `uv sync --frozen` during self-update and rollback to match `install.sh`.
 - **Use Proxmox PCI resource mappings for API-token GPU passthrough (`src/mlgate_adapters/proxmox/client.py`, `e2e/provision-cluster.sh`)**:
   - Automatically ensure per-GPU entries under `/cluster/mapping/pci` (`mlgate-gpu-<pci-addr>`) before `create_vm` and `start_vm` and attach GPUs via `hostpci<N>: mapping=<id>,pcie=1` instead of raw PCI addresses, fixing Proxmox VE 8/9 `500 only root can set 'hostpci0' config for non-mapped devices` errors under API token authentication without requiring node re-onboarding.
   - Virtualized `/cluster/mapping/pci` endpoints in `e2e/provision-cluster.sh`'s `pve-e2e-api-shim.py` to match the updated adapter contract.
