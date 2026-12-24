@@ -18,6 +18,60 @@ _PART_SUFFIX_RE = re.compile(r"^(?:/dev/(?:nvme\d+n\d+|mmcblk\d+|loop\d+))p\d+$"
 _SCSI_PART_RE = re.compile(r"^(/dev/(?:sd|vd|hd|xvd)[a-z]+)\d+$")
 _BY_ID_PART_RE = re.compile(r"^(/dev/disk/by-[^/]+/.+)-part\d+$")
 
+_MIB = 1024 * 1024
+_LVM_EXTENT_MIB = 4
+_LVMTHIN_SAFETY_MIB = 128
+_LVMTHIN_MIN_META_MIB = 1024
+_LVMTHIN_MAX_META_MIB = 16 * 1024
+_LVMTHIN_SMALL_VG_THRESHOLD_MIB = 8 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class LvmThinLayout:
+    """Computed LVM thin-pool data and metadata LV sizes in MiB."""
+
+    data_mib: int
+    metadata_mib: int
+
+
+def compute_lvmthin_layout(vg_free_bytes: int) -> LvmThinLayout:
+    """Compute Proxmox-compatible LVM thin-pool data and metadata sizes.
+
+    Mirrors ``PVE::API2::Disks::LVMThin`` sizing: reserves 1% for metadata
+    (clamped to 1 GiB..16 GiB on production disks >= 8 GiB, or 4 MiB..1 GiB
+    on smaller test disks) and subtracts 3x metadata (``tmeta`` + ``pmspare``
+    + ``lvconvert --repair`` headroom) so multi-TB HDD pools avoid oversized
+    8 MiB chunks while keeping repair capacity in the VG.
+    """
+    vg_free_mib = vg_free_bytes // _MIB
+    if vg_free_mib < 4 * _LVM_EXTENT_MIB:
+        raise StateError(
+            f"LVM VG free space ({vg_free_bytes} bytes) is too small for a thin pool"
+        )
+
+    if vg_free_mib >= _LVMTHIN_SMALL_VG_THRESHOLD_MIB:
+        usable_mib = vg_free_mib - _LVMTHIN_SAFETY_MIB
+        raw_meta_mib = max(
+            _LVMTHIN_MIN_META_MIB,
+            min(_LVMTHIN_MAX_META_MIB, usable_mib // 100),
+        )
+    else:
+        usable_mib = vg_free_mib
+        raw_meta_mib = max(
+            _LVM_EXTENT_MIB,
+            min(_LVMTHIN_MIN_META_MIB, usable_mib // 100),
+        )
+
+    metadata_mib = max(
+        _LVM_EXTENT_MIB, (raw_meta_mib // _LVM_EXTENT_MIB) * _LVM_EXTENT_MIB
+    )
+    data_mib = ((usable_mib - 3 * metadata_mib) // _LVM_EXTENT_MIB) * _LVM_EXTENT_MIB
+    if data_mib <= 0:
+        raise StateError(
+            f"LVM VG free space ({vg_free_bytes} bytes) is too small for a thin pool"
+        )
+    return LvmThinLayout(data_mib=data_mib, metadata_mib=metadata_mib)
+
 
 @dataclass(frozen=True, slots=True)
 class _LsblkNode:
@@ -465,9 +519,25 @@ async def _ensure_lvmthin_hdd_pool(
             f"vgcreate hdd {q_dev}",
             error_context="Failed to create LVM VG 'hdd'",
         )
+        vg_free_res = await run_checked(
+            runner,
+            "vgs --noheadings --nosuffix --units b -o vg_free hdd",
+            error_context="Failed to query free space on LVM VG 'hdd'",
+        )
+        raw_vg_free = vg_free_res.stdout.strip()
+        try:
+            vg_free_bytes = int(raw_vg_free)
+        except ValueError as exc:
+            raise ExternalServiceError(
+                f"Unexpected vgs vg_free output for 'hdd': {raw_vg_free!r}"
+            ) from exc
+        layout = compute_lvmthin_layout(vg_free_bytes)
         await run_checked(
             runner,
-            "lvcreate --type thin-pool -l 100%FREE -n hdd hdd",
+            (
+                f"lvcreate --type thin-pool -L {layout.data_mib}M "
+                f"--poolmetadatasize {layout.metadata_mib}M -n hdd hdd"
+            ),
             error_context="Failed to create LVM thin-pool 'hdd/hdd'",
         )
 

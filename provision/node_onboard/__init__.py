@@ -27,8 +27,10 @@ from provision.node_onboard.scripts import (
 )
 from provision.node_onboard.ssh import AsyncSshRunner, SshResult, SshRunner
 from provision.node_onboard.storage import (
+    LvmThinLayout,
     RealpathFn,
     check_safe_extra_disk,
+    compute_lvmthin_layout,
     ensure_extra_pools,
     parse_rpool_devices,
 )
@@ -52,6 +54,7 @@ __all__ = [
     "AsyncSshRunner",
     "GPU_UNLOCK_COMMIT",
     "GPU_UNLOCK_REPO_URL",
+    "LvmThinLayout",
     "ProxmoxNodeProvisioner",
     "RealpathFn",
     "SleepFn",
@@ -60,6 +63,7 @@ __all__ = [
     "SshRunnerFactory",
     "TemplateSpec",
     "check_safe_extra_disk",
+    "compute_lvmthin_layout",
     "configure_vfio",
     "detect_cpu_vendor",
     "ensure_extra_pools",
