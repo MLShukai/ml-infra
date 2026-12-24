@@ -1,14 +1,20 @@
 """SSH command runner protocol and ``asyncssh`` implementation for node onboarding."""
 
+import asyncio
+import logging
 import posixpath
 import shlex
+import time
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 import asyncssh
 
 from mlgate_core.errors import ExternalServiceError
+
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +102,33 @@ async def run_checked(
         )
         raise ExternalServiceError(f"{error_context}: {detail}")
     return result
+
+
+async def run_with_heartbeat(
+    awaitable: Awaitable[_T],
+    *,
+    label: str,
+    logger: logging.Logger,
+    interval_s: float = 30.0,
+) -> _T:
+    """Await ``awaitable`` while periodically logging elapsed progress."""
+    started = time.monotonic()
+
+    async def _heartbeat() -> None:
+        while True:
+            await asyncio.sleep(interval_s)
+            elapsed = int(time.monotonic() - started)
+            logger.info("%s... still running (%ds elapsed)", label, elapsed)
+
+    hb_task = asyncio.create_task(_heartbeat())
+    try:
+        return await awaitable
+    finally:
+        hb_task.cancel()
+        try:
+            await hb_task
+        except asyncio.CancelledError:
+            pass
 
 
 async def write_remote_file(

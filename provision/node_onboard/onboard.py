@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 import shlex
 from collections import Counter, defaultdict
@@ -18,11 +19,14 @@ from provision.node_onboard.ssh import (
     AsyncSshRunner,
     SshRunner,
     run_checked,
+    run_with_heartbeat,
     write_remote_file,
 )
 from provision.node_onboard.storage import ensure_extra_pools
 from provision.node_onboard.templates import ensure_templates
 from provision.node_onboard.vfio import configure_vfio
+
+_LOGGER = logging.getLogger("provision.node_onboard")
 
 type SshRunnerFactory = Callable[[Node], SshRunner]
 type SleepFn = Callable[[float], Awaitable[None]]
@@ -347,6 +351,9 @@ class ProxmoxNodeProvisioner:
         )
 
     async def _wait_for_node_recovery(self, runner: SshRunner, node: Node) -> None:
+        _LOGGER.info(
+            "[%s] Waiting for node to reboot and Proxmox API to recover...", node.name
+        )
         slept = 0.0
         # Give the remote host a brief moment to initiate reboot before polling
         await self._sleep(min(self._reboot_poll_interval_s, 1.0))
@@ -358,6 +365,7 @@ class ProxmoxNodeProvisioner:
                         f"pvesh get /nodes/{shlex.quote(node.name)}/status"
                     )
                     if api_res.exit_status == 0:
+                        _LOGGER.info("[%s] Node recovered after reboot.", node.name)
                         return
             except ExternalServiceError:
                 pass
@@ -396,12 +404,16 @@ class ProxmoxNodeProvisioner:
             "systemctl enable --now pve-firewall",
             error_context="Failed to enable pve-firewall",
         )
-        await run_checked(
-            runner,
-            "command -v prometheus-node-exporter >/dev/null 2>&1 "
-            "|| (apt-get update -o DPkg::Lock::Timeout=180 "
-            "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y prometheus-node-exporter)",
-            error_context="Failed to install prometheus-node-exporter",
+        await run_with_heartbeat(
+            run_checked(
+                runner,
+                "command -v prometheus-node-exporter >/dev/null 2>&1 "
+                "|| (apt-get update -o DPkg::Lock::Timeout=180 "
+                "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y prometheus-node-exporter)",
+                error_context="Failed to install prometheus-node-exporter",
+            ),
+            label=f"[{node.name}] Installing prometheus-node-exporter",
+            logger=_LOGGER,
         )
         await run_checked(
             runner,
@@ -433,6 +445,12 @@ class ProxmoxNodeProvisioner:
         smoke_vmid = _pick_smoke_vmid(qm_list.stdout)
         smoke_name = f"mlgate-smoke-{node.name}"
 
+        _LOGGER.info(
+            "[%s] Smoke test: cloning VM %d from template %d...",
+            node.name,
+            smoke_vmid,
+            source_vmid,
+        )
         await run_checked(
             runner,
             (
@@ -454,6 +472,11 @@ class ProxmoxNodeProvisioner:
                 f"qm set {smoke_vmid} {' '.join(set_args)}",
                 error_context="Smoke test disk/GPU attachment failed",
             )
+            _LOGGER.info(
+                "[%s] Smoke test: starting VM %d and waiting for QEMU Guest Agent...",
+                node.name,
+                smoke_vmid,
+            )
             await run_checked(
                 runner,
                 f"qm start {smoke_vmid}",
@@ -464,6 +487,11 @@ class ProxmoxNodeProvisioner:
             while True:
                 ping_res = await runner.run(f"qm guest cmd {smoke_vmid} ping")
                 if ping_res.exit_status == 0:
+                    _LOGGER.info(
+                        "[%s] Smoke test: VM %d QGA ping succeeded; shutting down...",
+                        node.name,
+                        smoke_vmid,
+                    )
                     break
                 if slept >= self._smoke_qga_timeout_s:
                     raise ExternalServiceError(
@@ -501,12 +529,21 @@ class ProxmoxNodeProvisioner:
             if on_step is not None:
                 on_step(step)
 
+        _LOGGER.info(
+            "[%s] Step 1/7: api_token (API token, APT repos, chrony)", node.name
+        )
         _emit("api_token")
         await self._ensure_api_token_and_base(runner, node)
 
+        _LOGGER.info(
+            "[%s] Step 2/7: storage (extra pools: %s)",
+            node.name,
+            ", ".join(sorted(node_def.extra_pools)) or "none",
+        )
         _emit("storage")
         await ensure_extra_pools(runner, node_def)
 
+        _LOGGER.info("[%s] Step 3/7: vfio (IOMMU, VFIO, gpu-unlock)", node.name)
         _emit("vfio")
         await configure_vfio(
             runner,
@@ -515,18 +552,33 @@ class ProxmoxNodeProvisioner:
             gpu_types=gpu_types,
         )
 
+        _LOGGER.info(
+            "[%s] Step 4/7: inventory (probing GPUs and IOMMU groups)", node.name
+        )
         _emit("inventory")
         inventory = await self._hypervisor.probe_node_inventory(
             node, pci_devices=node_def.pci_devices
         )
         validate_node_inventory(inventory, node_def, flavors)
+        _LOGGER.info(
+            "[%s] Inventory verified: %d CPU cores, %d GiB RAM, %d GPU(s)",
+            node.name,
+            inventory.cpu_cores,
+            inventory.ram_gb,
+            len(inventory.gpus),
+        )
 
+        _LOGGER.info("[%s] Step 5/7: firewall (pve-firewall, node_exporter)", node.name)
         _emit("firewall")
         await self._configure_firewall_and_monitoring(runner, node)
 
+        _LOGGER.info("[%s] Step 6/7: templates (Debian 13 VM templates)", node.name)
         _emit("templates")
         built_templates = await ensure_templates(runner, node_def, gpu_types)
 
+        _LOGGER.info(
+            "[%s] Step 7/7: smoke_test (temporary VM boot & QGA ping)", node.name
+        )
         _emit("smoke_test")
         await self._run_smoke_test(
             runner,
@@ -535,5 +587,6 @@ class ProxmoxNodeProvisioner:
             inventory,
             tuple(spec.vmid for spec in built_templates),
         )
+        _LOGGER.info("[%s] Onboarding completed successfully.", node.name)
 
         return inventory

@@ -1,5 +1,6 @@
 """Debian 13 (Trixie) Proxmox VM template selection and idempotent builder."""
 
+import logging
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -19,7 +20,14 @@ from provision.node_onboard.scripts import (
     render_nvidia_modprobe_conf,
     render_sshd_dropin,
 )
-from provision.node_onboard.ssh import SshRunner, run_checked, write_remote_file
+from provision.node_onboard.ssh import (
+    SshRunner,
+    run_checked,
+    run_with_heartbeat,
+    write_remote_file,
+)
+
+_LOGGER = logging.getLogger("provision.node_onboard")
 
 _DEBIAN_13_IMG_URL = (
     "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
@@ -324,10 +332,18 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
     virt_cmd.extend(["--run", shlex.quote(customize_script)])
 
     try:
-        await run_checked(
-            runner,
-            " ".join(virt_cmd),
-            error_context=f"virt-customize failed for template {spec.name} ({vmid})",
+        _LOGGER.info("Template %d (%s): running virt-customize...", vmid, spec.name)
+        await run_with_heartbeat(
+            run_checked(
+                runner,
+                " ".join(virt_cmd),
+                error_context=f"virt-customize failed for template {spec.name} ({vmid})",
+            ),
+            label=f"Template {vmid} ({spec.name}) virt-customize",
+            logger=_LOGGER,
+        )
+        _LOGGER.info(
+            "Template %d (%s): creating VM and importing disk...", vmid, spec.name
         )
         await run_checked(
             runner,
@@ -340,10 +356,14 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
             ),
             error_context=f"qm create failed for template {spec.name} ({vmid})",
         )
-        await run_checked(
-            runner,
-            f"qm importdisk {vmid} {shlex.quote(work_img)} local-zfs",
-            error_context=f"qm importdisk failed for template {spec.name} ({vmid})",
+        await run_with_heartbeat(
+            run_checked(
+                runner,
+                f"qm importdisk {vmid} {shlex.quote(work_img)} local-zfs",
+                error_context=f"qm importdisk failed for template {spec.name} ({vmid})",
+            ),
+            label=f"Template {vmid} ({spec.name}) qm importdisk",
+            logger=_LOGGER,
         )
         await run_checked(
             runner,
@@ -361,6 +381,7 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
             f"qm template {vmid}",
             error_context=f"qm template failed for {spec.name} ({vmid})",
         )
+        _LOGGER.info("Template %d (%s): ready.", vmid, spec.name)
     finally:
         await runner.run(
             f"rm -f {shlex.quote(work_img)} {shlex.quote(customize_script)}"
@@ -383,27 +404,55 @@ async def ensure_templates(
         missing_specs.append(spec)
 
     if not missing_specs:
+        _LOGGER.info(
+            "All required templates (%s) are already up to date.",
+            ", ".join(str(s.vmid) for s in specs),
+        )
         return specs
 
-    await run_checked(
-        runner,
-        "command -v virt-customize >/dev/null 2>&1 "
-        "|| (apt-get update -o DPkg::Lock::Timeout=180 "
-        "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y libguestfs-tools)",
-        error_context="Failed to ensure libguestfs-tools on Proxmox host",
+    _LOGGER.info(
+        "Templates to build (%d/%d): %s",
+        len(missing_specs),
+        len(specs),
+        ", ".join(f"{s.vmid}({s.name})" for s in missing_specs),
     )
-    await run_checked(
-        runner,
-        (
-            f"install -d -m 0755 /var/lib/vz/template/iso && "
-            f"(test -s {shlex.quote(_BASE_IMG_PATH)} "
-            f"|| curl -fsSL -o {shlex.quote(_BASE_IMG_PATH)} {shlex.quote(_DEBIAN_13_IMG_URL)})"
+    _LOGGER.info("Ensuring libguestfs-tools on Proxmox host...")
+    await run_with_heartbeat(
+        run_checked(
+            runner,
+            "command -v virt-customize >/dev/null 2>&1 "
+            "|| (apt-get update -o DPkg::Lock::Timeout=180 "
+            "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y libguestfs-tools)",
+            error_context="Failed to ensure libguestfs-tools on Proxmox host",
         ),
-        error_context="Failed to download Debian 13 Cloud Image",
+        label="Installing libguestfs-tools",
+        logger=_LOGGER,
     )
+    _LOGGER.info("Ensuring Debian 13 Cloud Image (%s)...", _BASE_IMG_PATH)
+    await run_with_heartbeat(
+        run_checked(
+            runner,
+            (
+                f"install -d -m 0755 /var/lib/vz/template/iso && "
+                f"(test -s {shlex.quote(_BASE_IMG_PATH)} "
+                f"|| curl -fsSL -o {shlex.quote(_BASE_IMG_PATH)} {shlex.quote(_DEBIAN_13_IMG_URL)})"
+            ),
+            error_context="Failed to download Debian 13 Cloud Image",
+        ),
+        label="Downloading Debian 13 Cloud Image",
+        logger=_LOGGER,
+    )
+    _LOGGER.info("Staging guest-init assets on Proxmox host...")
     await _stage_host_assets(runner)
 
-    for spec in missing_specs:
+    for idx, spec in enumerate(missing_specs, start=1):
+        _LOGGER.info(
+            "Building template %d/%d: %d (%s)...",
+            idx,
+            len(missing_specs),
+            spec.vmid,
+            spec.name,
+        )
         await _build_single_template(runner, spec)
 
     return specs

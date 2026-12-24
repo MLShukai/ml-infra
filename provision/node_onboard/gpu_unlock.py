@@ -1,9 +1,17 @@
 """Proxmox VE host-side ``Zagitta/gpu-unlock`` provisioning for RTX 3000/4000 GPUs."""
 
+import logging
 import re
 import shlex
 
-from provision.node_onboard.ssh import SshRunner, run_checked, write_remote_file
+from provision.node_onboard.ssh import (
+    SshRunner,
+    run_checked,
+    run_with_heartbeat,
+    write_remote_file,
+)
+
+_LOGGER = logging.getLogger("provision.node_onboard")
 
 GPU_UNLOCK_REPO_URL = "https://github.com/Zagitta/gpu-unlock.git"
 # Pinned Zagitta/gpu-unlock v2.0.0 commit for reproducible Debian/Proxmox builds.
@@ -204,29 +212,40 @@ async def ensure_gpu_unlock_installed(
     Returns ``True`` if packages were built/installed, ``False`` if already up to date.
     """
     if await _is_installed_at_commit(runner, commit):
+        _LOGGER.info("gpu-unlock already installed at %s; skipping build.", commit[:12])
         return False
 
-    await run_checked(
-        runner,
-        "apt-get update -o DPkg::Lock::Timeout=180 "
-        "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y "
-        "--no-install-recommends git make build-essential dpkg-dev debhelper "
-        "dh-sequence-dkms dkms python3 zstd xz-utils ca-certificates",
-        error_context="Failed to install gpu-unlock build dependencies on Proxmox host",
+    _LOGGER.info("Installing gpu-unlock build dependencies and kernel headers...")
+    await run_with_heartbeat(
+        run_checked(
+            runner,
+            "apt-get update -o DPkg::Lock::Timeout=180 "
+            "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y "
+            "--no-install-recommends git make build-essential dpkg-dev debhelper "
+            "dh-sequence-dkms dkms python3 zstd xz-utils ca-certificates",
+            error_context="Failed to install gpu-unlock build dependencies on Proxmox host",
+        ),
+        label="Installing gpu-unlock build dependencies",
+        logger=_LOGGER,
     )
-    await run_checked(
-        runner,
-        "DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y --no-install-recommends "
-        '"proxmox-headers-$(uname -r)" proxmox-default-headers '
-        "|| DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y --no-install-recommends "
-        '"pve-headers-$(uname -r)" pve-headers',
-        error_context="Failed to install Proxmox kernel headers for gpu-unlock DKMS",
+    await run_with_heartbeat(
+        run_checked(
+            runner,
+            "DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y --no-install-recommends "
+            '"proxmox-headers-$(uname -r)" proxmox-default-headers '
+            "|| DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y --no-install-recommends "
+            '"pve-headers-$(uname -r)" pve-headers',
+            error_context="Failed to install Proxmox kernel headers for gpu-unlock DKMS",
+        ),
+        label="Installing Proxmox kernel headers",
+        logger=_LOGGER,
     )
 
     q_state = shlex.quote(_STATE_DIR)
     q_src = shlex.quote(_SRC_DIR)
     q_repo = shlex.quote(repo_url)
     q_commit = shlex.quote(commit)
+    _LOGGER.info("Fetching gpu-unlock sources (%s)...", commit[:12])
     await run_checked(
         runner,
         f"install -d -m 0755 {q_state} && "
@@ -244,18 +263,28 @@ async def ensure_gpu_unlock_installed(
     )
 
     q_cache = shlex.quote(_CACHE_DIR)
-    await run_checked(
-        runner,
-        f"make -C {q_src} CACHE={q_cache} deb",
-        error_context="Failed to build gpu-unlock Debian packages",
+    _LOGGER.info("Building gpu-unlock Debian packages...")
+    await run_with_heartbeat(
+        run_checked(
+            runner,
+            f"make -C {q_src} CACHE={q_cache} deb",
+            error_context="Failed to build gpu-unlock Debian packages",
+        ),
+        label="Building gpu-unlock packages",
+        logger=_LOGGER,
     )
 
     q_deb_dir = shlex.quote(f"{_SRC_DIR}/build/deb")
-    await run_checked(
-        runner,
-        f"DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y --reinstall "
-        f"{q_deb_dir}/gpu-unlock-firmware_*.deb {q_deb_dir}/gpu-unlock-dkms_*.deb",
-        error_context="Failed to install gpu-unlock Debian packages",
+    _LOGGER.info("Installing gpu-unlock DKMS packages...")
+    await run_with_heartbeat(
+        run_checked(
+            runner,
+            f"DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y --reinstall "
+            f"{q_deb_dir}/gpu-unlock-firmware_*.deb {q_deb_dir}/gpu-unlock-dkms_*.deb",
+            error_context="Failed to install gpu-unlock Debian packages",
+        ),
+        label="Installing gpu-unlock DKMS packages",
+        logger=_LOGGER,
     )
     await run_checked(
         runner,

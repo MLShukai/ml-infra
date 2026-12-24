@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import logging
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import fields, is_dataclass
@@ -1175,6 +1176,23 @@ def main(
         _emit_error(exc, json_mode=json_mode, out=out, err=err)
         return 2
 
+    onboard_log_handler: logging.Handler | None = None
+    onboard_logger = logging.getLogger("provision.node_onboard")
+    prev_onboard_level = onboard_logger.level
+    prev_onboard_propagate = onboard_logger.propagate
+    if (
+        not json_mode
+        and getattr(args, "command", None) == "node"
+        and getattr(args, "node_command", None) == "onboard"
+    ):
+        onboard_log_handler = logging.StreamHandler(err)
+        onboard_log_handler.setFormatter(
+            logging.Formatter("%(asctime)s [onboard] %(message)s", datefmt="%H:%M:%S")
+        )
+        onboard_logger.addHandler(onboard_log_handler)
+        onboard_logger.setLevel(logging.INFO)
+        onboard_logger.propagate = False
+
     try:
         _validate_actor_flags(args, settings)
         cmd = cast(str, args.command)
@@ -1215,6 +1233,11 @@ def main(
     except Exception as exc:
         _emit_error(exc, json_mode=json_mode, out=out, err=err)
         return 1
+    finally:
+        if onboard_log_handler is not None:
+            onboard_logger.removeHandler(onboard_log_handler)
+            onboard_logger.setLevel(prev_onboard_level)
+            onboard_logger.propagate = prev_onboard_propagate
 
     if json_mode:
         out.write(
