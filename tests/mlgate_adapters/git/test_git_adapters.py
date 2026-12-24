@@ -1,9 +1,11 @@
 """Tests for ``LocalGitSource`` and ``GitSelfUpdater``."""
 
+import signal
 from pathlib import Path
 from typing import override
 
 import httpx
+import pytest
 
 from mlgate_adapters.git import GitSelfUpdater, LocalGitSource
 from mlgate_adapters.git.backup import CommandOutput
@@ -221,11 +223,100 @@ class TestGitSelfUpdater:
 
         flat_cmds = [c[0] for c in cmd.calls]
         assert ["git", "-C", str(repo), "checkout", "newsha111111"] in flat_cmds
-        assert ["uv", "sync", "--frozen"] in flat_cmds
-        assert ["systemctl", "restart", "ml-gate.service"] in flat_cmds
+        assert ["uv", "sync", "--frozen", "--no-dev"] in flat_cmds
+        assert ["systemctl", "restart", "--no-block", "ml-gate.service"] in flat_cmds
         assert len(notifier.sent) == 1
         assert "ml-gate" in notifier.sent[0].message.content
         assert "ml-gates" not in notifier.sent[0].message.content
+
+    @pytest.mark.parametrize(
+        "restart_rc", [-int(signal.SIGTERM), 128 + int(signal.SIGTERM)]
+    )
+    async def test_does_not_rollback_when_self_restart_exits_with_sigterm(
+        self, tmp_path: Path, restart_rc: int
+    ):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        reg = SqliteRegistry(tmp_path / "registry.db")
+        notifier = MemoryNotifier()
+
+        class _SigtermRestartCmdRunner(_FakeCmdRunner):
+            @override
+            def run(
+                self,
+                args: list[str] | tuple[str, ...],
+                *,
+                cwd: Path | None = None,
+                env: dict[str, str] | None = None,
+            ) -> CommandOutput:
+                arg_list = list(args)
+                if arg_list[:2] == ["systemctl", "restart"]:
+                    self.calls.append((arg_list, cwd))
+                    return CommandOutput(returncode=restart_rc, stdout="", stderr="")
+                return super().run(args, cwd=cwd, env=env)
+
+        cmd = _SigtermRestartCmdRunner(head_sha="oldsha000000")
+        updater = GitSelfUpdater(
+            repo_dir=repo,
+            registry=reg,
+            snapshot_dir=tmp_path / "snapshots",
+            notifier=notifier,
+            enabled=True,
+            restart_service=True,
+            cmd_runner=cmd,  # type: ignore[arg-type]
+        )
+        try:
+            res = await updater.check_and_update(
+                commit_sha="newsha111111",
+                active_nodes=[_make_active_node()],
+            )
+            assert res.updated is True
+            assert res.rolled_back is False
+            assert reg.get_bot_state("last_updated_commit") == "newsha111111"
+            assert reg.get_bot_state("last_failed_commit") is None
+        finally:
+            reg.close()
+
+        flat_cmds = [c[0] for c in cmd.calls]
+        assert ["git", "-C", str(repo), "checkout", "oldsha000000"] not in flat_cmds
+        assert len(notifier.sent) == 1
+
+    async def test_rolls_back_when_systemctl_restart_fails_with_nonzero_error(
+        self, tmp_path: Path
+    ):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        reg = SqliteRegistry(tmp_path / "registry.db")
+        notifier = MemoryNotifier()
+        cmd = _FakeCmdRunner(
+            head_sha="oldsha000000",
+            fail_prefixes=(("systemctl", "restart"),),
+        )
+        updater = GitSelfUpdater(
+            repo_dir=repo,
+            registry=reg,
+            snapshot_dir=tmp_path / "snapshots",
+            notifier=notifier,
+            enabled=True,
+            restart_service=True,
+            cmd_runner=cmd,  # type: ignore[arg-type]
+        )
+        try:
+            res = await updater.check_and_update(
+                commit_sha="badsha333333",
+                active_nodes=[_make_active_node()],
+            )
+            assert res.updated is False
+            assert res.rolled_back is True
+            assert res.error is not None
+            assert "systemctl restart" in res.error
+            assert reg.get_bot_state("last_failed_commit") == "badsha333333"
+        finally:
+            reg.close()
+
+        flat_cmds = [c[0] for c in cmd.calls]
+        assert ["git", "-C", str(repo), "checkout", "oldsha000000"] in flat_cmds
+        assert ["uv", "sync", "--frozen", "--no-dev"] in flat_cmds
 
     async def test_updates_even_when_git_source_already_fast_forwarded_head_and_notifies_before_restart(
         self, tmp_path: Path
@@ -326,7 +417,12 @@ class TestGitSelfUpdater:
 
         flat_cmds = [c[0] for c in cmd.calls]
         assert ["git", "-C", str(repo), "checkout", "oldsha000000"] in flat_cmds
-        assert ["systemctl", "restart", "ml-gate.service"] not in flat_cmds
+        assert [
+            "systemctl",
+            "restart",
+            "--no-block",
+            "ml-gate.service",
+        ] not in flat_cmds
         assert len(notifier.sent) == 2
         assert {n.destination for n in notifier.sent} == {
             "channel:admin",
