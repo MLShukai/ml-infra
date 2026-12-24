@@ -32,7 +32,7 @@
 |---|---|---|
 | `ml-gate` | `192.168.200.2`（Raspberry Pi） | Discord Bot、CLI（`mlgatectl`）、レジストリ（SQLite）、スケジューラ、Proxmox 無人導入 HTTP サーバー、Prometheus / Alertmanager、Tailscale Subnet Router を担う |
 | `ml-smb` | `192.168.200.3`（UGREEN NAS 上の Docker コンテナ） | 標準 Debian ベースの Samba コンテナ（macvlan で 10GbE 直結）。NAS ボリュームを直マウントし、`ml-gate` が発行する利用者別 SMB アカウントで各貸し出し VM に `~/nas` と `~/datasets` を提供する |
-| Proxmox VE API | 各物理ノード（`:8006`） | 単体ノードごとの VM クローン作成、追加ディスク（`fast` / `hdd`）作成、Cloud-Init 設定、PCIe GPU（`hostpci`）着脱、起動・停止・削除、QEMU Guest Agent 実行を担う |
+| Proxmox VE API | 各物理ノード（`:8006`） | 単体ノードごとの VM クローン作成、追加ディスク（`fast` / `hdd`）作成、Cloud-Init 設定、PCI Resource Mapping（`/cluster/mapping/pci`）経由での PCIe GPU（`hostpci`）着脱、起動・停止・削除、QEMU Guest Agent 実行を担う |
 | Tailscale API | クラウド | 利用者の Tailnet 招待と、稼働中 VM の IP に対する ACL の動的更新を行う |
 | NAS | `192.168.200.11`（UGREEN） | `ml-smb` のバックエンドストレージ（Btrfs 定期スナップショット有効）および `ml-gate` のバックアップ保存先 |
 | 遠隔の共有ディスク | 別拠点マシン（Tailscale 経由 SFTP） | `ml-gate` バックアップの 2 つ目の保存先 |

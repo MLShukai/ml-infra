@@ -459,6 +459,7 @@ from pathlib import Path
 
 UPSTREAM = "https://192.168.250.20:8006"
 STATE_FILE = Path("/run/pve-e2e-shim/hostpci.json")
+MAPPING_STATE_FILE = Path("/run/pve-e2e-shim/pci-mappings.json")
 LOCK = threading.Lock()
 VIRTUAL_GPUS = [
     {
@@ -484,6 +485,8 @@ HOSTPCI_KEY_RE = re.compile(r"^hostpci\d+$")
 CONFIG_PATH_RE = re.compile(r"^/api2/json/nodes/([^/]+)/qemu/(\d+)/config$")
 VM_PATH_RE = re.compile(r"^/api2/json/nodes/([^/]+)/qemu/(\d+)$")
 PCI_PATH_RE = re.compile(r"^/api2/json/nodes/([^/]+)/hardware/pci$")
+PCI_MAPPING_LIST_PATH = "/api2/json/cluster/mapping/pci"
+PCI_MAPPING_ITEM_RE = re.compile(r"^/api2/json/cluster/mapping/pci/([^/]+)$")
 
 
 def _load_state() -> dict[str, dict[str, str]]:
@@ -495,6 +498,17 @@ def _load_state() -> dict[str, dict[str, str]]:
 def _save_state(state: dict[str, dict[str, str]]) -> None:
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+
+
+def _load_mappings() -> dict[str, dict[str, object]]:
+    if MAPPING_STATE_FILE.is_file():
+        return json.loads(MAPPING_STATE_FILE.read_text(encoding="utf-8"))
+    return {}
+
+
+def _save_mappings(mappings: dict[str, dict[str, object]]) -> None:
+    MAPPING_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    MAPPING_STATE_FILE.write_text(json.dumps(mappings), encoding="utf-8")
 
 
 class ProxyHandler(http.server.BaseHTTPRequestHandler):
@@ -533,6 +547,55 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(length) if length > 0 else None
         path_only = self.path.split("?", 1)[0]
+
+        if path_only == PCI_MAPPING_LIST_PATH:
+            if method == "GET":
+                with LOCK:
+                    items = list(_load_mappings().values())
+                payload = json.dumps({"data": items}).encode("utf-8")
+                self._send(200, {"Content-Type": "application/json"}, payload)
+                return
+            if method == "POST" and body:
+                parsed = json.loads(body.decode("utf-8"))
+                mid = str(parsed.get("id") or "").strip()
+                if not mid:
+                    self._send(400, {"Content-Type": "application/json"}, b'{"data": null}')
+                    return
+                with LOCK:
+                    mappings = _load_mappings()
+                    mappings[mid] = {
+                        "id": mid,
+                        "type": "pci",
+                        "map": list(parsed.get("map") or []),
+                        "description": str(parsed.get("description") or ""),
+                    }
+                    _save_mappings(mappings)
+                self._send(200, {"Content-Type": "application/json"}, b'{"data": null}')
+                return
+
+        mapping_item_match = PCI_MAPPING_ITEM_RE.match(path_only)
+        if mapping_item_match:
+            mid = mapping_item_match.group(1)
+            if method == "PUT" and body:
+                parsed = json.loads(body.decode("utf-8"))
+                with LOCK:
+                    mappings = _load_mappings()
+                    mappings[mid] = {
+                        "id": mid,
+                        "type": "pci",
+                        "map": list(parsed.get("map") or []),
+                        "description": str(parsed.get("description") or ""),
+                    }
+                    _save_mappings(mappings)
+                self._send(200, {"Content-Type": "application/json"}, b'{"data": null}')
+                return
+            if method == "DELETE":
+                with LOCK:
+                    mappings = _load_mappings()
+                    mappings.pop(mid, None)
+                    _save_mappings(mappings)
+                self._send(200, {"Content-Type": "application/json"}, b'{"data": null}')
+                return
 
         if method == "GET" and PCI_PATH_RE.match(path_only):
             status, headers, raw = self._forward(method, body)
