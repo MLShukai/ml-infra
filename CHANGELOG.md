@@ -50,6 +50,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Fixed `desktop` VM RDP session missing GNOME top bar / dock UI (`provision/node_onboard/`)**:
+  - Switched GNOME Remote Desktop from user `--headless` mode (`gnome-remote-desktop-headless.service`, which spawned a bare secondary virtual monitor without GNOME Shell's primary top bar/Activities UI) to standard user Desktop Sharing (`gnome-remote-desktop.service`) with `screen-share-mode = 'mirror-primary'` so RDP and Sunshine display the exact same primary Wayland desktop (`DP-1`).
+  - Added `gnome-keyring` to the `desktop` template (with on-demand installation fallback for existing VMs) and provisioned a passwordless unlocked default `login` keyring for autologin sessions so `grdctl rdp set-credentials` works unattended across reboots.
 - **Fixed `desktop` VM Sunshine (`:47990`) and GNOME Remote Desktop RDP (`:3389`) provisioning (`provision/node_onboard/`, `src/mlgate_adapters/proxmox/client.py`)**:
   - Fixed a quoting bug in the `desktop` template `virt-customize` script (`jq` regex escaping) that prevented the Debian Trixie Sunshine `.deb` from installing and removed `|| true` so template builds fail fast if Sunshine cannot be installed.
   - Added `mlgate-virtual-display` (`mlgate-virtual-display.service`, booted before `gdm3`) to inject a 128-byte 1920x1080 EDID via DRM debugfs `edid_override` and force-enable a headless output on the primary GPU (`boot_vga=1` preferred) so Mutter Wayland and Sunshine KMS + NVENC/VAAPI start without a physical monitor.
