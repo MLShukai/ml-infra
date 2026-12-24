@@ -1,6 +1,7 @@
 """Unattended Proxmox VE HTTP installer (``/pve-install`` & ``/pve-firstboot``)."""
 
 import ipaddress
+from urllib.parse import quote
 
 from mlgate_core.errors import NotFoundError, ValidationError
 from mlgate_core.machines import normalize_mac
@@ -34,6 +35,18 @@ def _toml_str(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _disk_setup_selector_line(install_disk: str) -> str:
+    prefix = "/dev/disk/by-id/"
+    if install_disk.startswith(prefix):
+        by_id_name = install_disk[len(prefix) :]
+        for bus in ("nvme-", "ata-", "scsi-", "usb-"):
+            if by_id_name.startswith(bus) and not by_id_name.startswith("nvme-eui."):
+                serial = by_id_name[len(bus) :]
+                if serial:
+                    return f"filter.ID_SERIAL = {_toml_str(serial)}"
+    return f"disk-list = [{_toml_str(install_disk)}]"
+
+
 def render_pve_answer_toml(
     node: Node,
     *,
@@ -48,8 +61,19 @@ def render_pve_answer_toml(
         else "[]"
     )
     firstboot_url = (
-        f"http://{config.ml_gate_ip}:{config.http_install_port}/pve-firstboot"
+        f"http://{config.ml_gate_ip}:{config.http_install_port}"
+        f"/pve-firstboot?node={quote(node.name, safe='')}"
     )
+    net_lines = [
+        "[network]",
+        'source = "from-answer"',
+        f"cidr = {_toml_str(f'{node.ip}/{prefix_len}')}",
+        f"gateway = {_toml_str(config.gateway_ip)}",
+        f"dns = {_toml_str(config.gateway_ip)}",
+    ]
+    if node.mac:
+        net_mac_filter = f"enx{node.mac.replace(':', '').lower()}"
+        net_lines.append(f"filter.ID_NET_NAME_MAC = {_toml_str(net_mac_filter)}")
     lines = [
         "[global]",
         'keyboard = "en-us"',
@@ -60,19 +84,16 @@ def render_pve_answer_toml(
         f"root-password-hashed = {_toml_str(root_password_hash)}",
         f"root-ssh-keys = {ssh_keys}",
         "",
-        "[network]",
-        'source = "from-answer"',
-        f"cidr = {_toml_str(f'{node.ip}/{prefix_len}')}",
-        f"gateway = {_toml_str(config.gateway_ip)}",
-        f"dns = {_toml_str(config.gateway_ip)}",
+        *net_lines,
         "",
         "[disk-setup]",
         'filesystem = "zfs"',
         'zfs.raid = "raid0"',
-        f"disk-list = [{_toml_str(node.install_disk)}]",
+        _disk_setup_selector_line(node.install_disk),
         "",
         "[first-boot]",
         'source = "from-url"',
+        'ordering = "fully-up"',
         f"url = {_toml_str(firstboot_url)}",
         "",
     ]

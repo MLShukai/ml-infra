@@ -229,8 +229,26 @@ class TestHttpInstallServer:
                 assert ok_resp.status_code == 200
                 assert ok_resp.headers["content-type"].startswith("application/toml")
                 assert 'cidr = "192.168.250.21/22"' in ok_resp.text
-                assert 'disk-list = ["/dev/disk/by-id/nvme-test"]' in ok_resp.text
-                assert "http://192.168.250.2:8880/pve-firstboot" in ok_resp.text
+                assert 'filter.ID_NET_NAME_MAC = "enxaabbccddee01"' in ok_resp.text
+                assert 'filter.ID_SERIAL = "test"' in ok_resp.text
+                assert 'ordering = "fully-up"' in ok_resp.text
+                assert (
+                    "http://192.168.250.2:8880/pve-firstboot?node=pve-test-a"
+                    in ok_resp.text
+                )
+
+                # GET /pve-firstboot?node=... returns Proxmox from-url callback script
+                fb_script_resp = await client.get("/pve-firstboot?node=pve-test-a")
+                assert fb_script_resp.status_code == 200
+                assert fb_script_resp.headers["content-type"].startswith(
+                    "text/x-shellscript"
+                )
+                assert "#!/usr/bin/env bash" in fb_script_resp.text
+                assert "http://192.168.250.2:8880/pve-firstboot" in fb_script_resp.text
+                assert '"node": "pve-test-a"' in fb_script_resp.text
+
+                fb_missing = await client.get("/pve-firstboot")
+                assert fb_missing.status_code == 400
 
                 node_after = reg.get_node("pve-test-a")
                 assert node_after is not None

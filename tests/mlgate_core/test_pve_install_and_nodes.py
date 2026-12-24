@@ -86,11 +86,13 @@ class TestPveInstallAndFirstboot:
         assert res_ok.status_code == 200
         assert res_ok.answer_toml is not None
         assert 'root-password-hashed = "$6$hashed"' in res_ok.answer_toml
+        assert 'filter.ID_NET_NAME_MAC = "enxaabbccddee01"' in res_ok.answer_toml
         assert 'disk-list = ["/dev/nvme0n1"]' in res_ok.answer_toml
         assert "[first-boot]" in res_ok.answer_toml
+        assert 'ordering = "fully-up"' in res_ok.answer_toml
         assert (
-            f"http://{core_config.ml_gate_ip}:{core_config.http_install_port}/pve-firstboot"
-            in res_ok.answer_toml
+            f"http://{core_config.ml_gate_ip}:{core_config.http_install_port}"
+            "/pve-firstboot?node=gpu-01" in res_ok.answer_toml
         )
 
         locked_node = registry.get_node("gpu-01")

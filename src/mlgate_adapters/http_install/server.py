@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import shlex
 from contextlib import nullcontext
 from typing import cast
+from urllib.parse import parse_qs
 
 from mlgate_core.errors import NotFoundError
 from mlgate_core.ports import (
@@ -81,10 +83,18 @@ def _parse_probe_payload(raw: object) -> PveInstallProbe:
             if isinstance(dmi_map.get("system"), dict)
             else dmi_map
         )
-        if dmi_product is None and isinstance(sys_map.get("product"), str):
-            dmi_product = cast(str, sys_map["product"])
-        if dmi_manufacturer is None and isinstance(sys_map.get("manufacturer"), str):
-            dmi_manufacturer = cast(str, sys_map["manufacturer"])
+        if dmi_product is None:
+            for key in ("product", "name", "product_name", "system-product-name"):
+                val = sys_map.get(key)
+                if isinstance(val, str) and val.strip():
+                    dmi_product = val.strip()
+                    break
+        if dmi_manufacturer is None:
+            for key in ("manufacturer", "vendor", "system-manufacturer"):
+                val = sys_map.get(key)
+                if isinstance(val, str) and val.strip():
+                    dmi_manufacturer = val.strip()
+                    break
 
     disks: list[PveInstallDisk] = []
     if "disks" in payload and payload["disks"] is not None:
@@ -309,7 +319,7 @@ class HttpInstallServer:
         if not version.startswith("HTTP/1."):
             raise _BadHttpRequestError("Unsupported HTTP version")
 
-        path = raw_target.split("?", 1)[0]
+        path = raw_target
         headers: dict[str, str] = {}
         for line in lines[1:]:
             if ":" not in line:
@@ -381,14 +391,16 @@ class HttpInstallServer:
         path: str,
         body: bytes,
     ) -> None:
-        if path == "/healthz":
+        route, _, query_str = path.partition("?")
+
+        if route == "/healthz":
             if method != "GET":
                 await self._send_json(writer, 405, {"error": "method_not_allowed"})
                 return
             await self._send_json(writer, 200, {"ok": True})
             return
 
-        if path == "/pve-install":
+        if route == "/pve-install":
             if method != "POST":
                 await self._send_json(writer, 405, {"error": "method_not_allowed"})
                 return
@@ -438,7 +450,39 @@ class HttpInstallServer:
                 )
             return
 
-        if path == "/pve-firstboot":
+        if route == "/pve-firstboot":
+            if method == "GET":
+                params = parse_qs(query_str)
+                node_values = params.get("node", [])
+                node_name = node_values[0].strip() if node_values else ""
+                if not node_name:
+                    await self._send_json(
+                        writer, 400, {"error": "missing 'node' query parameter"}
+                    )
+                    return
+                cfg = (
+                    self._core_config if self._core_config is not None else CoreConfig()
+                )
+                callback_url = (
+                    f"http://{cfg.ml_gate_ip}:{cfg.http_install_port}/pve-firstboot"
+                )
+                payload_json = json.dumps({"node": node_name})
+                script = (
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    "curl -fsS --retry 12 --retry-delay 5 --retry-all-errors "
+                    "-X POST -H 'Content-Type: application/json' "
+                    f"-d {shlex.quote(payload_json)} "
+                    f"{shlex.quote(callback_url)}\n"
+                )
+                await self._send_response(
+                    writer,
+                    200,
+                    script.encode("utf-8"),
+                    content_type="text/x-shellscript; charset=utf-8",
+                )
+                return
+
             if method != "POST":
                 await self._send_json(writer, 405, {"error": "method_not_allowed"})
                 return
