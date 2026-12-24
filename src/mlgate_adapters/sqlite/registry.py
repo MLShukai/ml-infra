@@ -735,7 +735,8 @@ class SqliteRegistry:
         norm_mac = _normalize_mac_lookup(mac)
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM nodes WHERE REPLACE(LOWER(mac), '-', ':') = ?",
+                "SELECT * FROM nodes WHERE REPLACE(LOWER(mac), '-', ':') = ? "
+                "ORDER BY CASE WHEN state = 'retired' THEN 1 ELSE 0 END",
                 (norm_mac,),
             ).fetchone()
             return _row_to_node(row) if row is not None else None
@@ -874,7 +875,8 @@ class SqliteRegistry:
         with self._lock:
             with self._write_tx():
                 row = self._conn.execute(
-                    "SELECT * FROM nodes WHERE REPLACE(LOWER(mac), '-', ':') = ?",
+                    "SELECT * FROM nodes "
+                    "WHERE REPLACE(LOWER(mac), '-', ':') = ? AND state != 'retired'",
                     (norm_mac,),
                 ).fetchone()
                 if row is None:
