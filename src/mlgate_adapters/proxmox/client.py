@@ -31,6 +31,7 @@ type ClientFactory = Callable[[Node, PveNodeToken], httpx.AsyncClient]
 type SleepFn = Callable[[float], Awaitable[None]]
 
 _HOSTPCI_KEY_RE = re.compile(r"^hostpci\d+$")
+_PCI_MAPPING_ID_UNSAFE_RE = re.compile(r"[^a-z0-9]+")
 _TRACKED_STORAGE_POOLS: frozenset[str] = frozenset({"local-zfs", "fast", "hdd"})
 _PCI_BRIDGE_CLASS_PREFIX = "0x0604"
 _PCI_DISPLAY_CLASS_PREFIX = "0x03"
@@ -66,6 +67,71 @@ def _normalize_pci_addr(addr: str) -> str:
 def _pci_slot(addr: str) -> str:
     norm = _normalize_pci_addr(addr)
     return norm.rsplit(".", 1)[0] if "." in norm else norm
+
+
+def _pci_mapping_id(pci_address: str) -> str:
+    sanitized = _PCI_MAPPING_ID_UNSAFE_RE.sub(
+        "-", _normalize_pci_addr(pci_address)
+    ).strip("-")
+    return f"mlgate-gpu-{sanitized}"
+
+
+def _strip_hex_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower().removeprefix("0x")
+    if not cleaned or not all(ch in "0123456789abcdef" for ch in cleaned):
+        return None
+    return cleaned
+
+
+def _parse_pci_map_entry(raw: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for token in raw.split(","):
+        if "=" not in token:
+            continue
+        key, val = token.split("=", 1)
+        k = key.strip()
+        if k:
+            parsed[k] = val.strip()
+    return parsed
+
+
+def _build_pci_map_entry(
+    node_name: str,
+    pci_address: str,
+    pci_entry: Mapping[str, object],
+    *,
+    fallback_iommu_group: int,
+) -> tuple[str, dict[str, str]]:
+    vendor = _strip_hex_id(pci_entry.get("vendor"))
+    device = _strip_hex_id(pci_entry.get("device"))
+    if vendor is None or device is None:
+        raise ExternalServiceError(
+            f"Proxmox PCI hardware entry for '{pci_address}' on '{node_name}' "
+            "is missing vendor/device IDs"
+        )
+    raw_iommu = pci_entry.get("iommugroup")
+    iommu_group = (
+        raw_iommu
+        if isinstance(raw_iommu, int)
+        and not isinstance(raw_iommu, bool)
+        and raw_iommu >= 0
+        else fallback_iommu_group
+    )
+    sub_vendor = _strip_hex_id(pci_entry.get("subsystem_vendor"))
+    sub_device = _strip_hex_id(pci_entry.get("subsystem_device"))
+
+    fields: dict[str, str] = {
+        "node": node_name,
+        "path": pci_address,
+        "id": f"{vendor}:{device}",
+    }
+    if iommu_group >= 0:
+        fields["iommugroup"] = str(iommu_group)
+    if sub_vendor is not None and sub_device is not None:
+        fields["subsystem-id"] = f"{sub_vendor}:{sub_device}"
+    return ",".join(f"{k}={v}" for k, v in fields.items()), fields
 
 
 def _is_missing_vm_response(response: httpx.Response) -> bool:
@@ -461,6 +527,102 @@ class HttpxProxmoxHypervisor:
             disks["scsi2"] = f"hdd:{quota},discard=on,iothread=1"
         return disks
 
+    async def _ensure_pci_mappings(
+        self,
+        client: httpx.AsyncClient,
+        node_name: str,
+        assigned_gpus: Sequence[NodeGpuInfo],
+    ) -> dict[str, str]:
+        """Ensure Proxmox PCI resource mappings exist for all ``assigned_gpus``.
+
+        Proxmox VE 8+ restricts non-mapped ``hostpci*`` entries to interactive
+        ``root@pam`` sessions; API tokens must reference ``/cluster/mapping/pci``
+        entries via ``mapping=<id>``.
+        """
+        if not assigned_gpus:
+            return {}
+
+        pci_data = await self._request_data(
+            client, "GET", f"/nodes/{node_name}/hardware/pci"
+        )
+        if not isinstance(pci_data, list):
+            raise ExternalServiceError(
+                f"Proxmox /nodes/{node_name}/hardware/pci returned unexpected payload"
+            )
+        pci_by_addr: dict[str, Mapping[str, object]] = {}
+        for item in cast(list[object], pci_data):
+            if not isinstance(item, Mapping):
+                continue
+            entry = cast(Mapping[str, object], item)
+            raw_id = entry.get("id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                pci_by_addr[_normalize_pci_addr(raw_id)] = entry
+
+        mappings_data = await self._request_data(client, "GET", "/cluster/mapping/pci")
+        if not isinstance(mappings_data, list):
+            raise ExternalServiceError(
+                "Proxmox /cluster/mapping/pci returned unexpected payload"
+            )
+        existing_by_id: dict[str, list[dict[str, str]]] = {}
+        for item in cast(list[object], mappings_data):
+            if not isinstance(item, Mapping):
+                continue
+            entry = cast(Mapping[str, object], item)
+            mid = entry.get("id")
+            raw_maps = entry.get("map")
+            if not isinstance(mid, str) or not mid.strip():
+                continue
+            parsed_maps: list[dict[str, str]] = []
+            if isinstance(raw_maps, list):
+                for raw_map in cast(list[object], raw_maps):
+                    if isinstance(raw_map, str):
+                        parsed_maps.append(_parse_pci_map_entry(raw_map))
+            existing_by_id[mid] = parsed_maps
+
+        mapping_ids: dict[str, str] = {}
+        for gpu in assigned_gpus:
+            norm_addr = _normalize_pci_addr(gpu.pci_address)
+            mapping_id = _pci_mapping_id(norm_addr)
+            pci_entry = pci_by_addr.get(norm_addr)
+            if pci_entry is None:
+                raise ExternalServiceError(
+                    f"PCI device '{norm_addr}' not found on Proxmox node '{node_name}'"
+                )
+            map_str, expected_fields = _build_pci_map_entry(
+                node_name,
+                norm_addr,
+                pci_entry,
+                fallback_iommu_group=gpu.iommu_group,
+            )
+            description = f"ml-gate managed GPU {norm_addr}"
+            existing_maps = existing_by_id.get(mapping_id)
+            if existing_maps is None:
+                await self._request_data(
+                    client,
+                    "POST",
+                    "/cluster/mapping/pci",
+                    json_body={
+                        "id": mapping_id,
+                        "map": [map_str],
+                        "description": description,
+                    },
+                )
+                existing_by_id[mapping_id] = [expected_fields]
+            elif existing_maps != [expected_fields]:
+                await self._request_data(
+                    client,
+                    "PUT",
+                    f"/cluster/mapping/pci/{mapping_id}",
+                    json_body={
+                        "map": [map_str],
+                        "description": description,
+                    },
+                )
+                existing_by_id[mapping_id] = [expected_fields]
+            mapping_ids[norm_addr] = mapping_id
+
+        return mapping_ids
+
     async def create_vm(
         self,
         node: Node,
@@ -481,6 +643,10 @@ class HttpxProxmoxHypervisor:
         """Create a Linked Clone VM, resize ``scsi0``, attach disks/GPUs/FW, and boot."""
         _ = image
         async with self._open_client(node) as client:
+            mapping_ids = await self._ensure_pci_mappings(
+                client, node.name, assigned_gpus
+            )
+
             clone_res = await self._request_data(
                 client,
                 "POST",
@@ -507,7 +673,8 @@ class HttpxProxmoxHypervisor:
             }
             cfg_body.update(self._build_extra_pool_disks(extra_pools))
             for idx, gpu in enumerate(assigned_gpus):
-                cfg_body[f"hostpci{idx}"] = f"{gpu.pci_address},pcie=1"
+                mapping_id = mapping_ids[_normalize_pci_addr(gpu.pci_address)]
+                cfg_body[f"hostpci{idx}"] = f"mapping={mapping_id},pcie=1"
 
             cfg_res = await self._request_data(
                 client,
@@ -537,6 +704,9 @@ class HttpxProxmoxHypervisor:
     ) -> None:
         """Update compute/GPU config on a stopped VM, start it, and poll QGA."""
         async with self._open_client(node) as client:
+            mapping_ids = await self._ensure_pci_mappings(
+                client, node.name, assigned_gpus
+            )
             current_cfg = await self._get_vm_config(client, node.name, vmid)
             stale_hostpci = sorted(
                 k
@@ -549,7 +719,8 @@ class HttpxProxmoxHypervisor:
                 "memory": flavor.ram_gb * 1024,
             }
             for idx, gpu in enumerate(assigned_gpus):
-                cfg_body[f"hostpci{idx}"] = f"{gpu.pci_address},pcie=1"
+                mapping_id = mapping_ids[_normalize_pci_addr(gpu.pci_address)]
+                cfg_body[f"hostpci{idx}"] = f"mapping={mapping_id},pcie=1"
             if stale_hostpci:
                 cfg_body["delete"] = ",".join(stale_hostpci)
 
