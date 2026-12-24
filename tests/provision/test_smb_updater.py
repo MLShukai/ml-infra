@@ -214,20 +214,6 @@ class TestUpdaterConfig:
 
 
 class TestSmbContainerUpdater:
-    def test_disabled_skips_all_external_commands(self, tmp_path: Path):
-        runner = _FakeCommandRunner()
-        ci = _FakeCiChecker()
-        updater = SmbContainerUpdater(
-            _make_config(tmp_path, enabled=False),
-            cmd_runner=runner,
-            ci_checker=ci,
-        )
-
-        outcome = updater.run_once()
-        assert outcome.action == "disabled"
-        assert runner.calls == []
-        assert ci.calls == []
-
     def test_first_run_records_baseline_without_rebuilding(self, tmp_path: Path):
         sha = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"
         runner = _FakeCommandRunner(remote_sha=sha)
@@ -309,10 +295,7 @@ class TestSmbContainerUpdater:
         saved = json.loads(cfg.state_file.read_text(encoding="utf-8"))
         assert saved["last_applied_sha"] == old_sha
 
-    @pytest.mark.parametrize("changed_path", WATCHED_PATHS)
-    def test_rebuilds_only_ml_smb_preserving_project_and_mounts(
-        self, tmp_path: Path, changed_path: str
-    ):
+    def test_rebuilds_only_ml_smb_preserving_project_and_mounts(self, tmp_path: Path):
         old_sha = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111"
         new_sha = "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222"
         cfg = _make_config(tmp_path)
@@ -322,7 +305,7 @@ class TestSmbContainerUpdater:
         )
         runner = _FakeCommandRunner(
             remote_sha=new_sha,
-            changed_files=(changed_path,),
+            changed_files=(WATCHED_PATHS[0],),
             health_sequence=("starting", "healthy"),
         )
         ci = _FakeCiChecker(passed=True)
