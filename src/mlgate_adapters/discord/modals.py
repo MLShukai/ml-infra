@@ -59,7 +59,7 @@ class RegisterModal(discord.ui.Modal, title="利用者登録 (/register)"):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         """Validate inputs and execute ``register`` under ``mutation_lock``."""
         if not interaction.response.is_done():
-            await interaction.response.defer(ephemeral=True)
+            await interaction.response.defer(ephemeral=True, thinking=True)
         actor = actor_from_interaction(interaction, self._runtime.settings)
         try:
             async with self._runtime.mutation_lock:

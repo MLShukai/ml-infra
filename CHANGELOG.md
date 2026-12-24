@@ -50,6 +50,11 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Fixed Discord `#ml-status` / `/status` interaction timeouts and UTC timestamp footer (`src/mlgate_adapters/discord/`, `src/mlgate_core/`)**:
+  - Added `thinking=True` to `interaction.response.defer(ephemeral=True, thinking=True)` in `#ml-status` board interactions (`_reply_board_mine`, `_reply_board_detail`) and `RegisterModal.on_submit` so component and modal interactions acknowledge with an ephemeral thinking state instead of `DEFERRED_UPDATE_MESSAGE`.
+  - Converted `/status` refresh/pagination buttons and node-detail select menu into persistent `DynamicItem` handlers (`StatusRefreshButton`, `StatusRefreshSelect`) registered on `MlgateDiscordBot` and raised `StatusRefreshView` timeout from `300s` to `900s`, eliminating silent timeouts after 5 minutes or bot restarts.
+  - Added `CommandTree.on_error` and view `on_error` fallbacks so unexpected interaction errors reply ephemerally instead of timing out, and offloaded synchronous `git_source.fetch_and_check()` in `run_5m_tasks` to `asyncio.to_thread` so 5-minute git/GitHub checks never block the Discord event loop.
+  - Converted status embed footers (`render_status_board_page`, `render_status_list`, `render_status_detail`) from UTC to JST (`取得: HH:MM JST`).
 - **Fixed `desktop` VM RDP session missing GNOME top bar / dock UI (`provision/node_onboard/`)**:
   - Switched GNOME Remote Desktop from user `--headless` mode (`gnome-remote-desktop-headless.service`, which spawned a bare secondary virtual monitor without GNOME Shell's primary top bar/Activities UI) to standard user Desktop Sharing (`gnome-remote-desktop.service`) with `screen-share-mode = 'mirror-primary'` so RDP and Sunshine display the exact same primary Wayland desktop (`DP-1`).
   - Added `gnome-keyring` to the `desktop` template (with on-demand installation fallback for existing VMs) and provisioned a passwordless unlocked default `login` keyring for autologin sessions so `grdctl rdp set-credentials` works unattended across reboots.

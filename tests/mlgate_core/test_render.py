@@ -1,6 +1,6 @@
 """Contract tests for pure ``mlgate_core.render`` invariants and formatting."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -315,6 +315,71 @@ class TestRenderStatusContracts:
         btn_ids = [c.custom_id for c in users_msg.components[0].components]  # type: ignore[union-attr]
         assert "status:refresh:users:0" in btn_ids
         assert "status:page:users:1" in btn_ids
+
+    @pytest.mark.parametrize(
+        ("utc_dt", "expected_footer"),
+        [
+            (datetime(2026, 12, 24, 12, 55, 0, tzinfo=UTC), "取得: 21:55 JST"),
+            (datetime(2026, 12, 24, 16, 5, 0, tzinfo=UTC), "取得: 01:05 JST"),
+        ],
+    )
+    def test_status_footers_render_jst_from_utc(
+        self, utc_dt: datetime, expected_footer: str
+    ):
+        node = make_node("gpu-01", gpus={"rtx4090": 2})
+        entry = NodeStatusEntry(
+            node=node,
+            metrics=NodeHostMetrics("gpu-01", True, None, 32, 0.5, 8, 128),
+            visual_status="free",
+            free_gpus={"rtx4090": 2},
+            total_gpus={"rtx4090": 2},
+        )
+        board = render_status_board_page([entry], utc_dt)
+        cluster = render_status_list(
+            StatusListResult(
+                mode="cluster",
+                entries=(entry,),
+                collected_at=utc_dt,
+                tailnet="test.example.ts.net",
+            )
+        )
+        mine = render_status_list(
+            StatusListResult(
+                mode="mine",
+                entries=(),
+                collected_at=utc_dt,
+                tailnet="test.example.ts.net",
+                vm_limit=5,
+            )
+        )
+        users = render_status_list(
+            StatusListResult(
+                mode="users",
+                entries=(),
+                collected_at=utc_dt,
+                tailnet="test.example.ts.net",
+                vm_limit=5,
+            )
+        )
+        detail = render_status_detail(
+            StatusDetailResult(
+                node=node,
+                metrics=entry.metrics,
+                visual_status="free",
+                running_vms=(),
+                stopped_vms=(),
+                start_queued_vms=(),
+                free_gpus={"rtx4090": 2},
+                total_gpus={"rtx4090": 2},
+                used_vcpus=0,
+                total_vcpus=32,
+                used_ram_gb=0,
+                total_ram_gb=128,
+                collected_at=utc_dt,
+            )
+        )
+        for msg in (board, cluster, mine, users, detail):
+            assert msg.embeds[0].footer == expected_footer
 
 
 class TestRenderSafetyInvariants:
