@@ -20,7 +20,9 @@ from mlgate_core.machines import (
 )
 from mlgate_core.types import NodeGpuInfo, NodeInventory
 from provision.node_onboard import (
+    LvmThinLayout,
     check_safe_extra_disk,
+    compute_lvmthin_layout,
     detect_cpu_vendor,
     is_supported_gpu_unlock_device,
     load_desktop_init_script,
@@ -854,3 +856,37 @@ class TestExecutableGuestScripts:
             check=False,
         )
         assert fsck.returncode == 0, fsck.stderr
+
+
+class TestLvmThinLayout:
+    @pytest.mark.parametrize(
+        ("vg_free_gib", "expected_meta_mib"),
+        [
+            (9313, 16 * 1024),  # 10 TB HDD (~9.1 TiB): clamped to 16 GiB LVM max
+            (20000, 16 * 1024),  # 20 TiB HDD: clamped to 16 GiB LVM max
+            (500, 5116),  # 500 GiB: ~1% of (500 GiB - 128 MiB), 4 MiB aligned
+            (50, 1024),  # 50 GiB: clamped to 1 GiB minimum on production disks
+            (4, 40),  # 4 GiB test/E2E disk: 1% without tripping 1 GiB floor
+        ],
+    )
+    def test_computes_proxmox_compatible_metadata_and_data_layout(
+        self, vg_free_gib: int, expected_meta_mib: int
+    ):
+        vg_free_bytes = vg_free_gib * 1024**3
+        layout = compute_lvmthin_layout(vg_free_bytes)
+        assert isinstance(layout, LvmThinLayout)
+        assert layout.metadata_mib == expected_meta_mib
+        assert layout.data_mib > 0
+        assert layout.metadata_mib % 4 == 0
+        assert layout.data_mib % 4 == 0
+        # Reserve space for tmeta + pmspare + lvconvert --repair (3x metadata).
+        assert layout.data_mib + 3 * layout.metadata_mib <= vg_free_bytes // (1024**2)
+
+    @pytest.mark.parametrize(
+        "vg_free_bytes",
+        [0, -1, 8 * 1024 * 1024, 15 * 1024 * 1024],
+    )
+    def test_rejects_vg_too_small_for_thin_pool(self, vg_free_bytes: int):
+        with pytest.raises(StateError) as exc:
+            compute_lvmthin_layout(vg_free_bytes)
+        assert "too small" in str(exc.value)
