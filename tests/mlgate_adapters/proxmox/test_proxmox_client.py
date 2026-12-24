@@ -19,7 +19,11 @@ from mlgate_core.errors import ExternalServiceError
 from mlgate_core.machines import ExtraPoolDef, FlavorDef
 from mlgate_core.scheduler import build_vm_firewall_rules
 from mlgate_core.types import CoreConfig, Node, NodeGpuInfo
-from provision.node_onboard.scripts import load_guest_init_script
+from provision.node_onboard.scripts import (
+    load_desktop_init_script,
+    load_guest_init_script,
+    load_virtual_display_script,
+)
 
 
 async def _instant_sleep(_seconds: float) -> None:
@@ -996,7 +1000,33 @@ class TestHttpxProxmoxHypervisor:
 
         calls.clear()
         creds = await hv.setup_desktop(node, vmid=105, username="alice")
-        desk_exec = next(b for m, p, b in calls if p.endswith("/agent/exec"))
+        file_writes = [
+            (i, b)
+            for i, (m, p, b) in enumerate(calls)
+            if m == "POST" and p.endswith("/agent/file-write")
+        ]
+        desk_exec_idx = next(
+            i
+            for i, (m, p, _) in enumerate(calls)
+            if m == "POST" and p.endswith("/agent/exec")
+        )
+        assert len(file_writes) == 2
+        assert all(idx < desk_exec_idx for idx, _ in file_writes)
+        assert file_writes[0][1] == {
+            "file": "/usr/local/sbin/mlgate-virtual-display",
+            "content": base64.b64encode(
+                load_virtual_display_script().encode("utf-8")
+            ).decode("ascii"),
+            "encode": 0,
+        }
+        assert file_writes[1][1] == {
+            "file": "/usr/local/sbin/mlgate-desktop-init",
+            "content": base64.b64encode(
+                load_desktop_init_script().encode("utf-8")
+            ).decode("ascii"),
+            "encode": 0,
+        }
+        desk_exec = calls[desk_exec_idx][2]
         assert "extra-args" not in desk_exec
         assert desk_exec["command"] == [
             "/usr/local/sbin/mlgate-desktop-init",

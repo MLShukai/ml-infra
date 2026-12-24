@@ -27,7 +27,11 @@ from mlgate_core.types import (
     VmDiskUsage,
     VmImage,
 )
-from provision.node_onboard.scripts import load_guest_init_script
+from provision.node_onboard.scripts import (
+    load_desktop_init_script,
+    load_guest_init_script,
+    load_virtual_display_script,
+)
 
 type ClientFactory = Callable[[Node, PveNodeToken], httpx.AsyncClient]
 type SleepFn = Callable[[float], Awaitable[None]]
@@ -1120,12 +1124,26 @@ class HttpxProxmoxHypervisor:
         vmid: int,
         username: str,
     ) -> DesktopCredentials:
-        """Issue a fresh temporary desktop password via QGA ``mlgate-desktop-init``."""
+        """Sync desktop init scripts and issue fresh temporary credentials via QGA."""
         password = secrets.token_urlsafe(16)
         payload = json.dumps({"username": username, "password": password})
 
         async with self._open_client(node) as client:
             await self._wait_for_qga(client, node.name, vmid)
+            await self._qga_write_file(
+                client,
+                node.name,
+                vmid,
+                "/usr/local/sbin/mlgate-virtual-display",
+                load_virtual_display_script(),
+            )
+            await self._qga_write_file(
+                client,
+                node.name,
+                vmid,
+                "/usr/local/sbin/mlgate-desktop-init",
+                load_desktop_init_script(),
+            )
             out_data, _ = await self._qga_exec(
                 client,
                 node.name,
