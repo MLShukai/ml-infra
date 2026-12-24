@@ -56,4 +56,5 @@
      - **`~/fast`**: `extra_pools.fast` 由来の追加ディスク（`scsi1`）があれば、未フォーマット時のみ `mkfs.ext4` し、`/home/<username>/fast` にマウントして所有者を `<uid>:<uid>` にする
      - **`~/hdd`**: `extra_pools.hdd` 由来の追加ディスク（`scsi2`）があれば、未フォーマット時のみ `mkfs.ext4` し、`/home/<username>/hdd` にマウントして所有者を `<uid>:<uid>` にする
      - **`~/nas`・`~/datasets`**: `/root/.nas-credentials`（`0600`）を書き込み、`//192.168.200.3/nas` と `//192.168.200.3/datasets` を `uid=<uid>,gid=<uid>,_netdev,nofail,x-systemd.automount` 付きで `/home/<username>/nas`・`/home/<username>/datasets` にマウントする
+   - **ホーム簡易ガイド（`~/README.txt`）の自動配置**: 各マウント処理の完了後、実マウント状態（`~/fast`・`~/hdd`・`~/nas`・`~/datasets` の利用可否）、イメージ種別（`default` / `desktop`）、GPU 電力制限の適用有無を反映したプレーンテキストのクイックガイドを `/home/<username>/README.txt`（`0644`、所有者 `<uid>:<uid>`）に原子的に書き出す（`cat ~/README.txt` で参照可能）
    - **識別子の固有化（`/clone` 後の初回 `/start` 時）**: `/etc/machine-id` と SSH ホスト鍵を再生成して `sshd` を再読み込みする
