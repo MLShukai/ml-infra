@@ -921,6 +921,66 @@ class TestExecutableGuestScripts:
         assert proc2.returncode == 0, proc2.stderr
         assert proc2.stdout.strip() == "already_connected:card1-DP-4"
 
+    def test_desktop_init_sunshine_conf_merges_csrf_allowed_origins(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+
+        desk_content = load_desktop_init_script()
+        start_marker = 'SUNSHINE_CONF="${HOME_DIR}/.config/sunshine/sunshine.conf"\n'
+        block_start = desk_content.index(start_marker) + len(start_marker)
+        block_end = desk_content.index("\nPYEOF\n", block_start) + len("\nPYEOF\n")
+        conf_block = desk_content[block_start:block_end]
+
+        conf_file = tmp_path / "sunshine.conf"
+        runner = tmp_path / "run_sunshine_conf.sh"
+        runner.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"SUNSHINE_CONF={shlex.quote(str(conf_file))}\n"
+            'VM_IP="$1"\n'
+            f"{conf_block}",
+            encoding="utf-8",
+        )
+
+        # Fresh config gets defaults + VM IP CSRF origin
+        proc1 = subprocess.run(
+            [bash_bin, str(runner), "192.168.201.2"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc1.returncode == 0, proc1.stderr
+        text1 = conf_file.read_text(encoding="utf-8")
+        assert "capture = kms" in text1
+        assert "origin_web_ui_allowed = lan" in text1
+        assert "system_tray = disabled" in text1
+        assert "csrf_allowed_origins = https://192.168.201.2:47990" in text1
+
+        # Re-running with a new IP (e.g. after /clone) appends without duplicating
+        proc2 = subprocess.run(
+            [bash_bin, str(runner), "192.168.201.9"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        text2 = conf_file.read_text(encoding="utf-8")
+        assert (
+            "csrf_allowed_origins = https://192.168.201.2:47990, https://192.168.201.9:47990"
+            in text2
+        )
+
+        # Idempotent re-run with same IP does not duplicate
+        proc3 = subprocess.run(
+            [bash_bin, str(runner), "192.168.201.9"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc3.returncode == 0, proc3.stderr
+        assert conf_file.read_text(encoding="utf-8") == text2
+
     def test_desktop_template_customize_script_valid_shell_and_sunshine_jq_filter(
         self, tmp_path: Path
     ):

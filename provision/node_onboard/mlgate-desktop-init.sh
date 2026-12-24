@@ -254,33 +254,60 @@ run_as_user systemctl --user disable --now gnome-remote-desktop.service >/dev/nu
 run_as_user systemctl --user enable "$GRD_HEADLESS_UNIT" >&2
 run_as_user systemctl --user restart "$GRD_HEADLESS_UNIT" >&2
 
-# 6. Configure Sunshine (KMS capture + LAN Web UI + temporary pairing creds)
+# 6. Configure Sunshine (KMS capture + LAN Web UI + CSRF origin + temporary creds)
+VM_IP=""
+DEFAULT_IF="$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true)"
+if [[ -n "$DEFAULT_IF" && ! "$DEFAULT_IF" =~ ^(lo|docker0|br-.*|veth.*|virbr.*)$ ]]; then
+    VM_IP="$(ip -4 -o addr show dev "$DEFAULT_IF" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)"
+fi
+if [[ -z "$VM_IP" ]]; then
+    VM_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(lo|docker0|br-|veth|virbr)/ {print $4; exit}' | cut -d/ -f1 || true)"
+fi
+
 SUNSHINE_CONF="${HOME_DIR}/.config/sunshine/sunshine.conf"
-python3 - "$SUNSHINE_CONF" <<'PYEOF'
+python3 - "$SUNSHINE_CONF" "$VM_IP" <<'PYEOF'
 import sys
 from pathlib import Path
 
 conf_path = Path(sys.argv[1])
+vm_ip = sys.argv[2].strip()
+target_origin = f"https://{vm_ip}:47990" if vm_ip else ""
+
 lines = conf_path.read_text(encoding="utf-8").splitlines() if conf_path.exists() else []
+out_lines: list[str] = []
 existing_keys: set[str] = set()
+changed = False
+
 for line in lines:
     stripped = line.strip()
     if stripped and not stripped.startswith("#") and "=" in stripped:
-        existing_keys.add(stripped.split("=", 1)[0].strip())
+        key, val = stripped.split("=", 1)
+        key_name = key.strip()
+        existing_keys.add(key_name)
+        if key_name == "csrf_allowed_origins" and target_origin:
+            origins = [o.strip() for o in val.split(",") if o.strip()]
+            if target_origin not in origins:
+                origins.append(target_origin)
+                changed = True
+            out_lines.append(f"csrf_allowed_origins = {', '.join(origins)}")
+            continue
+    out_lines.append(line)
 
-defaults = (
+defaults: list[tuple[str, str]] = [
     ("capture", "kms"),
     ("origin_web_ui_allowed", "lan"),
     ("system_tray", "disabled"),
-)
-changed = False
+]
+if target_origin:
+    defaults.append(("csrf_allowed_origins", target_origin))
+
 for key, val in defaults:
     if key not in existing_keys:
-        lines.append(f"{key} = {val}")
+        out_lines.append(f"{key} = {val}")
         changed = True
 
 if changed or not conf_path.exists():
-    conf_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    conf_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 PYEOF
 chown "${TARGET_UID}:${TARGET_GID}" "$SUNSHINE_CONF"
 chmod 0600 "$SUNSHINE_CONF"
@@ -314,12 +341,4 @@ if [[ "$READY" != "1" ]]; then
     exit 1
 fi
 
-VM_IP=""
-DEFAULT_IF="$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true)"
-if [[ -n "$DEFAULT_IF" && ! "$DEFAULT_IF" =~ ^(lo|docker0|br-.*|veth.*|virbr.*)$ ]]; then
-    VM_IP="$(ip -4 -o addr show dev "$DEFAULT_IF" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)"
-fi
-if [[ -z "$VM_IP" ]]; then
-    VM_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(lo|docker0|br-|veth|virbr)/ {print $4; exit}' | cut -d/ -f1 || true)"
-fi
 printf '{"ip": "%s"}\n' "$VM_IP"
