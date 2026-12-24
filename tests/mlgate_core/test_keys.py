@@ -5,6 +5,7 @@ from datetime import timedelta
 import pytest
 
 from mlgate_core.errors import NotFoundError, PermissionDeniedError, ValidationError
+from mlgate_core.ports import Registry
 from mlgate_core.types import Actor, CoreConfig
 from mlgate_core.usecases.keys import add_keys, list_keys, remove_key
 from mlgate_core.usecases.users import register
@@ -13,7 +14,6 @@ from tests.mlgate_core.conftest import (
     FakeHypervisor,
     FakeKeyInspector,
     FakeNotifier,
-    FakeRegistry,
     FakeSmbGateway,
     FakeTailscaleClient,
     make_node,
@@ -23,7 +23,7 @@ from tests.mlgate_core.conftest import (
 class TestKeysUseCases:
     async def test_add_list_remove_keys_syncs_running_and_stopped_vms(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
@@ -185,7 +185,7 @@ class TestKeysUseCases:
 
     async def test_pending_deletion_user_cannot_manage_keys(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,

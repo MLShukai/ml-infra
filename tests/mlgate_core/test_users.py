@@ -11,6 +11,7 @@ from mlgate_core.errors import (
     StateError,
     ValidationError,
 )
+from mlgate_core.ports import Registry
 from mlgate_core.types import Actor, CoreConfig
 from mlgate_core.usecases.users import (
     delete_user,
@@ -25,7 +26,6 @@ from tests.mlgate_core.conftest import (
     FakeKeyInspector,
     FakeMetricsClient,
     FakeNotifier,
-    FakeRegistry,
     FakeSmbGateway,
     FakeTailscaleClient,
     make_node,
@@ -36,7 +36,7 @@ from tests.mlgate_core.conftest import (
 class TestUsersUseCases:
     async def test_register_new_and_update_email_and_pending_deletion_rejection(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
         tailscale: FakeTailscaleClient,
@@ -132,7 +132,7 @@ class TestUsersUseCases:
 
     async def test_register_handles_existing_member_and_manual_invite_fallback(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
         tailscale: FakeTailscaleClient,
@@ -186,7 +186,7 @@ class TestUsersUseCases:
 
     async def test_register_requires_role_and_valid_key(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
         tailscale: FakeTailscaleClient,
@@ -225,7 +225,7 @@ class TestUsersUseCases:
 
     async def test_delete_restore_and_due_purge_lifecycle(
         self,
-        registry: FakeRegistry,
+        registry: Registry,
         hypervisor: FakeHypervisor,
         key_inspector: FakeKeyInspector,
         smb: FakeSmbGateway,
