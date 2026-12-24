@@ -32,23 +32,29 @@ from mlgate_core.types import (
     VmImage,
 )
 from provision.node_onboard import (
+    GPU_UNLOCK_COMMIT,
+    GPU_UNLOCK_REPO_URL,
     ProxmoxNodeProvisioner,
     SshResult,
     check_safe_extra_disk,
     configure_vfio,
     detect_cpu_vendor,
     ensure_extra_pools,
+    ensure_gpu_unlock_installed,
     ensure_templates,
+    is_supported_gpu_unlock_device,
     load_desktop_init_script,
     load_gpu_metrics_script,
     load_gpu_power_limit_script,
     load_guest_init_script,
     merge_etc_modules,
+    merge_grub_cmdline,
     merge_kernel_cmdline,
     parse_rpool_devices,
     render_blacklist_conf,
     render_cloud_init_disable_default_user,
     render_vfio_conf,
+    select_gpu_unlock_targets,
     select_required_templates,
     select_vfio_pci_ids,
     validate_node_inventory,
@@ -278,6 +284,11 @@ class FakeSshRunner:
         self.token_secret = "11111111-2222-3333-4444-555555555555"
         self.vms: dict[int, dict[str, object]] = {}
         self.reboot_count = 0
+        self.gpu_unlock_packages_installed = False
+        self.gpu_unlock_modinfo_ok = False
+        self.gpu_unlock_module_loads = True
+        self.gpu_unlock_module_loaded = False
+        self.gpu_unlock_fail_modinfo = False
 
     async def run(self, command: str, *, input_data: str | None = None) -> SshResult:
         self.commands.append((command, input_data))
@@ -379,7 +390,33 @@ class FakeSshRunner:
 
         if "systemctl reboot" in command:
             self.reboot_count += 1
+            cmdline_text = self.files.get(
+                "/etc/kernel/cmdline", self.files.get("/etc/default/grub", "")
+            )
+            self.gpu_unlock_module_loaded = (
+                self.gpu_unlock_module_loads
+                and self.gpu_unlock_modinfo_ok
+                and "gpu_unlock.targets=" in cmdline_text
+            )
             return SshResult(0)
+
+        if "dpkg-query" in command and "gpu-unlock-dkms" in command:
+            if self.gpu_unlock_packages_installed:
+                return SshResult(
+                    0, stdout="install ok installed\ninstall ok installed\n"
+                )
+            return SshResult(1, stderr="dpkg-query: no packages found")
+
+        if "gpu-unlock-dkms_" in command and "apt-get install" in command:
+            self.gpu_unlock_packages_installed = True
+            self.gpu_unlock_modinfo_ok = not self.gpu_unlock_fail_modinfo
+            return SshResult(0)
+
+        if command.startswith("modinfo gpu_unlock"):
+            return SshResult(0 if self.gpu_unlock_modinfo_ok else 1)
+
+        if command == "test -d /sys/module/gpu_unlock":
+            return SshResult(0 if self.gpu_unlock_module_loaded else 1)
 
         if command == "qm list":
             lines = [
@@ -856,6 +893,234 @@ class TestVfioConfiguration:
         assert runner.reboot_count == 1
 
 
+class TestGpuUnlockConfiguration:
+    @pytest.mark.parametrize(
+        ("vendor", "device", "expected"),
+        [
+            # Ampere (RTX 3000 series)
+            ("10de", "2484", True),  # RTX 3070
+            ("10de", "2488", True),  # RTX 3070 LHR
+            ("10de", "2482", True),  # RTX 3070 Ti
+            ("10de", "2206", True),  # RTX 3080
+            ("10de", "2204", True),  # RTX 3090
+            ("10de", "2203", True),  # RTX 3090 Ti
+            ("10de", "2504", True),  # RTX 3060 LHR
+            ("10de", "2507", True),  # RTX 3050
+            # Ada Lovelace (RTX 4000 series)
+            ("10de", "2882", True),  # RTX 4060
+            ("10de", "2803", True),  # RTX 4060 Ti
+            ("10de", "2786", True),  # RTX 4070
+            ("10de", "2783", True),  # RTX 4070 SUPER
+            ("10de", "2782", True),  # RTX 4070 Ti
+            ("10de", "2705", True),  # RTX 4070 Ti SUPER
+            ("10de", "2704", True),  # RTX 4080
+            ("10de", "2702", True),  # RTX 4080 SUPER
+            ("10de", "2684", True),  # RTX 4090
+            ("10DE", "2685", True),  # RTX 4090 D (case-insensitive)
+            # Unsupported / excluded generations & vendors
+            ("10de", "1e07", False),  # Turing RTX 2080 Ti (FLR clears selectors)
+            ("10de", "1e84", False),  # Turing RTX 2070 SUPER
+            ("10de", "2c05", False),  # Blackwell RTX 5070 Ti
+            ("10de", "2b85", False),  # Blackwell RTX 5090
+            ("10de", "20b0", False),  # GA100 datacenter
+            ("1002", "744c", False),  # AMD Radeon
+            ("1a03", "2000", False),  # ASPEED BMC
+        ],
+    )
+    def test_is_supported_gpu_unlock_device(self, vendor, device, expected):
+        assert is_supported_gpu_unlock_device(vendor, device) is expected
+
+    def test_select_gpu_unlock_targets_filters_generation_audio_bmc_and_pci_devices(
+        self,
+    ):
+        lspci_out = (
+            "0000:08:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA104 [GeForce RTX 3070] [10de:2484] (rev a1)\n"
+            "0000:08:00.1 Audio device [0403]: NVIDIA Corporation GA104 High Definition Audio [10de:228b] (rev a1)\n"
+            "0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation AD102 [GeForce RTX 4090] [10de:2684] (rev a1)\n"
+            "0000:01:00.1 Audio device [0403]: NVIDIA Corporation AD102 High Definition Audio [10de:22ba] (rev a1)\n"
+            "0000:02:00.0 VGA compatible controller [0300]: NVIDIA Corporation TU104 [GeForce RTX 2070 SUPER] [10de:1e84] (rev a1)\n"
+            "0000:03:00.0 VGA compatible controller [0300]: NVIDIA Corporation GB203 [GeForce RTX 5070 Ti] [10de:2c05] (rev a1)\n"
+            "0000:04:00.0 Display controller [0380]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [1002:744c]\n"
+            "0000:05:00.0 VGA compatible controller [0300]: ASPEED Technology, Inc. ASPEED Graphics Family [1a03:2000]\n"
+        )
+        targets = select_gpu_unlock_targets(lspci_out)
+        assert targets == ("0000:01:00.0", "0000:08:00.0")
+
+        filtered_addr = select_gpu_unlock_targets(
+            lspci_out, pci_devices=("0000:08:00.0",)
+        )
+        assert filtered_addr == ("0000:08:00.0",)
+
+        filtered_slot = select_gpu_unlock_targets(lspci_out, pci_devices=("01:00",))
+        assert filtered_slot == ("0000:01:00.0",)
+
+    def test_kernel_cmdline_and_grub_and_vfio_conf_with_gpu_unlock(self):
+        cmd1, changed1 = merge_kernel_cmdline(
+            "root=ZFS=rpool/ROOT/pve-1 quiet",
+            "intel",
+            gpu_unlock_targets=("0000:01:00.0", "0000:02:00.0"),
+        )
+        assert changed1 is True
+        assert "intel_iommu=on iommu=pt" in cmd1
+        assert "gpu_unlock.targets=0000:01:00.0,0000:02:00.0" in cmd1
+
+        # Idempotent re-merge
+        cmd2, changed2 = merge_kernel_cmdline(
+            cmd1,
+            "intel",
+            gpu_unlock_targets=("0000:01:00.0", "0000:02:00.0"),
+        )
+        assert changed2 is False
+        assert cmd2 == cmd1
+
+        # Opt-out removes stale gpu_unlock.targets=
+        cmd3, changed3 = merge_kernel_cmdline(cmd1, "intel", gpu_unlock_targets=())
+        assert changed3 is True
+        assert "gpu_unlock.targets=" not in cmd3
+
+        grub_in = 'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'
+        grub_out, grub_changed = merge_grub_cmdline(
+            grub_in, "amd", gpu_unlock_targets=("0000:01:00.0",)
+        )
+        assert grub_changed is True
+        assert "gpu_unlock.targets=0000:01:00.0" in grub_out
+
+        conf_with = render_vfio_conf(("10de:2684",), gpu_unlock=True)
+        assert "softdep vfio-pci pre: gpu_unlock" in conf_with
+        assert conf_with.index("softdep vfio-pci pre: gpu_unlock") < conf_with.index(
+            "softdep nvidia pre: vfio-pci"
+        )
+
+        conf_without = render_vfio_conf(("10de:2684",), gpu_unlock=False)
+        assert "gpu_unlock" not in conf_without
+
+    async def test_ensure_gpu_unlock_installed_builds_without_sudo_and_is_idempotent(
+        self,
+    ):
+        runner = FakeSshRunner()
+        changed1 = await ensure_gpu_unlock_installed(runner)
+        assert changed1 is True
+        cmds = [cmd for cmd, _ in runner.commands]
+        assert not any("sudo " in cmd for cmd in cmds)
+        assert any("proxmox-default-headers" in cmd for cmd in cmds)
+        assert any(GPU_UNLOCK_REPO_URL in cmd for cmd in cmds)
+        assert any(GPU_UNLOCK_COMMIT in cmd for cmd in cmds)
+        assert any("make -C" in cmd and " deb" in cmd for cmd in cmds)
+        assert any("gpu-unlock-dkms_" in cmd for cmd in cmds)
+        assert (
+            runner.files["/var/lib/mlgate-gpu-unlock/installed-commit"].strip()
+            == GPU_UNLOCK_COMMIT
+        )
+
+        # Second call with same commit skips rebuild/reinstall
+        cmds_before = len(runner.commands)
+        changed2 = await ensure_gpu_unlock_installed(runner)
+        assert changed2 is False
+        second_cmds = [cmd for cmd, _ in runner.commands[cmds_before:]]
+        assert not any("make -C" in cmd for cmd in second_cmds)
+        assert not any("apt-get install" in cmd for cmd in second_cmds)
+
+        # Updating pinned commit triggers rebuild and refreshes stamp
+        new_commit = "0123456789abcdef0123456789abcdef01234567"
+        changed3 = await ensure_gpu_unlock_installed(runner, commit=new_commit)
+        assert changed3 is True
+        assert (
+            runner.files["/var/lib/mlgate-gpu-unlock/installed-commit"].strip()
+            == new_commit
+        )
+
+    async def test_configure_vfio_enables_gpu_unlock_for_rtx_3000_4000_in_single_reboot(
+        self,
+    ):
+        runner = FakeSshRunner(cpu_vendor="intel")
+        gpu_types = {
+            "rtx-4090": GpuTypeDef(
+                name="rtx-4090", vendor="nvidia", vram_gb=24, gpu_unlock=True
+            ),
+        }
+        _, node_def = _sample_node(gpus={"rtx-4090": 2})
+        recovered = 0
+
+        async def _wait_rec() -> None:
+            nonlocal recovered
+            recovered += 1
+
+        rebooted1 = await configure_vfio(
+            runner, node_def, wait_for_recovery=_wait_rec, gpu_types=gpu_types
+        )
+        assert rebooted1 is True
+        assert runner.reboot_count == 1
+        assert recovered == 1
+        assert (
+            "gpu_unlock.targets=0000:01:00.0,0000:02:00.0"
+            in runner.files["/etc/kernel/cmdline"]
+        )
+        assert (
+            "softdep vfio-pci pre: gpu_unlock"
+            in runner.files["/etc/modprobe.d/mlgate-vfio.conf"]
+        )
+        assert runner.gpu_unlock_module_loaded is True
+
+        # Idempotent re-run does not reboot or rebuild
+        cmds_before = len(runner.commands)
+        rebooted2 = await configure_vfio(
+            runner, node_def, wait_for_recovery=_wait_rec, gpu_types=gpu_types
+        )
+        assert rebooted2 is False
+        assert runner.reboot_count == 1
+        second_cmds = [cmd for cmd, _ in runner.commands[cmds_before:]]
+        assert not any("make -C" in cmd for cmd in second_cmds)
+
+    async def test_configure_vfio_skips_and_strips_gpu_unlock_on_non_target_node(self):
+        runner = FakeSshRunner(
+            cpu_vendor="intel",
+            lspci_output=(
+                "0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation GB203 [GeForce RTX 5070 Ti] [10de:2c05] (rev a1)\n"
+                "0000:01:00.1 Audio device [0403]: NVIDIA Corporation Audio [10de:22e8] (rev a1)\n"
+            ),
+        )
+        runner.files["/etc/kernel/cmdline"] = (
+            "root=ZFS=rpool/ROOT/pve-1 boot=zfs intel_iommu=on iommu=pt gpu_unlock.targets=all\n"
+        )
+        gpu_types = {
+            "rtx-5070ti": GpuTypeDef(
+                name="rtx-5070ti", vendor="nvidia", vram_gb=16, gpu_unlock=False
+            ),
+        }
+        _, node_def = _sample_node(gpus={"rtx-5070ti": 1})
+
+        async def _wait_rec() -> None:
+            return None
+
+        rebooted = await configure_vfio(
+            runner, node_def, wait_for_recovery=_wait_rec, gpu_types=gpu_types
+        )
+        assert rebooted is True
+        assert "gpu_unlock.targets=" not in runner.files["/etc/kernel/cmdline"]
+        assert "gpu_unlock" not in runner.files["/etc/modprobe.d/mlgate-vfio.conf"]
+        assert runner.gpu_unlock_packages_installed is False
+
+    async def test_configure_vfio_raises_when_gpu_unlock_module_fails_to_load(self):
+        runner = FakeSshRunner(cpu_vendor="intel")
+        runner.gpu_unlock_module_loads = False
+        gpu_types = {
+            "rtx-4090": GpuTypeDef(
+                name="rtx-4090", vendor="nvidia", vram_gb=24, gpu_unlock=True
+            ),
+        }
+        _, node_def = _sample_node(gpus={"rtx-4090": 2})
+
+        async def _wait_rec() -> None:
+            return None
+
+        with pytest.raises(StateError) as exc:
+            await configure_vfio(
+                runner, node_def, wait_for_recovery=_wait_rec, gpu_types=gpu_types
+            )
+        assert "gpu_unlock" in str(exc.value)
+        assert "Secure Boot" in str(exc.value)
+
+
 class TestInventoryValidation:
     def test_accepts_valid_isolated_inventory(self):
         _, node_def = _sample_node(gpus={"rtx-4090": 2})
@@ -1185,6 +1450,68 @@ class TestProxmoxNodeProvisioner:
         assert steps2 == steps
         assert runner.reboot_count == 1
         assert set(runner.vms) == {9001, 9002}
+
+    async def test_full_onboard_node_with_gpu_unlock_enabled(self, tmp_path: Path):
+        node, node_def = _sample_node(
+            gpus={"rtx-3070": 2},
+            pci_devices=("0000:01:00.0", "0000:02:00.0"),
+        )
+        inv = NodeInventory(
+            cpu_cores=32,
+            ram_gb=128,
+            gpus=(
+                NodeGpuInfo("gpu-0", "rtx-3070", "0000:01:00.0", 14, 8),
+                NodeGpuInfo("gpu-1", "rtx-3070", "0000:02:00.0", 15, 8),
+            ),
+            iommu_isolated=True,
+        )
+        runner = FakeSshRunner(
+            lspci_output=(
+                "0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA104 [GeForce RTX 3070] [10de:2484] (rev a1)\n"
+                "0000:01:00.1 Audio device [0403]: NVIDIA Corporation GA104 Audio [10de:228b] (rev a1)\n"
+                "0000:02:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA104 [GeForce RTX 3070] [10de:2484] (rev a1)\n"
+                "0000:02:00.1 Audio device [0403]: NVIDIA Corporation GA104 Audio [10de:228b] (rev a1)\n"
+            )
+        )
+        hv = FakeHypervisor(inv)
+        token_store = PveTokenStore(tmp_path / "pve-tokens.json")
+        gpu_types = {
+            "rtx-3070": GpuTypeDef(
+                name="rtx-3070", vendor="nvidia", vram_gb=8, gpu_unlock=True
+            ),
+        }
+        flavors = {
+            "3070-2": FlavorDef(
+                name="3070-2",
+                gpus={"rtx-3070": 2},
+                vcpus=8,
+                ram_gb=48,
+                disk_gb=120,
+            ),
+        }
+        provisioner = ProxmoxNodeProvisioner(
+            hypervisor=hv,
+            token_store=token_store,
+            ssh_runner_factory=lambda _n: runner,
+            sleep_fn=_instant_sleep,
+        )
+
+        result = await provisioner.onboard_node(node, node_def, gpu_types, flavors)
+        assert result == inv
+        assert runner.reboot_count == 1
+        assert (
+            "gpu_unlock.targets=0000:01:00.0,0000:02:00.0"
+            in runner.files["/etc/kernel/cmdline"]
+        )
+        assert (
+            "softdep vfio-pci pre: gpu_unlock"
+            in runner.files["/etc/modprobe.d/mlgate-vfio.conf"]
+        )
+        assert runner.gpu_unlock_module_loaded is True
+
+        # Idempotent re-run
+        await provisioner.onboard_node(node, node_def, gpu_types, flavors)
+        assert runner.reboot_count == 1
 
 
 class TestShellHelpers:

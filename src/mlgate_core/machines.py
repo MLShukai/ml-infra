@@ -76,6 +76,7 @@ class GpuTypeDef:
     vendor: GpuVendor
     vram_gb: int
     power_limit_watts: int | None = None
+    gpu_unlock: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +123,25 @@ class _HasPowerLimitWatts(Protocol):
     def power_limit_watts(self) -> Mapping[str, int]: ...
 
 
+class _HasGpus(Protocol):
+    @property
+    def gpus(self) -> Mapping[str, int]: ...
+
+
+def node_wants_gpu_unlock(
+    node: _HasGpus,
+    gpu_types: Mapping[str, GpuTypeDef],
+) -> bool:
+    """Return ``True`` if any mounted GPU type on ``node`` opts into host ``gpu_unlock``."""
+    for gpu_type, count in node.gpus.items():
+        if count <= 0:
+            continue
+        gdef = gpu_types.get(gpu_type)
+        if gdef is not None and gdef.gpu_unlock:
+            return True
+    return False
+
+
 def resolve_gpu_power_limits(
     node: _HasPowerLimitWatts,
     gpu_types: Mapping[str, GpuTypeDef],
@@ -159,6 +179,7 @@ class MachinesConfig:
                         if g.power_limit_watts is not None
                         else {}
                     ),
+                    **({"gpu_unlock": True} if g.gpu_unlock else {}),
                 }
                 for name, g in self.gpu_types.items()
             },
@@ -277,11 +298,21 @@ def parse_machines_data(raw: Mapping[str, object]) -> MachinesConfig:
                 f"gpu_types.{name}.power_limit_watts",
                 minimum=1,
             )
+        gpu_unlock = False
+        if "gpu_unlock" in spec and spec["gpu_unlock"] is not None:
+            gpu_unlock = _require_bool(
+                spec["gpu_unlock"], f"gpu_types.{name}.gpu_unlock"
+            )
+        if gpu_unlock and vendor != "nvidia":
+            raise ValidationError(
+                f"gpu_types.{name}.gpu_unlock は vendor='nvidia' のみ有効化できます"
+            )
         gpu_types[name] = GpuTypeDef(
             name=name,
             vendor=vendor,
             vram_gb=vram_gb,
             power_limit_watts=power_limit_watts,
+            gpu_unlock=gpu_unlock,
         )
 
     raw_flavors = _require_mapping(root.get("flavors", {}), "flavors")

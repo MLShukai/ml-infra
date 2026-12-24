@@ -1,5 +1,12 @@
 """Automated Proxmox VE standalone node onboarding package."""
 
+from provision.node_onboard.gpu_unlock import (
+    GPU_UNLOCK_COMMIT,
+    GPU_UNLOCK_REPO_URL,
+    ensure_gpu_unlock_installed,
+    is_supported_gpu_unlock_device,
+    select_gpu_unlock_targets,
+)
 from provision.node_onboard.onboard import (
     ProxmoxNodeProvisioner,
     SleepFn,
@@ -43,6 +50,8 @@ from provision.node_onboard.vfio import (
 
 __all__ = [
     "AsyncSshRunner",
+    "GPU_UNLOCK_COMMIT",
+    "GPU_UNLOCK_REPO_URL",
     "ProxmoxNodeProvisioner",
     "RealpathFn",
     "SleepFn",
@@ -54,7 +63,9 @@ __all__ = [
     "configure_vfio",
     "detect_cpu_vendor",
     "ensure_extra_pools",
+    "ensure_gpu_unlock_installed",
     "ensure_templates",
+    "is_supported_gpu_unlock_device",
     "load_desktop_init_script",
     "load_gpu_metrics_script",
     "load_gpu_power_limit_script",
@@ -71,6 +82,7 @@ __all__ = [
     "render_nvidia_modprobe_conf",
     "render_sshd_dropin",
     "render_vfio_conf",
+    "select_gpu_unlock_targets",
     "select_required_templates",
     "select_vfio_pci_ids",
     "validate_node_inventory",

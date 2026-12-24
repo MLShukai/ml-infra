@@ -1,13 +1,16 @@
 """Tests for ``mlgate_core.machines``."""
 
 import copy
+from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from mlgate_core.errors import ValidationError
 from mlgate_core.machines import (
     MachinesConfig,
+    node_wants_gpu_unlock,
     normalize_mac,
     parse_machines_data,
     resolve_gpu_power_limits,
@@ -251,3 +254,50 @@ class TestMachinesParser:
         raw_bad_watts["nodes"]["gpu-01"]["power_limit_watts"] = {"rtx4090": 0}
         with pytest.raises(ValidationError):
             parse_machines_data(raw_bad_watts)
+
+    def test_gpu_unlock_parse_roundtrip_and_node_resolution(self):
+        raw = copy.deepcopy(_valid_raw_machines())
+        raw["gpu_types"]["rtx4090"]["gpu_unlock"] = True
+        raw["gpu_types"]["rtx5070ti"] = {"vendor": "nvidia", "vram_gb": 16}
+
+        cfg = parse_machines_data(raw)
+        assert cfg.gpu_types["rtx4090"].gpu_unlock is True
+        assert cfg.gpu_types["rtx5070ti"].gpu_unlock is False
+        assert cfg.gpu_types["radeon-pro"].gpu_unlock is False
+
+        reloaded = MachinesConfig.from_json(cfg.to_json())
+        assert reloaded == cfg
+        assert reloaded.gpu_types["rtx4090"].gpu_unlock is True
+        assert reloaded.gpu_types["rtx5070ti"].gpu_unlock is False
+
+        assert node_wants_gpu_unlock(cfg.nodes["gpu-01"], cfg.gpu_types) is True
+        assert node_wants_gpu_unlock(cfg.nodes["amd-set"], cfg.gpu_types) is False
+        node_5070ti = make_node("pve-5070ti", gpus={"rtx5070ti": 1})
+        assert node_wants_gpu_unlock(node_5070ti, cfg.gpu_types) is False
+        node_mixed = make_node("pve-mixed", gpus={"rtx4090": 1, "rtx5070ti": 1})
+        assert node_wants_gpu_unlock(node_mixed, cfg.gpu_types) is True
+
+    @pytest.mark.parametrize("bad_val", ["true", 1, 0, []])
+    def test_rejects_non_bool_gpu_unlock(self, bad_val: object):
+        raw = copy.deepcopy(_valid_raw_machines())
+        raw["gpu_types"]["rtx4090"]["gpu_unlock"] = bad_val
+        with pytest.raises(ValidationError):
+            parse_machines_data(raw)
+
+    def test_rejects_gpu_unlock_on_amd_gpu_type(self):
+        raw = copy.deepcopy(_valid_raw_machines())
+        raw["gpu_types"]["radeon-pro"]["gpu_unlock"] = True
+        with pytest.raises(ValidationError) as exc:
+            parse_machines_data(raw)
+        assert "nvidia" in str(exc.value)
+
+    def test_repo_machines_yaml_enables_gpu_unlock_for_rtx_3000_and_4000(self):
+        machines_path = Path(__file__).resolve().parents[2] / "machines.yaml"
+        raw = yaml.safe_load(machines_path.read_text(encoding="utf-8"))
+        cfg = parse_machines_data(raw)
+        assert cfg.gpu_types["rtx-3070"].gpu_unlock is True
+        assert cfg.gpu_types["rtx-4060"].gpu_unlock is True
+        assert cfg.gpu_types["rtx-4090"].gpu_unlock is True
+        assert cfg.gpu_types["rtx-5070ti"].gpu_unlock is False
+        assert cfg.gpu_types["radeon-pro-r9700"].gpu_unlock is False
+        assert cfg.gpu_types["rx-9060xt"].gpu_unlock is False

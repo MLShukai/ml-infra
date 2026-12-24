@@ -66,8 +66,9 @@ ______________________________________________________________________
 1. **仮想化支援と IOMMU を有効化**:
    - Intel 機: **Intel VT-x** および **Intel VT-d** を **Enabled**
    - AMD 機: **AMD SVM** および **IOMMU** を **Enabled**
-2. **PCIe アドレス空間拡張を有効化**:
+2. **PCIe アドレス空間拡張と Secure Boot の設定**:
    - **Above 4G Decoding** を **Enabled**（マルチ GPU 機や大容量 VRAM GPU のパススルーに必須）
+   - **Secure Boot** を **Disabled**（RTX 3000 / 4000 系ノードでホスト側の `gpu-unlock` DKMS モジュールを読み込むため必須）
    - Re-Size BAR Support がある場合は構成に応じて確認（必要に応じ Enabled / Auto）
 3. **ブート優先順位の設定**:
    - 内蔵システム SSD（`install_disk`）を第 1 ブート優先に設定し、初回導入時だけワンタイムブートメニュー（`F11` / `F12` 等）から共通 USB（または Virtual Media）を起動します。
@@ -105,7 +106,7 @@ ______________________________________________________________________
 4. **初回起動後の自動受け入れ（`POST /pve-firstboot`）**
 
    - Proxmox VE の初回起動時、`[first-boot]` フックが `http://192.168.200.2:8880/pve-firstboot` を呼び出します。
-   - `node.state == "installing"` の場合のみ `ml-gate` が自動受け入れ（`onboard_node`）を開始し、API トークン発行・`fast`/`hdd` プール構築・IOMMU/VFIO 構成・PCIe/IOMMU グループ検証・Proxmox Firewall と `node_exporter` 設定・Debian 13 テンプレート（`9001`–`9012`）構築・スモークテストまでを一貫して実行し、完了すると `state = 'active'` で公開されます。
+   - `node.state == "installing"` の場合のみ `ml-gate` が自動受け入れ（`onboard_node`）を開始し、API トークン発行・`fast`/`hdd` プール構築・IOMMU/VFIO 構成（RTX 3000 / 4000 系ノードではホスト側 `gpu-unlock` の自動導入と `gpu_unlock.targets` 設定を含む）・PCIe/IOMMU グループ検証・Proxmox Firewall と `node_exporter` 設定・Debian 13 テンプレート（`9001`–`9012`）構築・スモークテストまでを一貫して実行し、完了すると `state = 'active'` で公開されます。
 
 ______________________________________________________________________
 
