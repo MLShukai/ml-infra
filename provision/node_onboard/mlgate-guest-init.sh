@@ -321,69 +321,43 @@ write_home_guide() {
         set -euo pipefail
         cat <<'EOF'
 ========================================================================
-ML VM クイックガイド (ml-gate)
+EOF
+        printf 'ML VM ガイド (%s / %s)\n' "$USERNAME" "$IMAGE"
+        cat <<'EOF'
 ========================================================================
-EOF
-        printf 'ユーザー: %s / イメージ: %s\n\n' "$USERNAME" "$IMAGE"
 
-        cat <<'EOF'
-[1] ホーム直下のディレクトリとデータの寿命
-------------------------------------------------------------------------
-  ~ (/)        : OS・コード・仮想環境・Docker イメージ
-                 [/shutdown: 残る | /clone: コピー | /destroy: 消える]
+[ディレクトリとデータの寿命]
+  ~ (/)      : OS・コード・仮想環境・Docker
+               (/shutdown: 残る | /clone: コピー | /destroy: 消える)
 EOF
-        printf '  ~/fast       : 高速追加 SSD（展開済みデータ向け） [%s]\n' "$fast_status"
-        printf '                 [/shutdown: 残る | /clone: 空で作成 | /destroy: 消える]\n'
-        printf '  ~/hdd        : 大容量 HDD（ログ・一時保存向け） [%s]\n' "$hdd_status"
-        printf '                 [/shutdown: 残る | /clone: 空で作成 | /destroy: 消える]\n'
-        printf '  ~/nas        : 自分専用の永続 NAS（複数 VM 共有可） [%s]\n' "$nas_status"
-        printf '                 [/shutdown: 残る | /clone: 共有 | /destroy: 残る]\n'
-        printf '  ~/datasets   : 全員共有のデータセット置き場 [%s]\n' "$datasets_status"
-        printf '                 (全員読取・追加可 / 変更・削除は配置本人のみ / 常に残る)\n\n'
+        printf '  ~/fast     : 高速追加 SSD・展開済みデータ向け [%s]\n' "$fast_status"
+        printf '               (/shutdown: 残る | /clone: 空で作成 | /destroy: 消える)\n'
+        printf '  ~/hdd      : 大容量 HDD・ログ・一時保存向け [%s]\n' "$hdd_status"
+        printf '               (/shutdown: 残る | /clone: 空で作成 | /destroy: 消える)\n'
+        printf '  ~/nas      : 自分専用の永続 NAS・複数 VM 共有可 [%s]\n' "$nas_status"
+        printf '               (/shutdown・/destroy でも残る / 日次スナップショットあり)\n'
+        printf '  ~/datasets : 全員共有のデータセット置き場 [%s]\n' "$datasets_status"
         cat <<'EOF'
-* 消えて困るコード・チェックポイント・成果物は ~/nas に保存してください
-  （日次スナップショットで保護されています）。
+               (全員読取・追加可 / 変更・削除は配置本人のみ / 常に残る)
+
+* 消えて困るコード・成果物は ~/nas に保存してください。
 * ローカル領域 (~ / ~/fast / ~/hdd) は実使用量のみ消費する薄型割当です。
-  使用量は Discord の /status mine で確認できます。
 
-[2] この VM の環境と注意事項
-------------------------------------------------------------------------
-* OS / 権限   : Debian 13。sudo (パスワードなし)・apt・Docker・sudo reboot が
-                自由に使えます。
-* 導入済み    : GPU ドライバ (nvidia-smi / amd-smi, rocm-smi) / Docker (GPU 対応) /
-                uv / git / git-lfs / tmux / vim / htop / nvtop / rsync / jq
+[基本メモ]
+* Debian 13。sudo (パスワードなし)・apt・Docker・sudo reboot / poweroff 可。
 EOF
         if [[ "$IMAGE" == "desktop" ]]; then
             cat <<'EOF'
-* GUI 環境    : desktop イメージ (GNOME / RDP / Sunshine) 対応。
-                接続パスワード確認・再発行は Discord で /desktop <VM名>
+* GUI 環境 (RDP / Sunshine) のパスワード確認・再発行は Discord の /desktop。
 EOF
         fi
         if [[ "$HAS_GPU_POWER_LIMITS" == "1" ]]; then
             cat <<'EOF'
-* GPU 電力制限: この VM には電源保護のため GPU 電力制限が自動適用・監視されて
-                います。nvidia-smi -pl 等で制限値を変更しないでください。
+* この VM には GPU 電力制限が自動適用・監視されています (制限値は変更不可)。
 EOF
         fi
         cat <<'EOF'
-
-[3] よく使う Discord コマンド
-------------------------------------------------------------------------
-  /status mine                   自分の VM 一覧・残り期限・ディスク使用量を確認
-  /shutdown <VM名>               環境と固定 IP を残して GPU 返却 (sudo poweroff でも可)
-  /start <VM名> [期間] [flavor]  停止中の VM を再開
-  /extend <VM名> <期間>          稼働中の期限を延長 (例: 1d)
-  /clone <元VM名> [新VM名]       停止中 VM の / を複製 (~/fast・~/hdd は空)
-  /destroy <VM名>                VM とローカル領域を破棄 (上限 5 台 / ~/nas は残る)
-EOF
-        if [[ "$IMAGE" == "desktop" ]]; then
-            printf '  /desktop <VM名>                GUI 一時パスワードを確認・再発行\n'
-        fi
-        cat <<'EOF'
-
-[4] 詳細ガイド
-------------------------------------------------------------------------
-SSH / VSCode / RDP・Sunshine / トラブル対応:
+* Discord コマンド一覧は #ml-readme、詳細ガイドは以下を参照してください:
   https://github.com/MLShukai/ml-infra/blob/main/docs/user-guide.md
 
 ※ このファイルは VM 起動時に ml-gate により自動生成されます。

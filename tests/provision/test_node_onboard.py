@@ -939,7 +939,8 @@ class TestExecutableGuestScripts:
         assert "このノードにはなし" in hdd_line
         assert "利用可能" in nas_line
         assert "/desktop" not in default_text
-        assert "GPU 電力制限が自動適用" not in default_text
+        assert "GPU 電力制限" not in default_text
+        assert "#ml-readme" in default_text
         assert "docs/user-guide.md" in default_text
 
         # 2. Re-run on same home dir with desktop image, ~/hdd mounted, SMB automount
@@ -961,7 +962,7 @@ class TestExecutableGuestScripts:
         assert "利用可能" in hdd_line_2
         assert "自動マウント設定済み" in nas_line_2
         assert "/desktop" in desktop_text
-        assert "GPU 電力制限が自動適用" in desktop_text
+        assert "GPU 電力制限" in desktop_text
 
         # 3. SMB unconfigured -> ~/nas & ~/datasets reported as not configured
         no_smb_text = _run_guide(

@@ -45,3 +45,4 @@
   - コマンド表のインデント位置を全行で揃え、端末表示の視認性を改善
   - `mlgate-guest-init.sh` のサイズを確認（約 14.6 KiB ≪ QGA `file-write` 上限 60 KiB）
 - **段階 5（ドキュメント同期）**: `specs/03_vm_templates.md`、`docs/user-guide.md`、`CHANGELOG.md` に `~/README.txt` 自動配置の記述を追記
+- **ユーザーフィードバック反映**: 分量を 1 画面（約 23〜25 行）にスリム化。導入済みパッケージ一覧と Discord コマンド一覧を削除し、ディレクトリ用途・寿命・実マウント状態と最小限の基本メモ（`#ml-readme`・`docs/user-guide.md` への誘導）に絞った
