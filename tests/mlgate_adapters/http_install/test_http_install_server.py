@@ -5,6 +5,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import override
 
 import httpx
 
@@ -354,3 +355,116 @@ class TestHttpInstallServer:
             assert raw_response.startswith(b"HTTP/1.1 408 Request Timeout")
             body = json.loads(raw_response.split(b"\r\n\r\n", 1)[1].decode("utf-8"))
             assert body["error"] == "request_timeout"
+
+    async def test_firstboot_pins_ssh_host_keys_only_when_installing(
+        self, tmp_path: Path
+    ):
+        reg = _setup_registry(tmp_path)
+        known_hosts = tmp_path / "ssh" / "known_hosts"
+        known_hosts.parent.mkdir(parents=True, exist_ok=True)
+        existing_other = "192.168.250.3 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMLSMB00000000000000000000000000000000000000"
+        stale_node = "192.168.250.21 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISTALE00000000000000000000000000000000000000"
+        known_hosts.write_text(f"{existing_other}\n{stale_node}\n", encoding="utf-8")
+
+        valid_ed25519 = (
+            "ssh-ed25519 "
+            "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl "
+            "root@pve-test-a"
+        )
+        poison_ed25519 = (
+            "ssh-ed25519 "
+            "AAAAC3NzaC1lZDI1NTE5AAAAIPOISON0000000000000000000000000000000000000"
+        )
+        observed_known_hosts: list[str] = []
+
+        class _CheckingProvisioner(_FakeProvisioner):
+            @override
+            async def onboard_node(
+                self,
+                node: Node,
+                node_def: NodeDef,
+                gpu_types: Mapping[str, GpuTypeDef],
+                flavors: Mapping[str, FlavorDef],
+                *,
+                on_step: Callable[[str], None] | None = None,
+            ) -> NodeInventory:
+                observed_known_hosts.append(known_hosts.read_text(encoding="utf-8"))
+                return await super().onboard_node(
+                    node, node_def, gpu_types, flavors, on_step=on_step
+                )
+
+        provisioner = _CheckingProvisioner()
+        server = HttpInstallServer(
+            host="127.0.0.1",
+            port=0,
+            registry=reg,
+            provisioner=provisioner,
+            metrics=_FakeMetrics(),
+            notifier=_FakeNotifier(),
+            clock=_FixedClock(datetime(2026, 12, 16, 12, 0, tzinfo=UTC)),
+            core_config=_test_core_config(),
+            known_hosts_path=known_hosts,
+        )
+
+        async with server:
+            base = f"http://127.0.0.1:{server.bound_port}"
+            async with httpx.AsyncClient(base_url=base) as client:
+                # 1. While pending_install, firstboot must NOT modify known_hosts
+                pre_resp = await client.post(
+                    "/pve-firstboot",
+                    json={"node": "pve-test-a", "ssh_host_keys": [poison_ed25519]},
+                )
+                assert pre_resp.status_code == 200
+                assert pre_resp.json()["triggered"] is False
+                assert poison_ed25519.split()[1] not in known_hosts.read_text(
+                    encoding="utf-8"
+                )
+
+                # 2. Transition to installing via /pve-install
+                install_resp = await client.post(
+                    "/pve-install",
+                    json={"macs": ["aa:bb:cc:dd:ee:01"]},
+                )
+                assert install_resp.status_code == 200
+
+                # Script from GET /pve-firstboot collects host pubkeys and passes bash -n
+                script_resp = await client.get("/pve-firstboot?node=pve-test-a")
+                assert script_resp.status_code == 200
+                assert "/etc/ssh/ssh_host_ed25519_key.pub" in script_resp.text
+                assert '"ssh_host_keys"' in script_resp.text
+
+                # 3. Firstboot while installing pins valid key BEFORE onboard runs,
+                # replaces stale key for 192.168.250.21, keeps other hosts, ignores invalid keys
+                fb_resp = await client.post(
+                    "/pve-firstboot",
+                    json={
+                        "node": "pve-test-a",
+                        "ssh_host_keys": [
+                            valid_ed25519,
+                            "ssh-ed25519 not-valid-base64!!!",
+                            "ssh-ed25519 AAAAC3\n1.2.3.4 ssh-ed25519 injected",
+                        ],
+                    },
+                )
+                assert fb_resp.status_code == 202
+                assert len(observed_known_hosts) == 1
+                pinned_text = observed_known_hosts[0]
+                assert existing_other in pinned_text
+                assert stale_node not in pinned_text
+                assert (
+                    "192.168.250.21 ssh-ed25519 "
+                    "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+                    in pinned_text
+                )
+                assert "injected" not in pinned_text
+
+                # 4. Once active, re-POSTing firstboot must NOT overwrite known_hosts
+                after_resp = await client.post(
+                    "/pve-firstboot",
+                    json={"node": "pve-test-a", "ssh_host_keys": [poison_ed25519]},
+                )
+                assert after_resp.status_code == 200
+                assert after_resp.json()["triggered"] is False
+                assert poison_ed25519.split()[1] not in known_hosts.read_text(
+                    encoding="utf-8"
+                )

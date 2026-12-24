@@ -285,6 +285,7 @@ class MlgateDaemon:
                 core_config=runtime.core_config,
                 mutation_lock=runtime.mutation_lock,
                 root_password=pve_password,
+                known_hosts_path=runtime.settings.ssh.known_hosts_path,
             )
             if http_server is None
             else http_server

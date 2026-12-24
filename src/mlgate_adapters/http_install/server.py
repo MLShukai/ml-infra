@@ -1,13 +1,21 @@
 """Stdlib ``asyncio`` HTTP/1.1 server for Proxmox unattended install and firstboot."""
 
 import asyncio
+import base64
+import binascii
 import json
+import os
+import re
 import shlex
+import tempfile
+from collections.abc import Sequence
 from contextlib import nullcontext
+from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qs
 
-from mlgate_core.errors import NotFoundError
+from mlgate_core.errors import NotFoundError, ValidationError
+from mlgate_core.machines import normalize_mac
 from mlgate_core.ports import (
     Clock,
     MetricsClient,
@@ -15,12 +23,22 @@ from mlgate_core.ports import (
     Notifier,
     Registry,
 )
-from mlgate_core.types import CoreConfig, PveInstallDisk, PveInstallProbe
+from mlgate_core.types import CoreConfig, Node, PveInstallDisk, PveInstallProbe
 from mlgate_core.usecases.pve_install import handle_pve_firstboot, handle_pve_install
 
 _DEFAULT_MAX_BODY_BYTES = 1_048_576  # 1 MiB
 _DEFAULT_READ_TIMEOUT_S = 10.0
 _MAX_HEADER_BYTES = 65_536
+_ALLOWED_HOST_KEY_TYPES = frozenset(
+    {
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "ssh-rsa",
+    }
+)
+_HOST_KEY_BLOB_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 
 _STATUS_REASONS: dict[int, str] = {
     200: "OK",
@@ -134,15 +152,149 @@ def _parse_probe_payload(raw: object) -> PveInstallProbe:
     )
 
 
-def _parse_firstboot_node(raw: object) -> str:
+def _parse_firstboot_payload(raw: object) -> tuple[str, tuple[str, ...]]:
     if not isinstance(raw, dict):
         raise _BadHttpRequestError("Firstboot payload must be a JSON object")
     payload = cast(dict[str, object], raw)
+    node_id: str | None = None
     for key in ("node", "node_name", "mac", "hostname", "fqdn"):
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
-    raise _BadHttpRequestError("Firstboot payload requires non-empty 'node' or 'mac'")
+            node_id = val.strip()
+            break
+    if node_id is None:
+        raise _BadHttpRequestError(
+            "Firstboot payload requires non-empty 'node' or 'mac'"
+        )
+
+    host_keys: list[str] = []
+    raw_keys = payload.get("ssh_host_keys")
+    if raw_keys is not None:
+        if not isinstance(raw_keys, list):
+            raise _BadHttpRequestError("'ssh_host_keys' must be a JSON array")
+        for item in cast(list[object], raw_keys):
+            if not isinstance(item, str):
+                raise _BadHttpRequestError("'ssh_host_keys' elements must be strings")
+            cleaned = item.strip()
+            if cleaned:
+                host_keys.append(cleaned)
+
+    return node_id, tuple(host_keys)
+
+
+def _validate_ssh_host_key(raw_key: str) -> tuple[str, str] | None:
+    if "\n" in raw_key or "\r" in raw_key:
+        return None
+    parts = raw_key.split()
+    if len(parts) < 2:
+        return None
+    key_type, key_blob = parts[0], parts[1]
+    if key_type not in _ALLOWED_HOST_KEY_TYPES:
+        return None
+    if not _HOST_KEY_BLOB_RE.fullmatch(key_blob):
+        return None
+    try:
+        decoded = base64.b64decode(key_blob, validate=True)
+    except binascii.Error:
+        return None
+    if len(decoded) < 32:
+        return None
+    return key_type, key_blob
+
+
+def _known_hosts_line_matches_host(line: str, host_ip: str) -> bool:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    parts = stripped.split(None, 1)
+    if not parts:
+        return False
+    host_tokens = parts[0].split(",")
+    return host_ip in host_tokens
+
+
+def _pin_ssh_host_keys(
+    known_hosts_path: Path,
+    host_ip: str,
+    raw_keys: Sequence[str],
+) -> bool:
+    validated: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw_key in raw_keys:
+        parsed = _validate_ssh_host_key(raw_key)
+        if parsed is not None and parsed not in seen:
+            seen.add(parsed)
+            validated.append(parsed)
+    if not validated:
+        return False
+
+    existing_lines: list[str] = []
+    if known_hosts_path.exists():
+        existing_lines = [
+            line
+            for line in known_hosts_path.read_text(encoding="utf-8").splitlines()
+            if not _known_hosts_line_matches_host(line, host_ip)
+        ]
+
+    for key_type, key_blob in validated:
+        existing_lines.append(f"{host_ip} {key_type} {key_blob}")
+    content = "\n".join(existing_lines) + "\n"
+
+    known_hosts_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".known_hosts-", suffix=".tmp", dir=str(known_hosts_path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, known_hosts_path)
+        os.chmod(known_hosts_path, 0o644)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def _resolve_installing_node(registry: Registry, node_id: str) -> Node | None:
+    cleaned = node_id.strip()
+    node = registry.get_node(cleaned)
+    if node is None:
+        try:
+            mac = normalize_mac(cleaned)
+        except ValidationError:
+            mac = None
+        if mac is not None:
+            node = registry.get_node_by_mac(mac)
+    if node is None or node.state != "installing":
+        return None
+    return node
+
+
+def _render_firstboot_script(node_name: str, callback_url: str) -> str:
+    node_json = json.dumps(node_name)
+    payload_prefix = '{"node": ' + node_json + ', "ssh_host_keys": ['
+    return (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'host_keys_json=""\n'
+        "for f in /etc/ssh/ssh_host_ed25519_key.pub "
+        "/etc/ssh/ssh_host_ecdsa_key.pub "
+        "/etc/ssh/ssh_host_rsa_key.pub; do\n"
+        '  if [ -r "$f" ]; then\n'
+        '    line=$(awk \'NF>=2 {print $1 " " $2; exit}\' "$f")\n'
+        '    if [ -n "$line" ]; then\n'
+        '      host_keys_json="${host_keys_json:+${host_keys_json},}\\"${line}\\""\n'
+        "    fi\n"
+        "  fi\n"
+        "done\n"
+        f'payload={shlex.quote(payload_prefix)}"${{host_keys_json}}]}}"\n'
+        "curl -fsS --retry 12 --retry-delay 5 --retry-all-errors "
+        "-X POST -H 'Content-Type: application/json' "
+        '-d "$payload" '
+        f"{shlex.quote(callback_url)}\n"
+    )
 
 
 class HttpInstallServer:
@@ -162,6 +314,7 @@ class HttpInstallServer:
         mutation_lock: asyncio.Lock | None = None,
         root_password_hash: str = "!",
         root_password: str | None = None,
+        known_hosts_path: Path | None = None,
         max_body_bytes: int = _DEFAULT_MAX_BODY_BYTES,
         read_timeout_s: float = _DEFAULT_READ_TIMEOUT_S,
     ) -> None:
@@ -176,6 +329,7 @@ class HttpInstallServer:
         self._mutation_lock = mutation_lock
         self._root_password_hash = root_password_hash
         self._root_password = root_password
+        self._known_hosts_path = known_hosts_path
         self._max_body_bytes = max_body_bytes
         self._read_timeout_s = read_timeout_s
         self._server: asyncio.Server | None = None
@@ -469,15 +623,7 @@ class HttpInstallServer:
                 callback_url = (
                     f"http://{cfg.ml_gate_ip}:{cfg.http_install_port}/pve-firstboot"
                 )
-                payload_json = json.dumps({"node": node_name})
-                script = (
-                    "#!/usr/bin/env bash\n"
-                    "set -euo pipefail\n"
-                    "curl -fsS --retry 12 --retry-delay 5 --retry-all-errors "
-                    "-X POST -H 'Content-Type: application/json' "
-                    f"-d {shlex.quote(payload_json)} "
-                    f"{shlex.quote(callback_url)}\n"
-                )
+                script = _render_firstboot_script(node_name, callback_url)
                 await self._send_response(
                     writer,
                     200,
@@ -491,7 +637,7 @@ class HttpInstallServer:
                 return
             try:
                 decoded = cast(object, json.loads(body.decode("utf-8")))
-                node_id = _parse_firstboot_node(decoded)
+                node_id, ssh_host_keys = _parse_firstboot_payload(decoded)
             except (UnicodeDecodeError, ValueError, _BadHttpRequestError) as exc:
                 await self._send_json(writer, 400, {"error": str(exc)})
                 return
@@ -503,6 +649,16 @@ class HttpInstallServer:
             )
             try:
                 async with lock_ctx:
+                    if self._known_hosts_path is not None and ssh_host_keys:
+                        installing_node = _resolve_installing_node(
+                            self._registry, node_id
+                        )
+                        if installing_node is not None:
+                            _pin_ssh_host_keys(
+                                self._known_hosts_path,
+                                installing_node.ip,
+                                ssh_host_keys,
+                            )
                     result = await handle_pve_firstboot(
                         node_id,
                         registry=self._registry,
