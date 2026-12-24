@@ -22,6 +22,8 @@ from mlgate_core.types import (
     NodeInventory,
     NodeStorageMetric,
     Notification,
+    TemplateCleanupOutcome,
+    TemplateRebuildOutcome,
     Vm,
 )
 
@@ -116,6 +118,29 @@ class _FakeProvisioner:
             ),
             iommu_isolated=True,
         )
+
+    async def rebuild_templates(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        gpu_types: Mapping[str, GpuTypeDef],
+        *,
+        active_vmids: Mapping[str, int],
+        revision: str,
+    ) -> TemplateRebuildOutcome:
+        _ = (node, node_def, gpu_types)
+        return TemplateRebuildOutcome(
+            revision=revision, active_vmids=dict(active_vmids)
+        )
+
+    async def cleanup_unused_templates(
+        self,
+        node: Node,
+        *,
+        active_vmids: Mapping[str, int],
+    ) -> TemplateCleanupOutcome:
+        _ = (node, active_vmids)
+        return TemplateCleanupOutcome()
 
 
 def _setup_registry(tmp_path: Path) -> SqliteRegistry:

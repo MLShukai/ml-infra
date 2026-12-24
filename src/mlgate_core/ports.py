@@ -33,6 +33,8 @@ from mlgate_core.types import (
     SshKey,
     StatusMessageRecord,
     TailscaleInvite,
+    TemplateCleanupOutcome,
+    TemplateRebuildOutcome,
     UnsetType,
     UpdateResult,
     User,
@@ -404,7 +406,7 @@ class MetricsClient(Protocol):
 
 
 class NodeProvisioner(Protocol):
-    """Automated Proxmox node onboarding runner."""
+    """Automated Proxmox node onboarding and template lifecycle runner."""
 
     async def onboard_node(
         self,
@@ -415,6 +417,23 @@ class NodeProvisioner(Protocol):
         *,
         on_step: Callable[[str], None] | None = None,
     ) -> NodeInventory: ...
+
+    async def rebuild_templates(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        gpu_types: Mapping[str, GpuTypeDef],
+        *,
+        active_vmids: Mapping[str, int],
+        revision: str,
+    ) -> TemplateRebuildOutcome: ...
+
+    async def cleanup_unused_templates(
+        self,
+        node: Node,
+        *,
+        active_vmids: Mapping[str, int],
+    ) -> TemplateCleanupOutcome: ...
 
 
 class Notifier(Protocol):

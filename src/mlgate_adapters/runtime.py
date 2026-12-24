@@ -194,6 +194,8 @@ def build_core_config(settings: AppSettings) -> CoreConfig:
         corp_subnet_cidr=settings.network.corp_subnet_cidr,
         vm_ip_range_start=settings.network.vm_ip_range_start,
         vm_ip_range_end=settings.network.vm_ip_range_end,
+        templates_auto_rebuild_enabled=settings.templates.auto_rebuild_enabled,
+        templates_rebuild_hour_utc=settings.templates.rebuild_hour_utc,
     )
 
 

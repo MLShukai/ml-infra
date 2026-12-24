@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Mapping, Set as AbstractSet
+from typing import cast
 
 from mlgate_core.errors import PermissionDeniedError
 from mlgate_core.machines import MachinesConfig
@@ -219,3 +220,39 @@ def clear_vm_power_limit_state(registry: Registry, vm_id: int) -> None:
     """Clear per-VM GPU power-limit tracking keys when a VM stops or is destroyed."""
     registry.set_bot_state(power_limit_fail_state_key(vm_id), None)
     registry.set_bot_state(power_limit_target_state_key(vm_id), None)
+
+
+def node_template_vmids_state_key(node_name: str) -> str:
+    """Return ``bot_state`` key storing active rotated template VMIDs for ``node_name``."""
+    return f"node_template_vmids:{node_name}"
+
+
+def node_template_rebuild_failed_at_key(node_name: str) -> str:
+    """Return ``bot_state`` key storing last failed template rebuild UTC timestamp."""
+    return f"node_template_rebuild_failed_at:{node_name}"
+
+
+def load_node_template_vmids(registry: Registry, node_name: str) -> dict[str, int]:
+    """Load persisted active ``{'<image>:<vendor>': vmid}`` overrides for ``node_name``."""
+    raw = registry.get_bot_state(node_template_vmids_state_key(node_name))
+    if not raw:
+        return {}
+    try:
+        loaded = cast(object, json.loads(raw))
+    except ValueError:
+        return {}
+    if not isinstance(loaded, Mapping):
+        return {}
+    result: dict[str, int] = {}
+    for key, val in cast(Mapping[object, object], loaded).items():
+        if isinstance(key, str) and isinstance(val, int) and not isinstance(val, bool):
+            result[key] = val
+    return result
+
+
+def save_node_template_vmids(
+    registry: Registry, node_name: str, vmids: Mapping[str, int]
+) -> None:
+    """Persist active template VMID overrides for ``node_name``."""
+    payload = json.dumps(dict(vmids), sort_keys=True) if vmids else None
+    registry.set_bot_state(node_template_vmids_state_key(node_name), payload)

@@ -21,9 +21,14 @@ from mlgate_core.machines import (
 from mlgate_core.types import NodeGpuInfo, NodeInventory
 from provision.node_onboard import (
     LvmThinLayout,
+    TemplateSpec,
+    allocate_template_vmid,
     check_safe_extra_disk,
     compute_lvmthin_layout,
     detect_cpu_vendor,
+    find_template_vmids_with_clones,
+    format_template_revision_tag,
+    is_managed_template_config,
     is_supported_gpu_unlock_device,
     load_desktop_init_script,
     load_gpu_power_limit_script,
@@ -31,8 +36,11 @@ from provision.node_onboard import (
     merge_etc_modules,
     merge_grub_cmdline,
     merge_kernel_cmdline,
+    parse_qm_list_vmids,
     parse_rpool_devices,
+    parse_sha512sums_entry,
     render_blacklist_conf,
+    render_generation_template_name,
     render_vfio_conf,
     select_gpu_unlock_targets,
     select_required_templates,
@@ -475,6 +483,64 @@ class TestInventoryValidationAndTemplates:
     ):
         specs = select_required_templates(_sample_node_def(gpus=gpus), _gpu_types())
         assert tuple(s.vmid for s in specs) == expected_ids
+
+    def test_template_rotation_vmid_allocation_names_and_clone_detection(self):
+        spec = TemplateSpec(
+            vmid=9001,
+            name="tpl-debian-default-nvidia",
+            image="default",
+            vendor="nvidia",
+        )
+        # Reuses default VMID when free, otherwise allocates from 9020..9099
+        assert allocate_template_vmid(spec, {100, 9002}) == 9001
+        assert allocate_template_vmid(spec, {9001, 9002}) == 9020
+        assert allocate_template_vmid(spec, {9001, 9020, 9021}) == 9022
+
+        exhausted = {9001, *range(9020, 9100)}
+        with pytest.raises(StateError, match="9000"):
+            allocate_template_vmid(spec, exhausted)
+
+        tag = format_template_revision_tag("2026-12-24T19:05:30+00:00")
+        assert tag == "20261224-190530"
+        gen_name = render_generation_template_name(spec, "2026-12-24T19:05:30+00:00")
+        assert gen_name == "tpl-debian-default-nvidia-20261224-190530"
+        assert len(gen_name) <= 63
+
+        qm_list = (
+            "      VMID NAME                 STATUS     MEM(MB)    BOOTDISK(GB) PID\n"
+            "       100 alice-1              running    32768      100.00       12345\n"
+            "      9001 tpl-debian-default-nvidia stopped 4096      20.00       0\n"
+            "      9020 tpl-debian-default-nvidia-20261224 stopped 4096 20.00   0\n"
+        )
+        assert parse_qm_list_vmids(qm_list) == {100, 9001, 9020}
+
+        assert is_managed_template_config(
+            "name: tpl-debian-default-nvidia-20261224\ntemplate: 1\n"
+        )
+        assert not is_managed_template_config("name: custom-tpl\ntemplate: 1\n")
+        assert not is_managed_template_config(
+            "name: tpl-debian-default-nvidia\nboot: order=scsi0\n"
+        )
+
+        zfs_origins = (
+            "-\n"
+            "rpool/data/base-9001-disk-0@__base__\n"
+            "rpool/data/base-9020-disk-0@__base__\n"
+            "rpool/data/vm-100-disk-0@snap1\n"
+            "local-zfs/base-9012-disk-1@__base__\n"
+        )
+        assert find_template_vmids_with_clones(zfs_origins) == {9001, 9020, 9012}
+
+        sums_text = (
+            f"{'a' * 128}  debian-13-generic-arm64.qcow2\n"
+            f"{'b' * 128}  debian-13-generic-amd64.qcow2\n"
+            f"{'c' * 128}  debian-13-genericcloud-amd64.qcow2\n"
+        )
+        assert (
+            parse_sha512sums_entry(sums_text, "debian-13-generic-amd64.qcow2")
+            == "b" * 128
+        )
+        assert parse_sha512sums_entry(sums_text, "missing.qcow2") is None
 
 
 class TestExecutableGuestScripts:

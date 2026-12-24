@@ -22,10 +22,12 @@ class TestAppSettings:
         assert dev.env == "dev"
         assert dev.notifier == "console"
         assert dev.env_tag == "[dev]"
+        assert dev.templates.auto_rebuild_enabled is False
 
         test = load_settings(config_dir=CONFIG_DIR, environ={"ML_GATE_ENV": "test"})
         assert test.env == "test"
         assert test.env_tag == "[test]"
+        assert test.templates.auto_rebuild_enabled is False
         test_subnet = ipaddress.IPv4Network(test.network.vm_subnet_cidr, strict=False)
         assert not test_subnet.overlaps(PROD_SUBNET)
         assert ipaddress.IPv4Address(test.smb.host) not in PROD_SUBNET
@@ -38,6 +40,8 @@ class TestAppSettings:
         assert prod.env == "prod"
         assert prod.notifier == "discord"
         assert prod.env_tag == ""
+        assert prod.templates.auto_rebuild_enabled is True
+        assert prod.templates.rebuild_hour_utc == 19
 
     def test_overrides_nested_fields_via_mlgate_env_vars(self):
         settings = load_settings(
@@ -129,6 +133,17 @@ class TestAppSettings:
         settings = load_settings(config_dir=CONFIG_DIR, environ={})
         with pytest.raises(ValidationError):
             setattr(settings.git, "branch", "other")
+
+    @pytest.mark.parametrize("bad_hour", [-1, 24])
+    def test_rejects_out_of_range_template_rebuild_hour_utc(
+        self, tmp_path: Path, bad_hour: int
+    ):
+        (tmp_path / "dev.toml").write_text(
+            f'notifier = "console"\n[templates]\nrebuild_hour_utc = {bad_hour}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError):
+            load_settings(env="dev", config_dir=tmp_path, environ={})
 
     def test_loads_dotenv_fallback_only_when_environ_is_none(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

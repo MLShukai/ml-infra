@@ -1,13 +1,20 @@
-"""Debian 13 (Trixie) Proxmox VM template selection and idempotent builder."""
+"""Debian 13 (Trixie) Proxmox VM template selection, rotation, and idempotent builder."""
 
 import logging
+import re
 import shlex
-from collections.abc import Mapping
+from collections.abc import Mapping, Set as AbstractSet
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
-from mlgate_core.errors import ValidationError
+from mlgate_core.errors import ExternalServiceError, StateError, ValidationError
 from mlgate_core.machines import GpuTypeDef, GpuVendor, NodeDef
-from mlgate_core.types import VmImage
+from mlgate_core.types import (
+    BuiltTemplateInfo,
+    TemplateCleanupOutcome,
+    TemplateRebuildOutcome,
+    VmImage,
+)
 from provision.node_onboard.scripts import (
     load_desktop_init_script,
     load_gpu_metrics_script,
@@ -29,11 +36,21 @@ from provision.node_onboard.ssh import (
 
 _LOGGER = logging.getLogger("provision.node_onboard")
 
-_DEBIAN_13_IMG_URL = (
-    "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2"
-)
-_BASE_IMG_PATH = "/var/lib/vz/template/iso/debian-13-generic-amd64.qcow2"
+TEMPLATE_VMID_MIN = 9000
+TEMPLATE_VMID_MAX = 9099
+ROTATION_VMID_START = 9020
+TEMPLATE_NAME_PREFIX = "tpl-debian-"
+
+_DEBIAN_13_IMG_FILENAME = "debian-13-generic-amd64.qcow2"
+_DEBIAN_13_BASE_URL = "https://cloud.debian.org/images/cloud/trixie/latest"
+_DEBIAN_13_IMG_URL = f"{_DEBIAN_13_BASE_URL}/{_DEBIAN_13_IMG_FILENAME}"
+_DEBIAN_13_SHA512SUMS_URL = f"{_DEBIAN_13_BASE_URL}/SHA512SUMS"
+_BASE_IMG_PATH = f"/var/lib/vz/template/iso/{_DEBIAN_13_IMG_FILENAME}"
 _STAGE_DIR = "/var/lib/mlgate-templates"
+
+_ZFS_BASE_ORIGIN_RE = re.compile(r"(?:^|/)base-(\d+)-disk-\d+(?:@|$)")
+_SHA512_HEX_RE = re.compile(r"^[0-9a-fA-F]{128}$")
+_SAFE_LABEL_RE = re.compile(r"[^a-z0-9-]+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +117,96 @@ def select_required_templates(
     return tuple(specs)
 
 
+def template_slot_key(spec: TemplateSpec) -> str:
+    """Return canonical ``'<image>:<vendor>'`` slot key for ``spec``."""
+    return f"{spec.image}:{spec.vendor}"
+
+
+def format_template_revision_tag(revision: str) -> str:
+    """Format an ISO-8601 or freeform revision string into a DNS-safe tag."""
+    try:
+        parsed = datetime.fromisoformat(revision)
+    except ValueError:
+        cleaned = _SAFE_LABEL_RE.sub("-", revision.lower()).strip("-")
+        return cleaned[:16].rstrip("-") or "rev"
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    else:
+        parsed = parsed.astimezone(UTC)
+    return parsed.strftime("%Y%m%d-%H%M%S")
+
+
+def render_generation_template_name(spec: TemplateSpec, revision: str) -> str:
+    """Build a Proxmox DNS-label-safe template name for a rebuilt generation."""
+    tag = format_template_revision_tag(revision)
+    candidate = f"{spec.name}-{tag}"
+    return candidate[:63].rstrip("-")
+
+
+def parse_qm_list_vmids(qm_list_stdout: str) -> set[int]:
+    """Parse existing VMIDs from ``qm list`` tabular output."""
+    vmids: set[int] = set()
+    for line in qm_list_stdout.splitlines():
+        parts = line.strip().split()
+        if parts and parts[0].isdigit():
+            vmids.add(int(parts[0]))
+    return vmids
+
+
+def allocate_template_vmid(spec: TemplateSpec, used_vmids: AbstractSet[int]) -> int:
+    """Allocate a free reserved VMID in ``9000..9099`` for ``spec``."""
+    if spec.vmid not in used_vmids:
+        return spec.vmid
+    for candidate in range(ROTATION_VMID_START, TEMPLATE_VMID_MAX + 1):
+        if candidate not in used_vmids:
+            return candidate
+    raise StateError(
+        f"No free template VMID available in {TEMPLATE_VMID_MIN}..{TEMPLATE_VMID_MAX} "
+        f"for {spec.name}"
+    )
+
+
+def is_managed_template_config(qm_config_stdout: str) -> bool:
+    """Return whether ``qm config`` describes an ``ml-gate`` managed Debian template."""
+    has_template = False
+    has_managed_name = False
+    for line in qm_config_stdout.splitlines():
+        stripped = line.strip()
+        if stripped == "template: 1":
+            has_template = True
+        elif stripped.startswith("name:"):
+            name_val = stripped.removeprefix("name:").strip()
+            if name_val.startswith(TEMPLATE_NAME_PREFIX):
+                has_managed_name = True
+    return has_template and has_managed_name
+
+
+def find_template_vmids_with_clones(zfs_origins_stdout: str) -> set[int]:
+    """Extract template VMIDs still referenced as ZFS clone origins."""
+    referenced: set[int] = set()
+    for line in zfs_origins_stdout.splitlines():
+        origin = line.strip()
+        if not origin or origin == "-":
+            continue
+        match = _ZFS_BASE_ORIGIN_RE.search(origin)
+        if match is not None:
+            referenced.add(int(match.group(1)))
+    return referenced
+
+
+def parse_sha512sums_entry(sums_text: str, filename: str) -> str | None:
+    """Extract the expected SHA-512 hex digest for ``filename`` from ``SHA512SUMS``."""
+    for line in sums_text.splitlines():
+        parts = line.strip().split(maxsplit=1)
+        if len(parts) != 2:
+            continue
+        digest, raw_name = parts[0], parts[1].strip()
+        clean_name = raw_name.lstrip("*").removeprefix("./")
+        if clean_name == filename and _SHA512_HEX_RE.match(digest):
+            return digest.lower()
+    return None
+
+
 def _is_matching_template(qm_config_stdout: str, spec: TemplateSpec) -> bool:
     has_template = False
     has_name = False
@@ -129,6 +236,8 @@ def _render_customize_script(spec: TemplateSpec) -> str:
         "sed -i -E 's/(trixie(-updates|-security)?[[:space:]]+)main.*$/\\1main contrib non-free non-free-firmware/' "
         "/etc/apt/sources.list; fi",
         "apt-get update",
+        'apt-get -y -o Dpkg::Options::="--force-confdef" '
+        '-o Dpkg::Options::="--force-confold" dist-upgrade',
         "apt-get install -y --no-install-recommends "
         "ca-certificates curl wget git git-lfs gnupg lsb-release "
         "tmux vim htop nvtop jq rsync unzip build-essential "
@@ -198,6 +307,7 @@ def _render_customize_script(spec: TemplateSpec) -> str:
 
     lines.extend(
         [
+            "apt-get autoremove -y --purge",
             "apt-get clean",
             "cloud-init clean --logs || true",
             "truncate -s 0 /etc/machine-id",
@@ -388,6 +498,91 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
         )
 
 
+async def _ensure_libguestfs(runner: SshRunner) -> None:
+    _LOGGER.info("Ensuring libguestfs-tools on Proxmox host...")
+    await run_with_heartbeat(
+        run_checked(
+            runner,
+            "command -v virt-customize >/dev/null 2>&1 "
+            "|| (apt-get update -o DPkg::Lock::Timeout=180 "
+            "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y libguestfs-tools)",
+            error_context="Failed to ensure libguestfs-tools on Proxmox host",
+        ),
+        label="Installing libguestfs-tools",
+        logger=_LOGGER,
+    )
+
+
+async def _ensure_base_image(runner: SshRunner, *, refresh: bool) -> None:
+    await run_checked(
+        runner,
+        "install -d -m 0755 /var/lib/vz/template/iso",
+        error_context="Failed to create ISO template directory",
+    )
+    if not refresh:
+        exists_res = await runner.run(f"test -s {shlex.quote(_BASE_IMG_PATH)}")
+        if exists_res.exit_status == 0:
+            return
+
+    expected_sha512: str | None = None
+    sums_res = await runner.run(f"curl -fsSL {shlex.quote(_DEBIAN_13_SHA512SUMS_URL)}")
+    if sums_res.exit_status == 0:
+        expected_sha512 = parse_sha512sums_entry(
+            sums_res.stdout, _DEBIAN_13_IMG_FILENAME
+        )
+    if expected_sha512 is None:
+        _LOGGER.warning(
+            "Unable to fetch Debian 13 SHA512SUMS; downloading image without checksum match."
+        )
+
+    if expected_sha512 is not None:
+        local_sum_res = await runner.run(
+            f"test -s {shlex.quote(_BASE_IMG_PATH)} && sha512sum {shlex.quote(_BASE_IMG_PATH)}"
+        )
+        if local_sum_res.exit_status == 0:
+            local_parts = local_sum_res.stdout.strip().split()
+            if local_parts and local_parts[0].lower() == expected_sha512:
+                _LOGGER.info(
+                    "Debian 13 Cloud Image (%s) already matches latest SHA-512.",
+                    _BASE_IMG_PATH,
+                )
+                return
+
+    tmp_img = f"{_BASE_IMG_PATH}.tmp"
+    _LOGGER.info("Downloading Debian 13 Cloud Image (%s)...", _BASE_IMG_PATH)
+    try:
+        await run_with_heartbeat(
+            run_checked(
+                runner,
+                f"curl -fsSL -o {shlex.quote(tmp_img)} {shlex.quote(_DEBIAN_13_IMG_URL)}",
+                error_context="Failed to download Debian 13 Cloud Image",
+            ),
+            label="Downloading Debian 13 Cloud Image",
+            logger=_LOGGER,
+        )
+        if expected_sha512 is not None:
+            verify_res = await run_checked(
+                runner,
+                f"sha512sum {shlex.quote(tmp_img)}",
+                error_context="Failed to compute SHA-512 of downloaded Debian 13 Cloud Image",
+            )
+            actual_parts = verify_res.stdout.strip().split()
+            actual_sha = actual_parts[0].lower() if actual_parts else ""
+            if actual_sha != expected_sha512:
+                raise ExternalServiceError(
+                    "Downloaded Debian 13 Cloud Image SHA-512 mismatch "
+                    f"(expected {expected_sha512[:16]}..., got {actual_sha[:16]}...)"
+                )
+        await run_checked(
+            runner,
+            f"mv -f {shlex.quote(tmp_img)} {shlex.quote(_BASE_IMG_PATH)}",
+            error_context="Failed to install downloaded Debian 13 Cloud Image",
+        )
+    except Exception:
+        await runner.run(f"rm -f {shlex.quote(tmp_img)}")
+        raise
+
+
 async def ensure_templates(
     runner: SshRunner,
     node_def: NodeDef,
@@ -416,32 +611,8 @@ async def ensure_templates(
         len(specs),
         ", ".join(f"{s.vmid}({s.name})" for s in missing_specs),
     )
-    _LOGGER.info("Ensuring libguestfs-tools on Proxmox host...")
-    await run_with_heartbeat(
-        run_checked(
-            runner,
-            "command -v virt-customize >/dev/null 2>&1 "
-            "|| (apt-get update -o DPkg::Lock::Timeout=180 "
-            "&& DEBIAN_FRONTEND=noninteractive apt-get install -o DPkg::Lock::Timeout=180 -y libguestfs-tools)",
-            error_context="Failed to ensure libguestfs-tools on Proxmox host",
-        ),
-        label="Installing libguestfs-tools",
-        logger=_LOGGER,
-    )
-    _LOGGER.info("Ensuring Debian 13 Cloud Image (%s)...", _BASE_IMG_PATH)
-    await run_with_heartbeat(
-        run_checked(
-            runner,
-            (
-                f"install -d -m 0755 /var/lib/vz/template/iso && "
-                f"(test -s {shlex.quote(_BASE_IMG_PATH)} "
-                f"|| curl -fsSL -o {shlex.quote(_BASE_IMG_PATH)} {shlex.quote(_DEBIAN_13_IMG_URL)})"
-            ),
-            error_context="Failed to download Debian 13 Cloud Image",
-        ),
-        label="Downloading Debian 13 Cloud Image",
-        logger=_LOGGER,
-    )
+    await _ensure_libguestfs(runner)
+    await _ensure_base_image(runner, refresh=False)
     _LOGGER.info("Staging guest-init assets on Proxmox host...")
     await _stage_host_assets(runner)
 
@@ -456,3 +627,145 @@ async def ensure_templates(
         await _build_single_template(runner, spec)
 
     return specs
+
+
+async def cleanup_unused_templates(
+    runner: SshRunner,
+    *,
+    active_vmids: Mapping[str, int],
+    protected_vmids: AbstractSet[int] = frozenset(),
+) -> TemplateCleanupOutcome:
+    """Destroy old managed Debian templates in ``9000..9099`` with zero ZFS clones."""
+    keep_vmids = set(active_vmids.values()) | set(protected_vmids)
+    qm_list_res = await run_checked(
+        runner,
+        "qm list",
+        error_context="Failed to list Proxmox VMs during template cleanup",
+    )
+    candidates = sorted(
+        vmid
+        for vmid in parse_qm_list_vmids(qm_list_res.stdout)
+        if TEMPLATE_VMID_MIN <= vmid <= TEMPLATE_VMID_MAX and vmid not in keep_vmids
+    )
+    if not candidates:
+        return TemplateCleanupOutcome()
+
+    zfs_res = await run_checked(
+        runner,
+        "zfs list -H -o origin",
+        error_context="Failed to inspect ZFS clone origins during template cleanup",
+    )
+    busy_vmids = find_template_vmids_with_clones(zfs_res.stdout)
+
+    removed: list[int] = []
+    retained: list[int] = []
+    for vmid in candidates:
+        cfg_res = await runner.run(f"qm config {vmid}")
+        if cfg_res.exit_status != 0 or not is_managed_template_config(cfg_res.stdout):
+            continue
+        if vmid in busy_vmids:
+            retained.append(vmid)
+            continue
+        destroy_res = await runner.run(
+            f"qm destroy {vmid} --purge 1 --destroy-unreferenced-disks 1"
+        )
+        if destroy_res.exit_status == 0:
+            _LOGGER.info("Garbage-collected unused template VMID %d.", vmid)
+            removed.append(vmid)
+        else:
+            _LOGGER.warning(
+                "Retaining old template VMID %d (destroy failed: %s)",
+                vmid,
+                destroy_res.stderr.strip() or f"exit {destroy_res.exit_status}",
+            )
+            retained.append(vmid)
+
+    return TemplateCleanupOutcome(
+        removed_vmids=tuple(removed),
+        retained_vmids=tuple(retained),
+    )
+
+
+async def rebuild_templates(
+    runner: SshRunner,
+    node_def: NodeDef,
+    gpu_types: Mapping[str, GpuTypeDef],
+    *,
+    active_vmids: Mapping[str, int],
+    revision: str,
+) -> TemplateRebuildOutcome:
+    """Build fresh Debian 13 templates on unused reserved VMIDs without disrupting active ones."""
+    specs = select_required_templates(node_def, gpu_types)
+    protected_vmids = set(active_vmids.values()) | {
+        spec.vmid for spec in specs if template_slot_key(spec) not in active_vmids
+    }
+
+    # Reclaim unreferenced older generations before allocating new VMIDs.
+    try:
+        await cleanup_unused_templates(
+            runner, active_vmids=active_vmids, protected_vmids=protected_vmids
+        )
+    except Exception as exc:
+        _LOGGER.warning("Pre-rebuild template cleanup skipped: %s", exc)
+
+    qm_list_res = await run_checked(
+        runner,
+        "qm list",
+        error_context="Failed to list Proxmox VMs before template rebuild",
+    )
+    used_vmids = parse_qm_list_vmids(qm_list_res.stdout) | protected_vmids
+
+    planned: list[TemplateSpec] = []
+    for spec in specs:
+        new_vmid = allocate_template_vmid(spec, used_vmids)
+        used_vmids.add(new_vmid)
+        planned.append(
+            TemplateSpec(
+                vmid=new_vmid,
+                name=render_generation_template_name(spec, revision),
+                image=spec.image,
+                vendor=spec.vendor,
+            )
+        )
+
+    await _ensure_libguestfs(runner)
+    await _ensure_base_image(runner, refresh=True)
+    _LOGGER.info("Staging guest-init assets on Proxmox host...")
+    await _stage_host_assets(runner)
+
+    created_vmids: list[int] = []
+    built_infos: list[BuiltTemplateInfo] = []
+    new_active: dict[str, int] = {}
+    try:
+        for idx, build_spec in enumerate(planned, start=1):
+            _LOGGER.info(
+                "Rebuilding template %d/%d: %d (%s)...",
+                idx,
+                len(planned),
+                build_spec.vmid,
+                build_spec.name,
+            )
+            created_vmids.append(build_spec.vmid)
+            await _build_single_template(runner, build_spec)
+            new_active[template_slot_key(build_spec)] = build_spec.vmid
+            built_infos.append(
+                BuiltTemplateInfo(
+                    vmid=build_spec.vmid,
+                    name=build_spec.name,
+                    image=build_spec.image,
+                    vendor=build_spec.vendor,
+                )
+            )
+    except Exception:
+        for stale_vmid in created_vmids:
+            await runner.run(f"qm stop {stale_vmid} >/dev/null 2>&1 || true")
+            await runner.run(
+                f"qm destroy {stale_vmid} --purge 1 --destroy-unreferenced-disks 1 >/dev/null 2>&1 || true"
+            )
+        raise
+
+    return TemplateRebuildOutcome(
+        revision=revision,
+        active_vmids=new_active,
+        built_templates=tuple(built_infos),
+    )

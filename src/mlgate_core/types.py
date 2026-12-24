@@ -63,6 +63,8 @@ class CoreConfig:
     vm_ip_range_start: str = "192.168.201.1"
     vm_ip_range_end: str = "192.168.203.254"
     host_reserved_ram_gb: int = 4
+    templates_auto_rebuild_enabled: bool = False
+    templates_rebuild_hour_utc: int | None = 19
 
 
 @dataclass(frozen=True, slots=True)
@@ -1021,6 +1023,57 @@ class Periodic5mResult:
     readme_sync: ReadmeSyncResult | None = None
     self_update: UpdateResult | None = None
     error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltTemplateInfo:
+    """Metadata for a single built Proxmox VM template generation."""
+
+    vmid: int
+    name: str
+    image: VmImage
+    vendor: str
+
+
+@dataclass(frozen=True, slots=True)
+class TemplateRebuildOutcome:
+    """Result returned by ``NodeProvisioner.rebuild_templates``."""
+
+    revision: str
+    active_vmids: dict[str, int]
+    built_templates: tuple[BuiltTemplateInfo, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TemplateCleanupOutcome:
+    """Result returned by ``NodeProvisioner.cleanup_unused_templates``."""
+
+    removed_vmids: tuple[int, ...] = ()
+    retained_vmids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RebuildNodeTemplatesResult:
+    """Outcome of rebuilding VM templates on a single Proxmox node."""
+
+    node: Node
+    revision: str
+    active_vmids: dict[str, int] = field(default_factory=dict[str, int])
+    built_templates: tuple[BuiltTemplateInfo, ...] = ()
+    removed_vmids: tuple[int, ...] = ()
+    retained_vmids: tuple[int, ...] = ()
+    cleanup_error: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PeriodicTemplateRebuildResult:
+    """Outcome of ``run_template_rebuild_tasks``."""
+
+    checked_nodes: int = 0
+    due_nodes: tuple[str, ...] = ()
+    rebuilt: tuple[RebuildNodeTemplatesResult, ...] = ()
+    failed: tuple[RebuildNodeTemplatesResult, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

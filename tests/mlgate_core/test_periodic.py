@@ -15,13 +15,19 @@ from mlgate_core.types import (
     UpdateResult,
 )
 from mlgate_core.usecases._common import record_vm_power_limit_target
-from mlgate_core.usecases.periodic import run_1h_tasks, run_1m_tasks, run_5m_tasks
+from mlgate_core.usecases.periodic import (
+    run_1h_tasks,
+    run_1m_tasks,
+    run_5m_tasks,
+    run_template_rebuild_tasks,
+)
 from tests.mlgate_core.conftest import (
     FakeBackupRunner,
     FakeClock,
     FakeGitSource,
     FakeHypervisor,
     FakeMetricsClient,
+    FakeNodeProvisioner,
     FakeNotifier,
     FakeSelfUpdater,
     FakeSmbGateway,
@@ -1094,3 +1100,94 @@ class TestPeriodic5mAnd1hTasks:
             n.destination == "channel:alerts" and n.kind == "backup_failed"
             for n in notifier.sent
         )
+
+    async def test_periodic_template_rebuild_isolates_failures_and_respects_schedule(
+        self,
+        registry: Registry,
+        provisioner: FakeNodeProvisioner,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        # Set clock to UTC 19:00 (default rebuild window)
+        clock.advance(timedelta(hours=7))
+        now = clock.now()
+        assert now.hour == 19
+
+        # gpu-01: stale (8d ago) -> due
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        registry.update_node_templates_rev(
+            "gpu-01", (now - timedelta(days=8)).isoformat()
+        )
+        # gpu-02: fresh (2d ago) -> not due
+        registry.upsert_node(make_node("gpu-02", gpus={"rtx4090": 4}))
+        registry.update_node_templates_rev(
+            "gpu-02", (now - timedelta(days=2)).isoformat()
+        )
+        # amd-set: legacy non-ISO rev ("v2") -> due, simulated failure must not block gpu-01
+        registry.upsert_node(
+            make_node(
+                "amd-set",
+                gpus={"radeon-pro": 1, "mi100": 1},
+                allow_flavors=("radeon-set",),
+            )
+        )
+        provisioner.fail_rebuild_nodes.add("amd-set")
+
+        res1 = await run_template_rebuild_tasks(
+            registry=registry,
+            provisioner=provisioner,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res1.checked_nodes == 3
+        assert set(res1.due_nodes) == {"amd-set", "gpu-01"}
+        assert [r.node.name for r in res1.rebuilt] == ["gpu-01"]
+        assert [r.node.name for r in res1.failed] == ["amd-set"]
+
+        # Running again in the same hour: gpu-01 is fresh, amd-set is in failure cooldown
+        res2 = await run_template_rebuild_tasks(
+            registry=registry,
+            provisioner=provisioner,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res2.due_nodes == ()
+        assert res2.rebuilt == ()
+        assert res2.failed == ()
+
+        # force=True rebuilds all active nodes regardless of interval/hour/cooldown
+        provisioner.fail_rebuild_nodes.discard("amd-set")
+        clock.advance(timedelta(hours=3))
+        res_force = await run_template_rebuild_tasks(
+            registry=registry,
+            provisioner=provisioner,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+            force=True,
+        )
+        assert set(res_force.due_nodes) == {"amd-set", "gpu-01", "gpu-02"}
+        assert len(res_force.rebuilt) == 3
+        assert res_force.failed == ()
+
+        # If a later node transitions to retiring while an earlier node rebuilds,
+        # the loop skips it safely and continues rebuilding remaining nodes.
+        def _retire_gpu01(rebuilding_node):
+            if rebuilding_node.name == "amd-set":
+                registry.update_node_state("gpu-01", "retiring")
+
+        provisioner.on_rebuild_hook = _retire_gpu01
+        res_skip = await run_template_rebuild_tasks(
+            registry=registry,
+            provisioner=provisioner,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+            force=True,
+        )
+        assert [r.node.name for r in res_skip.rebuilt] == ["amd-set", "gpu-02"]
+        assert res_skip.failed == ()

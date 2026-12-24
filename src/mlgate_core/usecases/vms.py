@@ -67,6 +67,7 @@ from mlgate_core.usecases._common import (
     clear_vm_power_limit_state,
     effective_config,
     get_machines_config,
+    load_node_template_vmids,
     max_vms_per_user,
     rebuild_tailscale_acl,
     record_vm_power_limit_target,
@@ -212,7 +213,10 @@ async def dispatch_queue(
         if action.kind == "create":
             vmid = allocate_vmid(registry.list_live_vmids(action.node.name))
             template_vmid = resolve_template_vmid(
-                vm.image, flavor, machines_cfg.gpu_types
+                vm.image,
+                flavor,
+                machines_cfg.gpu_types,
+                active_vmids=load_node_template_vmids(registry, action.node.name),
             )
             ssh_keys = [k.key for k in registry.list_ssh_keys(owner.id)]
             ip_cidr = f"{vm.ip}/{prefix_len}"
@@ -481,7 +485,12 @@ async def request_vm(
     if best is not None:
         node, assigned_gpus = best
         vmid = allocate_vmid(registry.list_live_vmids(node.name))
-        template_vmid = resolve_template_vmid(image, flavor, machines_cfg.gpu_types)
+        template_vmid = resolve_template_vmid(
+            image,
+            flavor,
+            machines_cfg.gpu_types,
+            active_vmids=load_node_template_vmids(registry, node.name),
+        )
         ssh_keys = [k.key for k in registry.list_ssh_keys(user.id)]
         firewall_rules = build_vm_firewall_rules(cfg)
         ip_cidr = f"{vm_ip}/{_ip_prefix_len(cfg.vm_subnet_cidr)}"

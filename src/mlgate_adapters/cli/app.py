@@ -48,6 +48,7 @@ from mlgate_core.render import (
     render_start_vm_reply,
     render_status_detail,
     render_status_list,
+    render_template_rebuild_result,
 )
 from mlgate_core.types import Actor, ButtonSpec, DiscordMessage, VmImage
 from mlgate_core.usecases import (
@@ -63,6 +64,7 @@ from mlgate_core.usecases import (
     list_keys,
     maintenance_control,
     onboard_node,
+    rebuild_node_templates,
     register,
     remove_key,
     request_vm,
@@ -72,6 +74,7 @@ from mlgate_core.usecases import (
     run_1h_tasks,
     run_1m_tasks,
     run_5m_tasks,
+    run_template_rebuild_tasks,
     set_config,
     shutdown_vm,
     start_vm,
@@ -456,11 +459,30 @@ def _build_parser() -> argparse.ArgumentParser:
         "retire", parents=[gp], help="Retire a Proxmox node."
     )
     node_ret_p.add_argument("node")
+    node_tpl_p = node_sub.add_parser(
+        "rebuild-templates",
+        parents=[gp],
+        help="Rebuild Debian 13 VM base templates on an active node (or --all).",
+    )
+    node_tpl_p.add_argument("node", nargs="?", default=None)
+    node_tpl_p.add_argument(
+        "--all",
+        dest="all_nodes",
+        action="store_true",
+        default=False,
+        help="Rebuild VM templates on all active nodes sequentially.",
+    )
 
     tick_p = subparsers.add_parser(
         "tick", parents=[gp], help="Run periodic tasks once (admin)."
     )
-    tick_p.add_argument("which", choices=("1m", "5m", "1h"))
+    tick_p.add_argument("which", choices=("1m", "5m", "1h", "templates"))
+    tick_p.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Ignore interval/hour/cooldown when running 'tick templates'.",
+    )
 
     subparsers.add_parser("backup", parents=[gp], help="Run restic backup now (admin).")
 
@@ -973,6 +995,54 @@ async def _dispatch_async(
             if cfg.env_tag:
                 msg = f"{msg} {cfg.env_tag}"
             return unlocked, msg
+        if sub == "rebuild-templates":
+            target_node = cast(str | None, args.node)
+            all_nodes = bool(args.all_nodes)
+            if all_nodes and target_node is not None:
+                raise ValidationError("ノード名と --all は同時に指定できません")
+            if not all_nodes and not target_node:
+                raise ValidationError("対象ノード名または --all を指定してください")
+            if all_nodes:
+                tpl_all = await run_template_rebuild_tasks(
+                    registry=container.registry,
+                    provisioner=container.provisioner,
+                    notifier=container.notifier,
+                    clock=container.clock,
+                    config=cfg,
+                    force=True,
+                    state_lock=container.mutation_lock,
+                )
+                human_all = (
+                    f"rebuild-templates --all: checked={tpl_all.checked_nodes}, "
+                    f"rebuilt={len(tpl_all.rebuilt)}, failed={len(tpl_all.failed)}"
+                )
+                if tpl_all.failed:
+                    err_summary = "; ".join(
+                        f"{r.node.name}: {r.error}" for r in tpl_all.failed
+                    )
+                    raise _CliFailureWithResult(
+                        err_summary, result=tpl_all, human_text=human_all
+                    )
+                return tpl_all, human_all
+
+            assert target_node is not None
+            tpl_res = await rebuild_node_templates(
+                target_node,
+                registry=container.registry,
+                provisioner=container.provisioner,
+                notifier=container.notifier,
+                clock=container.clock,
+                config=cfg,
+                state_lock=container.mutation_lock,
+            )
+            human_tpl = _format_discord_message(
+                render_template_rebuild_result(tpl_res, env_tag=cfg.env_tag)
+            )
+            if tpl_res.error is not None:
+                raise _CliFailureWithResult(
+                    tpl_res.error, result=tpl_res, human_text=human_tpl
+                )
+            return tpl_res, human_tpl
         async with container.mutation_lock:
             ret_res = await retire_node(
                 cast(str, args.node),
@@ -997,6 +1067,30 @@ async def _dispatch_async(
     if cmd == "tick":
         _require_cli_admin(actor)
         which = cast(str, args.which)
+        if which == "templates":
+            res_tpl = await run_template_rebuild_tasks(
+                registry=container.registry,
+                provisioner=container.provisioner,
+                notifier=container.notifier,
+                clock=container.clock,
+                config=cfg,
+                force=bool(args.force),
+                state_lock=container.mutation_lock,
+            )
+            human_tick_tpl = (
+                f"tick templates: checked={res_tpl.checked_nodes}, "
+                f"due={len(res_tpl.due_nodes)}, "
+                f"rebuilt={len(res_tpl.rebuilt)}, "
+                f"failed={len(res_tpl.failed)}"
+            )
+            if res_tpl.failed:
+                err_summary = "; ".join(
+                    f"{r.node.name}: {r.error}" for r in res_tpl.failed
+                )
+                raise _CliFailureWithResult(
+                    err_summary, result=res_tpl, human_text=human_tick_tpl
+                )
+            return res_tpl, human_tick_tpl
         async with container.mutation_lock:
             if which == "1m":
                 res_1m = await run_1m_tasks(
@@ -1180,10 +1274,15 @@ def main(
     onboard_logger = logging.getLogger("provision.node_onboard")
     prev_onboard_level = onboard_logger.level
     prev_onboard_propagate = onboard_logger.propagate
-    if (
-        not json_mode
-        and getattr(args, "command", None) == "node"
-        and getattr(args, "node_command", None) == "onboard"
+    if not json_mode and (
+        (
+            getattr(args, "command", None) == "node"
+            and getattr(args, "node_command", None) in {"onboard", "rebuild-templates"}
+        )
+        or (
+            getattr(args, "command", None) == "tick"
+            and getattr(args, "which", None) == "templates"
+        )
     ):
         onboard_log_handler = logging.StreamHandler(err)
         onboard_log_handler.setFormatter(

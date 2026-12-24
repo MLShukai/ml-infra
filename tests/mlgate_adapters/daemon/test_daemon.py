@@ -413,6 +413,73 @@ class TestSchedulerLoop:
         finally:
             await runtime.aclose()
 
+    async def test_templates_tick_releases_mutation_lock_and_respects_auto_rebuild_flag(
+        self, tmp_path: Path
+    ):
+        # 1. Explicit run_once("templates") runs due rebuilds without holding mutation_lock
+        runtime, clock, _, _ = _make_runtime(
+            tmp_path / "run_once",
+            extra_env={"MLGATE_TEMPLATES__REBUILD_HOUR_UTC": "19"},
+        )
+        try:
+            clock.advance(timedelta(hours=7))  # UTC 19:00
+            prov = runtime.provisioner
+            assert isinstance(prov, FakeNodeProvisioner)
+            lock_during_build: list[bool] = []
+            prov.on_rebuild_hook = lambda _n: lock_during_build.append(
+                runtime.mutation_lock.locked()
+            )
+            scheduler = SchedulerLoop(runtime)
+            res = await scheduler.run_once("templates")
+            assert len(res.rebuilt) == 3
+            assert lock_during_build == [False, False, False]
+            assert not runtime.mutation_lock.locked()
+        finally:
+            await runtime.aclose()
+
+        # 2. Background loop skips templates when auto_rebuild_enabled=False, runs when True
+        for enabled in (False, True):
+            rt, clk, _, _ = _make_runtime(
+                tmp_path / f"loop_{enabled}",
+                extra_env={
+                    "MLGATE_TEMPLATES__AUTO_REBUILD_ENABLED": str(enabled).lower(),
+                    "MLGATE_TEMPLATES__REBUILD_HOUR_UTC": "19",
+                },
+            )
+            try:
+                clk.advance(timedelta(hours=7))  # UTC 19:00
+                prov = rt.provisioner
+                assert isinstance(prov, FakeNodeProvisioner)
+                stop_event = asyncio.Event()
+                tpl_ticks = 0
+
+                async def fake_sleep(seconds: float) -> None:
+                    nonlocal tpl_ticks
+                    await asyncio.sleep(0)
+                    if seconds == 7.0:
+                        tpl_ticks += 1
+                        if tpl_ticks >= 2:
+                            stop_event.set()
+                    else:
+                        await stop_event.wait()
+
+                sched = SchedulerLoop(
+                    rt,
+                    interval_1m=1.0,
+                    interval_5m=5.0,
+                    interval_1h=60.0,
+                    interval_templates=7.0,
+                    stop_event=stop_event,
+                    sleep_fn=fake_sleep,
+                )
+                await asyncio.wait_for(sched.run(), timeout=3.0)
+                if enabled:
+                    assert len(prov.rebuild_calls) == 3
+                else:
+                    assert prov.rebuild_calls == []
+            finally:
+                await rt.aclose()
+
 
 class TestMlgateDaemonLifecycle:
     async def test_headless_daemon_healthz_and_clean_stop(self, tmp_path: Path):

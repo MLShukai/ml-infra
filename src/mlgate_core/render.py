@@ -32,6 +32,7 @@ from mlgate_core.types import (
     PveInstallProbe,
     QueueSummaryEntry,
     ReadmeSyncResult,
+    RebuildNodeTemplatesResult,
     RegisterResult,
     RemoveKeyResult,
     RequestVmResult,
@@ -1980,3 +1981,52 @@ def render_readme_pages(
             msg = _apply_env_tag(msg, env_tag)
         messages.append(msg)
     return tuple(messages)
+
+
+def render_template_rebuild_result(
+    result: RebuildNodeTemplatesResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-admin`` / ``#ml-alerts`` report for VM template rebuild."""
+    if result.error is not None:
+        content = (
+            f"🚨 ノード `{result.node.name}` のベースイメージ（VM テンプレート）再構築に失敗しました。\n"
+            f"- エラー: {result.error}\n"
+            "- 既存テンプレートは維持されており、新規 `/request` への影響はありません。"
+        )
+        return _apply_env_tag(
+            DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
+            env_tag,
+        )
+
+    lines = [
+        f"🔄 ノード `{result.node.name}` のベースイメージ（VM テンプレート）を更新しました（rev: `{result.revision}`）。",
+    ]
+    if result.built_templates:
+        tpl_items = ", ".join(
+            f"`{t.image}:{t.vendor}`→`{t.vmid}` (`{t.name}`)"
+            for t in result.built_templates
+        )
+        lines.append(f"- 更新テンプレート: {tpl_items}")
+    elif result.active_vmids:
+        vmid_items = ", ".join(
+            f"`{k}`→`{v}`" for k, v in sorted(result.active_vmids.items())
+        )
+        lines.append(f"- アクティブ VMID: {vmid_items}")
+    if result.removed_vmids:
+        removed_text = ", ".join(f"`{v}`" for v in result.removed_vmids)
+        lines.append(f"- 旧テンプレート自動回収: {removed_text}")
+    if result.retained_vmids:
+        retained_text = ", ".join(f"`{v}`" for v in result.retained_vmids)
+        lines.append(
+            f"- 既存 VM 参照中のため保持: {retained_text}（参照 0 件になり次第自動回収）"
+        )
+    if result.cleanup_error:
+        lines.append(
+            f"- ⚠️ 旧テンプレート回収エラー（切替は完了）: {result.cleanup_error}"
+        )
+    return _apply_env_tag(
+        DiscordMessage(
+            content="\n".join(lines), ephemeral=False, suppress_mentions=True
+        ),
+        env_tag,
+    )

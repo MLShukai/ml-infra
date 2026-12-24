@@ -2,6 +2,7 @@
 
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import AbstractAsyncContextManager, nullcontext
 
 from mlgate_core.errors import NotFoundError, StateError
 from mlgate_core.machines import MachinesConfig, NodeDef
@@ -20,6 +21,7 @@ from mlgate_core.render import (
     render_onboard_result,
     render_retire_completed,
     render_retire_notice_dm,
+    render_template_rebuild_result,
 )
 from mlgate_core.types import (
     Actor,
@@ -29,6 +31,7 @@ from mlgate_core.types import (
     Node,
     Notification,
     OnboardNodeResult,
+    RebuildNodeTemplatesResult,
     RetireNodeResult,
     SyncMachinesResult,
 )
@@ -37,7 +40,10 @@ from mlgate_core.usecases._common import (
     actor_display_name,
     effective_config,
     get_machines_config,
+    load_node_template_vmids,
+    node_template_rebuild_failed_at_key,
     require_admin_actor,
+    save_node_template_vmids,
     send_background_dm,
     sync_prometheus_targets,
 )
@@ -275,19 +281,7 @@ async def onboard_node(
         raise NotFoundError(f"ノード '{node_name}' が見つかりません")
 
     machines_cfg = get_machines_config(registry)
-    node_def = machines_cfg.nodes.get(node.name)
-    if node_def is None:
-        node_def = NodeDef(
-            name=node.name,
-            ip=node.ip,
-            mac=node.mac or "00:00:00:00:00:00",
-            install_disk=node.install_disk or "/dev/sda",
-            gpus=dict(node.gpus),
-            extra_pools=dict(node.extra_pools),
-            allow_flavors=node.allow_flavors,
-            pci_devices=node.pci_devices,
-            power_limit_watts=dict(node.power_limit_watts),
-        )
+    node_def = _node_def_for_node(node, machines_cfg)
 
     target_name = node.name
     now = clock.now()
@@ -323,6 +317,8 @@ async def onboard_node(
                 )
 
         registry.update_node_inventory(node.name, inventory)
+        save_node_template_vmids(registry, node.name, {})
+        registry.update_node_templates_rev(node.name, clock.now().isoformat())
         node = registry.update_node_state(node.name, "active", onboard_step="completed")
         await sync_prometheus_targets(registry, metrics)
     except Exception as exc:
@@ -428,3 +424,180 @@ async def maintenance_control(
         )
     )
     return MaintenanceResult(node=updated, maintenance=enabled)
+
+
+def _node_def_for_node(node: Node, machines_cfg: MachinesConfig) -> NodeDef:
+    existing = machines_cfg.nodes.get(node.name)
+    if existing is not None:
+        return existing
+    return NodeDef(
+        name=node.name,
+        ip=node.ip,
+        mac=node.mac or "00:00:00:00:00:00",
+        install_disk=node.install_disk or "/dev/sda",
+        gpus=dict(node.gpus),
+        extra_pools=dict(node.extra_pools),
+        allow_flavors=node.allow_flavors,
+        pci_devices=node.pci_devices,
+        power_limit_watts=dict(node.power_limit_watts),
+    )
+
+
+async def rebuild_node_templates(
+    node_name: str,
+    *,
+    registry: Registry,
+    provisioner: NodeProvisioner,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+    state_lock: AbstractAsyncContextManager[object] | None = None,
+) -> RebuildNodeTemplatesResult:
+    """Rebuild VM templates on an active node without holding ``state_lock`` during SSH builds."""
+    cfg = effective_config(config)
+    lock_cm: AbstractAsyncContextManager[object] = (
+        state_lock if state_lock is not None else nullcontext()
+    )
+
+    async with lock_cm:
+        node = registry.get_node(node_name.strip())
+        if node is None:
+            raise NotFoundError(f"ノード '{node_name}' が見つかりません")
+        if node.state != "active":
+            raise StateError(
+                f"ノード '{node.name}' は active ではないためテンプレート再構築できません（現在: {node.state}）"
+            )
+        machines_cfg = get_machines_config(registry)
+        node_def = _node_def_for_node(node, machines_cfg)
+        current_vmids = load_node_template_vmids(registry, node.name)
+        revision = clock.now().isoformat()
+
+    # Slow remote template build executes completely outside state_lock.
+    try:
+        outcome = await provisioner.rebuild_templates(
+            node,
+            node_def,
+            machines_cfg.gpu_types,
+            active_vmids=current_vmids,
+            revision=revision,
+        )
+    except Exception as exc:
+        err_text = str(exc)
+        async with lock_cm:
+            fail_now = clock.now()
+            registry.set_bot_state(
+                node_template_rebuild_failed_at_key(node.name), fail_now.isoformat()
+            )
+            registry.record_event(
+                at=fail_now,
+                kind="node_templates_rebuild_failed",
+                node=node.name,
+                payload={"revision": revision, "error": err_text},
+            )
+            latest_node = registry.get_node(node.name) or node
+            failed_res = RebuildNodeTemplatesResult(
+                node=latest_node,
+                revision=revision,
+                active_vmids=dict(current_vmids),
+                error=err_text,
+            )
+            msg = render_template_rebuild_result(failed_res, env_tag=cfg.env_tag)
+            await notifier.send(
+                Notification(
+                    destination="channel:admin",
+                    kind="templates_rebuild_failed",
+                    message=msg,
+                )
+            )
+            await notifier.send(
+                Notification(
+                    destination="channel:alerts",
+                    kind="templates_rebuild_failed",
+                    message=msg,
+                )
+            )
+        return failed_res
+
+    merged_vmids = {**current_vmids, **outcome.active_vmids}
+    aborted_res: RebuildNodeTemplatesResult | None = None
+    updated_node: Node | None = None
+    async with lock_cm:
+        latest = registry.get_node(node.name)
+        if latest is None or latest.state != "active":
+            state_label = latest.state if latest is not None else "missing"
+            abort_err = (
+                f"テンプレート構築中にノード '{node.name}' の状態が '{state_label}' "
+                "へ変化したため切替を中止しました"
+            )
+            registry.record_event(
+                at=clock.now(),
+                kind="node_templates_rebuild_failed",
+                node=node.name,
+                payload={"revision": outcome.revision, "error": abort_err},
+            )
+            aborted_res = RebuildNodeTemplatesResult(
+                node=latest or node,
+                revision=outcome.revision,
+                active_vmids=dict(current_vmids),
+                error=abort_err,
+            )
+        else:
+            save_node_template_vmids(registry, node.name, merged_vmids)
+            updated_node = registry.update_node_templates_rev(
+                node.name, outcome.revision
+            )
+            registry.set_bot_state(node_template_rebuild_failed_at_key(node.name), None)
+
+    if aborted_res is not None:
+        try:
+            await provisioner.cleanup_unused_templates(
+                aborted_res.node, active_vmids=current_vmids
+            )
+        except Exception:
+            pass
+        return aborted_res
+    assert updated_node is not None
+
+    # Garbage-collect unreferenced old template generations outside state_lock.
+    removed_vmids: tuple[int, ...] = ()
+    retained_vmids: tuple[int, ...] = ()
+    cleanup_error: str | None = None
+    try:
+        cleanup = await provisioner.cleanup_unused_templates(
+            updated_node, active_vmids=merged_vmids
+        )
+        removed_vmids = cleanup.removed_vmids
+        retained_vmids = cleanup.retained_vmids
+    except Exception as exc:
+        cleanup_error = str(exc)
+
+    result = RebuildNodeTemplatesResult(
+        node=updated_node,
+        revision=outcome.revision,
+        active_vmids=merged_vmids,
+        built_templates=outcome.built_templates,
+        removed_vmids=removed_vmids,
+        retained_vmids=retained_vmids,
+        cleanup_error=cleanup_error,
+    )
+    async with lock_cm:
+        registry.record_event(
+            at=clock.now(),
+            kind="node_templates_rebuilt",
+            node=updated_node.name,
+            payload={
+                "revision": outcome.revision,
+                "active_vmids": merged_vmids,
+                "removed_vmids": list(removed_vmids),
+                "retained_vmids": list(retained_vmids),
+                "cleanup_error": cleanup_error,
+            },
+        )
+        await notifier.send(
+            Notification(
+                destination="channel:admin",
+                kind="templates_rebuilt",
+                message=render_template_rebuild_result(result, env_tag=cfg.env_tag),
+            )
+        )
+    return result

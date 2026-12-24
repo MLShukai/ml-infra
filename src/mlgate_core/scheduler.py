@@ -4,6 +4,7 @@ import ipaddress
 from collections import Counter
 from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Literal
 
 from mlgate_core.errors import StateError, ValidationError
@@ -337,12 +338,19 @@ def plan_queue_dispatch(
     return actions
 
 
+def template_slot_key(image: VmImage, vendor: str) -> str:
+    """Return canonical slot key ``'<image>:<vendor>'`` for active template VMID maps."""
+    return f"{image}:{vendor}"
+
+
 def resolve_template_vmid(
     image: VmImage,
     flavor: FlavorDef,
     gpu_types: Mapping[str, GpuTypeDef],
+    *,
+    active_vmids: Mapping[str, int] | None = None,
 ) -> int:
-    """Resolve reserved Proxmox template VMID for ``(image, flavor)``."""
+    """Resolve active Proxmox template VMID for ``(image, flavor)``."""
     vendors: set[str] = set()
     for gt in flavor.gpus:
         gdef = gpu_types.get(gt)
@@ -355,9 +363,57 @@ def resolve_template_vmid(
             f"Flavor '{flavor.name}' に複数ベンダーの GPU が混在しています"
         )
     vendor = next(iter(vendors))
+    if active_vmids is not None:
+        override = active_vmids.get(template_slot_key(image, vendor))
+        if override is not None:
+            return override
     if image == "default":
         return 9001 if vendor == "nvidia" else 9011
     return 9002 if vendor == "nvidia" else 9012
+
+
+def parse_iso_utc(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a timezone-aware UTC ``datetime``."""
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def is_template_rebuild_due(
+    node: Node,
+    now: datetime,
+    *,
+    interval_s: int,
+    rebuild_hour_utc: int | None,
+    last_failed_at: datetime | None = None,
+    retry_cooldown_s: int = 82800,
+) -> bool:
+    """Return whether ``node`` is due for a scheduled VM template rebuild."""
+    if node.state != "active" or interval_s <= 0:
+        return False
+    now_utc = now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    if rebuild_hour_utc is not None and now_utc.hour != rebuild_hour_utc:
+        return False
+    if last_failed_at is not None:
+        failed_utc = (
+            last_failed_at.astimezone(UTC)
+            if last_failed_at.tzinfo is not None
+            else last_failed_at.replace(tzinfo=UTC)
+        )
+        cooldown = min(interval_s, retry_cooldown_s)
+        if (now_utc - failed_utc).total_seconds() < cooldown:
+            return False
+
+    last_built = parse_iso_utc(node.templates_rev)
+    if last_built is None:
+        return True
+    return (now_utc - last_built).total_seconds() >= interval_s
 
 
 def build_vm_firewall_rules(core_config: CoreConfig) -> list[dict[str, object]]:

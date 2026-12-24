@@ -58,6 +58,10 @@ branch = "main"
 github_repo = "MLShukai/ml-infra"
 self_update_enabled = true
 
+[templates]
+auto_rebuild_enabled = true
+rebuild_hour_utc = 19
+
 [docs]
 
 [network]

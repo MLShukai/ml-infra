@@ -20,8 +20,14 @@ from mlgate_core.types import (
     Periodic1hResult,
     Periodic1mResult,
     Periodic5mResult,
+    PeriodicTemplateRebuildResult,
 )
-from mlgate_core.usecases import run_1h_tasks, run_1m_tasks, run_5m_tasks
+from mlgate_core.usecases import (
+    run_1h_tasks,
+    run_1m_tasks,
+    run_5m_tasks,
+    run_template_rebuild_tasks,
+)
 
 __all__ = [
     "DaemonRunner",
@@ -35,7 +41,7 @@ __all__ = [
     "main",
 ]
 
-type TickKind = Literal["1m", "5m", "1h"]
+type TickKind = Literal["1m", "5m", "1h", "templates"]
 type SleepFn = Callable[[float], Awaitable[None]]
 type RuntimeFactory = Callable[[AppSettings], RuntimeContainer]
 type DaemonRunner = Callable[[RuntimeContainer], Awaitable[None]]
@@ -76,7 +82,7 @@ class _RuntimeNotifier:
 
 
 class SchedulerLoop:
-    """Periodic 1m, 5m, and 1h scheduler serialized under ``runtime.mutation_lock``."""
+    """Periodic 1m, 5m, 1h, and template rebuild scheduler."""
 
     def __init__(
         self,
@@ -85,19 +91,27 @@ class SchedulerLoop:
         interval_1m: float = 60.0,
         interval_5m: float = 300.0,
         interval_1h: float = 3600.0,
+        interval_templates: float = 3600.0,
         stop_event: asyncio.Event | None = None,
         sleep_fn: SleepFn | None = None,
         status_channel_id: str = "channel:status",
     ) -> None:
-        if interval_1m <= 0 or interval_5m <= 0 or interval_1h <= 0:
+        if (
+            interval_1m <= 0
+            or interval_5m <= 0
+            or interval_1h <= 0
+            or interval_templates <= 0
+        ):
             raise ValueError("Scheduler intervals must be positive numbers")
         self._runtime = runtime
         self._interval_1m = interval_1m
         self._interval_5m = interval_5m
         self._interval_1h = interval_1h
+        self._interval_templates = interval_templates
         self._stop_event = asyncio.Event() if stop_event is None else stop_event
         self._sleep_fn = sleep_fn
         self._status_channel_id = status_channel_id
+        self._template_rebuild_lock = asyncio.Lock()
         self._run_task: asyncio.Task[None] | None = None
 
     @overload
@@ -109,11 +123,31 @@ class SchedulerLoop:
     @overload
     async def run_once(self, kind: Literal["1h"]) -> Periodic1hResult: ...
 
+    @overload
+    async def run_once(
+        self, kind: Literal["templates"]
+    ) -> PeriodicTemplateRebuildResult: ...
+
     async def run_once(
         self, kind: TickKind
-    ) -> Periodic1mResult | Periodic5mResult | Periodic1hResult:
-        """Execute a single ``1m``, ``5m``, or ``1h`` periodic pass under ``mutation_lock``."""
+    ) -> (
+        Periodic1mResult
+        | Periodic5mResult
+        | Periodic1hResult
+        | PeriodicTemplateRebuildResult
+    ):
+        """Execute a single periodic pass (``templates`` runs SSH builds outside ``mutation_lock``)."""
         rt = self._runtime
+        if kind == "templates":
+            async with self._template_rebuild_lock:
+                return await run_template_rebuild_tasks(
+                    registry=rt.registry,
+                    provisioner=rt.provisioner,
+                    notifier=rt.notifier,
+                    clock=rt.clock,
+                    config=rt.core_config,
+                    state_lock=rt.mutation_lock,
+                )
         async with rt.mutation_lock:
             if kind == "1m":
                 return await run_1m_tasks(
@@ -194,6 +228,11 @@ class SchedulerLoop:
             await self._wait_interval(interval)
             if self._stop_event.is_set():
                 break
+            if (
+                kind == "templates"
+                and not self._runtime.settings.templates.auto_rebuild_enabled
+            ):
+                continue
             try:
                 await self.run_once(kind)
             except asyncio.CancelledError:
@@ -202,7 +241,7 @@ class SchedulerLoop:
                 _LOGGER.exception("Periodic %s task failed", kind)
 
     async def run(self) -> None:
-        """Run ``1m``, ``5m``, and ``1h`` ticker loops until stopped or cancelled."""
+        """Run ``1m``, ``5m``, ``1h``, and ``templates`` ticker loops until stopped."""
         tasks = [
             asyncio.create_task(
                 self._run_ticker("1m", self._interval_1m),
@@ -215,6 +254,10 @@ class SchedulerLoop:
             asyncio.create_task(
                 self._run_ticker("1h", self._interval_1h),
                 name="ml-gate-tick-1h",
+            ),
+            asyncio.create_task(
+                self._run_ticker("templates", self._interval_templates),
+                name="ml-gate-tick-templates",
             ),
         ]
         try:
