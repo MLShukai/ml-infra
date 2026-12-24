@@ -48,6 +48,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Use Proxmox PCI resource mappings for API-token GPU passthrough (`src/mlgate_adapters/proxmox/client.py`, `e2e/provision-cluster.sh`)**:
+  - Automatically ensure per-GPU entries under `/cluster/mapping/pci` (`mlgate-gpu-<pci-addr>`) before `create_vm` and `start_vm` and attach GPUs via `hostpci<N>: mapping=<id>,pcie=1` instead of raw PCI addresses, fixing Proxmox VE 8/9 `500 only root can set 'hostpci0' config for non-mapped devices` errors under API token authentication without requiring node re-onboarding.
+  - Virtualized `/cluster/mapping/pci` endpoints in `e2e/provision-cluster.sh`'s `pve-e2e-api-shim.py` to match the updated adapter contract.
 - **Fixed `GitSelfUpdater` skipping updates after `LocalGitSource` fast-forward and losing pre-restart notifications (`src/mlgate_adapters/git/updater.py`, `src/mlgate_core/usecases/periodic.py`)**:
   - Track the boot-time commit SHA in `GitSelfUpdater` so `LocalGitSource`'s `git pull --ff-only` no longer masks pending self-updates as `old_sha == commit_sha`.
   - Persist `last_updated_commit` and send the `#ml-admin` update notification before `systemctl restart ml-gate.service`, while deduplicating notifications via `UpdateResult.notified`.

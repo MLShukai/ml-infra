@@ -79,6 +79,25 @@ def _sample_gpu(idx: int = 0) -> NodeGpuInfo:
     )
 
 
+def _sample_pci_hardware(*, include_subsystem: bool = True) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    for idx in range(2):
+        entry: dict[str, object] = {
+            "id": f"0000:0{idx + 1}:00.0",
+            "class": "0x030000",
+            "vendor": "0x10de",
+            "vendor_name": "NVIDIA Corporation",
+            "device": "0x2684",
+            "device_name": "AD102 [GeForce RTX 4090]",
+            "iommugroup": 14 + idx,
+        }
+        if include_subsystem:
+            entry["subsystem_vendor"] = "0x10de"
+            entry["subsystem_device"] = "0x1234"
+        entries.append(entry)
+    return entries
+
+
 def _token_store(tmp_path: Path, node_name: str = "pve-test-a") -> PveTokenStore:
     store = PveTokenStore(tmp_path / "pve-tokens.json")
     store.set(
@@ -142,6 +161,10 @@ class TestHttpxProxmoxHypervisor:
             body = _json_body(request)
             calls.append((request.method, path, body))
 
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": _sample_pci_hardware()})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(200, json={"data": []})
             if path == "/nodes/pve-test-a/qemu/9001/clone":
                 return httpx.Response(200, json={"data": "UPID:pve-test-a:0001:clone"})
             if path.startswith("/nodes/pve-test-a/tasks/") and path.endswith("/status"):
@@ -198,11 +221,20 @@ class TestHttpxProxmoxHypervisor:
         methods_paths = [(m, p) for m, p, _ in calls]
         assert ("POST", "/nodes/pve-test-a/qemu/9001/clone") in methods_paths
         assert ("PUT", "/nodes/pve-test-a/qemu/105/resize") in methods_paths
+        assert ("POST", "/cluster/mapping/pci") in methods_paths
         assert ("PUT", "/nodes/pve-test-a/qemu/105/config") in methods_paths
         assert ("PUT", "/nodes/pve-test-a/qemu/105/firewall/options") in methods_paths
         assert ("POST", "/nodes/pve-test-a/qemu/105/status/start") in methods_paths
         assert task_polls == 2
         assert qga_pings == 3
+
+        mapping_post_body = next(
+            b for m, p, b in calls if m == "POST" and p == "/cluster/mapping/pci"
+        )
+        assert mapping_post_body["id"] == "mlgate-gpu-0000-01-00-0"
+        assert mapping_post_body["map"] == [
+            "node=pve-test-a,path=0000:01:00.0,id=10de:2684,iommugroup=14,subsystem-id=10de:1234"
+        ]
 
         clone_body = next(b for m, p, b in calls if p.endswith("/clone"))
         assert clone_body == {"newid": 105, "name": "alice-1", "full": 0}
@@ -221,7 +253,7 @@ class TestHttpxProxmoxHypervisor:
         )
         assert str(cfg_body["scsi1"]).startswith("fast:500")
         assert str(cfg_body["scsi2"]).startswith("hdd:2000")
-        assert cfg_body["hostpci0"] == "0000:01:00.0,pcie=1"
+        assert cfg_body["hostpci0"] == "mapping=mlgate-gpu-0000-01-00-0,pcie=1"
 
         fw_posted = [
             b for m, p, b in calls if m == "POST" and p.endswith("/firewall/rules")
@@ -232,9 +264,212 @@ class TestHttpxProxmoxHypervisor:
             r["comment"] for r in reversed(fw_rules)
         ]
 
+    async def test_create_vm_reuses_matching_pci_mapping_idempotently(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": _sample_pci_hardware()})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "mlgate-gpu-0000-01-00-0",
+                                "type": "pci",
+                                "map": [
+                                    "id=10de:2684,iommugroup=14,node=pve-test-a,path=0000:01:00.0,subsystem-id=10de:1234"
+                                ],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        await hv.create_vm(
+            _sample_node(),
+            vmid=105,
+            name="alice-1",
+            template_vmid=9001,
+            flavor=_sample_flavor(),
+            image="default",
+            ip_cidr="192.168.249.10/22",
+            gateway="192.168.250.1",
+            username="alice",
+            ssh_keys=["ssh-ed25519 AAAA"],
+            assigned_gpus=[_sample_gpu(0)],
+            extra_pools={},
+            firewall_rules=[],
+        )
+
+        assert not any(
+            m in {"POST", "PUT"} and p.startswith("/cluster/mapping/pci")
+            for m, p, _ in calls
+        )
+        cfg_body = next(b for m, p, b in calls if p.endswith("/105/config"))
+        assert cfg_body["hostpci0"] == "mapping=mlgate-gpu-0000-01-00-0,pcie=1"
+
+    async def test_create_vm_updates_drifted_pci_mapping(self, tmp_path: Path):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": _sample_pci_hardware()})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "mlgate-gpu-0000-01-00-0",
+                                "type": "pci",
+                                "map": [
+                                    "id=10de:2684,iommugroup=99,node=pve-test-a,path=0000:01:00.0,subsystem-id=10de:1234"
+                                ],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        await hv.create_vm(
+            _sample_node(),
+            vmid=105,
+            name="alice-1",
+            template_vmid=9001,
+            flavor=_sample_flavor(),
+            image="default",
+            ip_cidr="192.168.249.10/22",
+            gateway="192.168.250.1",
+            username="alice",
+            ssh_keys=["ssh-ed25519 AAAA"],
+            assigned_gpus=[_sample_gpu(0)],
+            extra_pools={},
+            firewall_rules=[],
+        )
+
+        put_body = next(
+            b
+            for m, p, b in calls
+            if m == "PUT" and p == "/cluster/mapping/pci/mlgate-gpu-0000-01-00-0"
+        )
+        assert put_body["map"] == [
+            "node=pve-test-a,path=0000:01:00.0,id=10de:2684,iommugroup=14,subsystem-id=10de:1234"
+        ]
+        assert "id" not in put_body
+
+    async def test_create_vm_creates_pci_mapping_without_subsystem_id(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(
+                    200, json={"data": _sample_pci_hardware(include_subsystem=False)}
+                )
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        await hv.create_vm(
+            _sample_node(),
+            vmid=105,
+            name="alice-1",
+            template_vmid=9001,
+            flavor=_sample_flavor(),
+            image="default",
+            ip_cidr="192.168.249.10/22",
+            gateway="192.168.250.1",
+            username="alice",
+            ssh_keys=["ssh-ed25519 AAAA"],
+            assigned_gpus=[_sample_gpu(0)],
+            extra_pools={},
+            firewall_rules=[],
+        )
+
+        post_body = next(
+            b for m, p, b in calls if m == "POST" and p == "/cluster/mapping/pci"
+        )
+        assert post_body["map"] == [
+            "node=pve-test-a,path=0000:01:00.0,id=10de:2684,iommugroup=14"
+        ]
+
+    @pytest.mark.parametrize(
+        "pci_payload",
+        [
+            [],
+            [{"id": "0000:01:00.0", "vendor": "0x10de", "iommugroup": 14}],
+        ],
+    )
+    async def test_create_vm_fails_when_gpu_missing_or_incomplete_in_hardware_pci(
+        self, tmp_path: Path, pci_payload: list[dict[str, object]]
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": pci_payload})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        with pytest.raises(ExternalServiceError) as exc_info:
+            await hv.create_vm(
+                _sample_node(),
+                vmid=105,
+                name="alice-1",
+                template_vmid=9001,
+                flavor=_sample_flavor(),
+                image="default",
+                ip_cidr="192.168.249.10/22",
+                gateway="192.168.250.1",
+                username="alice",
+                ssh_keys=["ssh-ed25519 AAAA"],
+                assigned_gpus=[_sample_gpu(0)],
+                extra_pools={},
+                firewall_rules=[],
+            )
+        assert "0000:01:00.0" in str(exc_info.value)
+
     async def test_create_vm_upid_failure_and_qga_timeout(self, tmp_path: Path):
         def failed_task_handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path.removeprefix("/api2/json")
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": _sample_pci_hardware()})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(200, json={"data": []})
             if path.endswith("/clone"):
                 return httpx.Response(200, json={"data": "UPID:pve-test-a:fail"})
             if "/tasks/" in path:
@@ -269,6 +504,10 @@ class TestHttpxProxmoxHypervisor:
 
         def qga_timeout_handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path.removeprefix("/api2/json")
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": _sample_pci_hardware()})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(200, json={"data": []})
             if path.endswith("/agent/ping"):
                 return httpx.Response(500, json={"data": None})
             return httpx.Response(200, json={"data": None})
@@ -307,6 +546,10 @@ class TestHttpxProxmoxHypervisor:
             path = request.url.path.removeprefix("/api2/json")
             body = _json_body(request)
             calls.append((request.method, path, body))
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": _sample_pci_hardware()})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(200, json={"data": []})
             if request.method == "GET" and path.endswith("/105/config"):
                 return httpx.Response(
                     200,
@@ -314,8 +557,8 @@ class TestHttpxProxmoxHypervisor:
                         "data": {
                             "cores": 16,
                             "memory": 131072,
-                            "hostpci0": "0000:01:00.0,pcie=1",
-                            "hostpci1": "0000:02:00.0,pcie=1",
+                            "hostpci0": "mapping=mlgate-gpu-0000-01-00-0,pcie=1",
+                            "hostpci1": "mapping=mlgate-gpu-0000-02-00-0,pcie=1",
                         }
                     },
                 )
@@ -333,15 +576,45 @@ class TestHttpxProxmoxHypervisor:
             assigned_gpus=[_sample_gpu(0)],
         )
 
+        assert any(m == "POST" and p == "/cluster/mapping/pci" for m, p, _ in calls)
         put_body = next(
             b for m, p, b in calls if m == "PUT" and p.endswith("/105/config")
         )
         assert put_body["cores"] == 8
         assert put_body["memory"] == 64 * 1024
-        assert put_body["hostpci0"] == "0000:01:00.0,pcie=1"
+        assert put_body["hostpci0"] == "mapping=mlgate-gpu-0000-01-00-0,pcie=1"
         assert put_body["delete"] == "hostpci1"
         assert ("POST", "/nodes/pve-test-a/qemu/105/status/start", {}) in calls
         assert ("POST", "/nodes/pve-test-a/qemu/105/agent/ping", {}) in calls
+
+    async def test_start_vm_skips_pci_mapping_when_no_gpus_assigned(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            calls.append((request.method, path, _json_body(request)))
+            if request.method == "GET" and path.endswith("/105/config"):
+                return httpx.Response(200, json={"data": {"cores": 4, "memory": 4096}})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        await hv.start_vm(
+            _sample_node(),
+            vmid=105,
+            flavor=_sample_flavor(),
+            assigned_gpus=(),
+        )
+
+        assert not any(
+            p.endswith("/hardware/pci") or p.startswith("/cluster/mapping/pci")
+            for _, p, _ in calls
+        )
 
     async def test_shutdown_vm_graceful_and_forced_fallback_detach_gpus(
         self, tmp_path: Path
@@ -364,8 +637,8 @@ class TestHttpxProxmoxHypervisor:
                     200,
                     json={
                         "data": {
-                            "hostpci0": "0000:01:00.0,pcie=1",
-                            "hostpci1": "0000:02:00.0,pcie=1",
+                            "hostpci0": "mapping=mlgate-gpu-0000-01-00-0,pcie=1",
+                            "hostpci1": "mapping=mlgate-gpu-0000-02-00-0,pcie=1",
                         }
                     },
                 )
@@ -395,7 +668,10 @@ class TestHttpxProxmoxHypervisor:
                 return httpx.Response(200, json={"data": {"status": "running"}})
             if request.method == "GET" and path.endswith("/config"):
                 return httpx.Response(
-                    200, json={"data": {"hostpci0": "0000:01:00.0,pcie=1"}}
+                    200,
+                    json={
+                        "data": {"hostpci0": "mapping=mlgate-gpu-0000-01-00-0,pcie=1"}
+                    },
                 )
             return httpx.Response(200, json={"data": None})
 
