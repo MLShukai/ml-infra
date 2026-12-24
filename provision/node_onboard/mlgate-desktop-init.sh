@@ -59,6 +59,7 @@ TARGET_GID="$(id -g "$USERNAME")"
 RUNTIME_DIR="/run/user/${TARGET_UID}"
 DBUS_ADDR="unix:path=${RUNTIME_DIR}/bus"
 SUNSHINE_UNIT="app-dev.lizardbyte.app.Sunshine.service"
+GRD_USER_UNIT="gnome-remote-desktop.service"
 GRD_HEADLESS_UNIT="gnome-remote-desktop-headless.service"
 
 run_as_user() {
@@ -174,17 +175,20 @@ idle-activation-enabled=false
 [org/gnome/settings-daemon/plugins/power]
 sleep-inactive-ac-type='nothing'
 sleep-inactive-battery-type='nothing'
+
+[org/gnome/desktop/remote-desktop/rdp]
+screen-share-mode='mirror-primary'
 EOF
 if command -v dconf >/dev/null 2>&1; then
     dconf update >&2 || true
 fi
 
 # 3. Ensure user XDG directories exist with correct user ownership (never root)
-for rel_dir in ".config" ".config/sunshine" ".local" ".local/share" ".local/share/gnome-remote-desktop"; do
+for rel_dir in ".config" ".config/sunshine" ".local" ".local/share" ".local/share/gnome-remote-desktop" ".local/share/keyrings"; do
     mkdir -p "${HOME_DIR}/${rel_dir}"
     chown "${TARGET_UID}:${TARGET_GID}" "${HOME_DIR}/${rel_dir}"
 done
-chmod 0700 "${HOME_DIR}/.config/sunshine" "${HOME_DIR}/.local/share/gnome-remote-desktop"
+chmod 0700 "${HOME_DIR}/.config/sunshine" "${HOME_DIR}/.local/share/gnome-remote-desktop" "${HOME_DIR}/.local/share/keyrings"
 
 # 4. Ensure user linger, user systemd bus, and active GNOME Wayland session
 loginctl enable-linger "$USERNAME" >&2
@@ -228,9 +232,37 @@ if command -v gsettings >/dev/null 2>&1; then
     run_as_user gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing' >&2 || true
 fi
 
-# 5. Configure GNOME Remote Desktop (user headless RDP daemon on :3389)
-#    Disable the system Remote Login daemon so it does not compete for port 3389.
+# 5. Configure GNOME Remote Desktop (user Desktop Sharing mirroring primary DP-1 on :3389)
+#    Disable both the system Remote Login daemon and user --headless daemon so RDP
+#    mirrors the primary Wayland desktop (with top bar / Activities / dock) shared
+#    with Sunshine instead of spawning a bare secondary virtual monitor.
 systemctl disable --now gnome-remote-desktop.service >/dev/null 2>&1 || true
+run_as_user systemctl --user disable --now "$GRD_HEADLESS_UNIT" >/dev/null 2>&1 || true
+
+if ! command -v gnome-keyring-daemon >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gnome-keyring >&2
+fi
+
+# Provision a passwordless unlocked default keyring for autologin user sessions
+# when no keyring exists yet, so libsecret-backed grdctl credentials work unattended.
+KEYRING_DIR="${HOME_DIR}/.local/share/keyrings"
+if [[ ! -f "${KEYRING_DIR}/default" && ! -f "${KEYRING_DIR}/login.keyring" ]]; then
+    cat > "${KEYRING_DIR}/login.keyring" <<'EOF'
+[keyring]
+display-name=Login
+ctime=0
+mtime=0
+lock-on-idle=false
+lock-after=false
+EOF
+    printf 'login' > "${KEYRING_DIR}/default"
+    chown "${TARGET_UID}:${TARGET_GID}" "${KEYRING_DIR}/login.keyring" "${KEYRING_DIR}/default"
+    chmod 0600 "${KEYRING_DIR}/login.keyring" "${KEYRING_DIR}/default"
+fi
+
+run_as_user systemctl --user enable gnome-keyring-daemon.socket gnome-keyring-daemon.service >/dev/null 2>&1 || true
+run_as_user systemctl --user restart gnome-keyring-daemon.service >&2 || true
 
 USER_TLS_DIR="${HOME_DIR}/.local/share/gnome-remote-desktop"
 TLS_CERT="${USER_TLS_DIR}/rdp-tls.crt"
@@ -245,14 +277,16 @@ if [[ ! -f "$TLS_CERT" || ! -f "$TLS_KEY" ]]; then
     chmod 0644 "$TLS_CERT"
 fi
 
-run_as_user grdctl --headless rdp set-tls-cert "$TLS_CERT" >&2
-run_as_user grdctl --headless rdp set-tls-key "$TLS_KEY" >&2
-run_as_user grdctl --headless rdp set-credentials "$USERNAME" "$PASSWORD" >&2
-run_as_user grdctl --headless rdp disable-view-only >&2
-run_as_user grdctl --headless rdp enable >&2
-run_as_user systemctl --user disable --now gnome-remote-desktop.service >/dev/null 2>&1 || true
-run_as_user systemctl --user enable "$GRD_HEADLESS_UNIT" >&2
-run_as_user systemctl --user restart "$GRD_HEADLESS_UNIT" >&2
+if command -v gsettings >/dev/null 2>&1; then
+    run_as_user gsettings set org.gnome.desktop.remote-desktop.rdp screen-share-mode 'mirror-primary' >&2
+fi
+run_as_user grdctl rdp set-tls-cert "$TLS_CERT" >&2
+run_as_user grdctl rdp set-tls-key "$TLS_KEY" >&2
+run_as_user grdctl rdp set-credentials "$USERNAME" "$PASSWORD" >&2
+run_as_user grdctl rdp disable-view-only >&2
+run_as_user grdctl rdp enable >&2
+run_as_user systemctl --user enable "$GRD_USER_UNIT" >&2
+run_as_user systemctl --user restart "$GRD_USER_UNIT" >&2
 
 # 6. Configure Sunshine (KMS capture + LAN Web UI + CSRF origin + temporary creds)
 VM_IP=""
@@ -324,7 +358,7 @@ port_listening() {
 
 READY=0
 for _ in $(seq 1 50); do
-    if run_as_user systemctl --user is-active --quiet "$GRD_HEADLESS_UNIT" \
+    if run_as_user systemctl --user is-active --quiet "$GRD_USER_UNIT" \
         && run_as_user systemctl --user is-active --quiet "$SUNSHINE_UNIT" \
         && port_listening 3389 \
         && port_listening 47990; then
@@ -336,7 +370,7 @@ done
 
 if [[ "$READY" != "1" ]]; then
     echo "Desktop services failed to become ready (3389/47990)" >&2
-    run_as_user systemctl --user status "$GRD_HEADLESS_UNIT" "$SUNSHINE_UNIT" --no-pager >&2 || true
+    run_as_user systemctl --user status "$GRD_USER_UNIT" "$SUNSHINE_UNIT" --no-pager >&2 || true
     ss -tulpn >&2 || true
     exit 1
 fi

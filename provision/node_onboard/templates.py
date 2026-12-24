@@ -296,8 +296,8 @@ def _render_customize_script(spec: TemplateSpec) -> str:
                 "apt-get update",
                 "apt-get install -y --no-install-recommends "
                 "gdm3 gnome-session gnome-shell nautilus gnome-terminal "
-                "gnome-remote-desktop firefox-esr openssl libcap2-bin dconf-cli "
-                "libgl1:i386",
+                "gnome-remote-desktop gnome-keyring firefox-esr openssl "
+                "libcap2-bin dconf-cli libgl1:i386",
                 'SUNSHINE_URL="$(curl -fsSL https://api.github.com/repos/LizardByte/Sunshine/releases/latest '
                 "| jq -r '.assets[] | select(.name | test(\"debian[-]?trixie[_-]amd64\\\\.deb$\")) | .browser_download_url' "
                 '| head -n 1)" '

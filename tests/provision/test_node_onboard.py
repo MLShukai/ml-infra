@@ -1016,6 +1016,7 @@ class TestExecutableGuestScripts:
             line for line in script_text.splitlines() if "SUNSHINE_URL=" in line
         )
         assert "|| true" not in sunshine_line
+        assert "gnome-keyring" in script_text
 
         jq_bin = shutil.which("jq")
         if jq_bin is not None:
