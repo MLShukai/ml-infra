@@ -1,5 +1,6 @@
 """Contract tests for ``mlgate_adapters.proxmox`` using ``httpx.MockTransport``."""
 
+import base64
 import json
 import stat
 import urllib.parse
@@ -970,10 +971,13 @@ class TestHttpxProxmoxHypervisor:
         )
         assert file_write_idx < guest_exec_idx
         file_write_body = calls[file_write_idx][2]
+        expected_b64 = base64.b64encode(
+            load_guest_init_script().encode("utf-8")
+        ).decode("ascii")
         assert file_write_body == {
             "file": "/usr/local/sbin/mlgate-guest-init",
-            "content": load_guest_init_script(),
-            "encode": 1,
+            "content": expected_b64,
+            "encode": 0,
         }
         guest_exec = calls[guest_exec_idx][2]
         assert "extra-args" not in guest_exec
@@ -1010,13 +1014,17 @@ class TestHttpxProxmoxHypervisor:
         assert all(idx < desk_exec_idx for idx, _ in file_writes)
         assert file_writes[0][1] == {
             "file": "/usr/local/sbin/mlgate-virtual-display",
-            "content": load_virtual_display_script(),
-            "encode": 1,
+            "content": base64.b64encode(
+                load_virtual_display_script().encode("utf-8")
+            ).decode("ascii"),
+            "encode": 0,
         }
         assert file_writes[1][1] == {
             "file": "/usr/local/sbin/mlgate-desktop-init",
-            "content": load_desktop_init_script(),
-            "encode": 1,
+            "content": base64.b64encode(
+                load_desktop_init_script().encode("utf-8")
+            ).decode("ascii"),
+            "encode": 0,
         }
         desk_exec = calls[desk_exec_idx][2]
         assert "extra-args" not in desk_exec

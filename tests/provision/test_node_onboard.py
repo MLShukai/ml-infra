@@ -1,5 +1,6 @@
 """Tests for pure logic in ``provision.node_onboard`` and executable guest scripts."""
 
+import base64
 import json
 import os
 import shlex
@@ -838,10 +839,15 @@ class TestExecutableGuestScripts:
         assert amd_by_idx[1]["applied_watts"] == 150.0
 
     def test_guest_init_script_fits_proxmox_qga_file_write_limit(self):
-        # Proxmox VE /agent/file-write enforces a 60 KiB maxLength on content.
-        assert len(load_guest_init_script().encode("utf-8")) <= 60 * 1024
-        assert len(load_desktop_init_script().encode("utf-8")) <= 60 * 1024
-        assert len(load_virtual_display_script().encode("utf-8")) <= 60 * 1024
+        # Proxmox VE /agent/file-write enforces a 60 KiB maxLength on content;
+        # we pre-encode as base64 (encode=0) to avoid Perl wide-character errors.
+        for script in (
+            load_guest_init_script(),
+            load_desktop_init_script(),
+            load_virtual_display_script(),
+        ):
+            encoded = base64.b64encode(script.encode("utf-8"))
+            assert len(encoded) <= 60 * 1024
 
     def test_virtual_display_script_prefers_boot_vga_and_is_idempotent(
         self, tmp_path: Path
