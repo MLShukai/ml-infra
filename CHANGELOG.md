@@ -53,6 +53,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Mapped whole PCI slots for multi-function discrete GPUs in Proxmox PCI resource mappings (`src/mlgate_adapters/proxmox/client.py`)**:
+
+  - Added `_resolve_pci_mapping_path` in `_ensure_pci_mappings` so discrete GPUs whose same-slot sibling functions all belong to the same vendor, IOMMU group, and GPU companion PCI classes (e.g. RTX 5070 Ti `0000:01:00.0` VGA + `0000:01:00.1` HD Audio) omit the `.0` function suffix (`path=0000:01:00`), passing all GPU functions via Proxmox `PVE::Mapping::PCI` and upgrading existing single-function mappings in place. Fixes NVIDIA Blackwell (`nvidia-open 620.70.10`) `GMCAPI_CMD_GSP_INIT failed: 0x65` / `unexpected WPR2 already up` initialization failures while keeping single-function paths (e.g. `0000:71:00.0`) for APU slots that share host PSP/USB devices or separate IOMMU groups.
+
 - **Gracefully shut down running VMs before purging in `HttpxProxmoxHypervisor.destroy_vm` (`src/mlgate_adapters/proxmox/client.py`)**:
 
   - Extracted `_graceful_stop_vm` and updated `destroy_vm` to send `POST /status/shutdown` (with a 60s timeout and forced `POST /status/stop` fallback on error or timeout) instead of immediately hard-killing running VMs. Ensures NVIDIA Blackwell GPUs (e.g. RTX 5070 Ti) cleanly tear down GSP/WPR2 state and AMD Ryzen iGPUs execute `mlgate-amdgpu-unbind.service` during `/destroy`, preventing `unexpected WPR2 already up` GPU lockups on subsequent VMs.
