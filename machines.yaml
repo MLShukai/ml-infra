@@ -35,7 +35,6 @@ nodes:
     mac: "10:ff:e0:35:7b:6a"
     install_disk: "/dev/disk/by-id/nvme-CT1000P3PSSD8_24084784867B"
     gpus: { rtx-4060: 1 }
-    desktop_display_pci: "0000:15:00.0"
   # Example node entries (uncomment and fill real MAC / disk IDs when onboarding):
   # pve-4060-a:
   #   ip: 192.168.200.21
