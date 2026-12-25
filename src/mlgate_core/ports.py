@@ -340,6 +340,7 @@ class Hypervisor(Protocol):
         *,
         vmid: int,
         username: str,
+        display_gpu_index: int | None = None,
     ) -> DesktopCredentials: ...
 
     async def get_node_storage(self, node: Node) -> tuple[NodeStorageMetric, ...]: ...
@@ -351,6 +352,8 @@ class Hypervisor(Protocol):
         node: Node,
         *,
         pci_devices: tuple[str, ...] = (),
+        desktop_display_pci: str | None = None,
+        gpu_types: Mapping[str, GpuTypeDef] | None = None,
     ) -> NodeInventory: ...
 
 

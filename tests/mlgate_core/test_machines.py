@@ -10,6 +10,7 @@ from mlgate_core.machines import (
     MachinesConfig,
     node_wants_gpu_unlock,
     normalize_mac,
+    normalize_pci_address,
     parse_machines_data,
     resolve_gpu_power_limits,
 )
@@ -288,3 +289,28 @@ class TestMachinesParser:
         with pytest.raises(ValidationError) as exc:
             parse_machines_data(raw)
         assert "nvidia" in str(exc.value)
+
+    def test_desktop_display_pci_parse_normalize_and_roundtrip(self):
+        raw = copy.deepcopy(_valid_raw_machines())
+        raw["nodes"]["gpu-01"]["desktop_display_pci"] = "C6:00.0"
+
+        cfg = parse_machines_data(raw)
+        assert cfg.nodes["gpu-01"].desktop_display_pci == "0000:c6:00.0"
+        assert cfg.nodes["amd-set"].desktop_display_pci is None
+
+        reloaded = MachinesConfig.from_json(cfg.to_json())
+        assert reloaded == cfg
+        assert reloaded.nodes["gpu-01"].desktop_display_pci == "0000:c6:00.0"
+
+        assert normalize_pci_address("0000:05:00.0") == "0000:05:00.0"
+        assert normalize_pci_address("05:00.0") == "0000:05:00.0"
+
+    @pytest.mark.parametrize(
+        "bad_pci",
+        ["", "0000:05:00", "zzzz:05:00.0", "05:00.g", "0000:05:00.0;rm", 123],
+    )
+    def test_rejects_invalid_desktop_display_pci(self, bad_pci: object):
+        raw = copy.deepcopy(_valid_raw_machines())
+        raw["nodes"]["gpu-01"]["desktop_display_pci"] = bad_pci
+        with pytest.raises(ValidationError):
+            parse_machines_data(raw)

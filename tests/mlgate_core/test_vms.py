@@ -13,7 +13,7 @@ from mlgate_core.errors import (
 )
 from mlgate_core.machines import parse_machines_data
 from mlgate_core.ports import Registry
-from mlgate_core.types import Actor, CoreConfig
+from mlgate_core.types import Actor, CoreConfig, NodeGpuInfo
 from mlgate_core.usecases.users import register
 from mlgate_core.usecases.vms import (
     clone_vm,
@@ -1196,3 +1196,266 @@ class TestPartialFailureRollbackRegressions:
 
         assert ("gpu-01", 101) not in hypervisor.vms
         assert registry.get_vm_by_name("alice-broken") is None
+
+
+class TestDesktopDisplayGpuUseCases:
+    async def test_aux_igpu_attached_only_on_desktop_and_preserved_across_start_and_desktop_cmd(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        igpu = NodeGpuInfo("display-0", "amd-igpu", "0000:c6:00.0", 25, 0)
+        registry.upsert_node(
+            make_node(
+                "gpu-01",
+                gpus={"rtx4090": 1},
+                desktop_display_pci="0000:c6:00.0",
+                desktop_display_gpu=igpu,
+            )
+        )
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # 1. default image: only compute dGPU attached, no iGPU
+        req_def = await request_vm(
+            alice,
+            "4090-1",
+            image="default",
+            name="cli",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        create_def = [c for c in hypervisor.calls if c[0] == "create_vm"][-1]
+        assert create_def[2]["assigned_pci"] == ["0000:01:00.0"]
+        assert req_def.vm.assigned_gpus == ("gpu-0",)
+        await shutdown_vm(
+            alice,
+            req_def.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        # 2. desktop image: compute dGPU first, iGPU appended last, display_gpu_index=1
+        req_desk = await request_vm(
+            alice,
+            "4090-1",
+            image="desktop",
+            name="gui",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        create_desk = [c for c in hypervisor.calls if c[0] == "create_vm"][-1]
+        assert create_desk[2]["assigned_pci"] == ["0000:01:00.0", "0000:c6:00.0"]
+        setup_desk = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert setup_desk[2]["display_gpu_index"] == 1
+        # Registry tracks only compute GPU IDs for occupancy accounting
+        assert req_desk.vm.assigned_gpus == ("gpu-0",)
+
+        # 3. /desktop re-issue preserves display_gpu_index=1
+        await desktop_control(
+            alice,
+            req_desk.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            notifier=notifier,
+            config=core_config,
+        )
+        reissue_desk = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert reissue_desk[2]["display_gpu_index"] == 1
+
+        # 4. /shutdown -> /start re-attaches [dGPU, iGPU] and passes display_gpu_index=1
+        await shutdown_vm(
+            alice,
+            req_desk.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        await start_vm(
+            alice,
+            req_desk.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        start_call = [c for c in hypervisor.calls if c[0] == "start_vm"][-1]
+        assert start_call[2]["assigned_pci"] == ["0000:01:00.0", "0000:c6:00.0"]
+        start_setup = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert start_setup[2]["display_gpu_index"] == 1
+
+        # 5. Queued desktop VM dispatched via dispatch_queue receives [dGPU, iGPU] and index=1
+        queued_req = await request_vm(
+            alice,
+            "4090-1",
+            image="desktop",
+            name="queued-gui",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert queued_req.status == "create_queued"
+        sd = await shutdown_vm(
+            alice,
+            req_desk.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert [v.name for v in sd.dispatched] == [queued_req.vm.name]
+        q_create = [c for c in hypervisor.calls if c[0] == "create_vm"][-1]
+        assert q_create[2]["assigned_pci"] == ["0000:01:00.0", "0000:c6:00.0"]
+        q_setup = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert q_setup[2]["display_gpu_index"] == 1
+
+    async def test_dual_gpu_node_reorders_display_pci_last_for_default_and_desktop(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        # Dual GPU node where gpu-0 (0000:01:00.0) is PCIe x4 display GPU
+        # and gpu-1 (0000:02:00.0) is faster compute GPU.
+        registry.upsert_node(
+            make_node(
+                "gpu-dual",
+                gpus={"rtx4090": 2},
+                allow_flavors=("4090-2",),
+                desktop_display_pci="0000:01:00.0",
+                desktop_display_gpu=NodeGpuInfo(
+                    "gpu-0", "rtx4090", "0000:01:00.0", 10, 24
+                ),
+            )
+        )
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # default image also places faster GPU first (cuda:0) and display PCI last
+        req_def = await request_vm(
+            alice,
+            "4090-2",
+            image="default",
+            name="dual-cli",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        create_def = [c for c in hypervisor.calls if c[0] == "create_vm"][-1]
+        assert create_def[2]["assigned_pci"] == ["0000:02:00.0", "0000:01:00.0"]
+        await shutdown_vm(
+            alice,
+            req_def.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        req = await request_vm(
+            alice,
+            "4090-2",
+            image="desktop",
+            name="dual",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        create_call = [c for c in hypervisor.calls if c[0] == "create_vm"][-1]
+        assert create_call[2]["assigned_pci"] == ["0000:02:00.0", "0000:01:00.0"]
+        setup_call = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert setup_call[2]["display_gpu_index"] == 1
+
+        await desktop_control(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            notifier=notifier,
+            config=core_config,
+        )
+        reissue_call = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert reissue_call[2]["display_gpu_index"] == 1

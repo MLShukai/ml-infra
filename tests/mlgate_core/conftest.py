@@ -116,6 +116,7 @@ class FakeHypervisor:
                     "username": username,
                     "ssh_keys": list(ssh_keys),
                     "assigned_gpus": [g.gpu_id for g in assigned_gpus],
+                    "assigned_pci": [g.pci_address for g in assigned_gpus],
                     "extra_pools": list(extra_pools.keys()),
                     "firewall_rules_count": len(firewall_rules),
                 },
@@ -148,6 +149,7 @@ class FakeHypervisor:
                     "vmid": vmid,
                     "flavor": flavor.name,
                     "assigned_gpus": [g.gpu_id for g in assigned_gpus],
+                    "assigned_pci": [g.pci_address for g in assigned_gpus],
                 },
             )
         )
@@ -329,9 +331,18 @@ class FakeHypervisor:
         *,
         vmid: int,
         username: str,
+        display_gpu_index: int | None = None,
     ) -> DesktopCredentials:
         self.calls.append(
-            ("setup_desktop", node.name, {"vmid": vmid, "username": username})
+            (
+                "setup_desktop",
+                node.name,
+                {
+                    "vmid": vmid,
+                    "username": username,
+                    "display_gpu_index": display_gpu_index,
+                },
+            )
         )
         self._maybe_fail("setup_desktop", node.name, vmid)
         ip_cidr = str(
@@ -362,7 +373,10 @@ class FakeHypervisor:
         node: Node,
         *,
         pci_devices: tuple[str, ...] = (),
+        desktop_display_pci: str | None = None,
+        gpu_types: Mapping[str, GpuTypeDef] | None = None,
     ) -> NodeInventory:
+        _ = (pci_devices, desktop_display_pci, gpu_types)
         self._maybe_fail("probe_node_inventory", node.name)
         if node.name in self.probed_inventories:
             return self.probed_inventories[node.name]
@@ -749,6 +763,7 @@ def make_inventory(
     ram_gb: int = 128,
     iommu_isolated: bool = True,
     vram_map: Mapping[str, int] | None = None,
+    desktop_display_gpu: NodeGpuInfo | None = None,
 ) -> NodeInventory:
     """Build a deterministic ``NodeInventory`` from ``{gpu_type: count}``."""
     counts = gpu_counts if gpu_counts is not None else {"rtx4090": 2}
@@ -773,6 +788,7 @@ def make_inventory(
         gpus=tuple(gpus),
         pools={"local-zfs": {"used_bytes": 10 * 1024**3, "total_bytes": 200 * 1024**3}},
         iommu_isolated=iommu_isolated,
+        desktop_display_gpu=desktop_display_gpu,
     )
 
 
@@ -790,6 +806,8 @@ def make_node(
     allow_flavors: tuple[str, ...] = (),
     pci_devices: tuple[str, ...] = (),
     power_limit_watts: Mapping[str, int] | None = None,
+    desktop_display_pci: str | None = None,
+    desktop_display_gpu: NodeGpuInfo | None = None,
     cpu_cores: int = 32,
     ram_gb: int = 128,
     iommu_isolated: bool = True,
@@ -803,6 +821,7 @@ def make_node(
             cpu_cores=cpu_cores,
             ram_gb=ram_gb,
             iommu_isolated=iommu_isolated,
+            desktop_display_gpu=desktop_display_gpu,
         )
         if with_inventory and state in {"active", "retiring"}
         else None
@@ -823,6 +842,7 @@ def make_node(
         allow_flavors=allow_flavors,
         pci_devices=pci_devices,
         power_limit_watts=dict(power_limit_watts) if power_limit_watts else {},
+        desktop_display_pci=desktop_display_pci,
     )
 
 

@@ -338,6 +338,52 @@ class TestSqliteNodesAndInstallLock:
             assert loaded.allow_flavors == ("4090-1", "4090-2")
             assert loaded.power_limit_watts == {"rtx4090": 300}
             assert loaded.pci_devices == ("0000:01:00.0", "0000:02:00.0")
+            assert loaded.desktop_display_pci is None
+
+            # Round-trip node with desktop_display_pci and inventory.desktop_display_gpu
+            igpu = NodeGpuInfo(
+                gpu_id="display-0",
+                gpu_type="amd-igpu",
+                pci_address="0000:c6:00.0",
+                iommu_group=25,
+                vram_gb=0,
+            )
+            node_with_display = Node(
+                name="pve-5070ti",
+                ip="192.168.250.25",
+                mac="aa:bb:cc:dd:ee:05",
+                state="active",
+                install_locked=True,
+                maintenance=False,
+                onboard_step="completed",
+                inventory=NodeInventory(
+                    cpu_cores=16,
+                    ram_gb=64,
+                    gpus=(
+                        NodeGpuInfo(
+                            gpu_id="gpu-0",
+                            gpu_type="rtx-5070ti",
+                            pci_address="0000:01:00.0",
+                            iommu_group=14,
+                            vram_gb=16,
+                        ),
+                    ),
+                    iommu_isolated=True,
+                    desktop_display_gpu=igpu,
+                ),
+                templates_rev="rev-1",
+                install_disk="/dev/nvme0n1",
+                gpus={"rtx-5070ti": 1},
+                desktop_display_pci="0000:c6:00.0",
+            )
+            stored_display = reg.upsert_node(node_with_display)
+            assert stored_display == node_with_display
+            loaded_display = reg.get_node("pve-5070ti")
+            assert loaded_display == node_with_display
+            assert loaded_display is not None
+            assert loaded_display.desktop_display_pci == "0000:c6:00.0"
+            assert loaded_display.inventory is not None
+            assert loaded_display.inventory.desktop_display_gpu == igpu
 
             # Verify update_node_state(..., onboard_step=None) clears onboard_step
             unlocked = reg.update_node_state(
@@ -347,7 +393,11 @@ class TestSqliteNodesAndInstallLock:
             assert unlocked.onboard_step is None
 
             reg.upsert_node(_sample_node("pve-b", ip="192.168.250.22", mac=None))
-            assert [n.name for n in reg.list_nodes()] == ["pve-a", "pve-b"]
+            assert [n.name for n in reg.list_nodes()] == [
+                "pve-5070ti",
+                "pve-a",
+                "pve-b",
+            ]
             assert [
                 n.name for n in reg.list_nodes(states=frozenset({"pending_install"}))
             ] == ["pve-a", "pve-b"]

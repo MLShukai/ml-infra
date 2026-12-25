@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from mlgate_core.errors import StateError, ValidationError
-from mlgate_core.machines import FlavorDef, GpuTypeDef
+from mlgate_core.machines import FlavorDef, GpuTypeDef, normalize_pci_address
 from mlgate_core.types import CoreConfig, Node, NodeGpuInfo, Vm, VmImage
 
 _MIN_VMID = 100
@@ -23,6 +23,65 @@ class QueueDispatchAction:
     kind: Literal["create", "start"]
     node: Node
     assigned_gpus: tuple[NodeGpuInfo, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class VmPassthroughPlan:
+    """Ordered PCI passthrough devices and optional desktop display GPU index."""
+
+    gpus: tuple[NodeGpuInfo, ...]
+    display_gpu_index: int | None = None
+
+
+def _safe_norm_pci(addr: str) -> str:
+    try:
+        return normalize_pci_address(addr)
+    except ValidationError:
+        return addr.strip().lower()
+
+
+def _auxiliary_desktop_display_gpu(node: Node) -> NodeGpuInfo | None:
+    """Return ``node``'s auxiliary desktop display GPU when separate from compute GPUs."""
+    if not node.desktop_display_pci:
+        return None
+    inv = node.inventory
+    if inv is None or inv.desktop_display_gpu is None:
+        return None
+    configured_pci = _safe_norm_pci(node.desktop_display_pci)
+    display_pci = _safe_norm_pci(inv.desktop_display_gpu.pci_address)
+    if display_pci != configured_pci:
+        return None
+    if any(_safe_norm_pci(g.pci_address) == display_pci for g in inv.gpus):
+        return None
+    return inv.desktop_display_gpu
+
+
+def plan_vm_passthrough_gpus(
+    node: Node,
+    assigned_gpus: Sequence[NodeGpuInfo],
+    image: VmImage,
+) -> VmPassthroughPlan:
+    """Order passthrough GPUs so compute GPUs come first and display GPU sits last."""
+    base = tuple(assigned_gpus)
+    if not node.desktop_display_pci:
+        return VmPassthroughPlan(gpus=base, display_gpu_index=None)
+
+    display_pci = _safe_norm_pci(node.desktop_display_pci)
+    matching = [g for g in base if _safe_norm_pci(g.pci_address) == display_pci]
+    if matching:
+        non_display = [g for g in base if _safe_norm_pci(g.pci_address) != display_pci]
+        ordered = tuple([*non_display, *matching])
+        return VmPassthroughPlan(
+            gpus=ordered,
+            display_gpu_index=len(ordered) - 1 if image == "desktop" else None,
+        )
+
+    aux_gpu = _auxiliary_desktop_display_gpu(node)
+    if image == "desktop" and aux_gpu is not None:
+        ordered = (*base, aux_gpu)
+        return VmPassthroughPlan(gpus=ordered, display_gpu_index=len(ordered) - 1)
+
+    return VmPassthroughPlan(gpus=base, display_gpu_index=None)
 
 
 def allocate_vm_ip(
@@ -114,6 +173,7 @@ def select_gpu_slice(
     flavors: Mapping[str, FlavorDef],
     *,
     host_reserved_ram_gb: int = 4,
+    image: VmImage = "default",
 ) -> tuple[NodeGpuInfo, ...] | None:
     """Select an unallocated GPU slice and compute fit on ``node`` for ``flavor``."""
     if node.state != "active" or node.maintenance:
@@ -123,6 +183,13 @@ def select_gpu_slice(
     inv = node.inventory
     if inv is None or not inv.iommu_isolated:
         return None
+
+    if image == "desktop" and _auxiliary_desktop_display_gpu(node) is not None:
+        if any(
+            vm.state == "running" and vm.node == node.name and vm.image == "desktop"
+            for vm in running_vms
+        ):
+            return None
 
     used_vcpus, used_ram_gb, used_gpu_ids = _used_node_resources(
         node.name, running_vms, flavors
@@ -160,6 +227,7 @@ def select_best_fit_node(
     *,
     host_reserved_ram_gb: int = 4,
     blocked_pairs: AbstractSet[tuple[str, str]] = frozenset(),
+    image: VmImage = "default",
 ) -> tuple[Node, tuple[NodeGpuInfo, ...]] | None:
     """Choose the Best-Fit active node with fewest remaining GPUs after placement."""
     best_score: tuple[int, int, str] | None = None
@@ -174,6 +242,7 @@ def select_best_fit_node(
             running_vms,
             flavors,
             host_reserved_ram_gb=host_reserved_ram_gb,
+            image=image,
         )
         if gpu_slice is None or node.inventory is None:
             continue
@@ -236,6 +305,7 @@ def _evaluate_queue(
                     virtual_running,
                     flavors,
                     host_reserved_ram_gb=host_reserved_ram_gb,
+                    image=vm.image,
                 )
             )
             if gpu_slice is not None:
@@ -273,6 +343,7 @@ def _evaluate_queue(
                 flavors,
                 host_reserved_ram_gb=host_reserved_ram_gb,
                 blocked_pairs=blocked,
+                image=vm.image,
             )
             if best is not None:
                 best_node, best_slice = best

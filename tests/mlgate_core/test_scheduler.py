@@ -7,17 +7,19 @@ import pytest
 from mlgate_core.errors import StateError, ValidationError
 from mlgate_core.machines import FlavorDef, GpuTypeDef
 from mlgate_core.scheduler import (
+    VmPassthroughPlan,
     allocate_vm_ip,
     allocate_vmid,
     build_vm_firewall_rules,
     compute_blocked_gpu_pairs,
     is_template_rebuild_due,
     plan_queue_dispatch,
+    plan_vm_passthrough_gpus,
     resolve_template_vmid,
     select_best_fit_node,
     select_gpu_slice,
 )
-from mlgate_core.types import CoreConfig, Vm
+from mlgate_core.types import CoreConfig, NodeGpuInfo, Vm, VmImage
 from tests.mlgate_core.conftest import FakeClock, make_node
 
 
@@ -28,6 +30,7 @@ def _make_vm(
     flavor: str,
     state: str,
     clock: FakeClock,
+    image: VmImage = "default",
     node: str | None = None,
     vmid: int | None = None,
     assigned_gpus: tuple[str, ...] | None = None,
@@ -42,7 +45,7 @@ def _make_vm(
         vmid=vmid,
         ip=f"192.168.249.{vm_id}",
         flavor=flavor,
-        image="default",
+        image=image,
         state=state,  # type: ignore[arg-type]
         assigned_gpus=assigned_gpus,
         requested_duration_s=3600,
@@ -471,4 +474,149 @@ class TestTemplateAndFirewallHelpers:
             and r["action"] == "DROP"
             and r["dest"] == core_config.corp_subnet_cidr
             for r in rules
+        )
+
+
+class TestDesktopDisplayGpuPlanAndExclusion:
+    def test_plan_vm_passthrough_gpus_handles_aux_igpu_and_shared_dgpu(self):
+        # 1. Auxiliary iGPU (5070 Ti + Ryzen 8700G iGPU): attached only on desktop
+        igpu = NodeGpuInfo("display-0", "amd-igpu", "0000:c6:00.0", 25, 0)
+        node_igpu = make_node(
+            "pve-5070ti",
+            gpus={"rtx4090": 1},
+            desktop_display_pci="0000:c6:00.0",
+            desktop_display_gpu=igpu,
+        )
+        assert node_igpu.inventory is not None
+        dgpu_slice = node_igpu.inventory.gpus
+
+        plan_default = plan_vm_passthrough_gpus(node_igpu, dgpu_slice, "default")
+        assert plan_default == VmPassthroughPlan(
+            gpus=dgpu_slice, display_gpu_index=None
+        )
+
+        plan_desktop = plan_vm_passthrough_gpus(node_igpu, dgpu_slice, "desktop")
+        assert plan_desktop == VmPassthroughPlan(
+            gpus=(dgpu_slice[0], igpu),
+            display_gpu_index=1,
+        )
+
+        # 2. Compute GPU also designated as display GPU (e.g. dual 4060 with x4 at gpu-0):
+        #    reordered so compute-preferred GPU is first (cuda:0) and display GPU is last.
+        node_dual = make_node(
+            "pve-dual",
+            gpus={"rtx4090": 2},
+            desktop_display_pci="0000:01:00.0",
+            desktop_display_gpu=NodeGpuInfo("gpu-0", "rtx4090", "0000:01:00.0", 10, 24),
+        )
+        assert node_dual.inventory is not None
+        dual_slice = node_dual.inventory.gpus
+        assert [g.pci_address for g in dual_slice] == ["0000:01:00.0", "0000:02:00.0"]
+
+        dual_default = plan_vm_passthrough_gpus(node_dual, dual_slice, "default")
+        assert [g.pci_address for g in dual_default.gpus] == [
+            "0000:02:00.0",
+            "0000:01:00.0",
+        ]
+        assert dual_default.display_gpu_index is None
+
+        dual_desktop = plan_vm_passthrough_gpus(node_dual, dual_slice, "desktop")
+        assert [g.pci_address for g in dual_desktop.gpus] == [
+            "0000:02:00.0",
+            "0000:01:00.0",
+        ]
+        assert dual_desktop.display_gpu_index == 1
+
+        # 3. Node without desktop_display_pci keeps slice unchanged even if stale
+        #    inventory.desktop_display_gpu remains from an older onboarding snapshot
+        stale_inv_node = make_node(
+            "plain-stale",
+            gpus={"rtx4090": 2},
+            desktop_display_pci=None,
+            desktop_display_gpu=igpu,
+        )
+        assert stale_inv_node.inventory is not None
+        assert plan_vm_passthrough_gpus(
+            stale_inv_node, stale_inv_node.inventory.gpus, "desktop"
+        ) == VmPassthroughPlan(
+            gpus=stale_inv_node.inventory.gpus, display_gpu_index=None
+        )
+
+    def test_aux_display_igpu_allows_one_desktop_vm_per_node_while_default_coexists(
+        self, flavors: dict[str, FlavorDef], clock: FakeClock
+    ):
+        igpu = NodeGpuInfo("display-0", "amd-igpu", "0000:c6:00.0", 25, 0)
+        node = make_node(
+            "gpu-igpu",
+            gpus={"rtx4090": 2},
+            desktop_display_pci="0000:c6:00.0",
+            desktop_display_gpu=igpu,
+        )
+        running_desktop = [
+            _make_vm(
+                1,
+                "u-desk",
+                flavor="4090-1",
+                image="desktop",
+                state="running",
+                clock=clock,
+                node="gpu-igpu",
+                vmid=100,
+                assigned_gpus=("gpu-0",),
+            )
+        ]
+
+        # A second desktop VM cannot share the single auxiliary iGPU
+        assert (
+            select_gpu_slice(
+                node, flavors["4090-1"], running_desktop, flavors, image="desktop"
+            )
+            is None
+        )
+        # A default VM does not need the iGPU and can still use the free dGPU
+        assert (
+            select_gpu_slice(
+                node, flavors["4090-1"], running_desktop, flavors, image="default"
+            )
+            is not None
+        )
+
+        # Queue dispatch also respects auxiliary iGPU exclusivity
+        q_desk_1 = _make_vm(
+            2,
+            "q-desk-1",
+            flavor="4090-1",
+            image="desktop",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=1,
+        )
+        q_desk_2 = _make_vm(
+            3,
+            "q-desk-2",
+            flavor="4090-1",
+            image="desktop",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=2,
+        )
+        actions = plan_queue_dispatch([q_desk_1, q_desk_2], [node], [], flavors)
+        assert [a.vm.name for a in actions] == ["q-desk-1"]
+
+        # Removing desktop_display_pci from node spec disables auxiliary exclusivity immediately
+        node_cleared = make_node(
+            "gpu-igpu",
+            gpus={"rtx4090": 2},
+            desktop_display_pci=None,
+            desktop_display_gpu=igpu,
+        )
+        assert (
+            select_gpu_slice(
+                node_cleared,
+                flavors["4090-1"],
+                running_desktop,
+                flavors,
+                image="desktop",
+            )
+            is not None
         )

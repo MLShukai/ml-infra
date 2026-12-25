@@ -145,6 +145,7 @@ def _encode_node_spec(node: Node) -> str:
         "allow_flavors": list(node.allow_flavors),
         "pci_devices": list(node.pci_devices),
         "power_limit_watts": dict(node.power_limit_watts),
+        "desktop_display_pci": node.desktop_display_pci,
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
@@ -158,6 +159,7 @@ def _decode_node_spec(
     tuple[str, ...],
     tuple[str, ...],
     dict[str, int],
+    str | None,
 ]:
     loaded = cast(object, json.loads(raw_json or "{}"))
     if not isinstance(loaded, Mapping):
@@ -231,6 +233,11 @@ def _decode_node_spec(
             raise TypeError("Invalid entry in nodes.spec_json.power_limit_watts")
         power_limit_watts[gkey] = gval
 
+    raw_display_pci = spec.get("desktop_display_pci")
+    if raw_display_pci is not None and not isinstance(raw_display_pci, str):
+        raise TypeError("Expected str | None for nodes.spec_json.desktop_display_pci")
+    desktop_display_pci = raw_display_pci
+
     return (
         install_disk,
         gpus,
@@ -238,6 +245,7 @@ def _decode_node_spec(
         allow_flavors,
         pci_devices,
         power_limit_watts,
+        desktop_display_pci,
     )
 
 
@@ -277,6 +285,7 @@ def _row_to_node(row: sqlite3.Row) -> Node:
         allow_flavors,
         pci_devices,
         power_limit_watts,
+        desktop_display_pci,
     ) = _decode_node_spec(_row_str(row, "spec_json"))
     return Node(
         name=_row_str(row, "name"),
@@ -294,6 +303,7 @@ def _row_to_node(row: sqlite3.Row) -> Node:
         allow_flavors=allow_flavors,
         pci_devices=pci_devices,
         power_limit_watts=power_limit_watts,
+        desktop_display_pci=desktop_display_pci,
     )
 
 

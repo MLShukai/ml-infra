@@ -68,6 +68,31 @@ def validate_node_inventory(
             f"expected {dict(expected_counts)}, detected {dict(detected_counts)}"
         )
 
+    if node_def.desktop_display_pci is not None:
+        if inventory.desktop_display_gpu is None:
+            raise StateError(
+                f"Node '{node_def.name}' desktop_display_pci "
+                f"'{node_def.desktop_display_pci}' was not detected"
+            )
+        if inventory.desktop_display_gpu.iommu_group < 0:
+            raise StateError(
+                f"Node '{node_def.name}' desktop_display_pci "
+                f"'{inventory.desktop_display_gpu.pci_address}' has invalid IOMMU group "
+                f"{inventory.desktop_display_gpu.iommu_group}"
+            )
+        display_addr = inventory.desktop_display_gpu.pci_address.strip().lower()
+        is_auxiliary = all(
+            g.pci_address.strip().lower() != display_addr for g in inventory.gpus
+        )
+        if is_auxiliary:
+            compute_groups = {g.iommu_group for g in inventory.gpus}
+            if inventory.desktop_display_gpu.iommu_group in compute_groups:
+                raise StateError(
+                    f"Node '{node_def.name}' auxiliary desktop_display_pci "
+                    f"'{inventory.desktop_display_gpu.pci_address}' shares IOMMU group "
+                    f"{inventory.desktop_display_gpu.iommu_group} with a compute GPU"
+                )
+
     gpus_by_group: dict[int, list[NodeGpuInfo]] = defaultdict(list)
     for gpu in inventory.gpus:
         if gpu.iommu_group < 0:
@@ -568,7 +593,10 @@ class ProxmoxNodeProvisioner:
         )
         _emit("inventory")
         inventory = await self._hypervisor.probe_node_inventory(
-            node, pci_devices=node_def.pci_devices
+            node,
+            pci_devices=node_def.pci_devices,
+            desktop_display_pci=node_def.desktop_display_pci,
+            gpu_types=gpu_types,
         )
         validate_node_inventory(inventory, node_def, flavors)
         _LOGGER.info(

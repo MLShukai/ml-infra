@@ -41,8 +41,10 @@ from provision.node_onboard import (
     parse_qm_list_vmids,
     parse_rpool_devices,
     parse_sha512sums_entry,
+    render_amdgpu_unbind_service,
     render_blacklist_conf,
     render_generation_template_name,
+    render_igpu_d3cold_udev_rule,
     render_vfio_conf,
     select_gpu_unlock_targets,
     select_required_templates,
@@ -373,6 +375,44 @@ class TestVfioAndGpuUnlockLogic:
         blacklist_conf = render_blacklist_conf()
         for drv in ("nouveau", "nvidia", "amdgpu", "radeon"):
             assert f"blacklist {drv}" in blacklist_conf
+        assert "blacklist i915" not in blacklist_conf
+
+        # desktop_display_pci includes auxiliary iGPU + companion HDMI audio while
+        # excluding unrelated APU functions on the same slot (Ryzen 8700G 1022:* PSP/USB/ACP).
+        lspci_igpu = (
+            "0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation GB203 [GeForce RTX 5070 Ti] [10de:2c05]\n"
+            "0000:01:00.1 Audio device [0403]: NVIDIA Corporation High Definition Audio [10de:22e9]\n"
+            "0000:c6:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Phoenix3 [1002:15bf]\n"
+            "0000:c6:00.1 Audio device [0403]: Advanced Micro Devices, Inc. [AMD/ATI] Rembrandt Audio [1002:1640]\n"
+            "0000:c6:00.2 Encryption controller [1080]: Advanced Micro Devices, Inc. [AMD] Phoenix CCP/PSP [1022:15c7]\n"
+            "0000:c6:00.3 USB controller [0c03]: Advanced Micro Devices, Inc. [AMD] Phoenix USB 3.1 xHCI [1022:15b9]\n"
+            "0000:c6:00.6 Audio device [0403]: Advanced Micro Devices, Inc. [AMD] Family 17h/19h HD Audio [1022:15e3]\n"
+            "0000:00:02.0 VGA compatible controller [0300]: Intel Corporation UHD Graphics [8086:a780]\n"
+        )
+        amd_igpu_ids = select_vfio_pci_ids(
+            lspci_igpu,
+            pci_devices=("0000:01:00.0",),
+            desktop_display_pci="0000:c6:00.0",
+        )
+        assert amd_igpu_ids == ("10de:2c05", "10de:22e9", "1002:15bf", "1002:1640")
+
+        intel_igpu_ids = select_vfio_pci_ids(
+            lspci_igpu,
+            pci_devices=("0000:01:00.0",),
+            desktop_display_pci="0000:00:02.0",
+        )
+        assert intel_igpu_ids == ("10de:2c05", "10de:22e9", "8086:a780")
+
+        intel_bl = render_blacklist_conf(include_intel=True)
+        assert "blacklist i915" in intel_bl
+        assert "blacklist xe" in intel_bl
+        intel_vfio = render_vfio_conf(intel_igpu_ids, include_intel=True)
+        assert "softdep i915 pre: vfio-pci" in intel_vfio
+        assert "softdep xe pre: vfio-pci" in intel_vfio
+
+        d3cold_rule = render_igpu_d3cold_udev_rule("0000:c6:00.0")
+        assert 'KERNEL=="0000:c6:00.0"' in d3cold_rule
+        assert 'ATTR{d3cold_allowed}="0"' in d3cold_rule
 
     @pytest.mark.parametrize(
         ("vendor", "device", "expected"),
@@ -472,6 +512,47 @@ class TestInventoryValidationAndTemplates:
             iommu_isolated=True,
         )
         validate_node_inventory(dual_inv, dual_def, _flavors())
+
+        # Node with desktop_display_pci requires desktop_display_gpu with valid IOMMU group
+        display_def = NodeDef(
+            name="pve-5070ti",
+            ip="192.168.250.25",
+            mac="aa:bb:cc:dd:ee:05",
+            install_disk="/dev/disk/by-id/nvme-os",
+            gpus={"rtx-4090": 1},
+            desktop_display_pci="0000:c6:00.0",
+        )
+        missing_display_inv = NodeInventory(
+            cpu_cores=16,
+            ram_gb=64,
+            gpus=(NodeGpuInfo("gpu-0", "rtx-4090", "0000:01:00.0", 14, 24),),
+            iommu_isolated=True,
+        )
+        with pytest.raises(StateError, match="desktop_display_pci"):
+            validate_node_inventory(missing_display_inv, display_def, _flavors())
+
+        valid_display_inv = NodeInventory(
+            cpu_cores=16,
+            ram_gb=64,
+            gpus=(NodeGpuInfo("gpu-0", "rtx-4090", "0000:01:00.0", 14, 24),),
+            iommu_isolated=True,
+            desktop_display_gpu=NodeGpuInfo(
+                "display-0", "amd-igpu", "0000:c6:00.0", 25, 0
+            ),
+        )
+        validate_node_inventory(valid_display_inv, display_def, _flavors())
+
+        shared_aux_inv = NodeInventory(
+            cpu_cores=16,
+            ram_gb=64,
+            gpus=(NodeGpuInfo("gpu-0", "rtx-4090", "0000:01:00.0", 14, 24),),
+            iommu_isolated=True,
+            desktop_display_gpu=NodeGpuInfo(
+                "display-0", "amd-igpu", "0000:c6:00.0", 14, 0
+            ),
+        )
+        with pytest.raises(StateError, match="shares IOMMU group 14"):
+            validate_node_inventory(shared_aux_inv, display_def, _flavors())
 
     @pytest.mark.parametrize(
         ("gpus", "expected_ids"),
@@ -927,6 +1008,240 @@ class TestExecutableGuestScripts:
         assert proc2.returncode == 0, proc2.stderr
         assert proc2.stdout.strip() == "already_connected:card1-DP-4"
 
+    def test_virtual_display_script_honors_display_gpu_config_pci_address(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+
+        script_path = tmp_path / "mlgate-virtual-display"
+        script_path.write_text(load_virtual_display_script(), encoding="utf-8")
+        script_path.chmod(0o755)
+
+        pci_root = tmp_path / "sys" / "bus" / "pci" / "devices"
+        (pci_root / "0000:01:00.0").mkdir(parents=True)
+        (pci_root / "0000:02:00.0").mkdir(parents=True)
+
+        drm_sysfs = tmp_path / "sys" / "class" / "drm"
+        dri_debugfs = tmp_path / "debug" / "dri"
+        edid_path = tmp_path / "firmware" / "edid" / "mlgate-1920x1080.bin"
+        display_cfg = tmp_path / "display-gpu.json"
+
+        # card0 -> 0000:01:00.0 (boot_vga=1, compute GPU with stale forced status)
+        (drm_sysfs / "card0").mkdir(parents=True)
+        (drm_sysfs / "card0" / "device").symlink_to(pci_root / "0000:01:00.0")
+        (pci_root / "0000:01:00.0" / "boot_vga").write_text("1\n", encoding="utf-8")
+        (drm_sysfs / "card0-DP-1").mkdir(parents=True)
+        (drm_sysfs / "card0-DP-1" / "status").write_text(
+            "connected\n", encoding="utf-8"
+        )
+        (dri_debugfs / "0" / "DP-1").mkdir(parents=True)
+        (dri_debugfs / "0" / "DP-1" / "edid_override").write_bytes(b"")
+
+        # card1 -> 0000:02:00.0 (boot_vga=0, designated display GPU)
+        (drm_sysfs / "card1").mkdir(parents=True)
+        (drm_sysfs / "card1" / "device").symlink_to(pci_root / "0000:02:00.0")
+        (pci_root / "0000:02:00.0" / "boot_vga").write_text("0\n", encoding="utf-8")
+        (drm_sysfs / "card1-HDMI-A-1").mkdir(parents=True)
+        (drm_sysfs / "card1-HDMI-A-1" / "status").write_text(
+            "disconnected\n", encoding="utf-8"
+        )
+        (dri_debugfs / "1" / "HDMI-A-1").mkdir(parents=True)
+        (dri_debugfs / "1" / "HDMI-A-1" / "edid_override").write_bytes(b"")
+
+        display_cfg.write_text(
+            json.dumps({"pci_address": "0000:02:00.0"}), encoding="utf-8"
+        )
+
+        env = {
+            **os.environ,
+            "MLGATE_DRM_SYSFS": str(drm_sysfs),
+            "MLGATE_DRI_DEBUGFS": str(dri_debugfs),
+            "MLGATE_EDID_PATH": str(edid_path),
+            "MLGATE_DISPLAY_GPU_CONFIG": str(display_cfg),
+        }
+        proc = subprocess.run(
+            [bash_bin, str(script_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "forced:card1-HDMI-A-1"
+        assert (drm_sysfs / "card1-HDMI-A-1" / "status").read_text(
+            encoding="utf-8"
+        ) == "on\n"
+        # Non-target card's stale forced connection is reset back to hardware detect
+        assert (drm_sysfs / "card0-DP-1" / "status").read_text(
+            encoding="utf-8"
+        ) == "detect\n"
+
+    def test_desktop_init_display_gpu_policy_supports_igpu_and_dual_nvidia(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+
+        desk_content = load_desktop_init_script()
+        fn_start = desk_content.index("configure_display_gpu_policy() {")
+        fn_end = desk_content.index("\n}\n", fn_start) + len("\n}\n")
+        policy_fn = desk_content[fn_start:fn_end]
+
+        def _make_pci_dev(
+            pci_root: Path,
+            addr: str,
+            vendor: str,
+            pci_class: str = "0x030000",
+            render_node: str | None = None,
+        ) -> None:
+            dev_dir = pci_root / addr
+            dev_dir.mkdir(parents=True, exist_ok=True)
+            (dev_dir / "vendor").write_text(f"{vendor}\n", encoding="utf-8")
+            (dev_dir / "class").write_text(f"{pci_class}\n", encoding="utf-8")
+            if render_node is not None:
+                (dev_dir / "drm" / render_node).mkdir(parents=True, exist_ok=True)
+
+        def _run_policy(
+            case_dir: Path,
+            *,
+            display_gpu_index: str,
+            devices: list[tuple[str, str, str | None]],
+        ) -> dict[str, str]:
+            pci_root = case_dir / "pci"
+            for addr, vendor, render_node in devices:
+                _make_pci_dev(pci_root, addr, vendor, render_node=render_node)
+            # Non-display device must be ignored
+            _make_pci_dev(pci_root, "0000:00:01.0", "0x1022", pci_class="0x060400")
+
+            etc_dir = case_dir / "etc"
+            home_dir = case_dir / "home" / "alice"
+            home_dir.mkdir(parents=True)
+            mesa_egl = case_dir / "50_mesa.json"
+            mesa_egl.write_text("{}\n", encoding="utf-8")
+
+            runner = case_dir / "run_policy.sh"
+            runner.write_text(
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                f"DISPLAY_GPU_INDEX={shlex.quote(display_gpu_index)}\n"
+                f"HOME_DIR={shlex.quote(str(home_dir))}\n"
+                "TARGET_UID=20001\n"
+                "TARGET_GID=20001\n"
+                f"MLGATE_PCI_SYSFS={shlex.quote(str(pci_root))}\n"
+                f"MLGATE_DISPLAY_GPU_CONFIG={shlex.quote(str(etc_dir / 'mlgate' / 'display-gpu.json'))}\n"
+                f"MLGATE_MUTTER_UDEV_RULES={shlex.quote(str(etc_dir / 'udev' / 'rules.d' / '61-mlgate-mutter-gpu.rules'))}\n"
+                f"MLGATE_DRM_MODPROBE_CONF={shlex.quote(str(etc_dir / 'modprobe.d' / 'mlgate-drm.conf'))}\n"
+                f"MLGATE_MESA_EGL_VENDOR_JSON={shlex.quote(str(mesa_egl))}\n"
+                "MLGATE_SKIP_RUNTIME_RELOAD=1\n"
+                "chown() { :; }\n"
+                "NEED_GDM_RESTART=0\n"
+                'TARGET_DISPLAY_VENDOR=""\n'
+                'TARGET_DISPLAY_RENDER_NODE=""\n'
+                f"{policy_fn}"
+                "configure_display_gpu_policy\n"
+                'printf "VENDOR=%s\\nRENDER=%s\\nRESTART=%s\\n" '
+                '"$TARGET_DISPLAY_VENDOR" "$TARGET_DISPLAY_RENDER_NODE" "$NEED_GDM_RESTART"\n',
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [bash_bin, str(runner)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            out: dict[str, str] = {}
+            for line in proc.stdout.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k] = v
+            return out
+
+        # Case 1: RTX 5070 Ti (01:00.0) + AMD Ryzen 8700G iGPU (02:00.0), display_gpu_index=1
+        c1 = tmp_path / "case_igpu"
+        res1 = _run_policy(
+            c1,
+            display_gpu_index="1",
+            devices=[
+                ("0000:01:00.0", "0x10de", "renderD128"),
+                ("0000:02:00.0", "0x1002", "renderD129"),
+            ],
+        )
+        assert res1["VENDOR"] == "0x1002"
+        assert res1["RENDER"] == "/dev/dri/renderD129"
+        assert res1["RESTART"] == "1"
+        assert json.loads(
+            (c1 / "etc" / "mlgate" / "display-gpu.json").read_text(encoding="utf-8")
+        ) == {"pci_address": "0000:02:00.0"}
+        udev1 = (
+            c1 / "etc" / "udev" / "rules.d" / "61-mlgate-mutter-gpu.rules"
+        ).read_text(encoding="utf-8")
+        assert (
+            'KERNELS=="0000:02:00.0", TAG+="mutter-device-preferred-primary"' in udev1
+        )
+        assert 'KERNELS=="0000:01:00.0", TAG+="mutter-device-ignore"' in udev1
+        drm1 = (c1 / "etc" / "modprobe.d" / "mlgate-drm.conf").read_text(
+            encoding="utf-8"
+        )
+        assert "options nvidia-drm modeset=0" in drm1
+        env1 = (
+            c1
+            / "home"
+            / "alice"
+            / ".config"
+            / "environment.d"
+            / "60-mlgate-display-gpu.conf"
+        ).read_text(encoding="utf-8")
+        assert "__GLX_VENDOR_LIBRARY_NAME=mesa" in env1
+        assert "__EGL_VENDOR_LIBRARY_FILENAMES=" in env1
+
+        # Case 2: Dual RTX 4060 (x8 at 01:00.0, x4 at 02:00.0), display_gpu_index=1
+        c2 = tmp_path / "case_dual_4060"
+        res2 = _run_policy(
+            c2,
+            display_gpu_index="1",
+            devices=[
+                ("0000:01:00.0", "0x10de", "renderD128"),
+                ("0000:02:00.0", "0x10de", "renderD129"),
+            ],
+        )
+        assert res2["VENDOR"] == "0x10de"
+        udev2 = (
+            c2 / "etc" / "udev" / "rules.d" / "61-mlgate-mutter-gpu.rules"
+        ).read_text(encoding="utf-8")
+        assert (
+            'KERNELS=="0000:02:00.0", TAG+="mutter-device-preferred-primary"' in udev2
+        )
+        assert 'KERNELS=="0000:01:00.0", TAG+="mutter-device-ignore"' in udev2
+        drm2 = (c2 / "etc" / "modprobe.d" / "mlgate-drm.conf").read_text(
+            encoding="utf-8"
+        )
+        assert "options nvidia-drm modeset=1" in drm2
+        assert not (
+            c2
+            / "home"
+            / "alice"
+            / ".config"
+            / "environment.d"
+            / "60-mlgate-display-gpu.conf"
+        ).exists()
+
+        # Case 3: No display_gpu_index -> default modeset=1 and no udev pin file
+        c3 = tmp_path / "case_default"
+        res3 = _run_policy(
+            c3,
+            display_gpu_index="",
+            devices=[("0000:01:00.0", "0x10de", "renderD128")],
+        )
+        assert res3["VENDOR"] == ""
+        assert not (c3 / "etc" / "mlgate" / "display-gpu.json").exists()
+        assert not (
+            c3 / "etc" / "udev" / "rules.d" / "61-mlgate-mutter-gpu.rules"
+        ).exists()
+        assert "options nvidia-drm modeset=1" in (
+            c3 / "etc" / "modprobe.d" / "mlgate-drm.conf"
+        ).read_text(encoding="utf-8")
+
     def test_desktop_init_sunshine_conf_merges_csrf_allowed_origins(
         self, tmp_path: Path
     ):
@@ -945,6 +1260,8 @@ class TestExecutableGuestScripts:
             "#!/usr/bin/env bash\nset -euo pipefail\n"
             f"SUNSHINE_CONF={shlex.quote(str(conf_file))}\n"
             'VM_IP="$1"\n'
+            'TARGET_DISPLAY_VENDOR="${2:-}"\n'
+            'TARGET_DISPLAY_RENDER_NODE="${3:-}"\n'
             f"{conf_block}",
             encoding="utf-8",
         )
@@ -987,6 +1304,47 @@ class TestExecutableGuestScripts:
         assert proc3.returncode == 0, proc3.stderr
         assert conf_file.read_text(encoding="utf-8") == text2
 
+        # Non-NVIDIA display GPU (e.g. AMD 8700G iGPU) configures VAAPI + adapter_name,
+        # and switching back to NVIDIA/default removes stale VAAPI entries.
+        vaapi_conf = tmp_path / "sunshine-vaapi.conf"
+        vaapi_runner = tmp_path / "run_sunshine_vaapi.sh"
+        vaapi_runner.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"SUNSHINE_CONF={shlex.quote(str(vaapi_conf))}\n"
+            'VM_IP="$1"\n'
+            'TARGET_DISPLAY_VENDOR="${2:-}"\n'
+            'TARGET_DISPLAY_RENDER_NODE="${3:-}"\n'
+            f"{conf_block}",
+            encoding="utf-8",
+        )
+        proc_vaapi = subprocess.run(
+            [
+                bash_bin,
+                str(vaapi_runner),
+                "192.168.249.12",
+                "0x1002",
+                "/dev/dri/renderD129",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_vaapi.returncode == 0, proc_vaapi.stderr
+        vaapi_text = vaapi_conf.read_text(encoding="utf-8")
+        assert "encoder = vaapi" in vaapi_text
+        assert "adapter_name = /dev/dri/renderD129" in vaapi_text
+
+        proc_back_nv = subprocess.run(
+            [bash_bin, str(vaapi_runner), "192.168.249.12", "0x10de", ""],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_back_nv.returncode == 0, proc_back_nv.stderr
+        nv_text = vaapi_conf.read_text(encoding="utf-8")
+        assert "encoder = vaapi" not in nv_text
+        assert "adapter_name = /dev/dri/renderD129" not in nv_text
+
     def test_desktop_template_customize_script_valid_shell_and_sunshine_jq_filter(
         self, tmp_path: Path
     ):
@@ -1017,6 +1375,12 @@ class TestExecutableGuestScripts:
         )
         assert "|| true" not in sunshine_line
         assert "gnome-keyring" in script_text
+        assert "firmware-amd-graphics" in script_text
+        assert "mesa-va-drivers" in script_text
+        assert "mlgate-amdgpu-unbind.service" in script_text
+        unbind_unit = render_amdgpu_unbind_service()
+        assert "/sys/bus/pci/drivers/amdgpu/unbind" in unbind_unit
+        assert "Before=display-manager.service" in unbind_unit
 
         jq_bin = shutil.which("jq")
         if jq_bin is not None:

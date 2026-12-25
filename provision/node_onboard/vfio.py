@@ -1,11 +1,17 @@
 """IOMMU & VFIO configuration with explicit BMC/ASPEED/Matrox exclusion."""
 
 import re
+import shlex
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Literal
 
 from mlgate_core.errors import StateError
-from mlgate_core.machines import GpuTypeDef, NodeDef, node_wants_gpu_unlock
+from mlgate_core.machines import (
+    GpuTypeDef,
+    NodeDef,
+    node_wants_gpu_unlock,
+    normalize_pci_address,
+)
 from provision.node_onboard.gpu_unlock import (
     ensure_gpu_unlock_installed,
     select_gpu_unlock_targets,
@@ -20,9 +26,12 @@ _BLACKLIST_DRIVERS: tuple[str, ...] = (
     "amdgpu",
     "radeon",
 )
+_INTEL_BLACKLIST_DRIVERS: tuple[str, ...] = ("i915", "xe")
+_IGPU_D3COLD_UDEV_RULE_PATH = "/etc/udev/rules.d/99-mlgate-igpu-d3cold.rules"
 _EXCLUDED_VENDORS: frozenset[str] = frozenset({"1a03", "102b"})
 _GPU_VENDORS: frozenset[str] = frozenset({"10de", "1002"})
 _DISPLAY_CLASSES: frozenset[str] = frozenset({"0300", "0302", "0380"})
+_AUDIO_CLASSES: frozenset[str] = frozenset({"0403"})
 
 _LSPCI_LINE_RE = re.compile(
     r"^(?P<addr>[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F])\s+"
@@ -127,25 +136,58 @@ def merge_etc_modules(current: str) -> tuple[str, bool]:
     return "\n".join(updated_lines) + "\n", True
 
 
-def render_blacklist_conf() -> str:
+def render_blacklist_conf(*, include_intel: bool = False) -> str:
     """Render ``/etc/modprobe.d/mlgate-blacklist.conf`` blacklisting host GPU drivers."""
     lines = ["# Managed by ml-gate node onboarding"]
     for driver in _BLACKLIST_DRIVERS:
         lines.append(f"blacklist {driver}")
+    if include_intel:
+        for driver in _INTEL_BLACKLIST_DRIVERS:
+            lines.append(f"blacklist {driver}")
     return "\n".join(lines) + "\n"
+
+
+def render_igpu_d3cold_udev_rule(pci_address: str) -> str:
+    """Render udev rule disabling PCI D3cold for an AMD iGPU to mitigate VFIO reset lockups."""
+    norm = normalize_pci_address(pci_address, field_name="desktop_display_pci")
+    return (
+        "# Managed by ml-gate node onboarding: prevent AMD iGPU D3cold lockup across VM restarts\n"
+        f'ACTION=="add", SUBSYSTEM=="pci", KERNEL=="{norm}", ATTR{{d3cold_allowed}}="0"\n'
+    )
+
+
+def _find_pci_vendor(lspci_dnn_output: str, pci_address: str | None) -> str | None:
+    if not pci_address:
+        return None
+    target = _normalize_pci_addr(pci_address)
+    for raw_line in lspci_dnn_output.splitlines():
+        match = _LSPCI_LINE_RE.match(raw_line.strip())
+        if match is None:
+            continue
+        if _normalize_pci_addr(match.group("addr")) == target:
+            return match.group("ven").lower()
+    return None
 
 
 def select_vfio_pci_ids(
     lspci_dnn_output: str,
     *,
     pci_devices: tuple[str, ...] = (),
+    desktop_display_pci: str | None = None,
 ) -> tuple[str, ...]:
     """Extract GPU PCI ``vendor:device`` IDs from ``lspci -Dnn`` excluding BMC/ASPEED."""
     allowed_addrs = {_normalize_pci_addr(p) for p in pci_devices}
     allowed_slots = {_pci_slot(p) for p in pci_devices}
+    display_addr = (
+        _normalize_pci_addr(desktop_display_pci) if desktop_display_pci else None
+    )
+    display_slot = _pci_slot(desktop_display_pci) if desktop_display_pci else None
 
     parsed_rows: list[tuple[str, str, str, str, str, str]] = []
-    gpu_slots: set[str] = set()
+    # Track (pci_slot, vendor) for each selected GPU so companion HDMI audio
+    # functions of the same GPU are included while unrelated APU functions on
+    # the same slot (e.g. Ryzen 8700G 1022:* USB xHCI / PSP / ACP) are never bound.
+    gpu_slot_vendors: set[tuple[str, str]] = set()
 
     for raw_line in lspci_dnn_output.splitlines():
         match = _LSPCI_LINE_RE.match(raw_line.strip())
@@ -169,23 +211,29 @@ def select_vfio_pci_ids(
         parsed_rows.append((addr, slot, cls, desc, vendor, device))
 
         if cls in _DISPLAY_CLASSES:
-            if allowed_addrs:
+            if display_addr is not None and (
+                addr == display_addr or slot == display_slot
+            ):
+                gpu_slot_vendors.add((slot, vendor))
+            elif allowed_addrs:
                 if addr in allowed_addrs or slot in allowed_slots:
-                    gpu_slots.add(slot)
+                    gpu_slot_vendors.add((slot, vendor))
             elif vendor in _GPU_VENDORS:
-                gpu_slots.add(slot)
+                gpu_slot_vendors.add((slot, vendor))
 
-    if not gpu_slots and allowed_slots:
+    if not gpu_slot_vendors and allowed_slots:
         # Fallback if a custom pci_devices entry used a non-standard class code
         for addr, slot, _cls, _desc, vendor, _device in parsed_rows:
             if (
                 addr in allowed_addrs or slot in allowed_slots
             ) and vendor in _GPU_VENDORS:
-                gpu_slots.add(slot)
+                gpu_slot_vendors.add((slot, vendor))
 
     ids: list[str] = []
-    for _addr, slot, _cls, _desc, vendor, device in parsed_rows:
-        if slot not in gpu_slots:
+    for _addr, slot, cls, _desc, vendor, device in parsed_rows:
+        if (slot, vendor) not in gpu_slot_vendors:
+            continue
+        if cls not in _DISPLAY_CLASSES and cls not in _AUDIO_CLASSES:
             continue
         pair = f"{vendor}:{device}"
         if pair not in ids:
@@ -193,7 +241,12 @@ def select_vfio_pci_ids(
     return tuple(ids)
 
 
-def render_vfio_conf(pci_ids: Sequence[str], *, gpu_unlock: bool = False) -> str:
+def render_vfio_conf(
+    pci_ids: Sequence[str],
+    *,
+    gpu_unlock: bool = False,
+    include_intel: bool = False,
+) -> str:
     """Render ``/etc/modprobe.d/mlgate-vfio.conf`` binding GPU IDs to ``vfio-pci``."""
     lines = ["# Managed by ml-gate node onboarding"]
     if pci_ids:
@@ -208,6 +261,13 @@ def render_vfio_conf(pci_ids: Sequence[str], *, gpu_unlock: bool = False) -> str
             "softdep radeon pre: vfio-pci",
         ]
     )
+    if include_intel:
+        lines.extend(
+            [
+                "softdep i915 pre: vfio-pci",
+                "softdep xe pre: vfio-pci",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -250,7 +310,12 @@ async def configure_vfio(
         "lspci -Dnn",
         error_context="Failed to enumerate PCI devices via lspci",
     )
-    pci_ids = select_vfio_pci_ids(lspci_res.stdout, pci_devices=node_def.pci_devices)
+    pci_ids = select_vfio_pci_ids(
+        lspci_res.stdout,
+        pci_devices=node_def.pci_devices,
+        desktop_display_pci=node_def.desktop_display_pci,
+    )
+    display_vendor = _find_pci_vendor(lspci_res.stdout, node_def.desktop_display_pci)
     wants_unlock = (
         node_wants_gpu_unlock(node_def, gpu_types) if gpu_types is not None else False
     )
@@ -288,7 +353,8 @@ async def configure_vfio(
     if changed_modules:
         await write_remote_file(runner, "/etc/modules", new_modules)
 
-    blacklist_content = render_blacklist_conf()
+    include_intel = display_vendor == "8086"
+    blacklist_content = render_blacklist_conf(include_intel=include_intel)
     existing_blacklist = await _read_optional_remote_file(
         runner, "/etc/modprobe.d/mlgate-blacklist.conf"
     )
@@ -298,7 +364,32 @@ async def configure_vfio(
             runner, "/etc/modprobe.d/mlgate-blacklist.conf", blacklist_content
         )
 
-    vfio_content = render_vfio_conf(pci_ids, gpu_unlock=bool(unlock_targets))
+    existing_d3cold = await _read_optional_remote_file(
+        runner, _IGPU_D3COLD_UDEV_RULE_PATH
+    )
+    if node_def.desktop_display_pci and display_vendor == "1002":
+        norm_display = normalize_pci_address(
+            node_def.desktop_display_pci, field_name="desktop_display_pci"
+        )
+        d3cold_rule = render_igpu_d3cold_udev_rule(norm_display)
+        if existing_d3cold != d3cold_rule:
+            await write_remote_file(runner, _IGPU_D3COLD_UDEV_RULE_PATH, d3cold_rule)
+            await runner.run("udevadm control --reload-rules >/dev/null 2>&1 || true")
+        sysfs_d3cold = shlex.quote(
+            f"/sys/bus/pci/devices/{norm_display}/d3cold_allowed"
+        )
+        await runner.run(
+            f"test -w {sysfs_d3cold} && printf '0' > {sysfs_d3cold} || true"
+        )
+    elif existing_d3cold is not None:
+        await runner.run(
+            f"rm -f {shlex.quote(_IGPU_D3COLD_UDEV_RULE_PATH)} && "
+            "udevadm control --reload-rules >/dev/null 2>&1 || true"
+        )
+
+    vfio_content = render_vfio_conf(
+        pci_ids, gpu_unlock=bool(unlock_targets), include_intel=include_intel
+    )
     existing_vfio = await _read_optional_remote_file(
         runner, "/etc/modprobe.d/mlgate-vfio.conf"
     )

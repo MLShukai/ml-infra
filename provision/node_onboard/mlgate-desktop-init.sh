@@ -20,9 +20,10 @@ trap cleanup EXIT
 
 PASS_FILE="${TMP_DIR}/password"
 USER_FILE="${TMP_DIR}/username"
+DISPLAY_IDX_FILE="${TMP_DIR}/display_gpu_index"
 
 exec 3<&0
-python3 - "$USER_FILE" "$PASS_FILE" <<'PYEOF'
+python3 - "$USER_FILE" "$PASS_FILE" "${DISPLAY_IDX_FILE:-}" <<'PYEOF'
 import json
 import os
 import re
@@ -31,18 +32,31 @@ from pathlib import Path
 
 user_file = Path(sys.argv[1])
 pass_file = Path(sys.argv[2])
+display_idx_arg = sys.argv[3] if len(sys.argv) > 3 else ""
 
 with os.fdopen(3, "r", encoding="utf-8") as stdin_fh:
     data = json.loads(stdin_fh.read())
 username = str(data.get("username", "")).strip()
 password = data.get("password")
+raw_display_idx = data.get("display_gpu_index")
 
 if not re.fullmatch(r"[a-z][a-z0-9_-]{1,20}", username):
     raise SystemExit(f"Invalid username: {username!r}")
 if not isinstance(password, str) or len(password) < 8:
     raise SystemExit("Temporary desktop password must be at least 8 characters")
+display_idx_str = ""
+if raw_display_idx is not None:
+    if (
+        not isinstance(raw_display_idx, int)
+        or isinstance(raw_display_idx, bool)
+        or raw_display_idx < 0
+    ):
+        raise SystemExit(f"Invalid display_gpu_index: {raw_display_idx!r}")
+    display_idx_str = str(raw_display_idx)
 
 user_file.write_text(username, encoding="utf-8")
+if display_idx_arg:
+    Path(display_idx_arg).write_text(display_idx_str, encoding="utf-8")
 fd = os.open(pass_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as fh:
     fh.write(password)
@@ -50,6 +64,7 @@ PYEOF
 
 USERNAME="$(cat "$USER_FILE")"
 PASSWORD="$(cat "$PASS_FILE")"
+DISPLAY_GPU_INDEX="$(cat "$DISPLAY_IDX_FILE")"
 HOME_DIR="$(getent passwd "$USERNAME" | cut -d: -f6)"
 if [[ -z "$HOME_DIR" ]]; then
     HOME_DIR="/home/${USERNAME}"
@@ -79,11 +94,200 @@ if ! command -v grdctl >/dev/null 2>&1; then
     exit 1
 fi
 
-# 1. Headless DRM virtual display, kernel input devices, and capabilities
-mkdir -p /etc/modprobe.d
-cat > /etc/modprobe.d/mlgate-drm.conf <<'EOF'
-options nvidia-drm modeset=1
-EOF
+# 1. Headless DRM virtual display, display GPU pinning, kernel input devices, and capabilities
+NEED_GDM_RESTART=0
+TARGET_DISPLAY_VENDOR=""
+TARGET_DISPLAY_RENDER_NODE=""
+
+configure_display_gpu_policy() {
+    local pci_sysfs="${MLGATE_PCI_SYSFS:-/sys/bus/pci/devices}"
+    local display_cfg="${MLGATE_DISPLAY_GPU_CONFIG:-/etc/mlgate/display-gpu.json}"
+    local mutter_rules="${MLGATE_MUTTER_UDEV_RULES:-/etc/udev/rules.d/61-mlgate-mutter-gpu.rules}"
+    local drm_conf="${MLGATE_DRM_MODPROBE_CONF:-/etc/modprobe.d/mlgate-drm.conf}"
+    local mesa_egl_json="${MLGATE_MESA_EGL_VENDOR_JSON:-/usr/share/glvnd/egl_vendor.d/50_mesa.json}"
+    local user_env_file="${HOME_DIR}/.config/environment.d/60-mlgate-display-gpu.conf"
+
+    local policy_out
+    policy_out="$(python3 - "$DISPLAY_GPU_INDEX" "$pci_sysfs" "$display_cfg" "$mutter_rules" "$drm_conf" "$mesa_egl_json" "$user_env_file" <<'PYEOF'
+import json
+import os
+import sys
+from pathlib import Path
+
+raw_idx = sys.argv[1].strip()
+pci_root = Path(sys.argv[2])
+display_cfg = Path(sys.argv[3])
+mutter_rules = Path(sys.argv[4])
+drm_conf = Path(sys.argv[5])
+mesa_egl_json = Path(sys.argv[6])
+user_env_file = Path(sys.argv[7])
+
+GPU_VENDORS = {"0x10de", "0x1002", "0x8086"}
+
+
+def write_if_changed(path: Path, content: str, mode: int = 0o644) -> bool:
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                return False
+        except OSError:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    return True
+
+
+def remove_if_exists(path: Path) -> bool:
+    if not path.exists():
+        return False
+    path.unlink(missing_ok=True)
+    return True
+
+
+changed = False
+udev_changed = False
+target_vendor = ""
+target_render = ""
+desired_modeset = "1"
+mesa_egl_active = ""
+
+if raw_idx:
+    idx = int(raw_idx)
+    gpus: list[tuple[str, str, Path]] = []
+    if pci_root.is_dir():
+        for dev_dir in sorted(pci_root.iterdir(), key=lambda p: p.name.lower()):
+            if not dev_dir.is_dir():
+                continue
+            try:
+                pci_class = (dev_dir / "class").read_text(encoding="utf-8").strip().lower()
+                vendor = (dev_dir / "vendor").read_text(encoding="utf-8").strip().lower()
+            except OSError:
+                continue
+            if pci_class.startswith("0x03") and vendor in GPU_VENDORS:
+                gpus.append((dev_dir.name.lower(), vendor, dev_dir))
+
+    if idx < 0 or idx >= len(gpus):
+        raise SystemExit(
+            f"display_gpu_index {idx} is out of range for detected PCI GPUs ({len(gpus)})"
+        )
+
+    target_pci, target_vendor, target_dir = gpus[idx]
+    other_pcis = [addr for i, (addr, _, _) in enumerate(gpus) if i != idx]
+
+    drm_subdir = target_dir / "drm"
+    render_prefix = "render" + "D"
+    if drm_subdir.is_dir():
+        renders = sorted(
+            p.name for p in drm_subdir.iterdir() if p.name.startswith(render_prefix)
+        )
+        if renders:
+            target_render = f"/dev/dri/{renders[0]}"
+
+    cfg_text = json.dumps({"pci_address": target_pci}, sort_keys=True) + "\n"
+    if write_if_changed(display_cfg, cfg_text, 0o644):
+        changed = True
+
+    rule_lines = [
+        "# Managed by ml-gate desktop-init",
+        f'SUBSYSTEM=="drm", ENV{{DEVTYPE}}=="drm_minor", SUBSYSTEMS=="pci", KERNELS=="{target_pci}", TAG+="mutter-device-preferred-primary"',
+    ]
+    for other_pci in other_pcis:
+        rule_lines.append(
+            f'SUBSYSTEM=="drm", ENV{{DEVTYPE}}=="drm_minor", SUBSYSTEMS=="pci", KERNELS=="{other_pci}", TAG+="mutter-device-ignore"'
+        )
+    if write_if_changed(mutter_rules, "\n".join(rule_lines) + "\n", 0o644):
+        changed = True
+        udev_changed = True
+
+    if target_vendor != "0x10de":
+        desired_modeset = "0"
+        env_lines = [
+            "# Managed by ml-gate desktop-init: keep desktop rendering on non-NVIDIA display GPU",
+            "__GLX_VENDOR_LIBRARY_NAME=mesa",
+        ]
+        if mesa_egl_json.is_file():
+            mesa_egl_active = str(mesa_egl_json)
+            env_lines.append(f"__EGL_VENDOR_LIBRARY_FILENAMES={mesa_egl_active}")
+        if write_if_changed(user_env_file, "\n".join(env_lines) + "\n", 0o644):
+            changed = True
+    else:
+        if remove_if_exists(user_env_file):
+            changed = True
+else:
+    if remove_if_exists(display_cfg):
+        changed = True
+    if remove_if_exists(mutter_rules):
+        changed = True
+        udev_changed = True
+    if remove_if_exists(user_env_file):
+        changed = True
+
+drm_text = f"options nvidia-drm modeset={desired_modeset}\n"
+if write_if_changed(drm_conf, drm_text, 0o644):
+    changed = True
+
+for val in (
+    "1" if changed else "0",
+    "1" if udev_changed else "0",
+    target_vendor,
+    target_render,
+    desired_modeset,
+    mesa_egl_active,
+    "END",
+):
+    print(val)
+PYEOF
+)"
+
+    local policy_changed udev_changed desired_modeset _policy_end
+    {
+        read -r policy_changed
+        read -r udev_changed
+        read -r TARGET_DISPLAY_VENDOR
+        read -r TARGET_DISPLAY_RENDER_NODE
+        read -r desired_modeset
+        read -r TARGET_MESA_EGL_JSON
+        read -r _policy_end
+    } <<< "$policy_out"
+
+    if [[ -d "${HOME_DIR}/.config/environment.d" ]]; then
+        chown "${TARGET_UID}:${TARGET_GID}" "${HOME_DIR}/.config/environment.d" || true
+    fi
+    if [[ -f "$user_env_file" ]]; then
+        chown "${TARGET_UID}:${TARGET_GID}" "$user_env_file" || true
+    fi
+
+    if [[ "$policy_changed" == "1" ]]; then
+        NEED_GDM_RESTART=1
+    fi
+
+    if [[ "${MLGATE_SKIP_RUNTIME_RELOAD:-0}" != "1" ]]; then
+        if [[ "$udev_changed" == "1" ]] && command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules >/dev/null 2>&1 || true
+            udevadm trigger --subsystem-match=drm >/dev/null 2>&1 || true
+            udevadm settle >/dev/null 2>&1 || true
+        fi
+        if [[ -r /sys/module/nvidia_drm/parameters/modeset ]]; then
+            local cur_ms
+            cur_ms="$(cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null || true)"
+            if [[ "$desired_modeset" == "0" && "$cur_ms" == "Y" ]] || [[ "$desired_modeset" == "1" && "$cur_ms" == "N" ]]; then
+                systemctl stop gdm3 >/dev/null 2>&1 || true
+                if ! modprobe -r nvidia_drm >&2; then
+                    echo "Warning: failed to unload nvidia_drm for modeset=${desired_modeset} reload (mutter udev rules still isolate GPU)" >&2
+                elif ! modprobe nvidia_drm "modeset=${desired_modeset}" >&2; then
+                    echo "Warning: failed to reload nvidia_drm with modeset=${desired_modeset}" >&2
+                fi
+                NEED_GDM_RESTART=1
+            fi
+        fi
+    fi
+}
+
+TARGET_MESA_EGL_JSON=""
+configure_display_gpu_policy
 
 modprobe uinput >/dev/null 2>&1 || true
 modprobe uhid >/dev/null 2>&1 || true
@@ -128,9 +332,35 @@ EOF
 fi
 systemctl enable mlgate-virtual-display.service >/dev/null 2>&1 || true
 
+AMDGPU_UNBIND_UNIT="/etc/systemd/system/mlgate-amdgpu-unbind.service"
+DESIRED_AMDGPU_UNBIND="$(cat <<'EOF'
+[Unit]
+Description=Unbind amdgpu PCI devices cleanly before VM shutdown
+Before=display-manager.service gdm.service gdm3.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/bin/sh -c 'for d in /sys/bus/pci/drivers/amdgpu/0000:*; do [ -e "$d" ] && printf "%s" "$(basename "$d")" > /sys/bus/pci/drivers/amdgpu/unbind || true; done'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+)"
+CURRENT_AMDGPU_UNBIND=""
+if [[ -f "$AMDGPU_UNBIND_UNIT" ]]; then
+    CURRENT_AMDGPU_UNBIND="$(cat "$AMDGPU_UNBIND_UNIT")"
+fi
+if [[ "$CURRENT_AMDGPU_UNBIND" != "$DESIRED_AMDGPU_UNBIND" ]]; then
+    printf '%s\n' "$DESIRED_AMDGPU_UNBIND" > "$AMDGPU_UNBIND_UNIT"
+    chmod 0644 "$AMDGPU_UNBIND_UNIT"
+    systemctl daemon-reload >&2
+fi
+systemctl enable --now mlgate-amdgpu-unbind.service >/dev/null 2>&1 || true
+
 VDISP_RESULT="$(/usr/local/sbin/mlgate-virtual-display)"
 echo "virtual-display: ${VDISP_RESULT}" >&2
-NEED_GDM_RESTART=0
 if [[ "$VDISP_RESULT" == forced:* ]]; then
     NEED_GDM_RESTART=1
 fi
@@ -203,6 +433,24 @@ done
 if [[ ! -S "${RUNTIME_DIR}/bus" ]]; then
     echo "Timed out waiting for user D-Bus socket at ${RUNTIME_DIR}/bus" >&2
     exit 1
+fi
+
+# Synchronize display-GPU GLX/EGL environment into already-running user systemd manager
+# so newly started GNOME Wayland sessions and apps inherit the updated Mesa policy.
+if [[ -n "$TARGET_DISPLAY_VENDOR" && "$TARGET_DISPLAY_VENDOR" != "0x10de" ]]; then
+    if [[ -n "$TARGET_MESA_EGL_JSON" ]]; then
+        run_as_user systemctl --user set-environment \
+            "__GLX_VENDOR_LIBRARY_NAME=mesa" \
+            "__EGL_VENDOR_LIBRARY_FILENAMES=${TARGET_MESA_EGL_JSON}" >&2 || true
+    else
+        run_as_user systemctl --user set-environment \
+            "__GLX_VENDOR_LIBRARY_NAME=mesa" >&2 || true
+        run_as_user systemctl --user unset-environment \
+            "__EGL_VENDOR_LIBRARY_FILENAMES" >&2 || true
+    fi
+else
+    run_as_user systemctl --user unset-environment \
+        "__GLX_VENDOR_LIBRARY_NAME" "__EGL_VENDOR_LIBRARY_FILENAMES" >&2 || true
 fi
 
 if [[ ! -S "${RUNTIME_DIR}/wayland-0" ]] || ! run_as_user systemctl --user is-active --quiet org.gnome.Shell@wayland.service; then
@@ -299,13 +547,24 @@ if [[ -z "$VM_IP" ]]; then
 fi
 
 SUNSHINE_CONF="${HOME_DIR}/.config/sunshine/sunshine.conf"
-python3 - "$SUNSHINE_CONF" "$VM_IP" <<'PYEOF'
+python3 - "$SUNSHINE_CONF" "$VM_IP" "$TARGET_DISPLAY_VENDOR" "$TARGET_DISPLAY_RENDER_NODE" <<'PYEOF'
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 conf_path = Path(sys.argv[1])
 vm_ip = sys.argv[2].strip()
+display_vendor = sys.argv[3].strip().lower() if len(sys.argv) > 3 else ""
+display_render = sys.argv[4].strip() if len(sys.argv) > 4 else ""
 target_origin = f"https://{vm_ip}:47990" if vm_ip else ""
+
+use_vaapi = bool(display_vendor and display_vendor != "0x10de")
+managed_overrides: dict[str, str] = {}
+if use_vaapi:
+    managed_overrides["encoder"] = "vaapi"
+    if display_render:
+        managed_overrides["adapter_name"] = display_render
 
 lines = conf_path.read_text(encoding="utf-8").splitlines() if conf_path.exists() else []
 out_lines: list[str] = []
@@ -317,6 +576,14 @@ for line in lines:
     if stripped and not stripped.startswith("#") and "=" in stripped:
         key, val = stripped.split("=", 1)
         key_name = key.strip()
+        val_clean = val.strip()
+        if not use_vaapi:
+            if key_name == "encoder" and val_clean == "vaapi":
+                changed = True
+                continue
+            if key_name == "adapter_name" and val_clean.startswith("/dev/dri/"):
+                changed = True
+                continue
         existing_keys.add(key_name)
         if key_name == "csrf_allowed_origins" and target_origin:
             origins = [o.strip() for o in val.split(",") if o.strip()]
@@ -324,6 +591,12 @@ for line in lines:
                 origins.append(target_origin)
                 changed = True
             out_lines.append(f"csrf_allowed_origins = {', '.join(origins)}")
+            continue
+        if key_name in managed_overrides:
+            desired_val = managed_overrides[key_name]
+            if val_clean != desired_val:
+                changed = True
+            out_lines.append(f"{key_name} = {desired_val}")
             continue
     out_lines.append(line)
 
@@ -334,6 +607,8 @@ defaults: list[tuple[str, str]] = [
 ]
 if target_origin:
     defaults.append(("csrf_allowed_origins", target_origin))
+for key, val in managed_overrides.items():
+    defaults.append((key, val))
 
 for key, val in defaults:
     if key not in existing_keys:
@@ -341,7 +616,17 @@ for key, val in defaults:
         changed = True
 
 if changed or not conf_path.exists():
-    conf_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    conf_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".sunshine.conf.", dir=str(conf_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out_lines) + "\n")
+        os.replace(tmp_path, conf_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 PYEOF
 chown "${TARGET_UID}:${TARGET_GID}" "$SUNSHINE_CONF"
 chmod 0600 "$SUNSHINE_CONF"

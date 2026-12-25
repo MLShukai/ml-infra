@@ -16,7 +16,7 @@ from mlgate_adapters.proxmox import (
     PveTokenStore,
 )
 from mlgate_core.errors import ExternalServiceError
-from mlgate_core.machines import ExtraPoolDef, FlavorDef
+from mlgate_core.machines import ExtraPoolDef, FlavorDef, GpuTypeDef
 from mlgate_core.scheduler import build_vm_firewall_rules
 from mlgate_core.types import CoreConfig, Node, NodeGpuInfo
 from provision.node_onboard.scripts import (
@@ -1034,6 +1034,7 @@ class TestHttpxProxmoxHypervisor:
         ]
         desk_stdin = cast(dict[str, object], json.loads(str(desk_exec["input-data"])))
         assert desk_stdin["username"] == "alice"
+        assert "display_gpu_index" not in desk_stdin
         assert (
             isinstance(desk_stdin["password"], str)
             and len(desk_stdin["password"]) >= 16
@@ -1041,6 +1042,15 @@ class TestHttpxProxmoxHypervisor:
         assert creds.username == "alice"
         assert creds.ip == "192.168.249.15"
         assert creds.password == desk_stdin["password"]
+
+        calls.clear()
+        await hv.setup_desktop(node, vmid=105, username="alice", display_gpu_index=1)
+        desk_exec_2 = next(b for m, p, b in calls if p.endswith("/agent/exec"))
+        desk_stdin_2 = cast(
+            dict[str, object], json.loads(str(desk_exec_2["input-data"]))
+        )
+        assert desk_stdin_2["username"] == "alice"
+        assert desk_stdin_2["display_gpu_index"] == 1
 
     async def test_enforce_gpu_power_limits_executes_qga_and_parses_result(
         self, tmp_path: Path
@@ -1489,3 +1499,322 @@ class TestHttpxProxmoxHypervisor:
         inv_bad = await hv_bad.probe_node_inventory(_sample_node(gpus={"rtx-4060": 2}))
         assert len(inv_bad.gpus) == 2
         assert inv_bad.iommu_isolated is False
+
+    async def test_probe_node_inventory_handles_desktop_display_pci_aux_igpu_and_shared_dgpu(
+        self, tmp_path: Path
+    ):
+        # 1. RTX 5070 Ti + AMD Ryzen 8700G iGPU (both 10de and 1002 present):
+        #    desktop_display_pci separates iGPU into inventory.desktop_display_gpu
+        #    without counting it in compute inventory.gpus.
+        def handler_5070ti_igpu(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/status"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "cpuinfo": {"cpus": 16},
+                            "memory": {"total": 64 * (1024**3)},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "0000:01:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x10de",
+                            "vendor_name": "NVIDIA Corporation",
+                            "device_name": "GB203 [GeForce RTX 5070 Ti]",
+                            "iommugroup": 14,
+                        },
+                        {
+                            "id": "0000:c6:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x1002",
+                            "vendor_name": "Advanced Micro Devices, Inc.",
+                            "device_name": "Phoenix3 [Radeon 780M]",
+                            "iommugroup": 25,
+                        },
+                        {
+                            "id": "0000:c6:00.1",
+                            "class": "0x040300",
+                            "vendor": "0x1002",
+                            "device_name": "Rembrandt Radeon High Definition Audio",
+                            "iommugroup": 25,
+                        },
+                    ]
+                },
+            )
+
+        hv_igpu = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler_5070ti_igpu),
+            sleep_fn=_instant_sleep,
+        )
+        inv_igpu = await hv_igpu.probe_node_inventory(
+            _sample_node(gpus={"rtx-5070ti": 1}),
+            desktop_display_pci="0000:c6:00.0",
+        )
+        assert len(inv_igpu.gpus) == 1
+        assert inv_igpu.gpus[0].pci_address == "0000:01:00.0"
+        assert inv_igpu.gpus[0].gpu_type == "rtx-5070ti"
+        assert inv_igpu.desktop_display_gpu is not None
+        assert inv_igpu.desktop_display_gpu.pci_address == "0000:c6:00.0"
+        assert inv_igpu.desktop_display_gpu.iommu_group == 25
+        assert inv_igpu.iommu_isolated is True
+
+        # 2. Dual RTX 4060 where PCIe x4 card (0000:05:00.0) is desktop_display_pci:
+        #    both stay in compute inventory.gpus, and desktop_display_gpu references the x4 card.
+        def handler_dual_4060(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/status"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "cpuinfo": {"cpus": 24},
+                            "memory": {"total": 128 * (1024**3)},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "0000:01:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x10de",
+                            "device_name": "AD107 [GeForce RTX 4060]",
+                            "iommugroup": 14,
+                        },
+                        {
+                            "id": "0000:05:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x10de",
+                            "device_name": "AD107 [GeForce RTX 4060]",
+                            "iommugroup": 18,
+                        },
+                    ]
+                },
+            )
+
+        hv_dual = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler_dual_4060),
+            sleep_fn=_instant_sleep,
+        )
+        inv_dual = await hv_dual.probe_node_inventory(
+            _sample_node(gpus={"rtx-4060": 2}),
+            desktop_display_pci="0000:05:00.0",
+        )
+        assert [g.pci_address for g in inv_dual.gpus] == [
+            "0000:01:00.0",
+            "0000:05:00.0",
+        ]
+        assert inv_dual.desktop_display_gpu is not None
+        assert inv_dual.desktop_display_gpu.pci_address == "0000:05:00.0"
+        assert inv_dual.iommu_isolated is True
+
+        # 3. Contaminated IOMMU group on auxiliary desktop_display_pci fails isolation
+        def handler_igpu_contaminated(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/status"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "cpuinfo": {"cpus": 16},
+                            "memory": {"total": 64 * (1024**3)},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "0000:01:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x10de",
+                            "device_name": "GB203 [GeForce RTX 5070 Ti]",
+                            "iommugroup": 14,
+                        },
+                        {
+                            "id": "0000:c6:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x1002",
+                            "device_name": "Phoenix3 [Radeon 780M]",
+                            "iommugroup": 25,
+                        },
+                        {
+                            "id": "0000:c7:00.0",
+                            "class": "0x0c0330",
+                            "vendor": "0x1022",
+                            "device_name": "USB 3.1 Host Controller",
+                            "iommugroup": 25,
+                        },
+                    ]
+                },
+            )
+
+        hv_bad_igpu = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler_igpu_contaminated),
+            sleep_fn=_instant_sleep,
+        )
+        inv_bad_igpu = await hv_bad_igpu.probe_node_inventory(
+            _sample_node(gpus={"rtx-5070ti": 1}),
+            desktop_display_pci="0000:c6:00.0",
+        )
+        assert inv_bad_igpu.iommu_isolated is False
+
+        # 4. Same-slot APU sibling with different vendor (e.g. AMD 1022 USB xHCI at c6:00.3)
+        #    in the iGPU IOMMU group must fail isolation rather than being treated as GPU peer.
+        def handler_same_slot_usb(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/status"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "cpuinfo": {"cpus": 16},
+                            "memory": {"total": 64 * (1024**3)},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "0000:01:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x10de",
+                            "device_name": "GB203 [GeForce RTX 5070 Ti]",
+                            "iommugroup": 14,
+                        },
+                        {
+                            "id": "0000:c6:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x1002",
+                            "device_name": "Phoenix3 [Radeon 780M]",
+                            "iommugroup": 25,
+                        },
+                        {
+                            "id": "0000:c6:00.3",
+                            "class": "0x0c0330",
+                            "vendor": "0x1022",
+                            "device_name": "AMD USB 3.1 Host Controller",
+                            "iommugroup": 25,
+                        },
+                    ]
+                },
+            )
+
+        hv_same_slot_usb = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler_same_slot_usb),
+            sleep_fn=_instant_sleep,
+        )
+        inv_same_slot_usb = await hv_same_slot_usb.probe_node_inventory(
+            _sample_node(gpus={"rtx-5070ti": 1}),
+            desktop_display_pci="0000:c6:00.0",
+        )
+        assert inv_same_slot_usb.iommu_isolated is False
+
+        # 5. Missing compute dGPU must NOT misclassify AMD 8700G iGPU as rtx-5070ti
+        def handler_missing_dgpu(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/status"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "cpuinfo": {"cpus": 16},
+                            "memory": {"total": 64 * (1024**3)},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "0000:c6:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x1002",
+                            "device_name": "Phoenix3 [Radeon 780M]",
+                            "iommugroup": 25,
+                        }
+                    ]
+                },
+            )
+
+        hv_missing = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler_missing_dgpu),
+            sleep_fn=_instant_sleep,
+        )
+        inv_missing = await hv_missing.probe_node_inventory(
+            _sample_node(gpus={"rtx-5070ti": 1}),
+            desktop_display_pci="0000:c6:00.0",
+            gpu_types={
+                "rtx-5070ti": GpuTypeDef(name="rtx-5070ti", vendor="nvidia", vram_gb=16)
+            },
+        )
+        assert inv_missing.gpus == ()
+        assert inv_missing.desktop_display_gpu is not None
+        assert inv_missing.desktop_display_gpu.pci_address == "0000:c6:00.0"
+
+        # 6. Auxiliary iGPU sharing an IOMMU group with compute GPU fails isolation
+        def handler_shared_aux_group(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            if path.endswith("/status"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "cpuinfo": {"cpus": 16},
+                            "memory": {"total": 64 * (1024**3)},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "0000:01:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x10de",
+                            "device_name": "GB203 [GeForce RTX 5070 Ti]",
+                            "iommugroup": 14,
+                        },
+                        {
+                            "id": "0000:c6:00.0",
+                            "class": "0x030000",
+                            "vendor": "0x1002",
+                            "device_name": "Phoenix3 [Radeon 780M]",
+                            "iommugroup": 14,
+                        },
+                    ]
+                },
+            )
+
+        hv_shared_aux = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler_shared_aux_group),
+            sleep_fn=_instant_sleep,
+        )
+        inv_shared_aux = await hv_shared_aux.probe_node_inventory(
+            _sample_node(gpus={"rtx-5070ti": 1}),
+            desktop_display_pci="0000:c6:00.0",
+            gpu_types={
+                "rtx-5070ti": GpuTypeDef(name="rtx-5070ti", vendor="nvidia", vram_gb=16)
+            },
+        )
+        assert inv_shared_aux.iommu_isolated is False

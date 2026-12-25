@@ -38,6 +38,30 @@ def render_virtual_display_service() -> str:
     )
 
 
+def render_amdgpu_unbind_service() -> str:
+    """Return systemd unit that cleanly unbinds ``amdgpu`` on VM shutdown.
+
+    Mitigates AMD Ryzen APU (e.g. 8700G Radeon 780M) VFIO reset lockups across
+    repeated VM stop/start cycles; no-op when no ``amdgpu`` device is bound.
+    ``Before=`` ensures systemd stops display-manager and user sessions first
+    (reverse shutdown order) before running ``ExecStop``.
+    """
+    return (
+        "[Unit]\n"
+        "Description=Unbind amdgpu PCI devices cleanly before VM shutdown\n"
+        "Before=display-manager.service gdm.service gdm3.service systemd-user-sessions.service\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "RemainAfterExit=yes\n"
+        "ExecStart=/bin/true\n"
+        'ExecStop=/bin/sh -c \'for d in /sys/bus/pci/drivers/amdgpu/0000:*; do [ -e "$d" ] && printf "%s" "$(basename "$d")" > /sys/bus/pci/drivers/amdgpu/unbind || true; done\'\n'
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
 def load_gpu_metrics_script() -> str:
     """Return contents of ``mlgate-gpu-metrics.sh``."""
     return (_SCRIPT_DIR / "mlgate-gpu-metrics.sh").read_text(encoding="utf-8")

@@ -76,7 +76,8 @@
 
 ### 5.2 `machines.yaml` の定義形式
 
-- 物理ハードウェアの詳細（CPU コア数、RAM 容量、各 GPU の具体的な PCI バスアドレス `0000:01:00` 等）は、Proxmox インストール後の自動受け入れ（`10_machine_onboarding.md`）で Proxmox API から自動検出して `nodes.inventory` に記録する。人が `nodes:` に書くのは **`ip`・`mac`・`install_disk`・期待する搭載 GPU 枚数マップ `gpus`**（および任意の `extra_pools`・`allow_flavors`・ノード別 GPU 電力上限上書き `power_limit_watts`）だけでよい（特定の PCI アドレスを明示制限したい場合のみ `pci_devices` を任意指定する）
+- 物理ハードウェアの詳細（CPU コア数、RAM 容量、各 GPU の具体的な PCI バスアドレス `0000:01:00` 等）は、Proxmox インストール後の自動受け入れ（`10_machine_onboarding.md`）で Proxmox API から自動検出して `nodes.inventory` に記録する。人が `nodes:` に書くのは **`ip`・`mac`・`install_disk`・期待する搭載 GPU 枚数マップ `gpus`**（および任意の `extra_pools`・`allow_flavors`・ノード別 GPU 電力上限上書き `power_limit_watts`・`desktop` イメージ用ディスプレイ GPU 指定 `desktop_display_pci`）だけでよい（特定の PCI アドレスを明示制限したい場合のみ `pci_devices` を任意指定する）
+- `desktop_display_pci` は、`image: desktop` 時に画面出力・コンポジタ（GNOME Wayland / 仮想ディスプレイ）を担当させる PCI アドレスを宣言する任意項目である。指定先が計算用 `gpus` に含まれない補助 GPU（例: `pve-5070ti-a` の Ryzen 7 8700G iGPU）の場合は `image: default` では渡さず `image: desktop` 時のみ末尾の `hostpci` として追加パススルーする（同一ノードで補助 iGPU を使う `desktop` VM は同時 1 台まで）。指定先が計算用 `gpus` に含まれる場合（例: `pve-4060-dual` の PCIe x4 接続側 4060）は、常に高速な計算側（PCIe x8 側）が先頭（`cuda:0`）・ディスプレイ用側が末尾となる順序でパススルーし、`image: desktop` 時に末尾側をディスプレイ専用に固定する
 - 電源容量超過を抑えるため、GPU 電力制限（Power Limit）は基本未設定（制限なし）とし、電源容量が厳しい特別なマルチ GPU サーバー等でのみ `nodes.<node>.power_limit_watts`（必要に応じて `gpu_types.<type>.power_limit_watts`）を追記する（優先順位: ノード個別 > GPU 種別既定）
 - RTX 3000 系（Ampere）・RTX 4000 系（Ada Lovelace）の Tensor Core 速度制限解除（`Zagitta/gpu-unlock`）は `gpu_types.<type>.gpu_unlock: true` で宣言し、Proxmox VE ホストの受け入れ時に自動構成する（ゲスト VM テンプレートには組み込まない。RTX 5000 系および AMD は対象外）
 - Flavor の `gpus` も同様に `{ <gpu_type>: <枚数> }` のマップで表すことで、「同種 GPU N 枚（`4090-4` 等）」も「異種 GPU セット（`radeon-set` = R9700 + 9060XT）」も特別扱いなく同一構造で表現する
@@ -112,6 +113,7 @@ nodes:
       hdd:  { device: "/dev/disk/by-id/ata-10tb-...", kind: lvmthin, vm_quota_gb: 2000 }
     allow_flavors: [4060-2]                          # 切り分けず 2 枚セット枠のみ許可
     gpus: { rtx-4060: 2 }
+    desktop_display_pci: "0000:05:00.0"              # PCIe x4 側を desktop 表示用に固定（x8 側を cuda:0 に維持）
 
   pve-radeon-a:
     ip: 192.168.200.24
@@ -125,6 +127,7 @@ nodes:
     mac: "aa:bb:cc:dd:ee:05"
     install_disk: "/dev/disk/by-id/nvme-..."
     gpus: { rtx-5070ti: 1 }
+    desktop_display_pci: "0000:c6:00.0"              # Ryzen 8700G iGPU: desktop 時のみ追加パススルー
 
   # 今後追加:
   # pve-4090-a (gpus: { rtx-4090: 6 }, power_limit_watts: { rtx-4090: 300 })
