@@ -108,6 +108,10 @@ gate-discord TARGET="status":
 pve-iso:
     bash provision/pve_iso/build_iso.sh
 
+# Build shared SystemRescue SSH inspection/wipe ISO pointing to ml-gate
+rescue-iso:
+    bash provision/rescue_iso/build_rescue_iso.sh
+
 # Run mlgatectl with /etc/ml-gate/env loaded under sudo
 [positional-arguments]
 ctl *ARGS:

@@ -30,6 +30,7 @@ from mlgate_core.types import (
     OnboardNodeResult,
     PurgedUserSummary,
     PveInstallProbe,
+    PveRescueReport,
     QueueSummaryEntry,
     ReadmeSyncResult,
     RebuildNodeTemplatesResult,
@@ -49,6 +50,7 @@ from mlgate_core.types import (
     Vm,
     VmDiskUsage,
     VmStatusEntry,
+    WipeExtraPoolResult,
 )
 
 STATUS_PAGE_SIZE = 20
@@ -1450,6 +1452,101 @@ def render_admin_unknown_pve_install(
         f"- MAC: {macs_str}\n"
         f"- DMI: {dmi_str}\n"
         f"- 接続ディスク:\n{disks_block}"
+    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_admin_pve_rescue_report(
+    report: PveRescueReport, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-admin`` notice when a rescue SSH live ISO finishes booting."""
+    ssh_ips: list[str] = []
+    for ip in report.ipv4_addresses:
+        if ip and ip not in ssh_ips:
+            ssh_ips.append(ip)
+    for nic in report.nics:
+        if nic.ipv4 and nic.ipv4 not in ssh_ips:
+            ssh_ips.append(nic.ipv4)
+
+    ssh_str = (
+        " / ".join(f"`ssh root@{ip}`" for ip in ssh_ips) if ssh_ips else "(IPv4 未取得)"
+    )
+    dmi_str = (
+        " / ".join(
+            _sanitize_guest_text(p, max_len=80)
+            for p in (report.dmi_manufacturer, report.dmi_product)
+            if p
+        )
+        or "不明"
+    )
+
+    nic_lines: list[str] = []
+    for nic in report.nics:
+        parts = [f"`{nic.name}`"]
+        if nic.mac:
+            parts.append(f"MAC `{nic.mac}`")
+        if nic.ipv4:
+            parts.append(f"IP `{nic.ipv4}`")
+        if nic.link_up is True:
+            parts.append("UP")
+        elif nic.link_up is False:
+            parts.append("DOWN")
+        nic_lines.append("- " + " / ".join(parts))
+
+    disk_lines: list[str] = []
+    for d in report.disks:
+        primary_path = d.by_id_paths[0] if d.by_id_paths else d.devpath
+        size_str = (
+            f"{d.size_bytes / (1024**3):.0f}GB" if d.size_bytes is not None else "不明"
+        )
+        model_str = _sanitize_guest_text(d.model, max_len=80) if d.model else "不明"
+        flags: list[str] = []
+        if d.fstypes:
+            flags.append("FS: " + ",".join(d.fstypes))
+        if d.has_partitions:
+            flags.append("partあり")
+        state_str = f" [{', '.join(flags)}]" if flags else " [空]"
+        dev_note = f" ({d.devpath})" if primary_path != d.devpath else ""
+        disk_lines.append(
+            f"- `{primary_path}`{dev_note} — {model_str}, {size_str}{state_str}"
+        )
+
+    gpu_lines: list[str] = []
+    for gpu in report.gpus:
+        iommu_str = f" (IOMMU {gpu.iommu_group})" if gpu.iommu_group is not None else ""
+        safe_desc = _sanitize_guest_text(gpu.description, max_len=120)
+        gpu_lines.append(f"- `{gpu.pci_address}` {safe_desc}{iommu_str}")
+
+    lines = [
+        "🛠️ レスキュー SSH 環境が起動しました（管理用公開鍵で接続可能）:",
+        f"- SSH: {ssh_str}",
+        f"- DMI: {dmi_str}",
+        "- NIC:",
+        *(nic_lines or ["- (検出なし)"]),
+        "- ディスク（`machines.yaml` 用 `by-id` パス）:",
+        *(disk_lines or ["- (検出なし)"]),
+    ]
+    if gpu_lines:
+        lines.append("- GPU / Display:")
+        lines.extend(gpu_lines)
+
+    return _apply_env_tag(
+        DiscordMessage(
+            content=_truncate_alert("\n".join(lines)),
+            ephemeral=False,
+            suppress_mentions=True,
+        ),
+        env_tag,
+    )
+
+
+def render_admin_extra_pool_wiped(
+    result: WipeExtraPoolResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#ml-admin`` audit notice after wiping an unmounted extra pool disk."""
+    content = (
+        f"🧹 ノード `{result.node.name}` の追加プール `{result.pool}` 用ディスクを初期化しました: "
+        f"`{result.device}` (`{result.resolved_device}`)"
     )
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 

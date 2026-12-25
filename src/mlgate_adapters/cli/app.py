@@ -24,8 +24,10 @@ from mlgate_core.errors import (
     PermissionDeniedError,
     ValidationError,
 )
+from mlgate_core.machines import ExtraPoolName
 from mlgate_core.render import (
     render_add_keys_reply,
+    render_admin_extra_pool_wiped,
     render_backup_failed_alert,
     render_clone_vm_reply,
     render_config_list_reply,
@@ -80,6 +82,7 @@ from mlgate_core.usecases import (
     start_vm,
     sync_machines_from_yaml,
     unlock_node_install,
+    wipe_node_extra_pool,
 )
 
 type RuntimeFactory = Callable[[AppSettings], RuntimeContainer]
@@ -472,6 +475,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Rebuild VM templates on all active nodes sequentially.",
     )
+    node_wipe_p = node_sub.add_parser(
+        "wipe-extra",
+        parents=[gp],
+        help="Safely wipe an unmounted extra-pool disk ('fast' or 'hdd') before onboarding.",
+    )
+    node_wipe_p.add_argument("node")
+    node_wipe_p.add_argument("pool", choices=("fast", "hdd"))
+    node_wipe_p.add_argument("-y", "--yes", action="store_true", default=False)
 
     tick_p = subparsers.add_parser(
         "tick", parents=[gp], help="Run periodic tasks once (admin)."
@@ -1043,6 +1054,30 @@ async def _dispatch_async(
                     tpl_res.error, result=tpl_res, human_text=human_tpl
                 )
             return tpl_res, human_tpl
+        if sub == "wipe-extra":
+            target_node_name = cast(str, args.node)
+            pool_name = cast(ExtraPoolName, args.pool)
+            _confirm_destructive(
+                f"ノード '{target_node_name}' の追加プール '{pool_name}' 用ディスクを初期化（データ消去）しますか？",
+                yes=bool(args.yes),
+                json_mode=json_mode,
+                out=out,
+                inp=inp,
+            )
+            async with container.mutation_lock:
+                wipe_res = await wipe_node_extra_pool(
+                    actor,
+                    target_node_name,
+                    pool_name,
+                    registry=container.registry,
+                    provisioner=container.provisioner,
+                    notifier=container.notifier,
+                    clock=container.clock,
+                    config=cfg,
+                )
+            return wipe_res, _format_discord_message(
+                render_admin_extra_pool_wiped(wipe_res, env_tag=cfg.env_tag)
+            )
         async with container.mutation_lock:
             ret_res = await retire_node(
                 cast(str, args.node),
@@ -1277,7 +1312,8 @@ def main(
     if not json_mode and (
         (
             getattr(args, "command", None) == "node"
-            and getattr(args, "node_command", None) in {"onboard", "rebuild-templates"}
+            and getattr(args, "node_command", None)
+            in {"onboard", "rebuild-templates", "wipe-extra"}
         )
         or (
             getattr(args, "command", None) == "tick"

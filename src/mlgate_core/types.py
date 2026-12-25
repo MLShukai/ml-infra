@@ -54,6 +54,7 @@ class CoreConfig:
     env_tag: str = ""
     admin_role_id: str | None = None
     onboard_ssh_public_key: str = ""
+    extra_admin_ssh_public_keys: tuple[str, ...] = ()
     ml_gate_ip: str = "192.168.200.2"
     http_install_port: int = 8880
     smb_ip: str = "192.168.200.3"
@@ -977,6 +978,59 @@ class PveFirstbootResult:
     node: Node
     triggered: bool
     onboard_result: OnboardNodeResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PveRescueNic:
+    """Network interface reported by the SSH rescue live environment."""
+
+    name: str
+    mac: str | None = None
+    ipv4: str | None = None
+    link_up: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PveRescueDisk:
+    """Block device reported by the SSH rescue live environment."""
+
+    devpath: str
+    by_id_paths: tuple[str, ...] = ()
+    model: str | None = None
+    size_bytes: int | None = None
+    fstypes: tuple[str, ...] = ()
+    has_partitions: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PveRescueGpu:
+    """PCI display/GPU controller reported by the SSH rescue live environment."""
+
+    pci_address: str
+    description: str
+    iommu_group: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PveRescueReport:
+    """Hardware and SSH readiness report posted by the SystemRescue live ISO."""
+
+    ipv4_addresses: tuple[str, ...] = ()
+    nics: tuple[PveRescueNic, ...] = ()
+    dmi_manufacturer: str | None = None
+    dmi_product: str | None = None
+    disks: tuple[PveRescueDisk, ...] = ()
+    gpus: tuple[PveRescueGpu, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class WipeExtraPoolResult:
+    """Outcome of ``wipe_node_extra_pool``."""
+
+    node: Node
+    pool: ExtraPoolName
+    device: str
+    resolved_device: str
 
 
 @dataclass(frozen=True, slots=True)

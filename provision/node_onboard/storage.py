@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import cast
 
 from mlgate_core.errors import ExternalServiceError, StateError
-from mlgate_core.machines import ExtraPoolDef, NodeDef
+from mlgate_core.machines import ExtraPoolDef, ExtraPoolName, NodeDef
 from provision.node_onboard.ssh import SshRunner, run_checked
 
 type RealpathFn = Callable[[str], str]
@@ -220,47 +220,82 @@ def _collect_lineage(
     return related
 
 
-def parse_rpool_devices(
+_ZPOOL_VDEV_KEYWORDS = frozenset(
+    {
+        "mirror",
+        "raidz",
+        "raidz1",
+        "raidz2",
+        "raidz3",
+        "draid",
+        "logs",
+        "cache",
+        "spares",
+        "special",
+        "dedup",
+    }
+)
+
+
+def _parse_zpool_devices_by_pool(
     zpool_status_output: str,
     *,
     realpath_fn: RealpathFn | None = None,
-) -> set[str]:
-    """Extract backing device paths from ``zpool status [-P] rpool`` output."""
-    devices: set[str] = set()
+) -> dict[str, set[str]]:
+    """Extract backing device paths for every pool in ``zpool status [-P]`` output."""
+    pools: dict[str, set[str]] = {}
+    current_pool: str | None = None
     in_config = False
     for raw_line in zpool_status_output.splitlines():
         stripped = raw_line.strip()
         if not stripped:
             continue
+        if stripped.startswith("pool:"):
+            pool_name = stripped.split(":", 1)[1].strip()
+            current_pool = pool_name or None
+            in_config = False
+            if current_pool is not None:
+                pools.setdefault(current_pool, set())
+            continue
         if stripped.startswith("NAME"):
             in_config = True
             continue
+        if stripped.startswith("errors:"):
+            in_config = False
+            continue
         if not in_config:
             continue
-        if stripped.startswith("errors:"):
-            break
         token = stripped.split()[0]
-        if token in {
-            "rpool",
-            "mirror",
-            "raidz",
-            "raidz1",
-            "raidz2",
-            "raidz3",
-            "logs",
-            "cache",
-            "spares",
-        }:
-            continue
-        if token.startswith("mirror-") or token.startswith("raidz"):
+        if (
+            token == current_pool
+            or token == "rpool"
+            or token in _ZPOOL_VDEV_KEYWORDS
+            or token.startswith(("mirror-", "raidz", "draid"))
+        ):
             continue
         dev = _norm_dev(token if token.startswith("/") else f"/dev/{token}")
         if realpath_fn is not None:
             resolved = _norm_dev(realpath_fn(dev))
             if resolved.startswith("/dev/"):
                 dev = resolved
-        devices.add(dev)
-    return devices
+        target_pool = current_pool or "rpool"
+        pools.setdefault(target_pool, set()).add(dev)
+    return pools
+
+
+def parse_rpool_devices(
+    zpool_status_output: str,
+    *,
+    realpath_fn: RealpathFn | None = None,
+) -> set[str]:
+    """Extract backing device paths from ``zpool status [-P] rpool`` output."""
+    pools = _parse_zpool_devices_by_pool(zpool_status_output, realpath_fn=realpath_fn)
+    if "rpool" in pools:
+        return pools["rpool"]
+    all_devs: set[str] = set()
+    for devs in pools.values():
+        all_devs.update(devs)
+    return all_devs
 
 
 def parse_blkid_devices(blkid_output: str) -> dict[str, str]:
@@ -277,24 +312,17 @@ def parse_blkid_devices(blkid_output: str) -> dict[str, str]:
     return entries
 
 
-def check_safe_extra_disk(
+def _check_extra_disk_protected(
     target_device: str,
     install_disk: str,
     lsblk_data: Mapping[str, object],
     *,
-    rpool_status_text: str = "",
-    blkid_output: str = "",
+    zpool_status_text: str = "",
+    check_all_imported_pools: bool = False,
     resolved_target: str | None = None,
     resolved_install: str | None = None,
     realpath_fn: RealpathFn | None = None,
-) -> str:
-    """Verify ``target_device`` is safe to format for an extra storage pool.
-
-    Aborts with ``StateError`` if ``target_device`` resolves to ``install_disk``,
-    shares a disk/partition lineage with root/boot/``rpool``/``install_disk``,
-    or already holds active mounts, filesystems, LVM PVs, or ZFS pools.
-    Returns the resolved canonical device path.
-    """
+) -> tuple[str, dict[str, _LsblkNode], set[str]]:
     eff_target = _norm_dev(
         resolved_target
         or (realpath_fn(target_device) if realpath_fn is not None else target_device)
@@ -323,14 +351,27 @@ def check_safe_extra_disk(
             f"shares a parent disk or partition with install_disk '{install_disk}'"
         )
 
-    rpool_devs = parse_rpool_devices(rpool_status_text, realpath_fn=realpath_fn)
-    for rdev in rpool_devs:
-        rdev_lineage = _collect_lineage(rdev, nodes, children_by_parent)
-        if target_lineage & rdev_lineage:
-            raise StateError(
-                f"Safety guard: target device '{target_device}' ({eff_target}) "
-                f"belongs to OS ZFS pool 'rpool' ({rdev})"
-            )
+    if check_all_imported_pools:
+        pools_map = _parse_zpool_devices_by_pool(
+            zpool_status_text, realpath_fn=realpath_fn
+        )
+        for pool_name, pool_devs in pools_map.items():
+            for pdev in pool_devs:
+                pdev_lineage = _collect_lineage(pdev, nodes, children_by_parent)
+                if target_lineage & pdev_lineage:
+                    raise StateError(
+                        f"Safety guard: target device '{target_device}' ({eff_target}) "
+                        f"belongs to imported ZFS pool '{pool_name}' ({pdev})"
+                    )
+    else:
+        rpool_devs = parse_rpool_devices(zpool_status_text, realpath_fn=realpath_fn)
+        for rdev in rpool_devs:
+            rdev_lineage = _collect_lineage(rdev, nodes, children_by_parent)
+            if target_lineage & rdev_lineage:
+                raise StateError(
+                    f"Safety guard: target device '{target_device}' ({eff_target}) "
+                    f"belongs to OS ZFS pool 'rpool' ({rdev})"
+                )
 
     for rel_path in sorted(target_lineage):
         node = nodes.get(rel_path)
@@ -341,7 +382,42 @@ def check_safe_extra_disk(
                 f"Safety guard: target device '{target_device}' ({rel_path}) "
                 f"has active mountpoint(s): {', '.join(node.mountpoints)}"
             )
-        if node.fstype is not None:
+
+    return eff_target, nodes, target_lineage
+
+
+def check_safe_extra_disk(
+    target_device: str,
+    install_disk: str,
+    lsblk_data: Mapping[str, object],
+    *,
+    rpool_status_text: str = "",
+    blkid_output: str = "",
+    resolved_target: str | None = None,
+    resolved_install: str | None = None,
+    realpath_fn: RealpathFn | None = None,
+) -> str:
+    """Verify ``target_device`` is safe to format for an extra storage pool.
+
+    Aborts with ``StateError`` if ``target_device`` resolves to ``install_disk``,
+    shares a disk/partition lineage with root/boot/``rpool``/``install_disk``,
+    or already holds active mounts, filesystems, LVM PVs, or ZFS pools.
+    Returns the resolved canonical device path.
+    """
+    eff_target, nodes, target_lineage = _check_extra_disk_protected(
+        target_device,
+        install_disk,
+        lsblk_data,
+        zpool_status_text=rpool_status_text,
+        check_all_imported_pools=False,
+        resolved_target=resolved_target,
+        resolved_install=resolved_install,
+        realpath_fn=realpath_fn,
+    )
+
+    for rel_path in sorted(target_lineage):
+        node = nodes.get(rel_path)
+        if node is not None and node.fstype is not None:
             raise StateError(
                 f"Safety guard: target device '{target_device}' ({rel_path}) "
                 f"already contains filesystem/pool '{node.fstype}'"
@@ -363,6 +439,36 @@ def check_safe_extra_disk(
                 f"has existing blkid signature: {bmeta}"
             )
 
+    return eff_target
+
+
+def check_wipeable_extra_disk(
+    target_device: str,
+    install_disk: str,
+    lsblk_data: Mapping[str, object],
+    *,
+    zpool_status_text: str = "",
+    resolved_target: str | None = None,
+    resolved_install: str | None = None,
+    realpath_fn: RealpathFn | None = None,
+) -> str:
+    """Verify ``target_device`` is safe to explicitly wipe for an extra storage pool.
+
+    Unlike ``check_safe_extra_disk``, unmounted stale filesystems/partitions are
+    permitted because wiping them is the explicit intent. Still strictly aborts
+    if ``target_device`` matches or shares lineage with ``install_disk``, belongs
+    to any currently imported ZFS pool (including ``rpool``), or has active mounts.
+    """
+    eff_target, _, _ = _check_extra_disk_protected(
+        target_device,
+        install_disk,
+        lsblk_data,
+        zpool_status_text=zpool_status_text,
+        check_all_imported_pools=True,
+        resolved_target=resolved_target,
+        resolved_install=resolved_install,
+        realpath_fn=realpath_fn,
+    )
     return eff_target
 
 
@@ -561,18 +667,7 @@ async def ensure_extra_pools(runner: SshRunner, node_def: NodeDef) -> None:
     if not node_def.extra_pools:
         return
 
-    lsblk_res = await run_checked(
-        runner,
-        "lsblk -J -b -o NAME,KNAME,PKNAME,PATH,TYPE,MOUNTPOINT,MOUNTPOINTS,FSTYPE",
-        error_context="Failed to inspect block devices via lsblk",
-    )
-    try:
-        parsed_lsblk = cast(object, json.loads(lsblk_res.stdout))
-    except ValueError as exc:
-        raise ExternalServiceError(f"Invalid lsblk JSON output: {exc}") from exc
-    if not isinstance(parsed_lsblk, Mapping):
-        raise ExternalServiceError("lsblk JSON output is not an object")
-    lsblk_data = cast(Mapping[str, object], parsed_lsblk)
+    lsblk_data = await _fetch_lsblk_json(runner)
 
     rpool_res = await runner.run("zpool status -P rpool")
     rpool_text = rpool_res.stdout if rpool_res.exit_status == 0 else ""
@@ -623,3 +718,115 @@ async def ensure_extra_pools(runner: SshRunner, node_def: NodeDef) -> None:
                 blkid_text=blkid_text,
                 realpath_fn=_realpath,
             )
+
+
+async def _fetch_lsblk_json(runner: SshRunner) -> Mapping[str, object]:
+    lsblk_res = await run_checked(
+        runner,
+        "lsblk -J -b -o NAME,KNAME,PKNAME,PATH,TYPE,MOUNTPOINT,MOUNTPOINTS,FSTYPE",
+        error_context="Failed to inspect block devices via lsblk",
+    )
+    try:
+        parsed_lsblk = cast(object, json.loads(lsblk_res.stdout))
+    except ValueError as exc:
+        raise ExternalServiceError(f"Invalid lsblk JSON output: {exc}") from exc
+    if not isinstance(parsed_lsblk, Mapping):
+        raise ExternalServiceError("lsblk JSON output is not an object")
+    return cast(Mapping[str, object], parsed_lsblk)
+
+
+async def wipe_extra_pool_disk(
+    runner: SshRunner,
+    node_def: NodeDef,
+    pool_name: ExtraPoolName,
+) -> str:
+    """Safely wipe stale signatures/partitions on an extra-pool disk via SSH."""
+    pool = node_def.extra_pools.get(pool_name)
+    if pool is None:
+        raise StateError(
+            f"Node '{node_def.name}' does not define extra pool '{pool_name}'"
+        )
+    if await _pvesm_pool_exists(runner, pool_name):
+        raise StateError(
+            f"Safety guard: Proxmox storage '{pool_name}' is already registered in pvesm"
+        )
+
+    lsblk_data = await _fetch_lsblk_json(runner)
+    zpool_res = await runner.run("zpool status -P")
+    zpool_text = zpool_res.stdout if zpool_res.exit_status == 0 else ""
+
+    resolved_install = await _resolve_device_path(runner, node_def.install_disk)
+    resolved_target = await _resolve_device_path(runner, pool.device)
+
+    all_zpool_devs: set[str] = set()
+    for devs in _parse_zpool_devices_by_pool(zpool_text).values():
+        all_zpool_devs.update(devs)
+    realpath_map = await _build_realpath_map(runner, all_zpool_devs)
+    realpath_map[_norm_dev(node_def.install_disk)] = resolved_install
+    realpath_map[_norm_dev(pool.device)] = resolved_target
+
+    def _realpath(path: str) -> str:
+        norm = _norm_dev(path)
+        return realpath_map.get(norm, norm)
+
+    safe_dev = check_wipeable_extra_disk(
+        pool.device,
+        node_def.install_disk,
+        lsblk_data,
+        zpool_status_text=zpool_text,
+        resolved_target=resolved_target,
+        resolved_install=resolved_install,
+        realpath_fn=_realpath,
+    )
+
+    # Wipe child partition signatures first, then the disk itself and its GPT/MBR tables.
+    nodes, children_by_parent = _flatten_lsblk(lsblk_data)
+    descendants = [
+        path
+        for path in sorted(_collect_lineage(safe_dev, nodes, children_by_parent))
+        if path != safe_dev and path in nodes and nodes[path].dev_type == "part"
+    ]
+    for part_path in descendants:
+        await run_checked(
+            runner,
+            f"wipefs -a {shlex.quote(part_path)}",
+            error_context=f"Failed to wipe partition signatures on '{part_path}'",
+        )
+
+    q_dev = shlex.quote(safe_dev)
+    await run_checked(
+        runner,
+        f"wipefs -a {q_dev}",
+        error_context=f"Failed to wipe filesystem signatures on '{safe_dev}'",
+    )
+    await run_checked(
+        runner,
+        f"if command -v sgdisk >/dev/null 2>&1; then sgdisk --zap-all {q_dev}; fi",
+        error_context=f"Failed to zap partition table on '{safe_dev}'",
+    )
+    await runner.run(
+        f"partprobe {q_dev} >/dev/null 2>&1 || true; udevadm settle >/dev/null 2>&1 || true"
+    )
+
+    # Re-verify that the disk now passes the strict onboard cleanliness check.
+    post_lsblk = await _fetch_lsblk_json(runner)
+    rpool_res = await runner.run("zpool status -P rpool")
+    rpool_text = rpool_res.stdout if rpool_res.exit_status == 0 else ""
+    blkid_res = await runner.run("blkid")
+    blkid_text = blkid_res.stdout if blkid_res.exit_status == 0 else ""
+    post_paths = parse_rpool_devices(rpool_text) | set(parse_blkid_devices(blkid_text))
+    post_map = await _build_realpath_map(runner, post_paths)
+    post_map[_norm_dev(node_def.install_disk)] = resolved_install
+    post_map[_norm_dev(pool.device)] = safe_dev
+
+    check_safe_extra_disk(
+        pool.device,
+        node_def.install_disk,
+        post_lsblk,
+        rpool_status_text=rpool_text,
+        blkid_output=blkid_text,
+        resolved_target=safe_dev,
+        resolved_install=resolved_install,
+        realpath_fn=lambda p: post_map.get(_norm_dev(p), _norm_dev(p)),
+    )
+    return safe_dev

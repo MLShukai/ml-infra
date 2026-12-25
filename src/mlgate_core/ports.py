@@ -438,6 +438,13 @@ class NodeProvisioner(Protocol):
         active_vmids: Mapping[str, int],
     ) -> TemplateCleanupOutcome: ...
 
+    async def wipe_extra_pool(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        pool: ExtraPoolName,
+    ) -> str: ...
+
 
 class Notifier(Protocol):
     """Notification delivery adapter (Discord, Console, or Memory)."""

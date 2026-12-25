@@ -23,8 +23,22 @@ from mlgate_core.ports import (
     Notifier,
     Registry,
 )
-from mlgate_core.types import CoreConfig, Node, PveInstallDisk, PveInstallProbe
-from mlgate_core.usecases.pve_install import handle_pve_firstboot, handle_pve_install
+from mlgate_core.types import (
+    CoreConfig,
+    Node,
+    PveInstallDisk,
+    PveInstallProbe,
+    PveRescueDisk,
+    PveRescueGpu,
+    PveRescueNic,
+    PveRescueReport,
+)
+from mlgate_core.usecases.pve_install import (
+    collect_admin_ssh_public_keys,
+    handle_pve_firstboot,
+    handle_pve_install,
+    handle_pve_rescue_report,
+)
 
 _DEFAULT_MAX_BODY_BYTES = 1_048_576  # 1 MiB
 _DEFAULT_READ_TIMEOUT_S = 10.0
@@ -270,6 +284,316 @@ def _resolve_installing_node(registry: Registry, node_id: str) -> Node | None:
     if node is None or node.state != "installing":
         return None
     return node
+
+
+def _parse_rescue_report_payload(raw: object) -> PveRescueReport:
+    if not isinstance(raw, dict):
+        raise _BadHttpRequestError("Rescue report payload must be a JSON object")
+    payload = cast(dict[str, object], raw)
+
+    ipv4_addresses: list[str] = []
+    raw_ips = payload.get("ipv4_addresses")
+    if raw_ips is not None:
+        if not isinstance(raw_ips, list):
+            raise _BadHttpRequestError("'ipv4_addresses' must be a JSON array")
+        for item in cast(list[object], raw_ips):
+            if isinstance(item, str) and item.strip():
+                ipv4_addresses.append(item.strip())
+
+    nics: list[PveRescueNic] = []
+    raw_nics = payload.get("nics")
+    if raw_nics is not None:
+        if not isinstance(raw_nics, list):
+            raise _BadHttpRequestError("'nics' must be a JSON array")
+        for item in cast(list[object], raw_nics):
+            if not isinstance(item, dict):
+                raise _BadHttpRequestError("'nics' elements must be JSON objects")
+            nmap = cast(dict[str, object], item)
+            name = nmap.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            mac_raw = nmap.get("mac")
+            ipv4_raw = nmap.get("ipv4")
+            link_raw = nmap.get("link_up")
+            nics.append(
+                PveRescueNic(
+                    name=name.strip(),
+                    mac=(
+                        mac_raw.strip()
+                        if isinstance(mac_raw, str) and mac_raw.strip()
+                        else None
+                    ),
+                    ipv4=(
+                        ipv4_raw.strip()
+                        if isinstance(ipv4_raw, str) and ipv4_raw.strip()
+                        else None
+                    ),
+                    link_up=link_raw if isinstance(link_raw, bool) else None,
+                )
+            )
+
+    dmi_manufacturer: str | None = None
+    dmi_product: str | None = None
+    raw_mfg = payload.get("dmi_manufacturer")
+    raw_prod = payload.get("dmi_product")
+    if isinstance(raw_mfg, str) and raw_mfg.strip():
+        dmi_manufacturer = raw_mfg.strip()
+    if isinstance(raw_prod, str) and raw_prod.strip():
+        dmi_product = raw_prod.strip()
+    raw_dmi = payload.get("dmi")
+    if isinstance(raw_dmi, dict):
+        dmi_map = cast(dict[str, object], raw_dmi)
+        if dmi_manufacturer is None:
+            mfg_val = dmi_map.get("manufacturer")
+            if isinstance(mfg_val, str) and mfg_val.strip():
+                dmi_manufacturer = mfg_val.strip()
+        if dmi_product is None:
+            prod_val = dmi_map.get("product")
+            if isinstance(prod_val, str) and prod_val.strip():
+                dmi_product = prod_val.strip()
+
+    disks: list[PveRescueDisk] = []
+    raw_disks = payload.get("disks")
+    if raw_disks is not None:
+        if not isinstance(raw_disks, list):
+            raise _BadHttpRequestError("'disks' must be a JSON array")
+        for item in cast(list[object], raw_disks):
+            if not isinstance(item, dict):
+                raise _BadHttpRequestError("'disks' elements must be JSON objects")
+            dmap = cast(dict[str, object], item)
+            devpath = dmap.get("devpath") or dmap.get("path")
+            if not isinstance(devpath, str) or not devpath.strip():
+                continue
+            by_id_paths: list[str] = []
+            raw_by_id = dmap.get("by_id_paths")
+            if isinstance(raw_by_id, list):
+                for entry in cast(list[object], raw_by_id):
+                    if isinstance(entry, str) and entry.strip():
+                        by_id_paths.append(entry.strip())
+            model_raw = dmap.get("model")
+            size_raw = dmap.get("size_bytes")
+            if size_raw is None:
+                size_raw = dmap.get("size")
+            size_bytes = (
+                size_raw
+                if isinstance(size_raw, int) and not isinstance(size_raw, bool)
+                else None
+            )
+            fstypes: list[str] = []
+            raw_fs = dmap.get("fstypes")
+            if isinstance(raw_fs, list):
+                for fs in cast(list[object], raw_fs):
+                    if isinstance(fs, str) and fs.strip():
+                        fstypes.append(fs.strip())
+            has_parts_raw = dmap.get("has_partitions")
+            disks.append(
+                PveRescueDisk(
+                    devpath=devpath.strip(),
+                    by_id_paths=tuple(by_id_paths),
+                    model=(
+                        model_raw.strip()
+                        if isinstance(model_raw, str) and model_raw.strip()
+                        else None
+                    ),
+                    size_bytes=size_bytes,
+                    fstypes=tuple(fstypes),
+                    has_partitions=bool(has_parts_raw),
+                )
+            )
+
+    gpus: list[PveRescueGpu] = []
+    raw_gpus = payload.get("gpus")
+    if raw_gpus is not None:
+        if not isinstance(raw_gpus, list):
+            raise _BadHttpRequestError("'gpus' must be a JSON array")
+        for item in cast(list[object], raw_gpus):
+            if not isinstance(item, dict):
+                raise _BadHttpRequestError("'gpus' elements must be JSON objects")
+            gmap = cast(dict[str, object], item)
+            pci_addr = gmap.get("pci_address")
+            desc = gmap.get("description")
+            if (
+                not isinstance(pci_addr, str)
+                or not pci_addr.strip()
+                or not isinstance(desc, str)
+                or not desc.strip()
+            ):
+                continue
+            iommu_raw = gmap.get("iommu_group")
+            iommu_group = (
+                iommu_raw
+                if isinstance(iommu_raw, int) and not isinstance(iommu_raw, bool)
+                else None
+            )
+            gpus.append(
+                PveRescueGpu(
+                    pci_address=pci_addr.strip(),
+                    description=desc.strip(),
+                    iommu_group=iommu_group,
+                )
+            )
+
+    return PveRescueReport(
+        ipv4_addresses=tuple(ipv4_addresses),
+        nics=tuple(nics),
+        dmi_manufacturer=dmi_manufacturer,
+        dmi_product=dmi_product,
+        disks=tuple(disks),
+        gpus=tuple(gpus),
+    )
+
+
+def _render_rescue_init_script(keys_url: str, report_url: str) -> str:
+    return (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "\n"
+        "install -d -m 0700 /root/.ssh\n"
+        "tmp_keys=$(mktemp)\n"
+        'trap \'rm -f "$tmp_keys" "${report_json:-}"\' EXIT\n'
+        "curl -fsS --retry 12 --retry-delay 5 --retry-all-errors "
+        f'{shlex.quote(keys_url)} -o "$tmp_keys"\n'
+        'if [ -s "$tmp_keys" ]; then\n'
+        '  install -m 0600 "$tmp_keys" /root/.ssh/authorized_keys\n'
+        "fi\n"
+        "systemctl start sshd >/dev/null 2>&1 || systemctl start ssh >/dev/null 2>&1 || true\n"
+        "\n"
+        "report_json=$(mktemp)\n"
+        "python3 - <<'PY' > \"$report_json\"\n"
+        "import json, os, re, subprocess\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def run_cmd(args):\n"
+        "    try:\n"
+        "        res = subprocess.run(args, capture_output=True, text=True, check=False)\n"
+        "        return res.stdout if res.returncode == 0 else ''\n"
+        "    except OSError:\n"
+        "        return ''\n"
+        "\n"
+        "ipv4_addresses = []\n"
+        "nics = []\n"
+        "addr_out = run_cmd(['ip', '-j', 'addr', 'show'])\n"
+        "try:\n"
+        "    for iface in json.loads(addr_out or '[]'):\n"
+        "        name = iface.get('ifname', '')\n"
+        "        if not name or name == 'lo':\n"
+        "            continue\n"
+        "        mac = iface.get('address') or None\n"
+        "        oper = iface.get('operstate', '')\n"
+        "        link_up = oper == 'UP' if oper else None\n"
+        "        ip4 = None\n"
+        "        for ai in iface.get('addr_info', []):\n"
+        "            if ai.get('family') == 'inet' and ai.get('local'):\n"
+        "                ip4 = ai['local']\n"
+        "                if ip4 not in ipv4_addresses:\n"
+        "                    ipv4_addresses.append(ip4)\n"
+        "                break\n"
+        "        nics.append({'name': name, 'mac': mac, 'ipv4': ip4, 'link_up': link_up})\n"
+        "except Exception:\n"
+        "    pass\n"
+        "\n"
+        "def read_dmi(fname):\n"
+        "    p = Path('/sys/class/dmi/id') / fname\n"
+        "    try:\n"
+        "        val = p.read_text(encoding='utf-8', errors='ignore').strip()\n"
+        "        return val or None\n"
+        "    except OSError:\n"
+        "        return None\n"
+        "\n"
+        "by_id_map = {}\n"
+        "by_id_dir = Path('/dev/disk/by-id')\n"
+        "if by_id_dir.is_dir():\n"
+        "    for entry in sorted(by_id_dir.iterdir()):\n"
+        "        if '-part' in entry.name:\n"
+        "            continue\n"
+        "        try:\n"
+        "            target = os.path.realpath(str(entry))\n"
+        "        except OSError:\n"
+        "            continue\n"
+        "        by_id_map.setdefault(target, []).append(str(entry))\n"
+        "\n"
+        "def by_id_rank(path):\n"
+        "    base = os.path.basename(path)\n"
+        "    for idx, prefix in enumerate(('nvme-', 'ata-', 'scsi-', 'virtio-', 'wwn-')):\n"
+        "        if base.startswith(prefix):\n"
+        "            if base.startswith(('nvme-eui.', 'nvme-naa.', 'nvme-uuid.')):\n"
+        "                return (idx + 10, base)\n"
+        "            return (idx, base)\n"
+        "    return (99, base)\n"
+        "\n"
+        "disks = []\n"
+        "lsblk_out = run_cmd([\n"
+        "    'lsblk', '-J', '-b', '-o', 'NAME,PATH,TYPE,SIZE,MODEL,FSTYPE,TRAN'\n"
+        "])\n"
+        "try:\n"
+        "    for dev in json.loads(lsblk_out or '{}').get('blockdevices', []):\n"
+        "        if dev.get('type') != 'disk':\n"
+        "            continue\n"
+        "        path = dev.get('path') or ('/dev/' + str(dev.get('name', '')))\n"
+        "        if path.startswith(('/dev/loop', '/dev/zram', '/dev/ram', '/dev/sr')):\n"
+        "            continue\n"
+        "        fstypes = []\n"
+        "        def collect_fs(node):\n"
+        "            fs = node.get('fstype')\n"
+        "            if isinstance(fs, str) and fs.strip() and fs.strip() not in fstypes:\n"
+        "                fstypes.append(fs.strip())\n"
+        "            for ch in node.get('children') or []:\n"
+        "                collect_fs(ch)\n"
+        "        collect_fs(dev)\n"
+        "        if 'iso9660' in fstypes:\n"
+        "            continue\n"
+        "        by_ids = sorted(by_id_map.get(os.path.realpath(path), []), key=by_id_rank)\n"
+        "        size_raw = dev.get('size')\n"
+        "        disks.append({\n"
+        "            'devpath': path,\n"
+        "            'by_id_paths': by_ids,\n"
+        "            'model': (dev.get('model') or '').strip() or None,\n"
+        "            'size_bytes': int(size_raw) if isinstance(size_raw, int) else None,\n"
+        "            'fstypes': fstypes,\n"
+        "            'has_partitions': bool(dev.get('children')),\n"
+        "        })\n"
+        "except Exception:\n"
+        "    pass\n"
+        "\n"
+        "gpus = []\n"
+        "lspci_out = run_cmd(['lspci', '-Dnn'])\n"
+        "pci_re = re.compile(r'^([0-9a-fA-F:.]+)\\s+.*\\[(0300|0302|0380)\\]:\\s*(.+)$')\n"
+        "for line in lspci_out.splitlines():\n"
+        "    m = pci_re.match(line.strip())\n"
+        "    if not m:\n"
+        "        continue\n"
+        "    addr, _cls, desc = m.group(1), m.group(2), m.group(3).strip()\n"
+        "    iommu_group = None\n"
+        "    iommu_link = Path('/sys/bus/pci/devices') / addr / 'iommu_group'\n"
+        "    if iommu_link.is_symlink():\n"
+        "        try:\n"
+        "            iommu_group = int(os.path.basename(os.readlink(iommu_link)))\n"
+        "        except (OSError, ValueError):\n"
+        "            iommu_group = None\n"
+        "    gpus.append({\n"
+        "        'pci_address': addr,\n"
+        "        'description': desc,\n"
+        "        'iommu_group': iommu_group,\n"
+        "    })\n"
+        "\n"
+        "print(json.dumps({\n"
+        "    'ipv4_addresses': ipv4_addresses,\n"
+        "    'nics': nics,\n"
+        "    'dmi': {\n"
+        "        'manufacturer': read_dmi('sys_vendor'),\n"
+        "        'product': read_dmi('product_name'),\n"
+        "    },\n"
+        "    'disks': disks,\n"
+        "    'gpus': gpus,\n"
+        "}))\n"
+        "PY\n"
+        "\n"
+        "curl -fsS --retry 12 --retry-delay 5 --retry-all-errors "
+        "-X POST -H 'Content-Type: application/json' "
+        '--data-binary @"$report_json" '
+        f"{shlex.quote(report_url)}\n"
+        'echo "[ml-gate] Rescue SSH ready. Report posted to ml-gate."\n'
+    )
 
 
 def _render_firstboot_script(node_name: str, callback_url: str) -> str:
@@ -553,6 +877,56 @@ class HttpInstallServer:
             if method != "GET":
                 await self._send_json(writer, 405, {"error": "method_not_allowed"})
                 return
+            await self._send_json(writer, 200, {"ok": True})
+            return
+
+        if route == "/pve-ssh-keys":
+            if method != "GET":
+                await self._send_json(writer, 405, {"error": "method_not_allowed"})
+                return
+            keys = collect_admin_ssh_public_keys(self._registry, self._core_config)
+            text = ("\n".join(keys) + "\n") if keys else ""
+            await self._send_response(
+                writer,
+                200,
+                text.encode("utf-8"),
+                content_type="text/plain; charset=utf-8",
+            )
+            return
+
+        if route == "/pve-rescue-init":
+            if method != "GET":
+                await self._send_json(writer, 405, {"error": "method_not_allowed"})
+                return
+            cfg = self._core_config if self._core_config is not None else CoreConfig()
+            base_url = f"http://{cfg.ml_gate_ip}:{cfg.http_install_port}"
+            script = _render_rescue_init_script(
+                f"{base_url}/pve-ssh-keys",
+                f"{base_url}/pve-rescue-report",
+            )
+            await self._send_response(
+                writer,
+                200,
+                script.encode("utf-8"),
+                content_type="text/x-shellscript; charset=utf-8",
+            )
+            return
+
+        if route == "/pve-rescue-report":
+            if method != "POST":
+                await self._send_json(writer, 405, {"error": "method_not_allowed"})
+                return
+            try:
+                decoded = cast(object, json.loads(body.decode("utf-8")))
+                report = _parse_rescue_report_payload(decoded)
+            except (UnicodeDecodeError, ValueError, _BadHttpRequestError) as exc:
+                await self._send_json(writer, 400, {"error": str(exc)})
+                return
+            await handle_pve_rescue_report(
+                report,
+                notifier=self._notifier,
+                config=self._core_config,
+            )
             await self._send_json(writer, 200, {"ok": True})
             return
 

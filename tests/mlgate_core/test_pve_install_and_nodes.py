@@ -16,6 +16,10 @@ from mlgate_core.types import (
     NodeInventory,
     PveInstallDisk,
     PveInstallProbe,
+    PveRescueDisk,
+    PveRescueGpu,
+    PveRescueNic,
+    PveRescueReport,
     TemplateCleanupOutcome,
     TemplateRebuildOutcome,
 )
@@ -26,10 +30,13 @@ from mlgate_core.usecases.nodes import (
     rebuild_node_templates,
     retire_node,
     sync_machines_from_yaml,
+    wipe_node_extra_pool,
 )
 from mlgate_core.usecases.pve_install import (
+    collect_admin_ssh_public_keys,
     handle_pve_firstboot,
     handle_pve_install,
+    handle_pve_rescue_report,
     render_pve_answer_toml,
     unlock_node_install,
 )
@@ -264,6 +271,192 @@ class TestPveInstallAndFirstboot:
         )
         assert second.triggered is False
         assert len(provisioner.calls) == 1
+
+    def test_collect_admin_ssh_public_keys_merges_and_filters(
+        self,
+        registry: Registry,
+        clock: FakeClock,
+    ):
+        cfg = CoreConfig(
+            onboard_ssh_public_key="ssh-ed25519 AAAAC3OnboardKey ml-gate@host",
+            extra_admin_ssh_public_keys=(
+                "ssh-ed25519 AAAAC3ExtraAdminKey ops@laptop",
+                "ssh-ed25519 AAAAC3OnboardKey ml-gate@host",  # duplicate
+            ),
+        )
+        admin = registry.create_user(
+            discord_id="d-admin-1",
+            username="admin1",
+            uid=20001,
+            ts_email="admin1@example.com",
+            is_admin=True,
+            created_at=clock.now(),
+        )
+        registry.add_ssh_key(
+            user_id=admin.id,
+            key="ssh-ed25519 AAAAC3SqlAdminKey admin1@work",
+            comment="admin1@work",
+            fingerprint="SHA256:fp-admin-1",
+            added_at=clock.now(),
+        )
+        # Pending-deletion admin should be excluded
+        pending_admin = registry.create_user(
+            discord_id="d-admin-2",
+            username="admin2",
+            uid=20002,
+            ts_email="admin2@example.com",
+            is_admin=True,
+            created_at=clock.now(),
+        )
+        registry.add_ssh_key(
+            user_id=pending_admin.id,
+            key="ssh-ed25519 AAAAC3PendingAdminKey admin2@work",
+            comment="admin2@work",
+            fingerprint="SHA256:fp-admin-2",
+            added_at=clock.now(),
+        )
+        registry.schedule_user_deletion(
+            pending_admin.id, clock.now() + timedelta(days=7)
+        )
+        # Regular non-admin user should be excluded
+        regular = registry.create_user(
+            discord_id="d-user-1",
+            username="alice",
+            uid=20003,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=clock.now(),
+        )
+        registry.add_ssh_key(
+            user_id=regular.id,
+            key="ssh-ed25519 AAAAC3RegularUserKey alice@laptop",
+            comment="alice@laptop",
+            fingerprint="SHA256:fp-alice",
+            added_at=clock.now(),
+        )
+
+        keys = collect_admin_ssh_public_keys(registry, cfg)
+        assert keys == (
+            "ssh-ed25519 AAAAC3OnboardKey ml-gate@host",
+            "ssh-ed25519 AAAAC3ExtraAdminKey ops@laptop",
+            "ssh-ed25519 AAAAC3SqlAdminKey admin1@work",
+        )
+
+    async def test_pve_install_injects_admin_ssh_keys_into_answer_toml(
+        self,
+        registry: Registry,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+    ):
+        cfg = CoreConfig(
+            env_tag="[test]",
+            onboard_ssh_public_key="ssh-ed25519 AAAAC3OnboardKey ml-gate@host",
+            extra_admin_ssh_public_keys=("ssh-ed25519 AAAAC3FileAdmin ops@box",),
+        )
+        admin = registry.create_user(
+            discord_id="d-admin-1",
+            username="gop",
+            uid=20001,
+            ts_email="gop@example.com",
+            is_admin=True,
+            created_at=clock.now(),
+        )
+        registry.add_ssh_key(
+            user_id=admin.id,
+            key="ssh-ed25519 AAAAC3AdminFromDb gop@laptop",
+            comment="gop@laptop",
+            fingerprint="SHA256:fp-gop",
+            added_at=clock.now(),
+        )
+        registry.upsert_node(
+            make_node(
+                "gpu-keys",
+                ip="192.168.250.41",
+                mac="aa:bb:cc:dd:ee:41",
+                state="pending_install",
+                install_locked=False,
+                install_disk="/dev/nvme0n1",
+                with_inventory=False,
+            )
+        )
+
+        res = await handle_pve_install(
+            PveInstallProbe(macs=("aa:bb:cc:dd:ee:41",)),
+            registry=registry,
+            notifier=notifier,
+            config=cfg,
+        )
+        assert res.status_code == 200
+        assert res.answer_toml is not None
+        assert "AAAAC3OnboardKey" in res.answer_toml
+        assert "AAAAC3FileAdmin" in res.answer_toml
+        assert "AAAAC3AdminFromDb" in res.answer_toml
+
+    async def test_handle_pve_rescue_report_notifies_admin_with_ssh_disks_and_gpus(
+        self,
+        notifier: FakeNotifier,
+        core_config: CoreConfig,
+    ):
+        report = PveRescueReport(
+            ipv4_addresses=("192.168.250.221",),
+            nics=(
+                PveRescueNic(
+                    name="enp3s0",
+                    mac="aa:bb:cc:dd:ee:99",
+                    ipv4="192.168.250.221",
+                    link_up=True,
+                ),
+            ),
+            dmi_manufacturer="ASRock",
+            dmi_product="X670E Steel Legend",
+            disks=(
+                PveRescueDisk(
+                    devpath="/dev/nvme0n1",
+                    by_id_paths=("/dev/disk/by-id/nvme-WD_BLACK_SN850X_1000GB_12345",),
+                    model="WD_BLACK SN850X 1000GB",
+                    size_bytes=1000 * 1024**3,
+                    fstypes=(),
+                    has_partitions=False,
+                ),
+                PveRescueDisk(
+                    devpath="/dev/sda",
+                    by_id_paths=("/dev/disk/by-id/ata-WDC_WD101EFBX_VH13114M",),
+                    model="WDC WD101EFBX",
+                    size_bytes=10000 * 1024**3,
+                    fstypes=("ext4",),
+                    has_partitions=True,
+                ),
+            ),
+            gpus=(
+                PveRescueGpu(
+                    pci_address="0000:01:00.0",
+                    description="NVIDIA GeForce RTX 5070 Ti [10de:2c05]",
+                    iommu_group=14,
+                ),
+                PveRescueGpu(
+                    pci_address="0000:71:00.0",
+                    description="AMD Raphael iGPU [1002:164e]",
+                    iommu_group=22,
+                ),
+            ),
+        )
+        await handle_pve_rescue_report(
+            report,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert len(notifier.sent) == 1
+        note = notifier.sent[0]
+        assert note.destination == "channel:admin"
+        assert note.kind == "pve_rescue_ready"
+        content = note.message.content
+        assert "ssh root@192.168.250.221" in content
+        assert "aa:bb:cc:dd:ee:99" in content
+        assert "/dev/disk/by-id/nvme-WD_BLACK_SN850X_1000GB_12345" in content
+        assert "/dev/disk/by-id/ata-WDC_WD101EFBX_VH13114M" in content
+        assert "ext4" in content
+        assert "0000:71:00.0" in content
+        assert "IOMMU 22" in content
 
 
 class TestNodeLifecycleUseCases:
@@ -691,3 +884,136 @@ class TestNodeLifecycleUseCases:
             "default:nvidia": 9022,
             "desktop:nvidia": 9023,
         }
+
+    async def test_wipe_node_extra_pool_guards_and_executes(
+        self,
+        registry: Registry,
+        provisioner: FakeNodeProvisioner,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", state="active"))
+        registry.upsert_node(
+            make_node(
+                "gpu-02",
+                ip="192.168.250.22",
+                mac="aa:bb:cc:dd:ee:02",
+                state="onboarding",
+                with_inventory=False,
+            )
+        )
+        admin = Actor(
+            "d-admin", has_user_role=True, has_admin_role=True, username="gop"
+        )
+        non_admin = Actor(
+            "d-user", has_user_role=True, has_admin_role=False, username="alice"
+        )
+
+        # Non-admin denied
+        with pytest.raises(PermissionDeniedError):
+            await wipe_node_extra_pool(
+                non_admin,
+                "gpu-02",
+                "fast",
+                registry=registry,
+                provisioner=provisioner,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Active node rejected to protect live workloads
+        with pytest.raises(StateError, match="active"):
+            await wipe_node_extra_pool(
+                admin,
+                "gpu-01",
+                "fast",
+                registry=registry,
+                provisioner=provisioner,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Unconfigured extra pool rejected (gpu-02 has no extra_pools in sample_machines_config)
+        with pytest.raises(NotFoundError):
+            await wipe_node_extra_pool(
+                admin,
+                "gpu-02",
+                "fast",
+                registry=registry,
+                provisioner=provisioner,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Put gpu-01 in onboarding, but with a live VM -> rejected
+        registry.update_node_state("gpu-01", "onboarding")
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=clock.now(),
+        )
+        vm = registry.create_vm(
+            name="alice-1",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.1",
+            flavor="4090-1",
+            image="default",
+            state="stopped",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=None,
+            expires_at=None,
+            created_at=clock.now(),
+        )
+        with pytest.raises(StateError, match="VM"):
+            await wipe_node_extra_pool(
+                admin,
+                "gpu-01",
+                "fast",
+                registry=registry,
+                provisioner=provisioner,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Once VM is destroyed, wiping fast succeeds, records event, notifies #ml-admin
+        registry.update_vm(vm.id, state="destroyed", destroyed_at=clock.now())
+        provisioner.wipe_results[("gpu-01", "fast")] = "/dev/nvme1n1"
+        notifier.sent.clear()
+        res = await wipe_node_extra_pool(
+            admin,
+            "gpu-01",
+            "fast",
+            registry=registry,
+            provisioner=provisioner,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res.node.name == "gpu-01"
+        assert res.pool == "fast"
+        assert res.device == "/dev/nvme1n1"
+        assert res.resolved_device == "/dev/nvme1n1"
+        assert provisioner.wipe_calls == [("gpu-01", "fast")]
+        assert any(
+            e.kind == "node_extra_pool_wiped" and e.node == "gpu-01"
+            for e in registry.list_events()
+        )
+        assert any(
+            n.destination == "channel:admin"
+            and n.kind == "node_extra_pool_wiped"
+            and "/dev/nvme1n1" in n.message.content
+            for n in notifier.sent
+        )

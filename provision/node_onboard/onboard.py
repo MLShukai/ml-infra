@@ -12,7 +12,7 @@ from typing import cast
 
 from mlgate_adapters.proxmox.tokens import PveNodeToken, PveTokenStore
 from mlgate_core.errors import ExternalServiceError, StateError
-from mlgate_core.machines import FlavorDef, GpuTypeDef, NodeDef
+from mlgate_core.machines import ExtraPoolName, FlavorDef, GpuTypeDef, NodeDef
 from mlgate_core.ports import Hypervisor
 from mlgate_core.types import (
     CoreConfig,
@@ -29,7 +29,7 @@ from provision.node_onboard.ssh import (
     run_with_heartbeat,
     write_remote_file,
 )
-from provision.node_onboard.storage import ensure_extra_pools
+from provision.node_onboard.storage import ensure_extra_pools, wipe_extra_pool_disk
 from provision.node_onboard.templates import (
     cleanup_unused_templates,
     ensure_templates,
@@ -706,3 +706,16 @@ class ProxmoxNodeProvisioner:
         """Garbage-collect unreferenced old Debian 13 templates on ``node``."""
         runner = self._runner_for(node)
         return await cleanup_unused_templates(runner, active_vmids=active_vmids)
+
+    async def wipe_extra_pool(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        pool: ExtraPoolName,
+    ) -> str:
+        """Safely wipe stale filesystem/partition signatures on an extra-pool disk."""
+        runner = self._runner_for(node)
+        _LOGGER.info("[%s] Wiping extra pool '%s' disk...", node.name, pool)
+        resolved = await wipe_extra_pool_disk(runner, node_def, pool)
+        _LOGGER.info("[%s] Wiped extra pool '%s' disk (%s).", node.name, pool, resolved)
+        return resolved

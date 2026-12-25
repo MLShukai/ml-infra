@@ -495,3 +495,59 @@ class TestCliMutationLock:
             assert json.loads(out_tick)["ok"] is True
         finally:
             harness.runtime.close()
+
+    def test_node_wipe_extra_cli_contracts(self, tmp_path: Path):
+        harness = _make_harness(tmp_path)
+        prov = harness.runtime.provisioner
+        assert isinstance(prov, FakeNodeProvisioner)
+        harness.runtime.registry.update_node_state("gpu-01", "onboarding")
+        prov.wipe_results[("gpu-01", "fast")] = "/dev/nvme1n1"
+        try:
+            # Non-admin denied
+            code_denied, out_denied, _ = _run_cli(
+                [
+                    "--as",
+                    "1001",
+                    "--json",
+                    "node",
+                    "wipe-extra",
+                    "gpu-01",
+                    "fast",
+                    "--yes",
+                ],
+                harness,
+            )
+            assert code_denied == 1
+            assert json.loads(out_denied)["error_type"] == "PermissionDeniedError"
+
+            # --json requires --yes
+            code_no_yes, out_no_yes, _ = _run_cli(
+                ["--json", "node", "wipe-extra", "gpu-01", "fast"], harness
+            )
+            assert code_no_yes == 1
+            assert "--yes" in str(json.loads(out_no_yes)["error"])
+            assert prov.wipe_calls == []
+
+            # Interactive cancel does not execute wipe
+            code_cancel, _, err_cancel = _run_cli(
+                ["node", "wipe-extra", "gpu-01", "fast"],
+                harness,
+                stdin_text="n\n",
+            )
+            assert code_cancel == 1
+            assert "キャンセル" in err_cancel
+            assert prov.wipe_calls == []
+
+            # --yes executes wipe and outputs JSON result
+            code_ok, out_ok, _ = _run_cli(
+                ["--json", "node", "wipe-extra", "gpu-01", "fast", "--yes"],
+                harness,
+            )
+            assert code_ok == 0
+            payload = json.loads(out_ok)
+            assert payload["ok"] is True
+            assert payload["result"]["pool"] == "fast"
+            assert payload["result"]["resolved_device"] == "/dev/nvme1n1"
+            assert prov.wipe_calls == [("gpu-01", "fast")]
+        finally:
+            harness.runtime.close()

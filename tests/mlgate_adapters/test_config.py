@@ -9,6 +9,7 @@ import yaml
 from pydantic import ValidationError
 
 from mlgate_adapters.config import load_settings
+from mlgate_adapters.runtime import build_core_config
 from mlgate_core.machines import parse_machines_data
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -187,6 +188,33 @@ class TestAppSettings:
         assert from_repo_dotenv.ts_oauth_client_id is not None
         assert (
             from_repo_dotenv.ts_oauth_client_id.get_secret_value() == "repo-dotenv-id"
+        )
+
+    def test_loads_optional_admin_authorized_keys_into_core_config(
+        self, tmp_path: Path
+    ):
+        missing_path = tmp_path / "missing_keys"
+        s_missing = load_settings(
+            config_dir=CONFIG_DIR,
+            environ={"MLGATE_SSH__ADMIN_AUTHORIZED_KEYS_PATH": str(missing_path)},
+        )
+        assert build_core_config(s_missing).extra_admin_ssh_public_keys == ()
+
+        keys_file = tmp_path / "admin_authorized_keys"
+        keys_file.write_text(
+            "# comment line\n\n"
+            "ssh-ed25519 AAAAC3KeyOne admin1@host\n"
+            "  ssh-ed25519 AAAAC3KeyTwo admin2@host  \n"
+            "ssh-ed25519 AAAAC3KeyOne admin1@host\n",
+            encoding="utf-8",
+        )
+        s_present = load_settings(
+            config_dir=CONFIG_DIR,
+            environ={"MLGATE_SSH__ADMIN_AUTHORIZED_KEYS_PATH": str(keys_file)},
+        )
+        assert build_core_config(s_present).extra_admin_ssh_public_keys == (
+            "ssh-ed25519 AAAAC3KeyOne admin1@host",
+            "ssh-ed25519 AAAAC3KeyTwo admin2@host",
         )
 
 

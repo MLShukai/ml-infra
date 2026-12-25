@@ -34,9 +34,11 @@ from provision.node_onboard.storage import (
     LvmThinLayout,
     RealpathFn,
     check_safe_extra_disk,
+    check_wipeable_extra_disk,
     compute_lvmthin_layout,
     ensure_extra_pools,
     parse_rpool_devices,
+    wipe_extra_pool_disk,
 )
 from provision.node_onboard.templates import (
     ROTATION_VMID_START,
@@ -87,6 +89,7 @@ __all__ = [
     "TemplateSpec",
     "allocate_template_vmid",
     "check_safe_extra_disk",
+    "check_wipeable_extra_disk",
     "cleanup_unused_templates",
     "compute_lvmthin_layout",
     "configure_vfio",
@@ -128,4 +131,5 @@ __all__ = [
     "template_slot_key",
     "validate_node_inventory",
     "wait_for_node_recovery",
+    "wipe_extra_pool_disk",
 ]
