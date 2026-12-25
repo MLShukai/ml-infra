@@ -51,6 +51,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Gracefully shut down running VMs before purging in `HttpxProxmoxHypervisor.destroy_vm` (`src/mlgate_adapters/proxmox/client.py`)**:
+
+  - Extracted `_graceful_stop_vm` and updated `destroy_vm` to send `POST /status/shutdown` (with a 60s timeout and forced `POST /status/stop` fallback on error or timeout) instead of immediately hard-killing running VMs. Ensures NVIDIA Blackwell GPUs (e.g. RTX 5070 Ti) cleanly tear down GSP/WPR2 state and AMD Ryzen iGPUs execute `mlgate-amdgpu-unbind.service` during `/destroy`, preventing `unexpected WPR2 already up` GPU lockups on subsequent VMs.
+
 - **Fixed `just ts-up` crashing on Windows with CP932 `UnicodeDecodeError` (`provision/tailscale_proxy/proxy_ctl.py`)**:
 
   - Pass `encoding="utf-8", errors="replace"` to `subprocess.run` in `_default_runner` so `docker compose` / `tailscale status --json` UTF-8 output containing non-ASCII characters (e.g., localized Tailnet user display names) decodes cleanly on non-UTF-8 Windows locales instead of crashing `subprocess._readerthread` and leaving `stdout` as `None`.
