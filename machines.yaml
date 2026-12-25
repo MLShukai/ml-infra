@@ -30,6 +30,12 @@ nodes:
     install_disk: "/dev/disk/by-id/nvme-WD_BLACK_SN850X_1000GB_25113X806922"
     gpus: { rtx-5070ti: 1 }
     desktop_display_pci: "0000:71:00.0"
+  pve-4060-a:
+    ip: 192.168.200.100
+    mac: "10:ff:e0:35:7b:6a"
+    install_disk: "/dev/disk/by-id/nvme-CT1000P3PSSD8_24084784867B"
+    gpus: { rtx-4060: 1 }
+    desktop_display_pci: "0000:15:00.0"
   # Example node entries (uncomment and fill real MAC / disk IDs when onboarding):
   # pve-4060-a:
   #   ip: 192.168.200.21
@@ -70,13 +76,13 @@ nodes:
   #   gpus: { radeon-pro-r9700: 1, rx-9060xt: 1 }
 
 flavors:
-  # 4060-1: { gpus: { rtx-4060: 1 }, vcpus: 12, ram_gb: 48, disk_gb: 120 }
   # 4060-2: { gpus: { rtx-4060: 2 }, vcpus: 20, ram_gb: 96, disk_gb: 150 }
   # radeon-set: { gpus: { radeon-pro-r9700: 1, rx-9060xt: 1 }, vcpus: 20, ram_gb: 96, disk_gb: 150 }
   # 4090-1: { gpus: { rtx-4090: 1 }, vcpus: 8, ram_gb: 64, disk_gb: 150 }
   # 4090-2: { gpus: { rtx-4090: 2 }, vcpus: 16, ram_gb: 128, disk_gb: 200 }
   # 4090-4: { gpus: { rtx-4090: 4 }, vcpus: 32, ram_gb: 256, disk_gb: 300 }
   # 4090-6: { gpus: { rtx-4090: 6 }, vcpus: 48, ram_gb: 384, disk_gb: 400 }
+  4060-1: { gpus: { rtx-4060: 1 }, vcpus: 32, ram_gb: 48, disk_gb: 120 }
   5070ti-1: { gpus: { rtx-5070ti: 1 }, vcpus: 16, ram_gb: 48, disk_gb: 120 }
   3070-1: { gpus: { rtx-3070: 1 }, vcpus: 8, ram_gb: 7, disk_gb: 120 }
   3070-2: { gpus: { rtx-3070: 2 }, vcpus: 16, ram_gb: 14, disk_gb: 120 }
