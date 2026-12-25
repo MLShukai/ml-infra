@@ -30,5 +30,5 @@
 
 - 段階 2（テスト実装）: `tests/mlgate_adapters/proxmox/test_proxmox_client.py` にマルチファンクション離散 GPU（旧単一ファンクションマッピングの自動更新含む）および APU / 非 GPU 兄弟ファンクション保護の契約テストを追加し、実装前の red を確認。
 - 段階 3（機能実装）: `src/mlgate_adapters/proxmox/client.py` に `_GPU_COMPANION_CLASS_PREFIXES` と `_resolve_pci_mapping_path()` を追加し、`_ensure_pci_mappings()` で使用。`just run`（504 passed, pyright 0 errors）通過。
-- 段階 4（自己レビュー・リファクタリング）: `git diff main -- src/` を確認。`codespell` 指摘（`HDA` → `HD Audio`）修正済み、設計境界・カプセル化・エッジケース（`bool` 除外、APU 異ベンダー・異 IOMMU グループ保護）問題なし。
+- 段階 4（自己レビュー・リファクタリング）: `git diff main -- src/` を確認。`codespell` 指摘（HD Audio 表記）修正済み、設計境界・カプセル化・エッジケース（`bool` 除外、APU 異ベンダー・異 IOMMU グループ保護）問題なし。
 - 段階 5（ドキュメント）: `CHANGELOG.md` の `## [Unreleased]` / `### Fixed` を更新。
