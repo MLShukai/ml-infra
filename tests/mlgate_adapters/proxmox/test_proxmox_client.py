@@ -846,16 +846,21 @@ class TestHttpxProxmoxHypervisor:
         ]
 
     async def test_destroy_vm_and_get_vm_status(self, tmp_path: Path):
-        calls: list[tuple[str, str, dict[str, str]]] = []
-        vm_states: dict[int, str | None] = {105: "running", 106: "stopped", 107: None}
+        calls: list[tuple[str, str, dict[str, str], dict[str, object]]] = []
+        status_105_polls = 0
 
         def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal status_105_polls
             path = request.url.path.removeprefix("/api2/json")
-            calls.append((request.method, path, dict(request.url.params)))
+            calls.append(
+                (request.method, path, dict(request.url.params), _json_body(request))
+            )
             if path.endswith("/105/status/current"):
-                return httpx.Response(200, json={"data": {"status": vm_states[105]}})
+                status_105_polls += 1
+                state = "running" if status_105_polls <= 2 else "stopped"
+                return httpx.Response(200, json={"data": {"status": state}})
             if path.endswith("/106/status/current"):
-                return httpx.Response(200, json={"data": {"status": vm_states[106]}})
+                return httpx.Response(200, json={"data": {"status": "stopped"}})
             if path.endswith("/107/status/current"):
                 return httpx.Response(
                     500,
@@ -869,6 +874,7 @@ class TestHttpxProxmoxHypervisor:
             _token_store(tmp_path),
             transport=httpx.MockTransport(handler),
             sleep_fn=_instant_sleep,
+            destroy_shutdown_timeout_s=30,
         )
         node = _sample_node()
         assert await hv.get_vm_status(node, vmid=105) == "running"
@@ -876,17 +882,79 @@ class TestHttpxProxmoxHypervisor:
         assert await hv.get_vm_status(node, vmid=107) == "missing"
         assert await hv.get_vm_status(node, vmid=108) == "missing"
 
+        # Running VM: graceful ACPI/QGA shutdown without hard status/stop, then purge
+        calls.clear()
         await hv.destroy_vm(node, vmid=105)
-        assert ("POST", "/nodes/pve-test-a/qemu/105/status/stop", {}) in calls
+        assert (
+            "POST",
+            "/nodes/pve-test-a/qemu/105/status/shutdown",
+            {},
+            {"timeout": 30},
+        ) in calls
+        assert not any(p.endswith("/status/stop") for _, p, _, _ in calls)
         assert (
             "DELETE",
             "/nodes/pve-test-a/qemu/105",
             {"purge": "1", "destroy-unreferenced-disks": "1"},
+            {},
         ) in calls
 
+        # Stopped VM: directly DELETE without shutdown or stop
+        calls.clear()
+        await hv.destroy_vm(node, vmid=106)
+        assert not any(
+            p.endswith(("/status/shutdown", "/status/stop")) for _, p, _, _ in calls
+        )
+        assert (
+            "DELETE",
+            "/nodes/pve-test-a/qemu/106",
+            {"purge": "1", "destroy-unreferenced-disks": "1"},
+            {},
+        ) in calls
+
+        # Missing VM: no-op
         calls.clear()
         await hv.destroy_vm(node, vmid=107)
-        assert not any(m == "DELETE" for m, _, _ in calls)
+        assert not any(m == "DELETE" for m, _, _, _ in calls)
+
+    @pytest.mark.parametrize("failure_mode", ["timeout", "shutdown_error"])
+    async def test_destroy_vm_falls_back_to_forced_stop_when_graceful_shutdown_fails(
+        self, tmp_path: Path, failure_mode: str
+    ):
+        calls: list[tuple[str, str, dict[str, str]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            calls.append((request.method, path, dict(request.url.params)))
+            if path.endswith("/105/status/current"):
+                return httpx.Response(200, json={"data": {"status": "running"}})
+            if failure_mode == "shutdown_error" and path.endswith(
+                "/105/status/shutdown"
+            ):
+                return httpx.Response(500, text="ACPI shutdown failed")
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+            task_poll_interval_s=0.5,
+            destroy_shutdown_timeout_s=1,
+        )
+        await hv.destroy_vm(_sample_node(), vmid=105)
+
+        idx_shutdown = next(
+            i for i, (_, p, _) in enumerate(calls) if p.endswith("/status/shutdown")
+        )
+        idx_stop = next(
+            i for i, (_, p, _) in enumerate(calls) if p.endswith("/status/stop")
+        )
+        idx_delete = next(
+            i
+            for i, (m, p, _) in enumerate(calls)
+            if m == "DELETE" and p == "/nodes/pve-test-a/qemu/105"
+        )
+        assert idx_shutdown < idx_stop < idx_delete
 
     async def test_sync_ssh_keys_configure_guest_and_setup_desktop(
         self, tmp_path: Path

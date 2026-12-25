@@ -51,6 +51,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Gracefully shut down running VMs before purging in `HttpxProxmoxHypervisor.destroy_vm` (`src/mlgate_adapters/proxmox/client.py`)**:
+
+  - Extracted `_graceful_stop_vm` and updated `destroy_vm` to send `POST /status/shutdown` (with a 60s timeout and forced `POST /status/stop` fallback on error or timeout) instead of immediately hard-killing running VMs. Ensures NVIDIA Blackwell GPUs (e.g. RTX 5070 Ti) cleanly tear down GSP/WPR2 state and AMD Ryzen iGPUs execute `mlgate-amdgpu-unbind.service` during `/destroy`, preventing `unexpected WPR2 already up` GPU lockups on subsequent VMs.
+
 - **Prevented node onboarding from mistaking pre-reboot SSH responses for post-reboot recovery (`provision/node_onboard/vfio.py`, `provision/node_onboard/onboard.py`)**:
 
   - Record `/proc/sys/kernel/random/boot_id` immediately before triggering `systemctl reboot` in `configure_vfio`, and require `_wait_for_node_recovery` to observe a different `boot_id` (and a non-`stopping` systemd state) before probing `pvesh` and advancing to `inventory` / `firewall`. Fixes `Transaction for pve-firewall.service/start is destructive` races when SSH remained reachable for ~1s while shutdown was in progress.
