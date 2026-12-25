@@ -2,8 +2,9 @@
 
 import asyncio
 import json
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import override
 
@@ -11,7 +12,13 @@ import httpx
 
 from mlgate_adapters.http_install import HttpInstallServer
 from mlgate_adapters.sqlite import SqliteRegistry
-from mlgate_core.machines import FlavorDef, GpuTypeDef, NodeDef, parse_machines_data
+from mlgate_core.machines import (
+    ExtraPoolName,
+    FlavorDef,
+    GpuTypeDef,
+    NodeDef,
+    parse_machines_data,
+)
 from mlgate_core.types import (
     AlertRuleFile,
     ClusterMetricsSnapshot,
@@ -141,6 +148,15 @@ class _FakeProvisioner:
     ) -> TemplateCleanupOutcome:
         _ = (node, active_vmids)
         return TemplateCleanupOutcome()
+
+    async def wipe_extra_pool(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        pool: ExtraPoolName,
+    ) -> str:
+        _ = (node, node_def)
+        return f"/dev/fake-{pool}"
 
 
 def _setup_registry(tmp_path: Path) -> SqliteRegistry:
@@ -493,3 +509,173 @@ class TestHttpInstallServer:
                 assert poison_ed25519.split()[1] not in known_hosts.read_text(
                     encoding="utf-8"
                 )
+
+    async def test_pve_ssh_keys_and_rescue_endpoints(self, tmp_path: Path):
+        reg = _setup_registry(tmp_path)
+        now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+        admin = reg.create_user(
+            discord_id="d-admin",
+            username="gop",
+            uid=20001,
+            ts_email="gop@example.com",
+            is_admin=True,
+            created_at=now,
+        )
+        reg.add_ssh_key(
+            user_id=admin.id,
+            key="ssh-ed25519 AAAAC3AdminSqlKey gop@laptop",
+            comment="gop@laptop",
+            fingerprint="SHA256:fp-admin",
+            added_at=now,
+        )
+        pending_admin = reg.create_user(
+            discord_id="d-pending-admin",
+            username="oldadmin",
+            uid=20002,
+            ts_email="oldadmin@example.com",
+            is_admin=True,
+            created_at=now,
+        )
+        reg.add_ssh_key(
+            user_id=pending_admin.id,
+            key="ssh-ed25519 AAAAC3PendingAdminKey old@laptop",
+            comment="old@laptop",
+            fingerprint="SHA256:fp-pending-admin",
+            added_at=now,
+        )
+        reg.schedule_user_deletion(pending_admin.id, now + timedelta(days=7))
+        regular = reg.create_user(
+            discord_id="d-user",
+            username="alice",
+            uid=20003,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now,
+        )
+        reg.add_ssh_key(
+            user_id=regular.id,
+            key="ssh-ed25519 AAAAC3RegularKey alice@laptop",
+            comment="alice@laptop",
+            fingerprint="SHA256:fp-user",
+            added_at=now,
+        )
+
+        cfg = CoreConfig(
+            env_tag="[test]",
+            onboard_ssh_public_key="ssh-ed25519 AAAAonboard",
+            extra_admin_ssh_public_keys=("ssh-ed25519 AAAAC3ExtraFileKey ops@host",),
+            ml_gate_ip="192.168.250.2",
+            http_install_port=8880,
+            smb_ip="192.168.250.3",
+            gateway_ip="192.168.250.1",
+            vm_subnet_cidr="192.168.248.0/22",
+            corp_subnet_cidr="192.168.100.0/23",
+            vm_ip_range_start="192.168.249.1",
+            vm_ip_range_end="192.168.249.254",
+        )
+        notifier = _FakeNotifier()
+        server = HttpInstallServer(
+            host="127.0.0.1",
+            port=0,
+            registry=reg,
+            provisioner=_FakeProvisioner(),
+            metrics=_FakeMetrics(),
+            notifier=notifier,
+            clock=_FixedClock(now),
+            core_config=cfg,
+        )
+        async with server:
+            base = f"http://127.0.0.1:{server.bound_port}"
+            async with httpx.AsyncClient(base_url=base) as client:
+                # GET /pve-ssh-keys returns onboard + extra file + active ml-admin keys
+                keys_resp = await client.get("/pve-ssh-keys")
+                assert keys_resp.status_code == 200
+                key_lines = [ln for ln in keys_resp.text.splitlines() if ln.strip()]
+                assert key_lines == [
+                    "ssh-ed25519 AAAAonboard",
+                    "ssh-ed25519 AAAAC3ExtraFileKey ops@host",
+                    "ssh-ed25519 AAAAC3AdminSqlKey gop@laptop",
+                ]
+                assert (await client.post("/pve-ssh-keys")).status_code == 405
+
+                # GET /pve-rescue-init returns valid bash script targeting ml-gate endpoints
+                init_resp = await client.get("/pve-rescue-init")
+                assert init_resp.status_code == 200
+                assert "http://192.168.250.2:8880/pve-ssh-keys" in init_resp.text
+                assert "http://192.168.250.2:8880/pve-rescue-report" in init_resp.text
+                check = subprocess.run(
+                    ["bash", "-n"],
+                    input=init_resp.text,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                assert check.returncode == 0, check.stderr
+                # Also compile the embedded Python collector heredoc
+                py_start = init_resp.text.index("python3 - <<'PY'")
+                py_body = (
+                    init_resp.text[py_start:].split("\n", 1)[1].split("\nPY\n", 1)[0]
+                )
+                compile(py_body, "<pve-rescue-init-python>", "exec")
+
+                # POST /pve-rescue-report sends formatted hardware + SSH report to #ml-admin
+                report_resp = await client.post(
+                    "/pve-rescue-report",
+                    json={
+                        "ipv4_addresses": ["192.168.250.220"],
+                        "nics": [
+                            {
+                                "name": "eth0",
+                                "mac": "aa:bb:cc:dd:ee:88",
+                                "ipv4": "192.168.250.220",
+                                "link_up": True,
+                            }
+                        ],
+                        "dmi": {
+                            "manufacturer": "Supermicro",
+                            "product": "H13SSL-N",
+                        },
+                        "disks": [
+                            {
+                                "devpath": "/dev/nvme0n1",
+                                "by_id_paths": [
+                                    "/dev/disk/by-id/nvme-KIOXIA_SSD_ABC123"
+                                ],
+                                "model": "KIOXIA SSD",
+                                "size_bytes": 1000 * 1024**3,
+                                "fstypes": ["ext4"],
+                                "has_partitions": True,
+                            }
+                        ],
+                        "gpus": [
+                            {
+                                "pci_address": "0000:01:00.0",
+                                "description": "NVIDIA RTX 4090 [10de:2684]",
+                                "iommu_group": 12,
+                            }
+                        ],
+                    },
+                )
+                assert report_resp.status_code == 200
+                assert report_resp.json() == {"ok": True}
+                assert notifier.sent[-1].kind == "pve_rescue_ready"
+                msg_text = notifier.sent[-1].message.content
+                assert "ssh root@192.168.250.220" in msg_text
+                assert "/dev/disk/by-id/nvme-KIOXIA_SSD_ABC123" in msg_text
+                assert "0000:01:00.0" in msg_text
+
+                # Bad payloads and wrong method rejected
+                assert (await client.get("/pve-rescue-report")).status_code == 405
+                assert (
+                    await client.post("/pve-rescue-report", json=["not-an-object"])
+                ).status_code == 400
+
+                # POST /pve-install also injects admin SQLite + file keys into answer.toml
+                install_resp = await client.post(
+                    "/pve-install",
+                    json={"macs": ["aa:bb:cc:dd:ee:01"]},
+                )
+                assert install_resp.status_code == 200
+                assert "AAAAC3AdminSqlKey" in install_resp.text
+                assert "AAAAC3ExtraFileKey" in install_resp.text
+                assert "AAAAC3RegularKey" not in install_resp.text

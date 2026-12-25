@@ -7,14 +7,22 @@
 Proxmox 公式の `proxmox-auto-install-assistant`（`--fetch-from http`）と、`ml-gate` の無人導入 HTTP サーバー（`POST /pve-install` / `POST /pve-firstboot`、ポート `8880`）を組み合わせます。
 
 - **共通 USB 1 本で全機種に対応**:
+
   - インストール ISO には `ml-gate` の URL（`http://192.168.200.2:8880/pve-install`）だけを埋め込みます。パスワードハッシュ・SSH 鍵・静的 IP・マシン名・ディスクパスは ISO に含めないため、**マシンが増えても USB を焼き直す必要はありません**。
   - モニター／キーボードでのホスト名入力やディスク分割の対話操作、ルーターでの MAC 固定 DHCP 予約は不要です。
+
 - **自動構成される項目（`answer.toml`）**:
+
   - FQDN（`<node>.ml.local`）、キーボード（`en-us`）、タイムゾーン（`Asia/Tokyo`）
-  - `root` のパスワードハッシュと `ml-gate` 管理用 SSH 公開鍵（`/etc/ml-gate/ssh/id_ed25519.pub`）
+  - `root` のパスワードハッシュと管理用 SSH 公開鍵（`/etc/ml-gate/ssh/id_ed25519.pub`、SQLite 登録済みのアクティブな `ml-admin` ユーザーの公開鍵、および任意の `/etc/ml-gate/ssh/admin_authorized_keys`）
   - 静的 IP（`192.168.200.xx/22`、ゲートウェイ `192.168.200.1`、DNS `192.168.200.1`）
   - **`install_disk` 1 本だけ** を対象とした ZFS（`raid0` / single）設定（セカンダリ SSD や大容量 HDD には一切触れません）
   - 初回起動時に `http://192.168.200.2:8880/pve-firstboot` を叩く `[first-boot]` フック
+
+- **事前調査・初期化用の共通 SSH ライブ ISO（SystemRescue ベース）**:
+
+  - 初回導入時に BMC コンソールで `/dev/disk/by-id/...` や GPU の PCI アドレスを調べたり、再利用ディスクの旧 FS/パーティションを `wipefs` したりする手打ち作業をなくすため、SystemRescue 公式 ISO に `http://192.168.200.2:8880/pve-rescue-init` だけを埋め込んだ共通レスキュー SSH ISO（`just rescue-iso`）も併用できます。
+  - ISO 自体には鍵もスクリプト本体も入れないため、管理者の鍵を追加・更新しても焼き直し不要です。起動すると `ml-gate` から公開鍵一覧（`GET /pve-ssh-keys`）を取得して `sshd` を立ち上げ、接続用 `ssh root@<ip>` コマンド・MAC・全ディスクの `/dev/disk/by-id/...`（FS/パーティション状態付き）・GPU の PCI アドレスと IOMMU グループを `#ml-admin` に自動投稿します。
 
 ______________________________________________________________________
 
@@ -57,6 +65,23 @@ ______________________________________________________________________
    sudo dd if=artifacts/proxmox-ve-auto.iso of=/dev/sdX bs=4M status=progress oflag=sync
    ```
 
+3. **（推奨）事前調査・初期化用の共通 SystemRescue SSH ISO を作成する**
+
+   公式の SystemRescue ISO を `artifacts/systemrescue-source.iso` に置き、`just rescue-iso`（内部で `sysrescue-customize` または `xorriso` を使用）を実行します。
+
+   ```bash
+   just rescue-iso
+   # またはパス・URL を明示指定:
+   bash provision/rescue_iso/build_rescue_iso.sh \
+     --source ~/Downloads/systemrescue-11.03-amd64.iso \
+     --output artifacts/systemrescue-mlgate-ssh.iso \
+     --url http://192.168.200.2:8880/pve-rescue-init
+   ```
+
+   - この ISO は `sysrescue.d/500-mlgate.yaml` に `nofirewall: true`・`copytoram: true`・`autorun` URL のみを埋め込みます（鍵や秘密情報は含みません）。
+   - SSH 許可鍵は `ml-gate` の管理用鍵（`/etc/ml-gate/ssh/id_ed25519.pub`）、SQLite に登録済みのアクティブな `ml-admin` ユーザーの公開鍵（`/add-key` で即時反映）、および任意の `/etc/ml-gate/ssh/admin_authorized_keys`（ファイル変更後は `ml-gate.service` 再起動で反映）から動的配信されます。
+   - 物理 USB の場合は Ventoy を使うと `proxmox-ve-auto.iso` と `systemrescue-mlgate-ssh.iso` を 1 本に同居させられます。BMC 機なら Virtual Media を切り替えるだけで使えます。
+
 ______________________________________________________________________
 
 ## ステップ 2: 対象マシンの BIOS / UEFI 設定
@@ -79,11 +104,10 @@ ______________________________________________________________________
 
 単体ノードの導入は「未知 MAC 検出（`404`）→ `machines.yaml` 追記 → 再起動で本インストール（`200`）→ 初回起動で自動受け入れ（`POST /pve-firstboot`）」の流れで進みます。
 
-1. **初回ブート（未知 MAC の検出 → `404`）**
+1. **初回ブート（事前調査・ディスク特定）**
 
-   - 対象マシンに LAN ケーブル（`192.168.200.0/22`）を接続し、共通 USB から起動します。
-   - Proxmox 自動インストーラは一時 DHCP（`192.168.200.200–254`）で通信を確立し、全 NIC の MAC アドレス・マザーボード DMI・接続ディスク一覧を JSON で `http://192.168.200.2:8880/pve-install` に `POST` します。
-   - `machines.yaml` に未登録の MAC の場合、`ml-gate` は **誤消去を防ぐため HTTP `404` を返してインストールを停止** し、受け取った **MAC アドレス・DMI 機種名・検出ディスク（`devpath`・モデル・容量）一覧を `#ml-admin` に投稿** します。
+   - **方法 A（推奨・SSH で事前調査）**: 対象マシンを共通 SystemRescue SSH ISO（`systemrescue-mlgate-ssh.iso`）から起動すると、自動で `sshd` が待ち受けになり、`#ml-admin` に `ssh root@192.168.200.2xx`・MAC・全ディスクの `/dev/disk/by-id/...`（モデル・容量・既存 FS/パーティション状態）・GPU の PCI アドレスと IOMMU グループが投稿されます。必要に応じて手元 PC からそのまま SSH 接続して再利用ディスクを `wipefs -a` / `sgdisk --zap-all` で初期化できます。
+   - **方法 B（Proxmox 自動インストール ISO のみ）**: 対象マシンに LAN ケーブル（`192.168.200.0/22`）を接続し、共通 Proxmox USB から起動します。Proxmox 自動インストーラは一時 DHCP（`192.168.200.200–254`）で通信を確立し、`http://192.168.200.2:8880/pve-install` に `POST` します。未登録 MAC の場合、`ml-gate` は誤消去を防ぐため HTTP `404` を返して停止し、MAC と DMI 情報を `#ml-admin` に投稿します。
 
 2. **`machines.yaml` への追記と同期**
 
@@ -122,6 +146,17 @@ ______________________________________________________________________
 
   ```bash
   just ctl node unlock-install <node-name>
+  ```
+
+- **Proxmox 導入後の `extra_pools`（`fast` / `hdd`）安全初期化**:
+
+  - 再利用ディスクに古いファイルシステムやパーティションが残っていると、`onboard` の安全ガード（`check_safe_extra_disk`）が誤消去防止のため停止します。レスキュー ISO で消去し忘れた場合でも、OS 導入後の未公開ノード（`pending_install` / `installing` / `onboarding` かつ未破棄 VM が 0 台）であれば、CLI から安全ガード付きで初期化して再オンボードできます。
+  - `install_disk`・`rpool` および全インポート済み ZFS プール・アクティブなマウントポイント・`pvesm` 登録済みストレージはいずれも厳格に保護され拒否されます。
+
+  ```bash
+  just ctl node wipe-extra <node-name> fast --yes
+  just ctl node wipe-extra <node-name> hdd --yes
+  just ctl node onboard <node-name>
   ```
 
 ______________________________________________________________________

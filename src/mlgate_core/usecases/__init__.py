@@ -8,6 +8,7 @@ from mlgate_core.usecases.nodes import (
     rebuild_node_templates,
     retire_node,
     sync_machines_from_yaml,
+    wipe_node_extra_pool,
 )
 from mlgate_core.usecases.periodic import (
     run_1h_tasks,
@@ -16,8 +17,10 @@ from mlgate_core.usecases.periodic import (
     run_template_rebuild_tasks,
 )
 from mlgate_core.usecases.pve_install import (
+    collect_admin_ssh_public_keys,
     handle_pve_firstboot,
     handle_pve_install,
+    handle_pve_rescue_report,
     render_pve_answer_toml,
     unlock_node_install,
 )
@@ -49,6 +52,7 @@ __all__ = [
     "add_keys",
     "classify_node_visual_status",
     "clone_vm",
+    "collect_admin_ssh_public_keys",
     "delete_user",
     "desktop_control",
     "destroy_vm",
@@ -58,6 +62,7 @@ __all__ = [
     "get_status_list",
     "handle_pve_firstboot",
     "handle_pve_install",
+    "handle_pve_rescue_report",
     "list_config",
     "list_keys",
     "maintenance_control",
@@ -82,4 +87,5 @@ __all__ = [
     "sync_readme_channel",
     "sync_status_board",
     "unlock_node_install",
+    "wipe_node_extra_pool",
 ]

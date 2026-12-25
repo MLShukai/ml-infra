@@ -533,6 +533,9 @@ class FakeNodeProvisioner:
         self.inventories: dict[str, NodeInventory] = {}
         self.fail_at_step: str | None = None
         self.calls: list[tuple[str, tuple[str, ...]]] = []
+        self.wipe_calls: list[tuple[str, ExtraPoolName]] = []
+        self.wipe_results: dict[tuple[str, ExtraPoolName], str] = {}
+        self.fail_wipe_nodes: set[str] = set()
         self.rebuild_calls: list[tuple[str, dict[str, int], str]] = []
         self.cleanup_calls: list[tuple[str, dict[str, int]]] = []
         self.rebuild_outcomes: dict[str, TemplateRebuildOutcome] = {}
@@ -644,6 +647,17 @@ class FakeNodeProvisioner:
         if node.name in self.fail_cleanup_nodes:
             raise RuntimeError(f"Simulated template cleanup failure on {node.name}")
         return self.cleanup_outcomes.get(node.name, TemplateCleanupOutcome())
+
+    async def wipe_extra_pool(
+        self,
+        node: Node,
+        node_def: NodeDef,
+        pool: ExtraPoolName,
+    ) -> str:
+        self.wipe_calls.append((node.name, pool))
+        if node.name in self.fail_wipe_nodes:
+            raise RuntimeError(f"Simulated wipe failure on {node.name}:{pool}")
+        return self.wipe_results.get((node.name, pool), f"/dev/fake-{pool}")
 
 
 class FakeNotifier:

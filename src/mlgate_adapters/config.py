@@ -127,6 +127,7 @@ class SshConfig(BaseModel):
     known_hosts_path: Path | None = None
     port: int = 22
     backup_sftp_key_path: Path | None = None
+    admin_authorized_keys_path: Path | None = None
 
 
 class BackupConfig(BaseModel):

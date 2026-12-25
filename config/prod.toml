@@ -47,6 +47,7 @@ port = 22
 private_key_path = "/etc/ml-gate/ssh/id_ed25519"
 known_hosts_path = "/etc/ml-gate/ssh/known_hosts"
 backup_sftp_key_path = "/etc/ml-gate/ssh/backup_sftp_ed25519"
+admin_authorized_keys_path = "/etc/ml-gate/ssh/admin_authorized_keys"
 
 [backup]
 local_repo = "/nas-admin/backup/ml-gate"

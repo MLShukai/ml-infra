@@ -171,6 +171,27 @@ def _read_optional_ssh_public_key(private_key_path: Path | None) -> str:
         return ""
 
 
+def _read_optional_authorized_keys_file(keys_path: Path | None) -> tuple[str, ...]:
+    if keys_path is None:
+        return ()
+    try:
+        if not keys_path.is_file():
+            return ()
+        lines = keys_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ()
+    keys: list[str] = []
+    seen: set[str] = set()
+    for raw_line in lines:
+        cleaned = raw_line.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            keys.append(cleaned)
+    return tuple(keys)
+
+
 def build_core_config(settings: AppSettings) -> CoreConfig:
     """Build pure ``CoreConfig`` from validated ``AppSettings``."""
     return CoreConfig(
@@ -185,6 +206,9 @@ def build_core_config(settings: AppSettings) -> CoreConfig:
         ),
         onboard_ssh_public_key=_read_optional_ssh_public_key(
             settings.ssh.private_key_path
+        ),
+        extra_admin_ssh_public_keys=_read_optional_authorized_keys_file(
+            settings.ssh.admin_authorized_keys_path
         ),
         ml_gate_ip=settings.network.ml_gate_ip,
         http_install_port=settings.http_install.port,

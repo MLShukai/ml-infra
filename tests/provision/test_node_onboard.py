@@ -25,6 +25,7 @@ from provision.node_onboard import (
     TemplateSpec,
     allocate_template_vmid,
     check_safe_extra_disk,
+    check_wipeable_extra_disk,
     compute_lvmthin_layout,
     detect_cpu_vendor,
     find_template_vmids_with_clones,
@@ -311,6 +312,83 @@ class TestStorageSafetyGuard:
                 resolved_install="/dev/nvme0n1",
             )
             == "/dev/sda"
+        )
+
+    def test_check_wipeable_extra_disk_protects_os_and_allows_unmounted_dirty_secondary(
+        self,
+    ):
+        lsblk = _sample_lsblk()
+        # Add an unmounted dirty secondary disk with an old ext4 partition
+        dirty_lsblk: dict[str, object] = {
+            "blockdevices": [
+                *lsblk["blockdevices"],  # type: ignore[misc]
+                {
+                    "name": "sdc",
+                    "kname": "sdc",
+                    "pkname": None,
+                    "path": "/dev/sdc",
+                    "type": "disk",
+                    "mountpoint": None,
+                    "mountpoints": [None],
+                    "fstype": None,
+                    "children": [
+                        {
+                            "name": "sdc1",
+                            "kname": "sdc1",
+                            "pkname": "sdc",
+                            "path": "/dev/sdc1",
+                            "type": "part",
+                            "mountpoint": None,
+                            "mountpoints": [None],
+                            "fstype": "ext4",
+                        }
+                    ],
+                },
+            ]
+        }
+
+        # Still rejects install_disk, rpool, other imported ZFS pools, and mounted disks
+        with pytest.raises(StateError, match="install_disk"):
+            check_wipeable_extra_disk(
+                "/dev/nvme0n1",
+                "/dev/disk/by-id/nvme-os-1tb",
+                dirty_lsblk,
+                resolved_install="/dev/nvme0n1",
+            )
+        with pytest.raises(StateError, match="mountpoint"):
+            check_wipeable_extra_disk("/dev/sdb", "/dev/nvme0n1", dirty_lsblk)
+        imported_zfs = (
+            "  pool: rpool\n"
+            " config:\n"
+            "    NAME            STATE\n"
+            "    rpool           ONLINE\n"
+            "      /dev/nvme0n1p2 ONLINE\n"
+            "\n"
+            "  pool: fast\n"
+            " config:\n"
+            "    NAME            STATE\n"
+            "    fast            ONLINE\n"
+            "      /dev/nvme1n1  ONLINE\n"
+        )
+        with pytest.raises(StateError, match="ZFS pool"):
+            check_wipeable_extra_disk(
+                "/dev/nvme1n1",
+                "/dev/nvme0n1",
+                dirty_lsblk,
+                zpool_status_text=imported_zfs,
+            )
+
+        # Allows unmounted secondary disk that still holds an old ext4 partition
+        assert (
+            check_wipeable_extra_disk(
+                "/dev/disk/by-id/ata-old-hdd",
+                "/dev/disk/by-id/nvme-os-1tb",
+                dirty_lsblk,
+                zpool_status_text=imported_zfs,
+                resolved_target="/dev/sdc",
+                resolved_install="/dev/nvme0n1",
+            )
+            == "/dev/sdc"
         )
 
 

@@ -1,6 +1,7 @@
 """Unattended Proxmox VE HTTP installer (``/pve-install`` & ``/pve-firstboot``)."""
 
 import ipaddress
+from collections.abc import Sequence
 from urllib.parse import quote
 
 from mlgate_core.errors import NotFoundError, ValidationError
@@ -15,6 +16,7 @@ from mlgate_core.ports import (
 from mlgate_core.render import (
     render_admin_pve_install_locked,
     render_admin_pve_install_served,
+    render_admin_pve_rescue_report,
     render_admin_unknown_pve_install,
 )
 from mlgate_core.types import (
@@ -25,6 +27,7 @@ from mlgate_core.types import (
     PveFirstbootResult,
     PveInstallProbe,
     PveInstallResponse,
+    PveRescueReport,
 )
 from mlgate_core.usecases._common import effective_config, require_admin_actor
 from mlgate_core.usecases.nodes import onboard_node
@@ -78,19 +81,56 @@ def _root_password_line(
     return f"root-password-hashed = {_toml_str(root_password_hash)}"
 
 
+def _dedupe_ssh_public_keys(raw_keys: Sequence[str]) -> tuple[str, ...]:
+    unique: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_keys:
+        cleaned = raw.strip()
+        if not cleaned or "\n" in cleaned or "\r" in cleaned:
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            unique.append(cleaned)
+    return tuple(unique)
+
+
+def collect_admin_ssh_public_keys(
+    registry: Registry,
+    config: CoreConfig | None = None,
+) -> tuple[str, ...]:
+    """Collect deduplicated admin SSH public keys from config and active ``ml-admin`` users."""
+    cfg = effective_config(config)
+    raw_keys: list[str] = []
+    if cfg.onboard_ssh_public_key.strip():
+        raw_keys.append(cfg.onboard_ssh_public_key)
+    raw_keys.extend(cfg.extra_admin_ssh_public_keys)
+    for user in registry.list_users(include_deleted=False):
+        if not user.is_admin or user.status != "active":
+            continue
+        for key in registry.list_ssh_keys(user.id):
+            raw_keys.append(key.key)
+    return _dedupe_ssh_public_keys(raw_keys)
+
+
 def render_pve_answer_toml(
     node: Node,
     *,
     config: CoreConfig,
     root_password_hash: str = "!",
     root_password: str | None = None,
+    extra_ssh_public_keys: Sequence[str] = (),
 ) -> str:
     """Render Proxmox ``answer.toml`` targeting only ``node.install_disk``."""
     prefix_len = ipaddress.IPv4Network(config.vm_subnet_cidr, strict=False).prefixlen
+    all_keys = _dedupe_ssh_public_keys(
+        [
+            config.onboard_ssh_public_key,
+            *config.extra_admin_ssh_public_keys,
+            *extra_ssh_public_keys,
+        ]
+    )
     ssh_keys = (
-        f"[{_toml_str(config.onboard_ssh_public_key.strip())}]"
-        if config.onboard_ssh_public_key.strip()
-        else "[]"
+        "[" + ", ".join(_toml_str(k) for k in all_keys) + "]" if all_keys else "[]"
     )
     firstboot_url = (
         f"http://{config.ml_gate_ip}:{config.http_install_port}"
@@ -157,11 +197,13 @@ async def handle_pve_install(
     for mac in normalized_macs:
         status, node = registry.atomic_lock_node_for_install(mac)
         if status == "ok" and node is not None:
+            admin_keys = collect_admin_ssh_public_keys(registry, cfg)
             answer = render_pve_answer_toml(
                 node,
                 config=cfg,
                 root_password_hash=root_password_hash,
                 root_password=root_password,
+                extra_ssh_public_keys=admin_keys,
             )
             await notifier.send(
                 Notification(
@@ -197,6 +239,23 @@ async def handle_pve_install(
         )
     )
     return PveInstallResponse(status_code=404, reason="unknown_mac")
+
+
+async def handle_pve_rescue_report(
+    report: PveRescueReport,
+    *,
+    notifier: Notifier,
+    config: CoreConfig | None = None,
+) -> None:
+    """Handle ``POST /pve-rescue-report`` by posting SSH & hardware details to ``#ml-admin``."""
+    cfg = effective_config(config)
+    await notifier.send(
+        Notification(
+            destination="channel:admin",
+            kind="pve_rescue_ready",
+            message=render_admin_pve_rescue_report(report, env_tag=cfg.env_tag),
+        )
+    )
 
 
 async def handle_pve_firstboot(

@@ -81,6 +81,7 @@ just setup   # uv venv --clear, uv sync, pre-commit install
 | `just gate-enable`        | Discord 設定後に `ml-gate.service` を有効化して起動                                                 |
 | `just gate-discord ...`   | 有効な Discord プロファイルの表示または切り替え（`dev` / `prod` / `status`）                        |
 | `just pve-iso`            | `provision/pve_iso/build_iso.sh` で無人 Proxmox VE インストーラ ISO を生成                          |
+| `just rescue-iso`         | `provision/rescue_iso/build_rescue_iso.sh` で事前調査・初期化用の共通 SystemRescue SSH ISO を生成   |
 | `just ctl ...`            | `/etc/ml-gate/env` を読み込んで `sudo` 配下で `mlgatectl` を実行                                    |
 | `just ts-up` / `ts-down`  | Docker Tailscale + ローカル WireGuard L3 ゲートウェイ（`compose.tailscale-proxy.yaml`）を起動・停止 |
 | `just ts-wg-up` / `down`  | `wg-quick` でホストの WireGuard トンネルを切り替え（Linux / macOS CLI）                             |

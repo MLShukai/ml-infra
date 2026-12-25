@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 
 from mlgate_core.errors import NotFoundError, StateError
-from mlgate_core.machines import MachinesConfig, NodeDef
+from mlgate_core.machines import ExtraPoolName, MachinesConfig, NodeDef
 from mlgate_core.ports import (
     Clock,
     MetricsClient,
@@ -16,6 +16,7 @@ from mlgate_core.ports import (
 from mlgate_core.render import (
     render_activity_maintenance,
     render_activity_node_published,
+    render_admin_extra_pool_wiped,
     render_admin_maintenance,
     render_node_sync_admin,
     render_onboard_result,
@@ -34,6 +35,7 @@ from mlgate_core.types import (
     RebuildNodeTemplatesResult,
     RetireNodeResult,
     SyncMachinesResult,
+    WipeExtraPoolResult,
 )
 from mlgate_core.usecases._common import (
     MACHINES_CONFIG_STATE_KEY,
@@ -604,4 +606,75 @@ async def rebuild_node_templates(
                 message=render_template_rebuild_result(result, env_tag=cfg.env_tag),
             )
         )
+    return result
+
+
+_WIPEABLE_NODE_STATES = frozenset({"pending_install", "installing", "onboarding"})
+
+
+async def wipe_node_extra_pool(
+    actor: Actor,
+    node_name: str,
+    pool_name: ExtraPoolName,
+    *,
+    registry: Registry,
+    provisioner: NodeProvisioner,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> WipeExtraPoolResult:
+    """Safely wipe an unmounted extra-pool disk on a non-active, VM-free node."""
+    cfg = effective_config(config)
+    admin_user = require_admin_actor(actor, registry)
+
+    node = registry.get_node(node_name.strip())
+    if node is None:
+        raise NotFoundError(f"ノード '{node_name}' が見つかりません")
+
+    if node.state not in _WIPEABLE_NODE_STATES:
+        raise StateError(
+            f"ノード '{node.name}' は現在 '{node.state}' のため追加プールを初期化できません"
+            "（pending_install / installing / onboarding のみ実行可能）"
+        )
+
+    live_vms = registry.list_vms(node=node.name)
+    if live_vms:
+        raise StateError(
+            f"ノード '{node.name}' には未破棄 VM が {len(live_vms)} 台残っているため初期化できません"
+        )
+
+    machines_cfg = get_machines_config(registry)
+    node_def = _node_def_for_node(node, machines_cfg)
+
+    pool_def = node_def.extra_pools.get(pool_name)
+    if pool_def is None:
+        raise NotFoundError(
+            f"ノード '{node.name}' に追加プール '{pool_name}' は定義されていません"
+        )
+
+    resolved_device = await provisioner.wipe_extra_pool(node, node_def, pool_name)
+    result = WipeExtraPoolResult(
+        node=node,
+        pool=pool_name,
+        device=pool_def.device,
+        resolved_device=resolved_device,
+    )
+    registry.record_event(
+        at=clock.now(),
+        kind="node_extra_pool_wiped",
+        user_id=admin_user.id if admin_user is not None else None,
+        node=node.name,
+        payload={
+            "pool": pool_name,
+            "device": pool_def.device,
+            "resolved_device": resolved_device,
+        },
+    )
+    await notifier.send(
+        Notification(
+            destination="channel:admin",
+            kind="node_extra_pool_wiped",
+            message=render_admin_extra_pool_wiped(result, env_tag=cfg.env_tag),
+        )
+    )
     return result
