@@ -3,8 +3,10 @@
 import json
 import stat
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -111,7 +113,8 @@ class TestRunUpAndConfigExport:
             "--build",
         ]
         assert wg_config.is_file()
-        assert stat.S_IMODE(wg_config.stat().st_mode) == 0o600
+        if sys.platform != "win32":
+            assert stat.S_IMODE(wg_config.stat().st_mode) == 0o600
         assert wg_config.read_text(encoding="utf-8") == _SAMPLE_CLIENT_CONF
 
         out = capsys.readouterr().out
@@ -202,6 +205,58 @@ class TestRunUpAndConfigExport:
             )
 
         assert not wg_config.exists()
+
+    def test_run_up_default_runner_decodes_utf8_and_invalid_bytes_under_non_utf8_locale(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        wg_config = tmp_path / "ml-infra-wg.conf"
+        real_run = subprocess.run
+        status_payload = json.dumps(
+            {
+                "BackendState": "Running",
+                "TailscaleIPs": ["100.64.0.42"],
+                # UTF-8 bytes include 0x88 (e.g. 'よ' = E3 82 88), which fails under cp932.
+                "User": {"1": {"DisplayName": "山田よ太郎 🚀"}},
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        def run_with_cp932_fallback(
+            args: Sequence[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[Any]:
+            cmd = list(args)
+            if "up" in cmd:
+                stdout_bytes = b""
+                stderr_bytes = b"warning: non-utf8 byte \xff ignored\n"
+            elif "status" in cmd:
+                stdout_bytes = status_payload
+                stderr_bytes = b""
+            elif "cat" in cmd:
+                stdout_bytes = _SAMPLE_CLIENT_CONF.encode("utf-8")
+                stderr_bytes = b""
+            else:
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            script = (
+                "import sys; "
+                f"sys.stdout.buffer.write({stdout_bytes!r}); "
+                f"sys.stderr.buffer.write({stderr_bytes!r})"
+            )
+            effective_kwargs = dict(kwargs)
+            if effective_kwargs.get("text") and "encoding" not in effective_kwargs:
+                effective_kwargs["encoding"] = "cp932"
+            return real_run([sys.executable, "-c", script], **effective_kwargs)
+
+        monkeypatch.setattr(subprocess, "run", run_with_cp932_fallback)
+
+        run_up(
+            compose_file=Path("compose.tailscale-proxy.yaml"),
+            wg_config=wg_config,
+            timeout_seconds=10.0,
+            platform="win32",
+        )
+
+        assert wg_config.read_text(encoding="utf-8") == _SAMPLE_CLIENT_CONF
 
 
 class TestRunDownStatusAndWgToggle:

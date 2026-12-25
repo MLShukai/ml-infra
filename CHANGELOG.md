@@ -53,44 +53,81 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Gracefully shut down running VMs before purging in `HttpxProxmoxHypervisor.destroy_vm` (`src/mlgate_adapters/proxmox/client.py`)**:
+
+  - Extracted `_graceful_stop_vm` and updated `destroy_vm` to send `POST /status/shutdown` (with a 60s timeout and forced `POST /status/stop` fallback on error or timeout) instead of immediately hard-killing running VMs. Ensures NVIDIA Blackwell GPUs (e.g. RTX 5070 Ti) cleanly tear down GSP/WPR2 state and AMD Ryzen iGPUs execute `mlgate-amdgpu-unbind.service` during `/destroy`, preventing `unexpected WPR2 already up` GPU lockups on subsequent VMs.
+
+- **Fixed `just ts-up` crashing on Windows with CP932 `UnicodeDecodeError` (`provision/tailscale_proxy/proxy_ctl.py`)**:
+
+  - Pass `encoding="utf-8", errors="replace"` to `subprocess.run` in `_default_runner` so `docker compose` / `tailscale status --json` UTF-8 output containing non-ASCII characters (e.g., localized Tailnet user display names) decodes cleanly on non-UTF-8 Windows locales instead of crashing `subprocess._readerthread` and leaving `stdout` as `None`.
+
+- **Prevented node onboarding from mistaking pre-reboot SSH responses for post-reboot recovery (`provision/node_onboard/vfio.py`, `provision/node_onboard/onboard.py`)**:
+
+  - Record `/proc/sys/kernel/random/boot_id` immediately before triggering `systemctl reboot` in `configure_vfio`, and require `_wait_for_node_recovery` to observe a different `boot_id` (and a non-`stopping` systemd state) before probing `pvesh` and advancing to `inventory` / `firewall`. Fixes `Transaction for pve-firewall.service/start is destructive` races when SSH remained reachable for ~1s while shutdown was in progress.
+
 - **Formatted all user-facing Discord/CLI timestamps in JST (`src/mlgate_core/render.py`)**:
+
   - Updated `_format_dt` (via shared `_to_jst` helper with `_format_collected_time`) to convert UTC timestamps to Japan Standard Time (`YYYY-MM-DD HH:MM JST`) instead of printing raw UTC across VM lease expiry notices (`/request`, `/start`, `/extend`, queued-start DM, expiring-soon DM, `#ml-activity`), scheduled user deletion notices (`/delete`, `#ml-admin`), and SSH key listings (`/key list`), while keeping internal storage, `Clock`, and `--json` payloads in UTC.
+
 - **Fixed Discord `#ml-status` / `/status` interaction timeouts and UTC timestamp footer (`src/mlgate_adapters/discord/`, `src/mlgate_core/`)**:
+
   - Added `thinking=True` to `interaction.response.defer(ephemeral=True, thinking=True)` in `#ml-status` board interactions (`_reply_board_mine`, `_reply_board_detail`) and `RegisterModal.on_submit` so component and modal interactions acknowledge with an ephemeral thinking state instead of `DEFERRED_UPDATE_MESSAGE`.
   - Converted `/status` refresh/pagination buttons and node-detail select menu into persistent `DynamicItem` handlers (`StatusRefreshButton`, `StatusRefreshSelect`) registered on `MlgateDiscordBot` and raised `StatusRefreshView` timeout from `300s` to `900s`, eliminating silent timeouts after 5 minutes or bot restarts.
   - Added `CommandTree.on_error` and view `on_error` fallbacks so unexpected interaction errors reply ephemerally instead of timing out, and offloaded synchronous `git_source.fetch_and_check()` in `run_5m_tasks` to `asyncio.to_thread` so 5-minute git/GitHub checks never block the Discord event loop.
   - Converted status embed footers (`render_status_board_page`, `render_status_list`, `render_status_detail`) from UTC to JST (`取得: HH:MM JST`).
+
 - **Fixed `desktop` VM RDP session missing GNOME top bar / dock UI (`provision/node_onboard/`)**:
+
   - Switched GNOME Remote Desktop from user `--headless` mode (`gnome-remote-desktop-headless.service`, which spawned a bare secondary virtual monitor without GNOME Shell's primary top bar/Activities UI) to standard user Desktop Sharing (`gnome-remote-desktop.service`) with `screen-share-mode = 'mirror-primary'` so RDP and Sunshine display the exact same primary Wayland desktop (`DP-1`).
   - Added `gnome-keyring` to the `desktop` template (with on-demand installation fallback for existing VMs) and provisioned a passwordless unlocked default `login` keyring for autologin sessions so `grdctl rdp set-credentials` works unattended across reboots.
+
 - **Fixed `desktop` VM Sunshine (`:47990`) and GNOME Remote Desktop RDP (`:3389`) provisioning (`provision/node_onboard/`, `src/mlgate_adapters/proxmox/client.py`)**:
+
   - Fixed a quoting bug in the `desktop` template `virt-customize` script (`jq` regex escaping) that prevented the Debian Trixie Sunshine `.deb` from installing and removed `|| true` so template builds fail fast if Sunshine cannot be installed.
   - Added `mlgate-virtual-display` (`mlgate-virtual-display.service`, booted before `gdm3`) to inject a 128-byte 1920x1080 EDID via DRM debugfs `edid_override` and force-enable a headless output on the primary GPU (`boot_vga=1` preferred) so Mutter Wayland and Sunshine KMS + NVENC/VAAPI start without a physical monitor.
   - Updated `mlgate-desktop-init.sh` to write Debian's `/etc/gdm3/daemon.conf` (instead of `/etc/gdm3/custom.conf`), disable GNOME screen locking/idle blanking via `dconf`/`gsettings`, fix `~/.config` and `~/.local` ownership, configure user-session `gnome-remote-desktop-headless.service` via `grdctl --headless` (with `disable-view-only` and no `pkexec`/keyring dependency), enable/start `app-dev.lizardbyte.app.Sunshine.service` with `capture = kms`, `origin_web_ui_allowed = lan`, and `csrf_allowed_origins = https://<vm-ip>:47990`, preserve running GUI sessions on `/desktop` credential re-issue, and fail fast unless both `:3389` and `:47990` are listening.
   - Synced `mlgate-virtual-display` and `mlgate-desktop-init` via Proxmox QGA `file-write` before `setup_desktop` executes.
+
 - **Fixed Proxmox QGA `agent/file-write` 500 wide-character error on UTF-8 guest scripts (`src/mlgate_adapters/proxmox/client.py`)**:
+
   - Pre-encode `content` as ASCII Base64 and pass `encode=0` to `POST /nodes/{node}/qemu/{vmid}/agent/file-write`, avoiding Proxmox VE's `PVE/API2/Qemu/Agent.pm` `Wide character in subroutine entry` error when syncing `mlgate-guest-init.sh` containing non-ASCII characters (such as the Japanese `~/README.txt` guide) during `/request` and `/start`.
+
 - **Sized LVM-thin `hdd` pool metadata and repair headroom during node onboarding (`provision/node_onboard/storage.py`)**:
+
   - Added `compute_lvmthin_layout` (mirroring Proxmox VE's `PVE::API2::Disks::LVMThin` sizing: 1% metadata clamped to 1–16 GiB on production disks, minus 3x metadata for `tmeta`, `pmspare`, and `lvconvert --repair`, 4 MiB extent aligned) and updated `_ensure_lvmthin_hdd_pool` to pass explicit `-L` and `--poolmetadatasize` to `lvcreate`, preventing multi-TB HDDs from falling back to oversized 8 MiB thin chunks with zero VG free space.
+
 - **Prevented QGA timeout when formatting multi-TB thin `extra_pools` disks (`provision/node_onboard/mlgate-guest-init.sh`, `src/mlgate_adapters/proxmox/client.py`)**:
+
   - Updated `mkfs.ext4` in `mlgate-guest-init.sh` to use `-O sparse_super2 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard,packed_meta_blocks=1`, packing metadata at the start of the disk and eliminating thousands of 8 MiB zero-filled LVM-thin chunk allocations (~34 GiB → ~72 MiB on an 8.5 TiB disk) that caused `/request` to exceed the 120s QGA timeout.
   - Synced the latest `mlgate-guest-init.sh` onto guest VMs via Proxmox QGA `POST /agent/file-write` immediately before `configure_guest` executes `/usr/local/sbin/mlgate-guest-init`, so fixes apply immediately to existing Proxmox templates without requiring a full template rebuild.
+
 - **Fixed `GitSelfUpdater` spuriously rolling back during self-restart (`src/mlgate_adapters/git/updater.py`)**:
+
   - Pass `--no-block` to `systemctl restart ml-gate.service` and accept `SIGTERM` exit codes (`-15` / `143`) so systemd terminating the cgroup during self-restart no longer triggers a rollback to the previous commit and marks the new commit in `last_failed_commit`.
   - Pass `--no-dev` to `uv sync --frozen` during self-update and rollback to match `install.sh`.
+
 - **Use Proxmox PCI resource mappings for API-token GPU passthrough (`src/mlgate_adapters/proxmox/client.py`, `e2e/provision-cluster.sh`)**:
+
   - Automatically ensure per-GPU entries under `/cluster/mapping/pci` (`mlgate-gpu-<pci-addr>`) before `create_vm` and `start_vm` and attach GPUs via `hostpci<N>: mapping=<id>,pcie=1` instead of raw PCI addresses, fixing Proxmox VE 8/9 `500 only root can set 'hostpci0' config for non-mapped devices` errors under API token authentication without requiring node re-onboarding.
   - Virtualized `/cluster/mapping/pci` endpoints in `e2e/provision-cluster.sh`'s `pve-e2e-api-shim.py` to match the updated adapter contract.
+
 - **Fixed `GitSelfUpdater` skipping updates after `LocalGitSource` fast-forward and losing pre-restart notifications (`src/mlgate_adapters/git/updater.py`, `src/mlgate_core/usecases/periodic.py`)**:
+
   - Track the boot-time commit SHA in `GitSelfUpdater` so `LocalGitSource`'s `git pull --ff-only` no longer masks pending self-updates as `old_sha == commit_sha`.
   - Persist `last_updated_commit` and send the `#ml-admin` update notification before `systemctl restart ml-gate.service`, while deduplicating notifications via `UpdateResult.notified`.
+
 - **Silenced `asyncssh` DSA `CryptographyDeprecationWarning` log noise (`pyproject.toml`, `uv.lock`)**:
+
   - Upgraded `asyncssh` from `2.24.2` to `2.25.0` (which guards `cryptography` DSA imports against emitting deprecation warnings under `cryptography>=51.0` and also pulls in upstream security fixes).
   - Note: `asyncssh` `2.25.0` disables SHA-1 RSA (`ssh-rsa`) and `ssh-dss` certificates by default; modern OpenSSH hosts (Debian 12 / Ubuntu 24.04 / Proxmox VE 8–9) using Ed25519 / RSA-SHA2 / ECDSA are unaffected.
+
 - **Tailscale `invite_user` member lookup and manual-invite fallback (`src/mlgate_adapters/tailscale/client.py`, `src/mlgate_core/`)**:
+
   - Check existing tailnet members via `GET /api/v2/tailnet/{tailnet}/users` before calling `POST /user-invites`, returning `accepted=True` for already-joined members without failing `/register`.
   - Fall back gracefully (`manual_invite_required=True`) when `POST /user-invites` returns `403`/`404` under OAuth client credentials, completing `/register` and notifying `#ml-admin` to send an external invite via **Users → Invite external users**.
+
 - **Hardened `ml-smb` SSH daemon against UGREEN UGOS host kill sweeps (`provision/smb_container/`)**:
+
   - Copied `/usr/sbin/sshd` to `/usr/local/sbin/ml-smb-ctl` (with `PidFile /run/ml-smb-ctl.pid`) so host-side `pkill`/`killall sshd` routines on UGOS Pro no longer terminate the containerized SSH daemon.
   - Supervised `ml-smb-ctl -D -e` inside `entrypoint.sh` with automatic restart (logging to `docker logs` without interrupting `smbd`), extended the `compose.smb.yaml` healthcheck to verify `ml-smb-ctl` alongside `smbd`, and persisted container-generated SSH host keys under `/var/lib/ml-smb/ssh_host_keys`.
 

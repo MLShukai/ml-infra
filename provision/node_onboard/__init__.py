@@ -12,6 +12,7 @@ from provision.node_onboard.onboard import (
     SleepFn,
     SshRunnerFactory,
     validate_node_inventory,
+    wait_for_node_recovery,
 )
 from provision.node_onboard.scripts import (
     load_desktop_init_script,
@@ -129,5 +130,6 @@ __all__ = [
     "select_vfio_pci_ids",
     "template_slot_key",
     "validate_node_inventory",
+    "wait_for_node_recovery",
     "wipe_extra_pool_disk",
 ]

@@ -205,6 +205,7 @@ class HttpxProxmoxHypervisor:
         task_timeout_s: float = 600.0,
         qga_poll_timeout_s: float = 120.0,
         qga_poll_interval_s: float = 1.0,
+        destroy_shutdown_timeout_s: int = 60,
         transport: httpx.AsyncBaseTransport | None = None,
         client_factory: ClientFactory | None = None,
         sleep_fn: SleepFn = asyncio.sleep,
@@ -216,6 +217,7 @@ class HttpxProxmoxHypervisor:
         self._task_timeout_s = task_timeout_s
         self._qga_poll_timeout_s = qga_poll_timeout_s
         self._qga_poll_interval_s = qga_poll_interval_s
+        self._destroy_shutdown_timeout_s = destroy_shutdown_timeout_s
         self._transport = transport
         self._client_factory = client_factory
         self._sleep = sleep_fn
@@ -771,6 +773,51 @@ class HttpxProxmoxHypervisor:
             await self._wait_if_upid(client, node.name, start_res)
             await self._wait_for_qga(client, node.name, vmid)
 
+    async def _graceful_stop_vm(
+        self,
+        client: httpx.AsyncClient,
+        node_name: str,
+        vmid: int,
+        *,
+        timeout_s: int,
+    ) -> None:
+        """Request ACPI/QGA shutdown and fall back to forced stop on error or timeout."""
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        slept = 0.0
+        forced_needed = False
+
+        try:
+            shut_res = await self._request_data(
+                client,
+                "POST",
+                f"/nodes/{node_name}/qemu/{vmid}/status/shutdown",
+                json_body={"timeout": timeout_s},
+            )
+            await self._wait_if_upid(client, node_name, shut_res)
+        except ExternalServiceError:
+            forced_needed = True
+
+        if not forced_needed:
+            while True:
+                cur = await self._get_vm_status_with_client(client, node_name, vmid)
+                if cur != "running":
+                    break
+                elapsed = max(loop.time() - start, slept)
+                if elapsed >= timeout_s:
+                    forced_needed = True
+                    break
+                await self._sleep(self._task_poll_interval_s)
+                slept += self._task_poll_interval_s
+
+        if forced_needed:
+            stop_res = await self._request_data(
+                client,
+                "POST",
+                f"/nodes/{node_name}/qemu/{vmid}/status/stop",
+            )
+            await self._wait_if_upid(client, node_name, stop_res)
+
     async def shutdown_vm(
         self,
         node: Node,
@@ -785,43 +832,9 @@ class HttpxProxmoxHypervisor:
                 return
 
             if status == "running":
-                loop = asyncio.get_running_loop()
-                start = loop.time()
-                slept = 0.0
-                forced_needed = False
-
-                try:
-                    shut_res = await self._request_data(
-                        client,
-                        "POST",
-                        f"/nodes/{node.name}/qemu/{vmid}/status/shutdown",
-                        json_body={"timeout": timeout_s},
-                    )
-                    await self._wait_if_upid(client, node.name, shut_res)
-                except ExternalServiceError:
-                    forced_needed = True
-
-                if not forced_needed:
-                    while True:
-                        cur = await self._get_vm_status_with_client(
-                            client, node.name, vmid
-                        )
-                        if cur != "running":
-                            break
-                        elapsed = max(loop.time() - start, slept)
-                        if elapsed >= timeout_s:
-                            forced_needed = True
-                            break
-                        await self._sleep(self._task_poll_interval_s)
-                        slept += self._task_poll_interval_s
-
-                if forced_needed:
-                    stop_res = await self._request_data(
-                        client,
-                        "POST",
-                        f"/nodes/{node.name}/qemu/{vmid}/status/stop",
-                    )
-                    await self._wait_if_upid(client, node.name, stop_res)
+                await self._graceful_stop_vm(
+                    client, node.name, vmid, timeout_s=timeout_s
+                )
 
             cfg = await self._get_vm_config(client, node.name, vmid)
             hostpci_keys = sorted(k for k in cfg if _HOSTPCI_KEY_RE.match(k))
@@ -912,18 +925,18 @@ class HttpxProxmoxHypervisor:
             await self._apply_firewall(client, node.name, new_vmid, firewall_rules)
 
     async def destroy_vm(self, node: Node, *, vmid: int) -> None:
-        """Stop VM if running and purge the VM plus all owned local disks."""
+        """Gracefully shut down VM if running (with forced-stop fallback) and purge disks."""
         async with self._open_client(node) as client:
             status = await self._get_vm_status_with_client(client, node.name, vmid)
             if status == "missing":
                 return
             if status == "running":
-                stop_res = await self._request_data(
+                await self._graceful_stop_vm(
                     client,
-                    "POST",
-                    f"/nodes/{node.name}/qemu/{vmid}/status/stop",
+                    node.name,
+                    vmid,
+                    timeout_s=self._destroy_shutdown_timeout_s,
                 )
-                await self._wait_if_upid(client, node.name, stop_res)
 
             response = await self._request_raw(
                 client,

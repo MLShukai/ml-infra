@@ -41,6 +41,8 @@ def _default_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         list(args),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
 
