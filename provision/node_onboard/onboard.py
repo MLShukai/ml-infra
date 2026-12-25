@@ -236,6 +236,51 @@ def _pick_smoke_vmid(qm_list_stdout: str) -> int:
     raise StateError("No free temporary VMID available in 8900..8999 for smoke test")
 
 
+async def wait_for_node_recovery(
+    runner: SshRunner,
+    node: Node,
+    *,
+    previous_boot_id: str | None = None,
+    sleep_fn: SleepFn = asyncio.sleep,
+    poll_interval_s: float = 5.0,
+    timeout_s: float = 300.0,
+) -> None:
+    """Wait until ``node`` boots into a new kernel ``boot_id`` and Proxmox API responds."""
+    _LOGGER.info(
+        "[%s] Waiting for node to reboot and Proxmox API to recover...", node.name
+    )
+    slept = 0.0
+    initial_wait = min(poll_interval_s, 5.0)
+    await sleep_fn(initial_wait)
+    slept += initial_wait
+    while True:
+        try:
+            boot_res = await runner.run("cat /proc/sys/kernel/random/boot_id")
+            if boot_res.exit_status == 0:
+                current_boot_id = boot_res.stdout.strip()
+                boot_changed = previous_boot_id is None or (
+                    bool(current_boot_id) and current_boot_id != previous_boot_id
+                )
+                if boot_changed:
+                    sys_state_res = await runner.run("systemctl is-system-running")
+                    sys_state = sys_state_res.stdout.strip().lower()
+                    if sys_state != "stopping":
+                        api_res = await runner.run(
+                            f"pvesh get /nodes/{shlex.quote(node.name)}/status"
+                        )
+                        if api_res.exit_status == 0:
+                            _LOGGER.info("[%s] Node recovered after reboot.", node.name)
+                            return
+        except ExternalServiceError:
+            pass
+        if slept >= timeout_s:
+            raise ExternalServiceError(
+                f"Timed out waiting for node '{node.name}' to recover after reboot"
+            )
+        await sleep_fn(poll_interval_s)
+        slept += poll_interval_s
+
+
 class ProxmoxNodeProvisioner:
     """Automated standalone Proxmox VE node onboarding runner."""
 
@@ -386,31 +431,21 @@ class ProxmoxNodeProvisioner:
             error_context="Failed to enable chrony NTP service",
         )
 
-    async def _wait_for_node_recovery(self, runner: SshRunner, node: Node) -> None:
-        _LOGGER.info(
-            "[%s] Waiting for node to reboot and Proxmox API to recover...", node.name
+    async def _wait_for_node_recovery(
+        self,
+        runner: SshRunner,
+        node: Node,
+        *,
+        previous_boot_id: str | None = None,
+    ) -> None:
+        await wait_for_node_recovery(
+            runner,
+            node,
+            previous_boot_id=previous_boot_id,
+            sleep_fn=self._sleep,
+            poll_interval_s=self._reboot_poll_interval_s,
+            timeout_s=self._reboot_timeout_s,
         )
-        slept = 0.0
-        # Give the remote host a brief moment to initiate reboot before polling
-        await self._sleep(min(self._reboot_poll_interval_s, 1.0))
-        while True:
-            try:
-                ssh_res = await runner.run("true")
-                if ssh_res.exit_status == 0:
-                    api_res = await runner.run(
-                        f"pvesh get /nodes/{shlex.quote(node.name)}/status"
-                    )
-                    if api_res.exit_status == 0:
-                        _LOGGER.info("[%s] Node recovered after reboot.", node.name)
-                        return
-            except ExternalServiceError:
-                pass
-            if slept >= self._reboot_timeout_s:
-                raise ExternalServiceError(
-                    f"Timed out waiting for node '{node.name}' to recover after reboot"
-                )
-            await self._sleep(self._reboot_poll_interval_s)
-            slept += self._reboot_poll_interval_s
 
     async def _configure_firewall_and_monitoring(
         self, runner: SshRunner, node: Node
@@ -584,7 +619,9 @@ class ProxmoxNodeProvisioner:
         await configure_vfio(
             runner,
             node_def,
-            wait_for_recovery=lambda: self._wait_for_node_recovery(runner, node),
+            wait_for_recovery=lambda prev_boot_id: self._wait_for_node_recovery(
+                runner, node, previous_boot_id=prev_boot_id
+            ),
             gpu_types=gpu_types,
         )
 

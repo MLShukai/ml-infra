@@ -291,7 +291,7 @@ async def configure_vfio(
     runner: SshRunner,
     node_def: NodeDef,
     *,
-    wait_for_recovery: Callable[[], Awaitable[None]],
+    wait_for_recovery: Callable[[str | None], Awaitable[None]],
     gpu_types: Mapping[str, GpuTypeDef] | None = None,
 ) -> bool:
     """Configure IOMMU, VFIO modules, blacklists, ``vfio-pci``, and optional host ``gpu_unlock``.
@@ -429,8 +429,15 @@ async def configure_vfio(
             error_context="Failed to update GRUB configuration",
         )
 
+    boot_id_res = await runner.run("cat /proc/sys/kernel/random/boot_id")
+    previous_boot_id = (
+        boot_id_res.stdout.strip()
+        if boot_id_res.exit_status == 0 and boot_id_res.stdout.strip()
+        else None
+    )
+
     await runner.run("nohup sh -c 'sleep 1 && systemctl reboot' >/dev/null 2>&1 &")
-    await wait_for_recovery()
+    await wait_for_recovery(previous_boot_id)
     if unlock_targets:
         await _verify_gpu_unlock_loaded(runner, node_def.name)
     return True

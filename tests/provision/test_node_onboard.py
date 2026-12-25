@@ -11,7 +11,7 @@ from typing import Literal
 
 import pytest
 
-from mlgate_core.errors import StateError
+from mlgate_core.errors import ExternalServiceError, StateError
 from mlgate_core.machines import (
     ExtraPoolDef,
     ExtraPoolName,
@@ -19,9 +19,10 @@ from mlgate_core.machines import (
     GpuTypeDef,
     NodeDef,
 )
-from mlgate_core.types import NodeGpuInfo, NodeInventory
+from mlgate_core.types import Node, NodeGpuInfo, NodeInventory
 from provision.node_onboard import (
     LvmThinLayout,
+    SshResult,
     TemplateSpec,
     allocate_template_vmid,
     check_safe_extra_disk,
@@ -50,6 +51,7 @@ from provision.node_onboard import (
     select_required_templates,
     select_vfio_pci_ids,
     validate_node_inventory,
+    wait_for_node_recovery,
 )
 
 
@@ -455,6 +457,68 @@ class TestVfioAndGpuUnlockLogic:
         assert select_gpu_unlock_targets(lspci_out, pci_devices=("01:00",)) == (
             "0000:01:00.0",
         )
+
+    async def test_wait_for_node_recovery_requires_new_boot_id_and_non_stopping_state(
+        self,
+    ):
+        class _ScriptedRunner:
+            def __init__(self) -> None:
+                self.boot_responses: list[SshResult | Exception] = [
+                    # Pre-reboot SSH still responds with old boot_id
+                    SshResult(exit_status=0, stdout="old-boot-uuid\n", stderr=""),
+                    # Host goes down during reboot
+                    ExternalServiceError("Connection refused"),
+                    # New boot_id comes up, but systemd reports stopping (edge guard)
+                    SshResult(exit_status=0, stdout="new-boot-uuid\n", stderr=""),
+                    # New boot_id + running + pvesh ready
+                    SshResult(exit_status=0, stdout="new-boot-uuid\n", stderr=""),
+                ]
+                self.sys_states = ["stopping\n", "running\n"]
+                self.pvesh_calls = 0
+
+            async def run(
+                self, command: str, *, input_data: str | None = None
+            ) -> SshResult:
+                _ = input_data
+                if "boot_id" in command:
+                    item = self.boot_responses.pop(0)
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+                if "is-system-running" in command:
+                    state = self.sys_states.pop(0)
+                    return SshResult(exit_status=1, stdout=state, stderr="")
+                if command.startswith("pvesh get "):
+                    self.pvesh_calls += 1
+                    return SshResult(exit_status=0, stdout="{}", stderr="")
+                raise AssertionError(f"Unexpected command: {command}")
+
+        async def _no_sleep(_s: float) -> None:
+            return None
+
+        runner = _ScriptedRunner()
+        node = Node(
+            name="pve-test",
+            ip="192.168.250.25",
+            mac="aa:bb:cc:dd:ee:05",
+            state="onboarding",
+            install_locked=True,
+            maintenance=False,
+            onboard_step="vfio",
+            inventory=None,
+            templates_rev=None,
+        )
+        await wait_for_node_recovery(
+            runner,
+            node,
+            previous_boot_id="old-boot-uuid",
+            sleep_fn=_no_sleep,
+            poll_interval_s=1.0,
+            timeout_s=30.0,
+        )
+        assert runner.boot_responses == []
+        assert runner.sys_states == []
+        assert runner.pvesh_calls == 1
 
 
 class TestInventoryValidationAndTemplates:
