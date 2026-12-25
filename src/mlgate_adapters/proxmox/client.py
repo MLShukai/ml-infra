@@ -105,12 +105,71 @@ def _parse_pci_map_entry(raw: str) -> dict[str, str]:
     return parsed
 
 
+_GPU_COMPANION_CLASS_PREFIXES: tuple[str, ...] = (
+    "0x03",  # Display controller (VGA / 3D)
+    "0x0403",  # Companion HD Audio controller
+    "0x0c03",  # Discrete GPU USB-C / VirtualLink controller
+    "0x0c80",  # Discrete GPU UCSI serial bus controller
+)
+
+
+def _resolve_pci_mapping_path(
+    norm_addr: str,
+    pci_entry: Mapping[str, object],
+    pci_by_addr: Mapping[str, Mapping[str, object]],
+) -> str:
+    """Return whole-slot PCI path when all siblings are same-group GPU companions.
+
+    Proxmox ``PVE::Mapping::PCI`` maps all functions of a device when the
+    ``.0`` suffix is omitted (e.g. ``0000:01:00``), which is required by
+    multi-function GPUs such as NVIDIA Blackwell (VGA ``.0`` + HD Audio ``.1``) for
+    clean GSP initialization and power-state transitions. APU slots that share
+    non-GPU host functions (e.g. Ryzen PSP/USB) or separate IOMMU groups keep
+    the single-function ``norm_addr``.
+    """
+    if not norm_addr.endswith(".0"):
+        return norm_addr
+    slot = _pci_slot(norm_addr)
+    siblings = [
+        entry
+        for addr, entry in pci_by_addr.items()
+        if addr != norm_addr and _pci_slot(addr) == slot
+    ]
+    if not siblings:
+        return norm_addr
+
+    primary_vendor = _strip_hex_id(pci_entry.get("vendor"))
+    primary_iommu = pci_entry.get("iommugroup")
+    if (
+        primary_vendor is None
+        or not isinstance(primary_iommu, int)
+        or isinstance(primary_iommu, bool)
+        or primary_iommu < 0
+    ):
+        return norm_addr
+
+    for sibling in siblings:
+        sib_vendor = _strip_hex_id(sibling.get("vendor"))
+        sib_iommu = sibling.get("iommugroup")
+        sib_class = sibling.get("class")
+        if (
+            sib_vendor != primary_vendor
+            or sib_iommu != primary_iommu
+            or isinstance(sib_iommu, bool)
+            or not isinstance(sib_class, str)
+            or not sib_class.strip().lower().startswith(_GPU_COMPANION_CLASS_PREFIXES)
+        ):
+            return norm_addr
+    return slot
+
+
 def _build_pci_map_entry(
     node_name: str,
     pci_address: str,
     pci_entry: Mapping[str, object],
     *,
     fallback_iommu_group: int,
+    map_path: str | None = None,
 ) -> tuple[str, dict[str, str]]:
     vendor = _strip_hex_id(pci_entry.get("vendor"))
     device = _strip_hex_id(pci_entry.get("device"))
@@ -132,7 +191,7 @@ def _build_pci_map_entry(
 
     fields: dict[str, str] = {
         "node": node_name,
-        "path": pci_address,
+        "path": map_path or pci_address,
         "id": f"{vendor}:{device}",
     }
     if iommu_group >= 0:
@@ -621,11 +680,13 @@ class HttpxProxmoxHypervisor:
                 raise ExternalServiceError(
                     f"PCI device '{norm_addr}' not found on Proxmox node '{node_name}'"
                 )
+            resolved_path = _resolve_pci_mapping_path(norm_addr, pci_entry, pci_by_addr)
             map_str, expected_fields = _build_pci_map_entry(
                 node_name,
                 norm_addr,
                 pci_entry,
                 fallback_iommu_group=gpu.iommu_group,
+                map_path=resolved_path,
             )
             description = f"ml-gate managed GPU {norm_addr}"
             existing_maps = existing_by_id.get(mapping_id)

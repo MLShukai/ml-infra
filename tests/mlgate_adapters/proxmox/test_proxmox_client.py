@@ -428,6 +428,195 @@ class TestHttpxProxmoxHypervisor:
             "node=pve-test-a,path=0000:01:00.0,id=10de:2684,iommugroup=14"
         ]
 
+    async def test_create_vm_maps_whole_slot_for_multifunction_discrete_gpu_and_updates_legacy_mapping(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+        pci_hardware = [
+            {
+                "id": "0000:01:00.0",
+                "class": "0x030000",
+                "vendor": "0x10de",
+                "device": "0x2c05",
+                "iommugroup": 14,
+                "subsystem_vendor": "0x1043",
+                "subsystem_device": "0x8a0d",
+            },
+            {
+                "id": "0000:01:00.1",
+                "class": "0x040300",
+                "vendor": "0x10de",
+                "device": "0x22e9",
+                "iommugroup": 14,
+                "subsystem_vendor": "0x10de",
+                "subsystem_device": "0x0000",
+            },
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": pci_hardware})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                # Simulate an existing single-function mapping that must be upgraded
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "mlgate-gpu-0000-01-00-0",
+                                "type": "pci",
+                                "map": [
+                                    "node=pve-test-a,path=0000:01:00.0,id=10de:2c05,iommugroup=14,subsystem-id=1043:8a0d"
+                                ],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        await hv.create_vm(
+            _sample_node(),
+            vmid=105,
+            name="alice-1",
+            template_vmid=9001,
+            flavor=_sample_flavor(),
+            image="default",
+            ip_cidr="192.168.249.10/22",
+            gateway="192.168.250.1",
+            username="alice",
+            ssh_keys=["ssh-ed25519 AAAA"],
+            assigned_gpus=[
+                NodeGpuInfo(
+                    gpu_id="gpu-0",
+                    gpu_type="rtx-5070ti",
+                    pci_address="0000:01:00.0",
+                    iommu_group=14,
+                    vram_gb=16,
+                )
+            ],
+            extra_pools={},
+            firewall_rules=[],
+        )
+
+        put_body = next(
+            b
+            for m, p, b in calls
+            if m == "PUT" and p == "/cluster/mapping/pci/mlgate-gpu-0000-01-00-0"
+        )
+        assert put_body["map"] == [
+            "node=pve-test-a,path=0000:01:00,id=10de:2c05,iommugroup=14,subsystem-id=1043:8a0d"
+        ]
+
+    @pytest.mark.parametrize(
+        "siblings",
+        [
+            # Ryzen APU: HDMI audio in separate IOMMU group + host PSP/USB (vendor 0x1022)
+            [
+                {
+                    "id": "0000:71:00.1",
+                    "class": "0x040300",
+                    "vendor": "0x1002",
+                    "device": "0x1640",
+                    "iommugroup": 23,
+                },
+                {
+                    "id": "0000:71:00.2",
+                    "class": "0x108000",
+                    "vendor": "0x1022",
+                    "device": "0x15c7",
+                    "iommugroup": 24,
+                },
+                {
+                    "id": "0000:71:00.3",
+                    "class": "0x0c0330",
+                    "vendor": "0x1022",
+                    "device": "0x15b9",
+                    "iommugroup": 25,
+                },
+            ],
+            # Same vendor & IOMMU group, but non-GPU/companion class (encryption controller)
+            [
+                {
+                    "id": "0000:71:00.2",
+                    "class": "0x108000",
+                    "vendor": "0x1002",
+                    "device": "0x15c7",
+                    "iommugroup": 22,
+                },
+            ],
+        ],
+    )
+    async def test_create_vm_keeps_single_function_mapping_for_apu_or_non_gpu_siblings(
+        self, tmp_path: Path, siblings: list[dict[str, object]]
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+        pci_hardware = [
+            {
+                "id": "0000:71:00.0",
+                "class": "0x030000",
+                "vendor": "0x1002",
+                "device": "0x15bf",
+                "iommugroup": 22,
+                "subsystem_vendor": "0x1043",
+                "subsystem_device": "0x8877",
+            },
+            *siblings,
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": pci_hardware})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        await hv.create_vm(
+            _sample_node(),
+            vmid=105,
+            name="alice-1",
+            template_vmid=9002,
+            flavor=_sample_flavor(),
+            image="desktop",
+            ip_cidr="192.168.249.10/22",
+            gateway="192.168.250.1",
+            username="alice",
+            ssh_keys=["ssh-ed25519 AAAA"],
+            assigned_gpus=[
+                NodeGpuInfo(
+                    gpu_id="igpu-0",
+                    gpu_type="amd-igpu",
+                    pci_address="0000:71:00.0",
+                    iommu_group=22,
+                    vram_gb=0,
+                )
+            ],
+            extra_pools={},
+            firewall_rules=[],
+        )
+
+        post_body = next(
+            b for m, p, b in calls if m == "POST" and p == "/cluster/mapping/pci"
+        )
+        assert post_body["map"] == [
+            "node=pve-test-a,path=0000:71:00.0,id=1002:15bf,iommugroup=22,subsystem-id=1043:8877"
+        ]
+
     @pytest.mark.parametrize(
         "pci_payload",
         [
