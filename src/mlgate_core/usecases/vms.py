@@ -41,6 +41,7 @@ from mlgate_core.scheduler import (
     compute_blocked_gpu_pairs,
     node_can_ever_host_flavor,
     plan_queue_dispatch,
+    plan_vm_passthrough_gpus,
     resolve_template_vmid,
     select_best_fit_node,
     select_gpu_slice,
@@ -208,6 +209,7 @@ async def dispatch_queue(
             continue
 
         gpu_ids = tuple(g.gpu_id for g in action.assigned_gpus)
+        pci_plan = plan_vm_passthrough_gpus(action.node, action.assigned_gpus, vm.image)
         desktop_creds: DesktopCredentials | None = None
 
         if action.kind == "create":
@@ -236,7 +238,7 @@ async def dispatch_queue(
                     gateway=cfg.gateway_ip,
                     username=owner.username,
                     ssh_keys=ssh_keys,
-                    assigned_gpus=action.assigned_gpus,
+                    assigned_gpus=pci_plan.gpus,
                     extra_pools=action.node.extra_pools,
                     firewall_rules=firewall_rules,
                 )
@@ -253,7 +255,10 @@ async def dispatch_queue(
                 )
                 if vm.image == "desktop":
                     desktop_creds = await hypervisor.setup_desktop(
-                        action.node, vmid=vmid, username=owner.username
+                        action.node,
+                        vmid=vmid,
+                        username=owner.username,
+                        display_gpu_index=pci_plan.display_gpu_index,
                     )
             except Exception as exc:
                 try:
@@ -305,7 +310,7 @@ async def dispatch_queue(
                     action.node,
                     vmid=vm.vmid,
                     flavor=flavor,
-                    assigned_gpus=action.assigned_gpus,
+                    assigned_gpus=pci_plan.gpus,
                 )
                 started_on_hypervisor = True
                 await hypervisor.configure_guest(
@@ -321,7 +326,10 @@ async def dispatch_queue(
                 )
                 if vm.image == "desktop":
                     desktop_creds = await hypervisor.setup_desktop(
-                        action.node, vmid=vm.vmid, username=owner.username
+                        action.node,
+                        vmid=vm.vmid,
+                        username=owner.username,
+                        display_gpu_index=pci_plan.display_gpu_index,
                     )
             except Exception as exc:
                 if started_on_hypervisor:
@@ -479,11 +487,13 @@ async def request_vm(
         machines_cfg.flavors,
         host_reserved_ram_gb=cfg.host_reserved_ram_gb,
         blocked_pairs=blocked,
+        image=image,
     )
     now = clock.now()
 
     if best is not None:
         node, assigned_gpus = best
+        pci_plan = plan_vm_passthrough_gpus(node, assigned_gpus, image)
         vmid = allocate_vmid(registry.list_live_vmids(node.name))
         template_vmid = resolve_template_vmid(
             image,
@@ -531,7 +541,7 @@ async def request_vm(
                 gateway=cfg.gateway_ip,
                 username=user.username,
                 ssh_keys=ssh_keys,
-                assigned_gpus=assigned_gpus,
+                assigned_gpus=pci_plan.gpus,
                 extra_pools=node.extra_pools,
                 firewall_rules=firewall_rules,
             )
@@ -548,7 +558,10 @@ async def request_vm(
             )
             if image == "desktop":
                 desktop_creds = await hypervisor.setup_desktop(
-                    node, vmid=vmid, username=user.username
+                    node,
+                    vmid=vmid,
+                    username=user.username,
+                    display_gpu_index=pci_plan.display_gpu_index,
                 )
         except Exception:
             try:
@@ -894,11 +907,13 @@ async def start_vm(
             running_vms,
             machines_cfg.flavors,
             host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+            image=vm.image,
         )
     )
     now = clock.now()
 
     if gpu_slice is not None:
+        pci_plan = plan_vm_passthrough_gpus(node, gpu_slice, vm.image)
         started_on_hypervisor = False
         desktop_creds: DesktopCredentials | None = None
         try:
@@ -910,7 +925,7 @@ async def start_vm(
                 node,
                 vmid=vm.vmid,
                 flavor=flavor,
-                assigned_gpus=gpu_slice,
+                assigned_gpus=pci_plan.gpus,
             )
             started_on_hypervisor = True
             await hypervisor.configure_guest(
@@ -926,7 +941,10 @@ async def start_vm(
             )
             if vm.image == "desktop":
                 desktop_creds = await hypervisor.setup_desktop(
-                    node, vmid=vm.vmid, username=user.username
+                    node,
+                    vmid=vm.vmid,
+                    username=user.username,
+                    display_gpu_index=pci_plan.display_gpu_index,
                 )
 
             expires_at = now + timedelta(seconds=duration_s)
@@ -1388,7 +1406,23 @@ async def desktop_control(
     if node is None:
         raise StateError(f"ノード '{vm.node}' が見つかりません")
 
-    creds = await hypervisor.setup_desktop(node, vmid=vm.vmid, username=user.username)
+    display_gpu_index: int | None = None
+    if node.inventory is not None and vm.assigned_gpus:
+        gpu_by_id = {g.gpu_id: g for g in node.inventory.gpus}
+        assigned_infos = [
+            gpu_by_id[gid] for gid in vm.assigned_gpus if gid in gpu_by_id
+        ]
+        if len(assigned_infos) == len(vm.assigned_gpus):
+            display_gpu_index = plan_vm_passthrough_gpus(
+                node, assigned_infos, vm.image
+            ).display_gpu_index
+
+    creds = await hypervisor.setup_desktop(
+        node,
+        vmid=vm.vmid,
+        username=user.username,
+        display_gpu_index=display_gpu_index,
+    )
     dm_ok = await send_interactive_dm(
         notifier,
         user,

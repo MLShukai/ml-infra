@@ -181,16 +181,20 @@ class NodeInventory:
     gpus: tuple[NodeGpuInfo, ...]
     pools: dict[str, dict[str, int]] = field(default_factory=dict[str, dict[str, int]])
     iommu_isolated: bool = True
+    desktop_display_gpu: NodeGpuInfo | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Serialize inventory to JSON-compatible dict."""
-        return {
+        result: dict[str, object] = {
             "cpu_cores": self.cpu_cores,
             "ram_gb": self.ram_gb,
             "gpus": [g.to_dict() for g in self.gpus],
             "pools": {k: dict(v) for k, v in self.pools.items()},
             "iommu_isolated": self.iommu_isolated,
         }
+        if self.desktop_display_gpu is not None:
+            result["desktop_display_gpu"] = self.desktop_display_gpu.to_dict()
+        return result
 
     def to_json(self) -> str:
         """Serialize inventory into JSON string."""
@@ -204,6 +208,7 @@ class NodeInventory:
         raw_gpus = raw.get("gpus", [])
         raw_pools = raw.get("pools", {})
         iommu_isolated = raw.get("iommu_isolated", True)
+        raw_display = raw.get("desktop_display_gpu")
         if (
             not isinstance(cpu_cores, int)
             or isinstance(cpu_cores, bool)
@@ -220,6 +225,14 @@ class NodeInventory:
             if not isinstance(item, Mapping):
                 raise ValidationError("NodeInventory.gpus 要素が不正です")
             gpus.append(NodeGpuInfo.from_dict(cast(Mapping[str, object], item)))
+
+        desktop_display_gpu: NodeGpuInfo | None = None
+        if raw_display is not None:
+            if not isinstance(raw_display, Mapping):
+                raise ValidationError("NodeInventory.desktop_display_gpu が不正です")
+            desktop_display_gpu = NodeGpuInfo.from_dict(
+                cast(Mapping[str, object], raw_display)
+            )
 
         pools: dict[str, dict[str, int]] = {}
         for pname, pstats in cast(Mapping[object, object], raw_pools).items():
@@ -242,6 +255,7 @@ class NodeInventory:
             gpus=tuple(gpus),
             pools=pools,
             iommu_isolated=iommu_isolated,
+            desktop_display_gpu=desktop_display_gpu,
         )
 
     @classmethod
@@ -276,6 +290,7 @@ class Node:
     allow_flavors: tuple[str, ...] = ()
     pci_devices: tuple[str, ...] = ()
     power_limit_watts: dict[str, int] = field(default_factory=dict[str, int])
+    desktop_display_pci: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

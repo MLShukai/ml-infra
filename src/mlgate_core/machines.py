@@ -19,6 +19,22 @@ _GPU_TYPE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _FLAVOR_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _DEVICE_PATH_RE = re.compile(r"^/dev/[A-Za-z0-9._:+/-]+$")
 _MAC_HEX_RE = re.compile(r"^[0-9a-fA-F]{12}$")
+_PCI_ADDR_FULL_RE = re.compile(
+    r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$"
+)
+_PCI_ADDR_SHORT_RE = re.compile(r"^[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$")
+
+
+def normalize_pci_address(raw: str, *, field_name: str = "pci") -> str:
+    """Validate and normalize a PCI BDF address to lowercase ``0000:bb:dd.f``."""
+    cleaned = raw.strip()
+    if _PCI_ADDR_FULL_RE.match(cleaned):
+        return cleaned.lower()
+    if _PCI_ADDR_SHORT_RE.match(cleaned):
+        return f"0000:{cleaned.lower()}"
+    raise ValidationError(
+        f"{field_name} '{raw}' は PCI アドレス形式（例: 0000:01:00.0）である必要があります"
+    )
 
 
 def normalize_mac(raw: str) -> str:
@@ -104,6 +120,7 @@ class NodeDef:
     allow_flavors: tuple[str, ...] = ()
     pci_devices: tuple[str, ...] = ()
     power_limit_watts: dict[str, int] = field(default_factory=dict[str, int])
+    desktop_display_pci: str | None = None
     retire: bool = False
 
 
@@ -200,6 +217,11 @@ class MachinesConfig:
                     "allow_flavors": list(n.allow_flavors),
                     "pci_devices": list(n.pci_devices),
                     "power_limit_watts": dict(n.power_limit_watts),
+                    **(
+                        {"desktop_display_pci": n.desktop_display_pci}
+                        if n.desktop_display_pci is not None
+                        else {}
+                    ),
                     "retire": n.retire,
                 }
                 for name, n in self.nodes.items()
@@ -478,6 +500,15 @@ def parse_machines_data(raw: Mapping[str, object]) -> MachinesConfig:
                     minimum=1,
                 )
 
+        desktop_display_pci: str | None = None
+        if "desktop_display_pci" in spec and spec["desktop_display_pci"] is not None:
+            raw_display_pci = _require_str(
+                spec["desktop_display_pci"], f"nodes.{name}.desktop_display_pci"
+            )
+            desktop_display_pci = normalize_pci_address(
+                raw_display_pci, field_name=f"nodes.{name}.desktop_display_pci"
+            )
+
         retire = False
         if "retire" in spec and spec["retire"] is not None:
             retire = _require_bool(spec["retire"], f"nodes.{name}.retire")
@@ -492,6 +523,7 @@ def parse_machines_data(raw: Mapping[str, object]) -> MachinesConfig:
             allow_flavors=tuple(allow_flavors_list),
             pci_devices=tuple(pci_devices_list),
             power_limit_watts=power_limit_watts_map,
+            desktop_display_pci=desktop_display_pci,
             retire=retire,
         )
 

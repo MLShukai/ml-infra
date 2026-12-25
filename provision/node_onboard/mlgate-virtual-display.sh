@@ -7,6 +7,7 @@ set -euo pipefail
 #   /usr/local/sbin/mlgate-virtual-display
 
 python3 - <<'PYEOF'
+import json
 import os
 import re
 import subprocess
@@ -18,6 +19,9 @@ drm_sysfs = Path(os.environ.get("MLGATE_DRM_SYSFS", "/sys/class/drm"))
 dri_debugfs = Path(os.environ.get("MLGATE_DRI_DEBUGFS", "/sys/kernel/debug/dri"))
 edid_path = Path(
     os.environ.get("MLGATE_EDID_PATH", "/usr/lib/firmware/edid/mlgate-1920x1080.bin")
+)
+display_gpu_cfg = Path(
+    os.environ.get("MLGATE_DISPLAY_GPU_CONFIG", "/etc/mlgate/display-gpu.json")
 )
 
 
@@ -137,6 +141,31 @@ def connector_priority(name: str) -> tuple[int, str]:
     return (2, name)
 
 
+def card_pci_address(card_dir: Path) -> str | None:
+    dev_link = card_dir / "device"
+    if not dev_link.exists():
+        return None
+    try:
+        return os.path.basename(os.path.realpath(dev_link)).lower()
+    except OSError:
+        return None
+
+
+def load_target_pci_address() -> str | None:
+    if not display_gpu_cfg.is_file():
+        return None
+    try:
+        loaded = json.loads(display_gpu_cfg.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    raw = loaded.get("pci_address")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip().lower()
+    return None
+
+
 def card_sort_key(card_dir: Path) -> tuple[int, int]:
     match = re.fullmatch(r"card(\d+)", card_dir.name)
     card_num = int(match.group(1)) if match else 9999
@@ -152,30 +181,77 @@ def card_sort_key(card_dir: Path) -> tuple[int, int]:
 
 edid_bytes = ensure_edid_file()
 ensure_debugfs()
+target_pci = load_target_pci_address()
 
 if not drm_sysfs.is_dir():
     raise SystemExit(f"DRM sysfs directory not found: {drm_sysfs}")
 
 # Wait briefly for DRM card connectors to appear during early boot.
+def _list_cards() -> list[Path]:
+    found = [
+        p
+        for p in drm_sysfs.iterdir()
+        if p.is_dir() and re.fullmatch(r"card\d+", p.name)
+    ]
+    found.sort(key=card_sort_key)
+    return found
+
+
+def _has_connectors(card_names: set[str]) -> bool:
+    for status_path in drm_sysfs.glob("card*-*/status"):
+        card_name = status_path.parent.name.split("-", 1)[0]
+        if card_name in card_names:
+            return True
+    return False
+
+
 for _ in range(10):
-    if any(drm_sysfs.glob("card*-*/status")):
+    all_cards = _list_cards()
+    if target_pci is not None:
+        matched_names = {c.name for c in all_cards if card_pci_address(c) == target_pci}
+        if matched_names and _has_connectors(matched_names):
+            break
+    elif any(drm_sysfs.glob("card*-*/status")):
         break
     time.sleep(0.5)
 
+all_cards = _list_cards()
+if target_pci is not None:
+    cards = [c for c in all_cards if card_pci_address(c) == target_pci]
+    if not cards:
+        print(
+            f"Failed to enable virtual DRM display: designated display GPU PCI '{target_pci}' not found under {drm_sysfs}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    # Reset any stale forced virtual display on non-target cards (e.g. from first boot
+    # before display-gpu.json was written) back to hardware detection.
+    target_names = {c.name for c in cards}
+    for status_path in sorted(drm_sysfs.glob("card*-*/status")):
+        card_name = status_path.parent.name.split("-", 1)[0]
+        if card_name in target_names:
+            continue
+        try:
+            if status_path.read_text(encoding="utf-8").strip() in {"connected", "on"}:
+                status_path.write_text("detect\n", encoding="utf-8")
+        except OSError:
+            pass
+else:
+    cards = all_cards
+
+allowed_card_names = {c.name for c in cards}
+
 for status_path in sorted(drm_sysfs.glob("card*-*/status")):
+    conn_dir_name = status_path.parent.name
+    card_name = conn_dir_name.split("-", 1)[0]
+    if card_name not in allowed_card_names:
+        continue
     try:
         if status_path.read_text(encoding="utf-8").strip() == "connected":
-            print(f"already_connected:{status_path.parent.name}")
+            print(f"already_connected:{conn_dir_name}")
             raise SystemExit(0)
     except OSError:
         continue
-
-cards = [
-    p
-    for p in drm_sysfs.iterdir()
-    if p.is_dir() and re.fullmatch(r"card\d+", p.name)
-]
-cards.sort(key=card_sort_key)
 
 last_error = "no suitable DRM connector found"
 for card_dir in cards:

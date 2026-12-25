@@ -59,6 +59,7 @@ def _node_spec_changed(existing: Node, spec: NodeDef) -> bool:
         or existing.allow_flavors != spec.allow_flavors
         or existing.pci_devices != spec.pci_devices
         or existing.power_limit_watts != spec.power_limit_watts
+        or existing.desktop_display_pci != spec.desktop_display_pci
     )
 
 
@@ -184,6 +185,7 @@ async def sync_machines_from_yaml(
                     allow_flavors=spec.allow_flavors,
                     pci_devices=spec.pci_devices,
                     power_limit_watts=dict(spec.power_limit_watts),
+                    desktop_display_pci=spec.desktop_display_pci,
                 )
             )
             added.append(name)
@@ -219,6 +221,7 @@ async def sync_machines_from_yaml(
                     allow_flavors=spec.allow_flavors,
                     pci_devices=spec.pci_devices,
                     power_limit_watts=dict(spec.power_limit_watts),
+                    desktop_display_pci=spec.desktop_display_pci,
                 )
             )
             updated.append(name)
@@ -440,6 +443,7 @@ def _node_def_for_node(node: Node, machines_cfg: MachinesConfig) -> NodeDef:
         allow_flavors=node.allow_flavors,
         pci_devices=node.pci_devices,
         power_limit_watts=dict(node.power_limit_watts),
+        desktop_display_pci=node.desktop_display_pci,
     )
 
 

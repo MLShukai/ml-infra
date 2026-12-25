@@ -18,7 +18,7 @@
 | `image` 指定 | Proxmox 上のテンプレート名（予約 VMID） | 中身 |
 |---|---|---|
 | **`default`（既定）** | `tpl-debian-default-nvidia`（`9001`）<br>`tpl-debian-default-amd`（`9011`） | Debian 13 Generic Cloud Image に GPU ドライバ（`nvidia-smi` または `amd-smi` / `rocm-smi` が通る状態）、GPU 電力制限ヘルパー（`mlgate-gpu-power-limit`）、Docker Engine（GPU ランタイム設定済み）、`uv` 等の最小限の CLI ツールを入れたもの。**PyTorch などの上位ライブラリは入れない** |
-| **`desktop`** | `tpl-debian-desktop-nvidia`（`9002`）<br>`tpl-debian-desktop-amd`（`9012`） | `default` の上に GNOME（Wayland）、仮想モニター EDID、GNOME Remote Desktop（RDP）、Sunshine を追加したもの（`11_remote_desktop.md`） |
+| **`desktop`** | `tpl-debian-desktop-nvidia`（`9002`）<br>`tpl-debian-desktop-amd`（`9012`） | `default` の上に GNOME（Wayland）、仮想モニター EDID、GNOME Remote Desktop（RDP）、Sunshine、AMD iGPU 補助表示用の `firmware-amd-graphics`・`mesa-va-drivers`・`mesa-vulkan-drivers`、およびシャットダウン時 `amdgpu` クリーン解除ユニット（`mlgate-amdgpu-unbind.service`）を追加したもの（`11_remote_desktop.md`） |
 
 ※ 全 VM で GPU 電力制限と監視を確実に適用するため、ドライバ未導入の `raw` イメージ（旧 `9000`）は廃止した。
 

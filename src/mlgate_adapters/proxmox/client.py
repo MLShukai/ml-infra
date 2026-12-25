@@ -14,7 +14,7 @@ import httpx
 
 from mlgate_adapters.proxmox.tokens import PveNodeToken, PveTokenStore
 from mlgate_core.errors import ExternalServiceError
-from mlgate_core.machines import ExtraPoolDef, ExtraPoolName, FlavorDef
+from mlgate_core.machines import ExtraPoolDef, ExtraPoolName, FlavorDef, GpuTypeDef
 from mlgate_core.types import (
     DesktopCredentials,
     GpuPowerLimitCheckResult,
@@ -41,8 +41,10 @@ _PCI_MAPPING_ID_UNSAFE_RE = re.compile(r"[^a-z0-9]+")
 _TRACKED_STORAGE_POOLS: frozenset[str] = frozenset({"local-zfs", "fast", "hdd"})
 _PCI_BRIDGE_CLASS_PREFIX = "0x0604"
 _PCI_DISPLAY_CLASS_PREFIX = "0x03"
+_PCI_AUDIO_CLASS_PREFIX = "0x0403"
 _EXCLUDED_VGA_VENDORS: frozenset[str] = frozenset({"0x1a03", "0x102b"})
 _GPU_VENDORS: frozenset[str] = frozenset({"0x10de", "0x1002"})
+_VENDOR_HEX_BY_NAME: dict[str, str] = {"nvidia": "0x10de", "amd": "0x1002"}
 _CLOUD_INIT_SSH_SCRIPT = (
     'u="$1"\n'
     'home=$(getent passwd "$u" | cut -d: -f6)\n'
@@ -1123,10 +1125,17 @@ class HttpxProxmoxHypervisor:
         *,
         vmid: int,
         username: str,
+        display_gpu_index: int | None = None,
     ) -> DesktopCredentials:
         """Sync desktop init scripts and issue fresh temporary credentials via QGA."""
         password = secrets.token_urlsafe(16)
-        payload = json.dumps({"username": username, "password": password})
+        payload_dict: dict[str, object] = {
+            "username": username,
+            "password": password,
+        }
+        if display_gpu_index is not None:
+            payload_dict["display_gpu_index"] = display_gpu_index
+        payload = json.dumps(payload_dict)
 
         async with self._open_client(node) as client:
             await self._wait_for_qga(client, node.name, vmid)
@@ -1327,8 +1336,10 @@ class HttpxProxmoxHypervisor:
         node: Node,
         *,
         pci_devices: tuple[str, ...] = (),
+        desktop_display_pci: str | None = None,
+        gpu_types: Mapping[str, GpuTypeDef] | None = None,
     ) -> NodeInventory:
-        """Probe CPU cores, RAM, PCI GPUs, and IOMMU group isolation."""
+        """Probe CPU cores, RAM, PCI GPUs, optional display GPU, and IOMMU isolation."""
         async with self._open_client(node) as client:
             status_data = await self._request_data(
                 client, "GET", f"/nodes/{node.name}/status"
@@ -1367,6 +1378,21 @@ class HttpxProxmoxHypervisor:
         ]
 
         allowed_pci = {_normalize_pci_addr(p) for p in pci_devices}
+        raw_display_pci = desktop_display_pci or node.desktop_display_pci
+        target_display_pci = (
+            _normalize_pci_addr(raw_display_pci) if raw_display_pci else None
+        )
+        expected_compute_vendors: frozenset[str] = _GPU_VENDORS
+        if gpu_types is not None and node.gpus:
+            resolved_vendors = {
+                _VENDOR_HEX_BY_NAME[gpu_types[gt].vendor]
+                for gt in node.gpus
+                if gt in gpu_types and gpu_types[gt].vendor in _VENDOR_HEX_BY_NAME
+            }
+            if resolved_vendors:
+                expected_compute_vendors = frozenset(resolved_vendors)
+
+        display_entry: Mapping[str, object] | None = None
         gpu_entries: list[Mapping[str, object]] = []
         for entry in all_pci:
             raw_id = entry.get("id")
@@ -1387,25 +1413,48 @@ class HttpxProxmoxHypervisor:
             ):
                 continue
 
+            if not pci_class.startswith(_PCI_DISPLAY_CLASS_PREFIX):
+                continue
+
+            if target_display_pci is not None and norm_id == target_display_pci:
+                display_entry = entry
+
             if allowed_pci:
                 if norm_id not in allowed_pci:
                     continue
-                if not pci_class.startswith(_PCI_DISPLAY_CLASS_PREFIX):
-                    continue
             else:
-                if not pci_class.startswith(_PCI_DISPLAY_CLASS_PREFIX):
-                    continue
-                if vendor and vendor not in _GPU_VENDORS:
+                if vendor and vendor not in expected_compute_vendors:
                     continue
 
             gpu_entries.append(entry)
+
+        # When desktop_display_pci is an auxiliary GPU (e.g. Ryzen 8700G iGPU alongside
+        # a compute dGPU), exclude it from compute gpu_entries so it is not counted
+        # against node.gpus.
+        expected_compute_total = sum(node.gpus.values())
+        if (
+            target_display_pci is not None
+            and not allowed_pci
+            and expected_compute_total > 0
+            and len(gpu_entries) > expected_compute_total
+        ):
+            gpu_entries = [
+                e
+                for e in gpu_entries
+                if _normalize_pci_addr(str(e.get("id") or "")) != target_display_pci
+            ]
 
         gpu_entries.sort(key=lambda e: _normalize_pci_addr(str(e.get("id") or "")))
 
         assigned_counts: dict[str, int] = {}
         gpus: list[NodeGpuInfo] = []
-        gpu_slots_by_group: dict[int, set[str]] = {}
+        # Map IOMMU group -> allowed (pci_slot, vendor_hex) pairs. Checking vendor +
+        # display/audio class prevents APU multi-function siblings (e.g. AMD 1022 USB
+        # xHCI / PSP on the same slot as a 1002 iGPU) from bypassing isolation checks.
+        allowed_group_peers: dict[int, set[tuple[str, str]]] = {}
+        compute_groups: set[int] = set()
         iommu_isolated = True
+        desktop_display_gpu: NodeGpuInfo | None = None
 
         for idx, entry in enumerate(gpu_entries):
             pci_addr = str(entry.get("id") or "").strip()
@@ -1429,26 +1478,62 @@ class HttpxProxmoxHypervisor:
                 if isinstance(raw_vram, int) and not isinstance(raw_vram, bool)
                 else 0
             )
-            gpus.append(
-                NodeGpuInfo(
-                    gpu_id=f"gpu-{idx}",
-                    gpu_type=gpu_type,
-                    pci_address=pci_addr,
-                    iommu_group=iommu_group,
-                    vram_gb=vram_gb,
-                )
+            info = NodeGpuInfo(
+                gpu_id=f"gpu-{idx}",
+                gpu_type=gpu_type,
+                pci_address=pci_addr,
+                iommu_group=iommu_group,
+                vram_gb=vram_gb,
             )
-            gpu_slots_by_group.setdefault(iommu_group, set()).add(_pci_slot(pci_addr))
+            gpus.append(info)
+            if (
+                target_display_pci is not None
+                and _normalize_pci_addr(pci_addr) == target_display_pci
+            ):
+                desktop_display_gpu = info
+            compute_groups.add(iommu_group)
+            allowed_group_peers.setdefault(iommu_group, set()).add(
+                (_pci_slot(pci_addr), vendor)
+            )
+
+        if desktop_display_gpu is None and display_entry is not None:
+            pci_addr = str(display_entry.get("id") or "").strip()
+            vendor = str(display_entry.get("vendor") or "").lower()
+            raw_iommu = display_entry.get("iommugroup")
+            iommu_group = (
+                raw_iommu
+                if isinstance(raw_iommu, int) and not isinstance(raw_iommu, bool)
+                else -1
+            )
+            if iommu_group < 0 or iommu_group in compute_groups:
+                iommu_isolated = False
+            aux_type = (
+                "amd-igpu"
+                if vendor == "0x1002"
+                else "intel-igpu"
+                if vendor == "0x8086"
+                else "display-gpu"
+            )
+            desktop_display_gpu = NodeGpuInfo(
+                gpu_id="display-0",
+                gpu_type=aux_type,
+                pci_address=pci_addr,
+                iommu_group=iommu_group,
+                vram_gb=0,
+            )
+            allowed_group_peers.setdefault(iommu_group, set()).add(
+                (_pci_slot(pci_addr), vendor)
+            )
 
         # Verify GPU IOMMU groups are valid and contain no unrelated non-bridge
         # devices; multiple GPUs sharing a group is valid for full-set nodes
         # (validated against allow_flavors during onboarding).
-        if iommu_isolated and gpu_slots_by_group:
+        if iommu_isolated and allowed_group_peers:
             for entry in all_pci:
                 raw_iommu = entry.get("iommugroup")
                 if not isinstance(raw_iommu, int) or isinstance(raw_iommu, bool):
                     continue
-                if raw_iommu not in gpu_slots_by_group:
+                if raw_iommu not in allowed_group_peers:
                     continue
                 pci_class = str(entry.get("class") or "").lower()
                 if pci_class.startswith(_PCI_BRIDGE_CLASS_PREFIX):
@@ -1456,7 +1541,14 @@ class HttpxProxmoxHypervisor:
                 raw_id = entry.get("id")
                 if not isinstance(raw_id, str):
                     continue
-                if _pci_slot(raw_id) not in gpu_slots_by_group[raw_iommu]:
+                vendor = str(entry.get("vendor") or "").lower()
+                slot = _pci_slot(raw_id)
+                is_gpu_or_audio = pci_class.startswith(
+                    _PCI_DISPLAY_CLASS_PREFIX
+                ) or pci_class.startswith(_PCI_AUDIO_CLASS_PREFIX)
+                if not (
+                    is_gpu_or_audio and (slot, vendor) in allowed_group_peers[raw_iommu]
+                ):
                     iommu_isolated = False
                     break
 
@@ -1465,4 +1557,5 @@ class HttpxProxmoxHypervisor:
             ram_gb=ram_gb,
             gpus=tuple(gpus),
             iommu_isolated=iommu_isolated,
+            desktop_display_gpu=desktop_display_gpu,
         )

@@ -40,6 +40,14 @@ nodes:
   #     hdd: { device: "/dev/disk/by-id/ata-10tb-...", kind: lvmthin, vm_quota_gb: 2000 }
   #   allow_flavors: [4060-2]
   #   gpus: { rtx-4060: 2 }
+  #   desktop_display_pci: "0000:05:00.0" # PCIe x4 slot card used for desktop display (x8 card stays cuda:0)
+  #
+  # pve-5070ti-a:
+  #   ip: 192.168.200.25
+  #   mac: "aa:bb:cc:dd:ee:05"
+  #   install_disk: "/dev/disk/by-id/nvme-..."
+  #   gpus: { rtx-5070ti: 1 }
+  #   desktop_display_pci: "0000:c6:00.0" # Ryzen 8700G iGPU: attached only on image:desktop (5070 Ti stays compute-only)
   #
   # pve-4090-a:
   #   ip: 192.168.200.26

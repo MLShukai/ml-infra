@@ -21,6 +21,7 @@ from provision.node_onboard.scripts import (
     load_gpu_power_limit_script,
     load_guest_init_script,
     load_virtual_display_script,
+    render_amdgpu_unbind_service,
     render_cloud_init_disable_default_user,
     render_gpu_metrics_service,
     render_gpu_metrics_timer,
@@ -297,14 +298,15 @@ def _render_customize_script(spec: TemplateSpec) -> str:
                 "apt-get install -y --no-install-recommends "
                 "gdm3 gnome-session gnome-shell nautilus gnome-terminal "
                 "gnome-remote-desktop gnome-keyring firefox-esr openssl "
-                "libcap2-bin dconf-cli libgl1:i386",
+                "libcap2-bin dconf-cli libgl1:i386 "
+                "firmware-amd-graphics mesa-va-drivers mesa-vulkan-drivers",
                 'SUNSHINE_URL="$(curl -fsSL https://api.github.com/repos/LizardByte/Sunshine/releases/latest '
                 "| jq -r '.assets[] | select(.name | test(\"debian[-]?trixie[_-]amd64\\\\.deb$\")) | .browser_download_url' "
                 '| head -n 1)" '
                 '&& [ -n "$SUNSHINE_URL" ] '
                 '&& curl -fsSL -o /tmp/sunshine.deb "$SUNSHINE_URL" '
                 "&& apt-get install -y /tmp/sunshine.deb && rm -f /tmp/sunshine.deb",
-                "systemctl enable mlgate-virtual-display.service",
+                "systemctl enable mlgate-virtual-display.service mlgate-amdgpu-unbind.service",
             ]
         )
 
@@ -340,6 +342,12 @@ async def _stage_host_assets(runner: SshRunner) -> None:
         runner,
         f"{_STAGE_DIR}/mlgate-virtual-display.service",
         render_virtual_display_service(),
+        mode="0644",
+    )
+    await write_remote_file(
+        runner,
+        f"{_STAGE_DIR}/mlgate-amdgpu-unbind.service",
+        render_amdgpu_unbind_service(),
         mode="0644",
     )
     await write_remote_file(
@@ -456,6 +464,8 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
                 f"{_STAGE_DIR}/mlgate-virtual-display:/usr/local/sbin",
                 "--copy-in",
                 f"{_STAGE_DIR}/mlgate-virtual-display.service:/etc/systemd/system",
+                "--copy-in",
+                f"{_STAGE_DIR}/mlgate-amdgpu-unbind.service:/etc/systemd/system",
             ]
         )
     virt_cmd.extend(["--run", shlex.quote(customize_script)])
