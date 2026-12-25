@@ -83,7 +83,7 @@
 ### リスクと軽減策
 
 - **リスク**: `nvidia-drm modeset=0` 時に `/sys/class/drm` から NVIDIA カードが消えてインデックスがずれる
-  - **対策**: ゲスト側の `display_gpu_index` 解決は `/sys/class/drm` ではなく `/sys/bus/pci/devices/`（PCI class `0x03*`）を BDF 昇順で列挙して行い、解決後の PCI アドレスで DRM/udev/renderD を特定する
+  - **対策**: ゲスト側の `display_gpu_index` 解決は `/sys/class/drm` ではなく `/sys/bus/pci/devices/`（PCI class `0x03*`）を BDF 昇順で列挙して行い、解決後の PCI アドレスで DRM / udev / render ノードを特定する
 - **リスク**: `desktop` テンプレートのサイズ・QGA 60 KiB 上限
   - **対策**: 既存の `test_guest_init_script_fits_proxmox_qga_file_write_limit` で全スクリプトの base64 60 KiB 以内を検証する
 - **リスク**: Ryzen 8700G 実機で VBIOS ROM（`romfile=`）が必要になる可能性
@@ -92,7 +92,7 @@
 ## 段階 2〜3: テスト実装・機能実装
 
 - テストを先行追加し（red 確認）、`src/mlgate_core/`・`src/mlgate_adapters/`・`provision/node_onboard/` を実装して `just run` を green 化。
-- `codespell` の `renderD` 誤検知を文字列連結で回避し、`mlgate-desktop-init.sh` の JSON stdin 引数（`${DISPLAY_IDX_FILE:-}`）で既存テストとの互換性を保持。
+- `codespell` の DRM render ノード接頭辞に対する誤検知を文字列連結で回避し、`mlgate-desktop-init.sh` の JSON stdin 引数（`${DISPLAY_IDX_FILE:-}`）で既存テストとの互換性を保持。
 
 ## 段階 4: リファクタリング・`code-reviewer` レビュー対応
 
