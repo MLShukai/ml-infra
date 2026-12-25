@@ -81,7 +81,7 @@ flavors:
   # 4090-2: { gpus: { rtx-4090: 2 }, vcpus: 16, ram_gb: 128, disk_gb: 200 }
   # 4090-4: { gpus: { rtx-4090: 4 }, vcpus: 32, ram_gb: 256, disk_gb: 300 }
   # 4090-6: { gpus: { rtx-4090: 6 }, vcpus: 48, ram_gb: 384, disk_gb: 400 }
-  4060-1: { gpus: { rtx-4060: 1 }, vcpus: 32, ram_gb: 48, disk_gb: 120 }
+  4060-1: { gpus: { rtx-4060: 1 }, vcpus: 32, ram_gb: 56, disk_gb: 120 }
   5070ti-1: { gpus: { rtx-5070ti: 1 }, vcpus: 16, ram_gb: 48, disk_gb: 120 }
   3070-1: { gpus: { rtx-3070: 1 }, vcpus: 8, ram_gb: 7, disk_gb: 120 }
   3070-2: { gpus: { rtx-3070: 2 }, vcpus: 16, ram_gb: 14, disk_gb: 120 }
