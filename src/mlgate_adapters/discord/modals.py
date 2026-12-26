@@ -5,6 +5,7 @@ from typing import Self, override
 
 import discord
 
+from mlgate_adapters.discord.error_alert import notify_user_command_error
 from mlgate_adapters.discord.translator import (
     actor_from_interaction,
     send_interaction_message,
@@ -61,6 +62,7 @@ class RegisterModal(discord.ui.Modal, title="利用者登録 (/register)"):
         if not interaction.response.is_done():
             await interaction.response.defer(ephemeral=True, thinking=True)
         actor = actor_from_interaction(interaction, self._runtime.settings)
+        caught: Exception | None = None
         try:
             async with self._runtime.mutation_lock:
                 result = await register(
@@ -80,11 +82,27 @@ class RegisterModal(discord.ui.Modal, title="利用者登録 (/register)"):
                 result, env_tag=self._runtime.settings.env_tag
             )
         except MlgateError as exc:
+            caught = exc
             reply = render_error(str(exc), env_tag=self._runtime.settings.env_tag)
         except Exception as exc:
+            caught = exc
             _LOGGER.exception("RegisterModal submission failed")
             reply = render_error(
                 f"利用者登録中にエラーが発生しました: {exc}",
                 env_tag=self._runtime.settings.env_tag,
             )
-        await send_interaction_message(interaction, reply)
+        try:
+            await send_interaction_message(interaction, reply)
+        finally:
+            if caught is not None:
+                await notify_user_command_error(
+                    self._runtime,
+                    interaction,
+                    caught,
+                    command="/register",
+                    arguments={
+                        "username": self.username.value,
+                        "ts_email": self.ts_email.value,
+                        "ssh_keys": self.ssh_keys.value,
+                    },
+                )

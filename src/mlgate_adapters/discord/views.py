@@ -8,6 +8,7 @@ from typing import Any, Self, cast, override
 
 import discord
 
+from mlgate_adapters.discord.error_alert import notify_user_command_error
 from mlgate_adapters.discord.translator import (
     actor_from_interaction,
     edit_interaction_message,
@@ -117,6 +118,9 @@ async def _handle_view_error(
         await send_interaction_message(interaction, msg)
     except (discord.HTTPException, discord.NotFound):
         pass
+    await notify_user_command_error(
+        runtime, interaction, error, command="Discord UI 操作"
+    )
 
 
 class ConfirmView(discord.ui.View):
@@ -132,12 +136,18 @@ class ConfirmView(discord.ui.View):
         timeout: float = 60.0,
         confirm_custom_id: str = "confirm:execute",
         cancel_custom_id: str = "confirm:cancel",
+        runtime: RuntimeContainer | None = None,
+        command: str | None = None,
+        arguments: Mapping[str, object] | None = None,
     ) -> None:
         super().__init__(timeout=timeout)
         self._author_id = str(author_id)
         self._on_confirm = on_confirm
         self._mutation_lock = mutation_lock
         self._env_tag = env_tag
+        self._runtime = runtime
+        self._command = command
+        self._arguments = arguments
         self._message: discord.InteractionMessage | None = None
 
         self._confirm_button: discord.ui.Button[Self] = discord.ui.Button(
@@ -191,6 +201,7 @@ class ConfirmView(discord.ui.View):
             await interaction.response.defer()
         self._disable_all()
         self.stop()
+        caught: Exception | None = None
         try:
             if self._mutation_lock is not None:
                 async with self._mutation_lock:
@@ -198,13 +209,25 @@ class ConfirmView(discord.ui.View):
             else:
                 reply = await self._on_confirm()
         except MlgateError as exc:
+            caught = exc
             reply = render_error(str(exc), env_tag=self._env_tag)
         except Exception as exc:
+            caught = exc
             _LOGGER.exception("ConfirmView execution failed")
             reply = render_error(
                 f"処理中にエラーが発生しました: {exc}", env_tag=self._env_tag
             )
-        await edit_interaction_message(interaction, reply, clear_view=True)
+        try:
+            await edit_interaction_message(interaction, reply, clear_view=True)
+        finally:
+            if caught is not None and self._runtime is not None:
+                await notify_user_command_error(
+                    self._runtime,
+                    interaction,
+                    caught,
+                    command=self._command,
+                    arguments=self._arguments,
+                )
 
     async def _handle_cancel(self, interaction: discord.Interaction) -> None:
         if not self._is_author(interaction):
@@ -264,22 +287,40 @@ async def _handle_status_button(
             )
             reply = render_status_list(status_res, env_tag=runtime.settings.env_tag)
     except MlgateError as exc:
-        await edit_interaction_message(
-            interaction,
-            render_error(str(exc), env_tag=runtime.settings.env_tag),
-            clear_view=True,
-        )
+        try:
+            await edit_interaction_message(
+                interaction,
+                render_error(str(exc), env_tag=runtime.settings.env_tag),
+                clear_view=True,
+            )
+        finally:
+            await notify_user_command_error(
+                runtime,
+                interaction,
+                exc,
+                command="/status",
+                arguments={"custom_id": custom_id},
+            )
         return
     except Exception as exc:
         _LOGGER.exception("Status refresh failed")
-        await edit_interaction_message(
-            interaction,
-            render_error(
-                f"ステータス更新に失敗しました: {exc}",
-                env_tag=runtime.settings.env_tag,
-            ),
-            clear_view=True,
-        )
+        try:
+            await edit_interaction_message(
+                interaction,
+                render_error(
+                    f"ステータス更新に失敗しました: {exc}",
+                    env_tag=runtime.settings.env_tag,
+                ),
+                clear_view=True,
+            )
+        finally:
+            await notify_user_command_error(
+                runtime,
+                interaction,
+                exc,
+                command="/status",
+                arguments={"custom_id": custom_id},
+            )
         return
 
     new_view = StatusRefreshView(runtime, reply)
@@ -307,22 +348,40 @@ async def _handle_status_select(
         )
         reply = render_status_detail(detail, env_tag=runtime.settings.env_tag)
     except MlgateError as exc:
-        await edit_interaction_message(
-            interaction,
-            render_error(str(exc), env_tag=runtime.settings.env_tag),
-            clear_view=True,
-        )
+        try:
+            await edit_interaction_message(
+                interaction,
+                render_error(str(exc), env_tag=runtime.settings.env_tag),
+                clear_view=True,
+            )
+        finally:
+            await notify_user_command_error(
+                runtime,
+                interaction,
+                exc,
+                command="/status",
+                arguments={"node": values[0]},
+            )
         return
     except Exception as exc:
         _LOGGER.exception("Status detail select failed")
-        await edit_interaction_message(
-            interaction,
-            render_error(
-                f"ノード詳細の取得に失敗しました: {exc}",
-                env_tag=runtime.settings.env_tag,
-            ),
-            clear_view=True,
-        )
+        try:
+            await edit_interaction_message(
+                interaction,
+                render_error(
+                    f"ノード詳細の取得に失敗しました: {exc}",
+                    env_tag=runtime.settings.env_tag,
+                ),
+                clear_view=True,
+            )
+        finally:
+            await notify_user_command_error(
+                runtime,
+                interaction,
+                exc,
+                command="/status",
+                arguments={"node": values[0]},
+            )
         return
 
     new_view = StatusRefreshView(runtime, reply)
@@ -568,18 +627,29 @@ async def _reply_board_mine(
         )
         reply = render_status_list(result, env_tag=runtime.settings.env_tag)
     except MlgateError as exc:
-        await send_interaction_message(
-            interaction, render_error(str(exc), env_tag=runtime.settings.env_tag)
-        )
+        try:
+            await send_interaction_message(
+                interaction, render_error(str(exc), env_tag=runtime.settings.env_tag)
+            )
+        finally:
+            await notify_user_command_error(
+                runtime, interaction, exc, command="#ml-status (自分の VM)"
+            )
         return
     except Exception as exc:
         _LOGGER.exception("Board mine query failed")
-        await send_interaction_message(
-            interaction,
-            render_error(
-                f"VM 一覧の取得に失敗しました: {exc}", env_tag=runtime.settings.env_tag
-            ),
-        )
+        try:
+            await send_interaction_message(
+                interaction,
+                render_error(
+                    f"VM 一覧の取得に失敗しました: {exc}",
+                    env_tag=runtime.settings.env_tag,
+                ),
+            )
+        finally:
+            await notify_user_command_error(
+                runtime, interaction, exc, command="#ml-status (自分の VM)"
+            )
         return
 
     await send_interaction_message(
@@ -606,19 +676,37 @@ async def _reply_board_detail(
         )
         reply = render_status_detail(detail, env_tag=runtime.settings.env_tag)
     except MlgateError as exc:
-        await send_interaction_message(
-            interaction, render_error(str(exc), env_tag=runtime.settings.env_tag)
-        )
+        try:
+            await send_interaction_message(
+                interaction, render_error(str(exc), env_tag=runtime.settings.env_tag)
+            )
+        finally:
+            await notify_user_command_error(
+                runtime,
+                interaction,
+                exc,
+                command="#ml-status (ノード詳細)",
+                arguments={"node": node_name},
+            )
         return
     except Exception as exc:
         _LOGGER.exception("Board node detail query failed")
-        await send_interaction_message(
-            interaction,
-            render_error(
-                f"ノード詳細の取得に失敗しました: {exc}",
-                env_tag=runtime.settings.env_tag,
-            ),
-        )
+        try:
+            await send_interaction_message(
+                interaction,
+                render_error(
+                    f"ノード詳細の取得に失敗しました: {exc}",
+                    env_tag=runtime.settings.env_tag,
+                ),
+            )
+        finally:
+            await notify_user_command_error(
+                runtime,
+                interaction,
+                exc,
+                command="#ml-status (ノード詳細)",
+                arguments={"node": node_name},
+            )
         return
 
     await send_interaction_message(

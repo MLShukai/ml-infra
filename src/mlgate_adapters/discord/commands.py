@@ -7,6 +7,7 @@ from typing import Literal
 import discord
 from discord import app_commands
 
+from mlgate_adapters.discord.error_alert import notify_user_command_error
 from mlgate_adapters.discord.modals import RegisterModal
 from mlgate_adapters.discord.translator import (
     actor_from_interaction,
@@ -16,6 +17,7 @@ from mlgate_adapters.discord.views import ConfirmView, StatusRefreshView
 from mlgate_adapters.runtime import RuntimeContainer
 from mlgate_core.errors import (
     ConflictError,
+    ExternalServiceError,
     MlgateError,
     NotFoundError,
     PermissionDeniedError,
@@ -79,6 +81,7 @@ async def _run_ephemeral(
     runtime: RuntimeContainer,
     action: Callable[[], Awaitable[DiscordMessage]],
     *,
+    command: str | None = None,
     locked: bool = False,
     view_for_message: Callable[[DiscordMessage], discord.ui.View] | None = None,
 ) -> None:
@@ -91,20 +94,30 @@ async def _run_ephemeral(
         else:
             msg = await action()
     except MlgateError as exc:
-        await send_interaction_message(
-            interaction,
-            render_error(str(exc), env_tag=runtime.settings.env_tag),
-        )
+        if isinstance(exc, ExternalServiceError):
+            _LOGGER.warning(
+                "External service error in %s: %s", command or "command", exc
+            )
+        try:
+            await send_interaction_message(
+                interaction,
+                render_error(str(exc), env_tag=runtime.settings.env_tag),
+            )
+        finally:
+            await notify_user_command_error(runtime, interaction, exc, command=command)
         return
     except Exception as exc:
         _LOGGER.exception("Discord command handler failed")
-        await send_interaction_message(
-            interaction,
-            render_error(
-                f"コマンド処理中にエラーが発生しました: {exc}",
-                env_tag=runtime.settings.env_tag,
-            ),
-        )
+        try:
+            await send_interaction_message(
+                interaction,
+                render_error(
+                    f"コマンド処理中にエラーが発生しました: {exc}",
+                    env_tag=runtime.settings.env_tag,
+                ),
+            )
+        finally:
+            await notify_user_command_error(runtime, interaction, exc, command=command)
         return
 
     view = view_for_message(msg) if view_for_message is not None else None
@@ -220,12 +233,13 @@ def register_commands(
     async def cmd_register(interaction: discord.Interaction) -> None:
         actor = actor_from_interaction(interaction, runtime.settings)
         if not actor.has_user_role and not actor.has_admin_role:
+            exc = PermissionDeniedError("権限がありません（ml-user ロールが必要です）")
             await send_interaction_message(
                 interaction,
-                render_error(
-                    "権限がありません（ml-user ロールが必要です）",
-                    env_tag=runtime.settings.env_tag,
-                ),
+                render_error(str(exc), env_tag=runtime.settings.env_tag),
+            )
+            await notify_user_command_error(
+                runtime, interaction, exc, command="/register"
             )
             return
         existing = runtime.registry.get_user_by_discord_id(actor.discord_id)
@@ -234,12 +248,13 @@ def register_commands(
             and not existing.deleted
             and existing.delete_at is not None
         ):
+            exc = PermissionDeniedError("現在アカウント削除予定のため操作できません")
             await send_interaction_message(
                 interaction,
-                render_error(
-                    "現在アカウント削除予定のため操作できません",
-                    env_tag=runtime.settings.env_tag,
-                ),
+                render_error(str(exc), env_tag=runtime.settings.env_tag),
+            )
+            await notify_user_command_error(
+                runtime, interaction, exc, command="/register"
             )
             return
         default_username = (
@@ -279,7 +294,9 @@ def register_commands(
             )
             return render_add_keys_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/key add", locked=True
+        )
 
     @key_group.command(
         name="remove", description="SSH 公開鍵を削除します（最後の1本は削除不可）"
@@ -300,7 +317,9 @@ def register_commands(
             )
             return render_remove_key_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/key remove", locked=True
+        )
 
     @cmd_key_remove.autocomplete("fingerprint_or_id")
     async def ac_key_remove(
@@ -325,7 +344,9 @@ def register_commands(
             res = await list_keys(actor, registry=runtime.registry)
             return render_list_keys_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=False)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/key list", locked=False
+        )
 
     tree.add_command(key_group)
 
@@ -369,7 +390,9 @@ def register_commands(
             )
             return render_request_vm_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/request", locked=True
+        )
 
     @cmd_request.autocomplete("flavor")
     async def ac_request_flavor(
@@ -405,7 +428,9 @@ def register_commands(
             )
             return render_shutdown_vm_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/shutdown", locked=True
+        )
 
     @cmd_shutdown.autocomplete("vm")
     async def ac_shutdown_vm(
@@ -457,7 +482,9 @@ def register_commands(
             )
             return render_start_vm_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/start", locked=True
+        )
 
     @cmd_start.autocomplete("vm")
     async def ac_start_vm(
@@ -503,7 +530,9 @@ def register_commands(
             )
             return render_extend_vm_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/extend", locked=True
+        )
 
     @cmd_extend.autocomplete("vm")
     async def ac_extend_vm(
@@ -541,7 +570,9 @@ def register_commands(
             )
             return render_clone_vm_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/clone", locked=True
+        )
 
     @cmd_clone.autocomplete("source_vm")
     async def ac_clone_source(
@@ -575,7 +606,9 @@ def register_commands(
             )
             return render_rename_vm_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/rename", locked=True
+        )
 
     @cmd_rename.autocomplete("vm")
     async def ac_rename_vm(
@@ -617,6 +650,13 @@ def register_commands(
                 interaction,
                 render_error(str(exc), env_tag=runtime.settings.env_tag),
             )
+            await notify_user_command_error(
+                runtime,
+                interaction,
+                exc,
+                command="/destroy",
+                arguments={"vm": vm},
+            )
             return
 
         async def _confirm_destroy() -> DiscordMessage:
@@ -656,6 +696,9 @@ def register_commands(
             timeout=60.0,
             confirm_custom_id=confirm_id,
             cancel_custom_id=cancel_id,
+            runtime=runtime,
+            command="/destroy",
+            arguments={"vm": target_vm.name},
         )
         await send_interaction_message(interaction, prompt_msg, view=view)
         try:
@@ -699,7 +742,9 @@ def register_commands(
             )
             return render_desktop_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/desktop", locked=True
+        )
 
     @cmd_desktop.autocomplete("vm")
     async def ac_desktop_vm(
@@ -758,6 +803,7 @@ def register_commands(
             interaction,
             runtime,
             _action,
+            command="/status",
             locked=False,
             view_for_message=lambda msg: StatusRefreshView(runtime, msg),
         )
@@ -808,6 +854,13 @@ def register_commands(
                 interaction,
                 render_error(str(exc), env_tag=runtime.settings.env_tag),
             )
+            await notify_user_command_error(
+                runtime,
+                interaction,
+                exc,
+                command="/delete",
+                arguments={"user": user, "days": days},
+            )
             return
 
         async def _confirm_delete() -> DiscordMessage:
@@ -848,6 +901,9 @@ def register_commands(
             timeout=60.0,
             confirm_custom_id=confirm_id,
             cancel_custom_id=cancel_id,
+            runtime=runtime,
+            command="/delete",
+            arguments={"user": target.username, "days": days},
         )
         await send_interaction_message(interaction, prompt_msg, view=view)
         try:
@@ -894,7 +950,9 @@ def register_commands(
             )
             return render_restore_user_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/restore", locked=True
+        )
 
     @cmd_restore.autocomplete("user")
     async def ac_restore_user(
@@ -940,7 +998,9 @@ def register_commands(
             )
             return render_maintenance_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/maintenance", locked=True
+        )
 
     @cmd_maintenance.autocomplete("node")
     async def ac_maintenance_node(
@@ -975,7 +1035,9 @@ def register_commands(
             res = await list_config(actor, scope, registry=runtime.registry)
             return render_config_list_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=False)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/config list", locked=False
+        )
 
     @cmd_config_list.autocomplete("scope")
     async def ac_config_list_scope(
@@ -1013,7 +1075,9 @@ def register_commands(
             )
             return render_config_set_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/config set", locked=True
+        )
 
     @cmd_config_set.autocomplete("key")
     async def ac_config_set_key(
@@ -1064,7 +1128,9 @@ def register_commands(
             )
             return render_config_reset_reply(res, env_tag=runtime.settings.env_tag)
 
-        await _run_ephemeral(interaction, runtime, _action, locked=True)
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/config reset", locked=True
+        )
 
     @cmd_config_reset.autocomplete("key")
     async def ac_config_reset_key(
