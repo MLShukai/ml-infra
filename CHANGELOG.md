@@ -53,9 +53,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
-- **Configured Sunshine VAAPI VBR rate control and Tailscale-safe UDP packet size (`provision/node_onboard/mlgate-desktop-init.sh`, `docs/user-guide.md`)**:
+- **Configured Sunshine VAAPI VBR rate control and Tailscale-safe UDP packet size (`provision/node_onboard/mlgate-desktop-init.sh`, `docs/user-guide.md`, `docs/operator-setup.md`)**:
 
-  - Added `packetsize = 1200` as a non-overwriting default for all `desktop` VMs to prevent UDP fragmentation over Tailscale/WireGuard (MTU 1280), and enabled `vaapi_rc = vbr` and `vaapi_strict_rc_buffer = enabled` for non-NVIDIA VAAPI display GPUs (with automatic cleanup when switching back to NVIDIA), resolving AMD `radeonsi` CBR filler-data bandwidth saturation and packet drops. Documented recommended Moonlight bitrates over Tailscale in `docs/user-guide.md`.
+  - Added `packetsize = 1200` as a non-overwriting default for all `desktop` VMs to prevent UDP fragmentation over Tailscale/WireGuard (MTU 1280), and enabled `vaapi_rc = vbr` and `vaapi_strict_rc_buffer = enabled` for non-NVIDIA VAAPI display GPUs (with automatic cleanup when switching back to NVIDIA), resolving AMD `radeonsi` CBR filler-data bandwidth saturation and packet drops. Documented recommended Moonlight bitrates over Tailscale in `docs/user-guide.md` and optional router UDP port forwarding (including MAP-E) for Tailscale Direct connections in `docs/operator-setup.md`.
 
 - **Mapped whole PCI slots for multi-function discrete GPUs in Proxmox PCI resource mappings (`src/mlgate_adapters/proxmox/client.py`)**:
 
