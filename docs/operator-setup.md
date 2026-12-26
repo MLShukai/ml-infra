@@ -57,6 +57,8 @@ ______________________________________________________________________
 
      実行後、Tailscale Admin Console → **Machines** → `ml-gate` → **Edit route settings** から上記 3 サブネットの広報を承認してください。
 
+   - **Direct 接続の安定化（任意・DERP リレー回避）**: クライアント側が Docker ゲートウェイ（`compose.tailscale-proxy.yaml`）や Symmetric NAT 配下にある場合、サーバー側も NAT ポート未開放だと Tailscale が DERP リレー経由になり Sunshine 等の遅延・ドロップが増えます。上流ルーターで `ml-gate`（`192.168.200.2`）向けに UDP ポートを 1 つ静的 NAT 開放し、`/etc/default/tailscaled` の `PORT` を同じ番号に揃えて `sudo systemctl restart tailscaled` すると Direct 接続が安定します（MAP-E 環境の RTX1300 等では `show nat descriptor address <N>` で割り当てポート範囲を確認し、範囲内の `<PORT>` で `nat descriptor masquerade static <N> 1 192.168.200.2 udp <PORT>` を設定します。未設定または将来ポート範囲が変わった場合でも自動で DERP へフォールバックするため通信は途切れません）。
+
 3. **`/etc/ml-gate/env` の編集（Discord 以外の項目を先行入力）**
 
    - `vim` で `/etc/ml-gate/env` を開き、`TS_OAUTH_CLIENT_ID`・`TS_OAUTH_CLIENT_SECRET`・`RESTIC_PASSWORD`・`PVE_ADMIN_PASSWORD`（Proxmox ノード受け入れ時の初回 API トークン発行に使用）を設定します。Discord が未設定の間は `DISCORD_TOKEN=pending-discord-setup` のまま進めて構いません（`mlgatectl` や以降のステージは動作します）。

@@ -563,6 +563,8 @@ use_vaapi = bool(display_vendor and display_vendor != "0x10de")
 managed_overrides: dict[str, str] = {}
 if use_vaapi:
     managed_overrides["encoder"] = "vaapi"
+    managed_overrides["vaapi_rc"] = "vbr"
+    managed_overrides["vaapi_strict_rc_buffer"] = "enabled"
     if display_render:
         managed_overrides["adapter_name"] = display_render
 
@@ -582,6 +584,12 @@ for line in lines:
                 changed = True
                 continue
             if key_name == "adapter_name" and val_clean.startswith("/dev/dri/"):
+                changed = True
+                continue
+            if key_name == "vaapi_rc" and val_clean == "vbr":
+                changed = True
+                continue
+            if key_name == "vaapi_strict_rc_buffer" and val_clean == "enabled":
                 changed = True
                 continue
         existing_keys.add(key_name)
@@ -604,6 +612,7 @@ defaults: list[tuple[str, str]] = [
     ("capture", "kms"),
     ("origin_web_ui_allowed", "lan"),
     ("system_tray", "disabled"),
+    ("packetsize", "1200"),
 ]
 if target_origin:
     defaults.append(("csrf_allowed_origins", target_origin))
