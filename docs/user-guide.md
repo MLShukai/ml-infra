@@ -257,7 +257,16 @@ stateDiagram-v2
 - よく使う環境を構築した VM を `/shutdown` しておき、`/clone` するとシステムディスク（`/`）を複製して新しい VM（新しい固定 IP・`stopped` 状態）を作れます。
 - 巨大な一時データのコピーを避けるため、`~/fast` と `~/hdd` は新しい空の領域が割り当てられます。
 
-### 5. 不要になった VM を完全に消す (`/destroy`)
+### 5. VM の名称を変更する (`/rename`)
+
+```text
+/rename vm:alice-1 new_name:llm-exp
+```
+
+- 保有中の自分の VM（`running`・`stopped`・`create_queued`・`start_queued`）の名称を変更します。
+- `new_name` に `llm-exp` のように識別名だけを指定すると `<ユーザー名>-llm-exp` に正規化されます（固定 IP やディスク内容は変わりません）。
+
+### 6. 不要になった VM を完全に消す (`/destroy`)
 
 ```text
 /destroy vm:alice-1
@@ -266,7 +275,7 @@ stateDiagram-v2
 - 60 秒間有効な確認ボタンが表示されます。確定すると VM 本体とローカルディスク（`/`・`~/fast`・`~/hdd`）が完全消去され、固定 IP が返却されます（`~/nas` と `~/datasets` は消えません）。
 - 1 人 5 台の上限があるため、使い終わった VM はこまめに `/destroy` してください。
 
-### 6. SSH 公開鍵を追加・確認・削除する (`/key`)
+### 7. SSH 公開鍵を追加・確認・削除する (`/key`)
 
 ```text
 /key list
@@ -416,6 +425,7 @@ ______________________________________________________________________
 | `/start <vm> [duration] [flavor]`             | 停止中 VM の再開（満杯時は起動予約）                             |
 | `/extend <vm> <duration>`                     | 稼働中 VM の利用期限を延長                                       |
 | `/clone <source_vm> [new_name]`               | 停止中 VM の `/` を複製して新 VM を作成                          |
+| `/rename <vm> <new_name>`                     | 自分の VM の名称を変更（稼働中・停止中・予約中）                 |
 | `/destroy <vm>`                               | VM とローカルディスクを完全破棄（確認ボタンあり）                |
 | `/desktop <vm>`                               | `desktop` VM の RDP/Sunshine 一時パスワード再発行                |
 | `/key list` / `/key add` / `/key remove`      | SSH 公開鍵の一覧表示・追加・削除                                 |

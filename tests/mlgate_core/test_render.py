@@ -32,6 +32,7 @@ from mlgate_core.render import (
     render_list_keys_reply,
     render_queued_started_dm,
     render_readme_pages,
+    render_rename_vm_reply,
     render_request_vm_reply,
     render_start_vm_reply,
     render_status_board_page,
@@ -55,6 +56,7 @@ from mlgate_core.types import (
     QueueSummaryEntry,
     ReadmeSyncResult,
     RebuildNodeTemplatesResult,
+    RenameVmResult,
     RequestVmResult,
     SelectMenuSpec,
     SshKey,
@@ -732,3 +734,22 @@ class TestRenderTemplateRebuildResult:
         assert "virt-customize failed" in fail_msg.content
         assert "既存テンプレート" in fail_msg.content
         assert fail_msg.content.endswith("[dev]")
+
+
+class TestRenderRenameVm:
+    @pytest.mark.parametrize("env_tag", ["", "[test]"])
+    def test_renders_ephemeral_rename_reply(self, clock: FakeClock, env_tag: str):
+        vm = _sample_vm(clock, name="alice-exp2", state="running")
+        msg = render_rename_vm_reply(
+            RenameVmResult(vm=vm, old_name="alice-1", new_name="alice-exp2"),
+            env_tag=env_tag,
+        )
+        assert msg.ephemeral is True
+        assert "`alice-1`" in msg.content
+        assert "`alice-exp2`" in msg.content
+        assert vm.ip in msg.content
+        assert vm.state in msg.content
+        if env_tag:
+            assert msg.content.endswith(env_tag)
+        else:
+            assert "[test]" not in msg.content

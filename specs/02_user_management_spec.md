@@ -50,7 +50,7 @@
 
 | ロール | できること |
 |---|---|
-| `ml-user` | `/register` `/key` `/request` `/shutdown`（自分の VM）`/start` `/extend` `/clone` `/destroy`（自分の VM）`/desktop`（自分の VM）`/status` |
+| `ml-user` | `/register` `/key` `/request` `/shutdown`（自分の VM）`/start` `/extend` `/clone` `/rename`（自分の VM）`/destroy`（自分の VM）`/desktop`（自分の VM）`/status` |
 | `ml-admin` | 上記すべて。加えて `/delete` `/restore` `/config` `/maintenance`、他人の VM の `/shutdown` と `/destroy` |
 | ロールなし | Bot のコマンドを一切使えない。レジストリに登録が残っていれば管理者が `/delete` の対象にできる |
 
@@ -221,6 +221,12 @@ CREATE TABLE events (
   2. 同じノードの `local-zfs` 上で **システムディスク（`/`、`scsi0`）のみを独立クローン（Full Clone）** する
   3. そのノードに `extra_pools.fast` / `hdd` がある場合は、**新しく空の Thin 仮想ディスク** を作成してアタッチする（元 VM の巨大な実験データはコピーしないため、十数秒で完了しコピー元を後から `/destroy` しても壊れない）
   4. Cloud-Init（新 IP・新ホスト名・`machine-id` と SSH ホスト鍵の再生成）を設定し、`state = 'stopped'` で登録する
+
+### `/rename <vm> <new_name>`
+
+- 未破棄（`create_queued`・`running`・`stopped`・`start_queued`）の自分の VM の名称を変更する（固定 IP・ディスク・割り当て GPU は不変）
+- `new_name` は `/request`・`/clone` と同じく `<username>-<slug>` 形式へ正規化し、同一名や他の未破棄 VM との重複は拒否する
+- 配置済み VM（`running`・`stopped`・`start_queued`）は Proxmox API（`PUT /nodes/{node}/qemu/{vmid}/config` の `name`）を更新した上でレジストリを更新し、`running` 中は Prometheus の `ml_vm` ターゲットも同期する
 
 ### `/destroy <vm>`
 

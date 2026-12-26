@@ -43,6 +43,7 @@ from mlgate_core.render import (
     render_onboard_result,
     render_register_reply,
     render_remove_key_reply,
+    render_rename_vm_reply,
     render_request_vm_reply,
     render_restore_user_reply,
     render_retire_completed,
@@ -69,6 +70,7 @@ from mlgate_core.usecases import (
     rebuild_node_templates,
     register,
     remove_key,
+    rename_vm,
     request_vm,
     reset_config,
     restore_user,
@@ -388,6 +390,10 @@ def _build_parser() -> argparse.ArgumentParser:
     clone_p = subparsers.add_parser("clone", parents=[gp], help="Clone a stopped VM.")
     clone_p.add_argument("source_vm")
     clone_p.add_argument("new_name", nargs="?", default=None)
+
+    ren_p = subparsers.add_parser("rename", parents=[gp], help="Rename a live VM.")
+    ren_p.add_argument("vm")
+    ren_p.add_argument("new_name")
 
     dest_p = subparsers.add_parser(
         "destroy", parents=[gp], help="Destroy a VM and local disks."
@@ -782,6 +788,21 @@ async def _dispatch_async(
             )
         return clone_res, _format_discord_message(
             render_clone_vm_reply(clone_res, env_tag=cfg.env_tag)
+        )
+
+    if cmd == "rename":
+        async with container.mutation_lock:
+            ren_res = await rename_vm(
+                actor,
+                cast(str, args.vm),
+                cast(str, args.new_name),
+                registry=container.registry,
+                hypervisor=container.hypervisor,
+                metrics=container.metrics,
+                clock=container.clock,
+            )
+        return ren_res, _format_discord_message(
+            render_rename_vm_reply(ren_res, env_tag=cfg.env_tag)
         )
 
     if cmd == "destroy":

@@ -1035,6 +1035,7 @@ class SqliteRegistry:
         self,
         vm_id: int,
         *,
+        name: str | UnsetType = UNSET,
         node: str | None | UnsetType = UNSET,
         vmid: int | None | UnsetType = UNSET,
         flavor: str | UnsetType = UNSET,
@@ -1054,6 +1055,7 @@ class SqliteRegistry:
                 if existing is None:
                     raise KeyError(vm_id)
 
+                new_name = existing.name if isinstance(name, UnsetType) else name
                 new_node = existing.node if isinstance(node, UnsetType) else node
                 new_vmid = existing.vmid if isinstance(vmid, UnsetType) else vmid
                 new_flavor = (
@@ -1104,13 +1106,14 @@ class SqliteRegistry:
                 self._conn.execute(
                     """
                     UPDATE vms
-                    SET node = ?, vmid = ?, flavor = ?, state = ?, assigned_gpus = ?,
+                    SET name = ?, node = ?, vmid = ?, flavor = ?, state = ?, assigned_gpus = ?,
                         requested_duration_s = ?, queued_at = ?, started_at = ?,
                         expires_at = ?, expiring_notified = ?, destroyed_at = ?,
                         needs_identity_regen = ?
                     WHERE id = ?
                     """,
                     (
+                        new_name,
                         new_node,
                         new_vmid,
                         new_flavor,

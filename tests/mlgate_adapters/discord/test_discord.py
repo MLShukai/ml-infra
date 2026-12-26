@@ -714,3 +714,107 @@ class TestDiscordBotBoundaries:
         finally:
             await bot.close()
             runtime.close()
+
+    async def test_rename_command_and_autocomplete_boundaries(self):
+        runtime, clock, _ = _make_runtime()
+        bot = MlgateDiscordBot(runtime)
+        try:
+            rename_cmd = cast(Any, bot.tree.get_command("rename"))
+            assert rename_cmd is not None
+
+            alice_user = runtime.registry.create_user(
+                discord_id="11",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=False,
+                created_at=clock.now(),
+            )
+            bob_user = runtime.registry.create_user(
+                discord_id="12",
+                username="bob",
+                uid=20001,
+                ts_email="bob@example.com",
+                is_admin=True,
+                created_at=clock.now(),
+            )
+            runtime.registry.create_vm(
+                name="alice-1",
+                user_id=alice_user.id,
+                node="gpu-01",
+                vmid=101,
+                ip="192.168.249.10",
+                flavor="4090-1",
+                image="default",
+                state="running",
+                assigned_gpus=("gpu-0",),
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=clock.now(),
+                expires_at=clock.now(),
+                created_at=clock.now(),
+            )
+            runtime.registry.create_vm(
+                name="alice-old",
+                user_id=alice_user.id,
+                node="gpu-01",
+                vmid=102,
+                ip="192.168.249.11",
+                flavor="4090-1",
+                image="default",
+                state="destroyed",
+                assigned_gpus=None,
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=None,
+                expires_at=None,
+                created_at=clock.now(),
+            )
+            runtime.registry.create_vm(
+                name="bob-1",
+                user_id=bob_user.id,
+                node=None,
+                vmid=None,
+                ip="192.168.249.12",
+                flavor="4090-1",
+                image="default",
+                state="create_queued",
+                assigned_gpus=None,
+                requested_duration_s=3600,
+                queued_at=clock.now(),
+                started_at=None,
+                expires_at=None,
+                created_at=clock.now(),
+            )
+
+            alice_member = _member(11, "alice", user_role=True)
+            bob_admin = _member(12, "bob", user_role=True, admin_role=True)
+
+            # Autocomplete lists only caller's own live VMs (never destroyed, never others even for admin)
+            vm_ac = rename_cmd._params["vm"].autocomplete
+            assert vm_ac is not None
+            alice_choices = await vm_ac(
+                _as_interaction(_FakeInteraction(alice_member)), ""
+            )
+            assert [c.value for c in alice_choices] == ["alice-1"]
+            bob_choices = await vm_ac(_as_interaction(_FakeInteraction(bob_admin)), "")
+            assert [c.value for c in bob_choices] == ["bob-1"]
+
+            # Owner renames successfully via slash command
+            ix_ok = _FakeInteraction(alice_member)
+            await rename_cmd.callback(_as_interaction(ix_ok), "alice-1", "exp2")
+            assert ix_ok.last_payload()["ephemeral"] is True
+            text = _payload_text(ix_ok.last_payload())
+            assert "`alice-1`" in text and "`alice-exp2`" in text
+            assert runtime.registry.get_vm_by_name("alice-exp2") is not None
+
+            # Unauthorized user gets ephemeral error
+            ix_denied = _FakeInteraction(bob_admin)
+            await rename_cmd.callback(
+                _as_interaction(ix_denied), "alice-exp2", "stolen"
+            )
+            assert ix_denied.last_payload()["ephemeral"] is True
+            assert "❌" in _payload_text(ix_denied.last_payload())
+        finally:
+            await bot.close()
+            runtime.close()
