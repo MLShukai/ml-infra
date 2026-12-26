@@ -53,6 +53,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Configured Sunshine VAAPI VBR rate control and Tailscale-safe UDP packet size (`provision/node_onboard/mlgate-desktop-init.sh`, `docs/user-guide.md`)**:
+
+  - Added `packetsize = 1200` as a non-overwriting default for all `desktop` VMs to prevent UDP fragmentation over Tailscale/WireGuard (MTU 1280), and enabled `vaapi_rc = vbr` and `vaapi_strict_rc_buffer = enabled` for non-NVIDIA VAAPI display GPUs (with automatic cleanup when switching back to NVIDIA), resolving AMD `radeonsi` CBR filler-data bandwidth saturation and packet drops. Documented recommended Moonlight bitrates over Tailscale in `docs/user-guide.md`.
+
 - **Mapped whole PCI slots for multi-function discrete GPUs in Proxmox PCI resource mappings (`src/mlgate_adapters/proxmox/client.py`)**:
 
   - Added `_resolve_pci_mapping_path` in `_ensure_pci_mappings` so discrete GPUs whose same-slot sibling functions all belong to the same vendor, IOMMU group, and GPU companion PCI classes (e.g. RTX 5070 Ti `0000:01:00.0` VGA + `0000:01:00.1` HD Audio) omit the `.0` function suffix (`path=0000:01:00`), passing all GPU functions via Proxmox `PVE::Mapping::PCI` and upgrading existing single-function mappings in place. Fixes NVIDIA Blackwell (`nvidia-open 620.70.10`) `GMCAPI_CMD_GSP_INIT failed: 0x65` / `unexpected WPR2 already up` initialization failures while keeping single-function paths (e.g. `0000:71:00.0`) for APU slots that share host PSP/USB devices or separate IOMMU groups.

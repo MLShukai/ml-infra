@@ -1420,6 +1420,7 @@ class TestExecutableGuestScripts:
         assert "capture = kms" in text1
         assert "origin_web_ui_allowed = lan" in text1
         assert "system_tray = disabled" in text1
+        assert "packetsize = 1200" in text1
         assert "csrf_allowed_origins = https://192.168.201.2:47990" in text1
 
         # Re-running with a new IP (e.g. after /clone) appends without duplicating
@@ -1446,8 +1447,25 @@ class TestExecutableGuestScripts:
         assert proc3.returncode == 0, proc3.stderr
         assert conf_file.read_text(encoding="utf-8") == text2
 
-        # Non-NVIDIA display GPU (e.g. AMD 8700G iGPU) configures VAAPI + adapter_name,
-        # and switching back to NVIDIA/default removes stale VAAPI entries.
+        # Existing custom packetsize is preserved rather than overwritten
+        conf_file.write_text(
+            text2.replace("packetsize = 1200", "packetsize = 1024"),
+            encoding="utf-8",
+        )
+        proc_custom_pkt = subprocess.run(
+            [bash_bin, str(runner), "192.168.201.9"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_custom_pkt.returncode == 0, proc_custom_pkt.stderr
+        custom_pkt_text = conf_file.read_text(encoding="utf-8")
+        assert "packetsize = 1024" in custom_pkt_text
+        assert "packetsize = 1200" not in custom_pkt_text
+
+        # Non-NVIDIA display GPU (e.g. AMD 8700G iGPU) configures VAAPI + VBR +
+        # adapter_name + Tailscale-safe packetsize, and switching back to NVIDIA
+        # removes stale VAAPI entries while retaining packetsize.
         vaapi_conf = tmp_path / "sunshine-vaapi.conf"
         vaapi_runner = tmp_path / "run_sunshine_vaapi.sh"
         vaapi_runner.write_text(
@@ -1475,6 +1493,9 @@ class TestExecutableGuestScripts:
         vaapi_text = vaapi_conf.read_text(encoding="utf-8")
         assert "encoder = vaapi" in vaapi_text
         assert "adapter_name = /dev/dri/renderD129" in vaapi_text
+        assert "vaapi_rc = vbr" in vaapi_text
+        assert "vaapi_strict_rc_buffer = enabled" in vaapi_text
+        assert "packetsize = 1200" in vaapi_text
 
         proc_back_nv = subprocess.run(
             [bash_bin, str(vaapi_runner), "192.168.249.12", "0x10de", ""],
@@ -1486,6 +1507,9 @@ class TestExecutableGuestScripts:
         nv_text = vaapi_conf.read_text(encoding="utf-8")
         assert "encoder = vaapi" not in nv_text
         assert "adapter_name = /dev/dri/renderD129" not in nv_text
+        assert "vaapi_rc = vbr" not in nv_text
+        assert "vaapi_strict_rc_buffer = enabled" not in nv_text
+        assert "packetsize = 1200" in nv_text
 
     def test_desktop_template_customize_script_valid_shell_and_sunshine_jq_filter(
         self, tmp_path: Path

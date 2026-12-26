@@ -173,6 +173,7 @@ Host ml-1
 - **Sunshine / Moonlight（GPU ハードウェアエンコード・低遅延・3D 向け）**
   - 手元の PC に [Moonlight](https://moonlight-stream.org/) を入れ、`<固定IP>` を追加します。
   - **初回のみ** ブラウザで `https://<固定IP>:47990` を開き、一時パスワードでログインして Moonlight の PIN ペアリングを行います。ディスクが残るため、`/shutdown` → `/start` 後の再ペアリングは不要です。
+  - Tailscale 経由の接続では、Moonlight のビットレートは **1080p60 で 15〜30 Mbps 程度** を目安にしてください（高すぎる設定は帯域飽和やフレームドロップの原因になります）。
 - パスワードを確認・再発行したいときは `/desktop vm:<VM名>` を実行します。
 
 ### VM 内での自由度とセキュリティ境界
