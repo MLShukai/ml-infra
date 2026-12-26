@@ -36,6 +36,7 @@ from mlgate_core.render import (
     render_list_keys_reply,
     render_maintenance_reply,
     render_remove_key_reply,
+    render_rename_vm_reply,
     render_request_vm_reply,
     render_restore_user_reply,
     render_shutdown_vm_reply,
@@ -60,6 +61,7 @@ from mlgate_core.usecases.vms import (
     desktop_control,
     destroy_vm,
     extend_vm,
+    rename_vm,
     request_vm,
     shutdown_vm,
     start_vm,
@@ -546,6 +548,45 @@ def register_commands(
         interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         return _vm_choices(runtime, interaction, current, states=frozenset({"stopped"}))
+
+    # ------------------------------------------------------------------
+    # /rename
+    # ------------------------------------------------------------------
+
+    @tree.command(name="rename", description="自分の VM の名称を変更します")
+    @app_commands.describe(
+        vm="名称を変更する VM 名",
+        new_name="新しい VM 識別名（<ユーザー名>- が自動付与されます）",
+    )
+    async def cmd_rename(
+        interaction: discord.Interaction, vm: str, new_name: str
+    ) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
+            res = await rename_vm(
+                actor,
+                vm,
+                new_name,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                metrics=runtime.metrics,
+                clock=runtime.clock,
+            )
+            return render_rename_vm_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(interaction, runtime, _action, locked=True)
+
+    @cmd_rename.autocomplete("vm")
+    async def ac_rename_vm(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return _vm_choices(
+            runtime,
+            interaction,
+            current,
+            states=frozenset({"create_queued", "running", "stopped", "start_queued"}),
+        )
 
     # ------------------------------------------------------------------
     # /destroy (60s ConfirmView)

@@ -36,6 +36,7 @@ from mlgate_core.types import (
     RebuildNodeTemplatesResult,
     RegisterResult,
     RemoveKeyResult,
+    RenameVmResult,
     RequestVmResult,
     RestoreUserResult,
     RetireNodeResult,
@@ -1114,6 +1115,17 @@ def render_clone_vm_reply(
         f"📋 `{result.source_vm.name}` から `{result.cloned_vm.name}` を複製しました（状態: `stopped`）。\n"
         f"- 新しい固定 IP: `{result.cloned_vm.ip}`\n"
         f"- 起動するには `/start {result.cloned_vm.name}` を実行してください（`~/fast`・`~/hdd` は空の領域として初期化されます）。"
+    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
+
+
+def render_rename_vm_reply(
+    result: RenameVmResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ephemeral reply for ``/rename``."""
+    content = (
+        f"✏️ VM 名を `{result.old_name}` から `{result.new_name}` に変更しました。\n"
+        f"- 状態: `{result.vm.state}` / 固定 IP: `{result.vm.ip}`"
     )
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=True), env_tag)
 

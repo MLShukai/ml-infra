@@ -2075,3 +2075,48 @@ class TestHttpxProxmoxHypervisor:
             },
         )
         assert inv_shared_aux.iommu_isolated is False
+
+    async def test_rename_vm_updates_config_name_and_waits_for_upid(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+        task_polls = 0
+        responses: list[object] = ["UPID:pve-test-a:0001:rename", None]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal task_polls
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if request.method == "PUT" and path == "/nodes/pve-test-a/qemu/105/config":
+                return httpx.Response(200, json={"data": responses.pop(0)})
+            if path.startswith("/nodes/pve-test-a/tasks/") and path.endswith("/status"):
+                task_polls += 1
+                return httpx.Response(
+                    200, json={"data": {"status": "stopped", "exitstatus": "OK"}}
+                )
+            return httpx.Response(404)
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+            task_poll_interval_s=0.01,
+        )
+        # Async UPID response waits for task completion
+        await hv.rename_vm(_sample_node(), vmid=105, new_name="alice-new")
+        assert calls[0] == (
+            "PUT",
+            "/nodes/pve-test-a/qemu/105/config",
+            {"name": "alice-new"},
+        )
+        assert task_polls == 1
+
+        # Synchronous null response completes without task polling
+        await hv.rename_vm(_sample_node(), vmid=105, new_name="alice-sync")
+        assert calls[-1] == (
+            "PUT",
+            "/nodes/pve-test-a/qemu/105/config",
+            {"name": "alice-sync"},
+        )
+        assert task_polls == 1

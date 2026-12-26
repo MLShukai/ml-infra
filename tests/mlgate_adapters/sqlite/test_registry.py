@@ -639,9 +639,17 @@ class TestSqliteVmsAndPartialIndexes:
             assert reg.list_live_vmids("pve-a") == {105}
             assert reg.get_vm_by_name("alice-q2") == stopped
 
+            # Rename live VM updates name and enforces live uniqueness
+            renamed = reg.update_vm(q2.id, name="alice-renamed")
+            assert renamed.name == "alice-renamed"
+            assert reg.get_vm_by_name("alice-q2") is None
+            assert reg.get_vm_by_name("alice-renamed") == renamed
+            with pytest.raises(sqlite3.IntegrityError):
+                reg.update_vm(q2.id, name="alice-q1")
+
             # Destroyed VM is hidden from live queries & get_vm_by_name
             reg.update_vm(q2.id, state="destroyed", destroyed_at=_dt(14))
-            assert reg.get_vm_by_name("alice-q2") is None
+            assert reg.get_vm_by_name("alice-renamed") is None
             assert reg.get_vm_by_id(q2.id) is not None
             assert reg.list_live_vmids("pve-a") == set()
             assert len(reg.list_vms(include_destroyed=False)) == 1

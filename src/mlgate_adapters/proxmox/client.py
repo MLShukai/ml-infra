@@ -1010,6 +1010,23 @@ class HttpxProxmoxHypervisor:
             data = self._unwrap_data(response, f"DELETE /nodes/{node.name}/qemu/{vmid}")
             await self._wait_if_upid(client, node.name, data)
 
+    async def rename_vm(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        new_name: str,
+    ) -> None:
+        """Update the Proxmox VM configuration name."""
+        async with self._open_client(node) as client:
+            cfg_res = await self._request_data(
+                client,
+                "PUT",
+                f"/nodes/{node.name}/qemu/{vmid}/config",
+                json_body={"name": new_name},
+            )
+            await self._wait_if_upid(client, node.name, cfg_res)
+
     async def get_vm_status(
         self, node: Node, *, vmid: int
     ) -> Literal["running", "stopped", "missing"]:

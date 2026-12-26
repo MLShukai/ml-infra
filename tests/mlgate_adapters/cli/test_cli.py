@@ -418,6 +418,12 @@ class _LockCheckingHypervisor(FakeHypervisor):
             firewall_rules=firewall_rules,
         )
 
+    @override
+    async def rename_vm(self, node: Node, *, vmid: int, new_name: str) -> None:
+        if self.lock_ref is not None:
+            self.lock_states.append(self.lock_ref.locked())
+        await super().rename_vm(node, vmid=vmid, new_name=new_name)
+
 
 class TestCliMutationLock:
     def test_mutating_commands_acquire_runtime_mutation_lock(self, tmp_path: Path):
@@ -549,5 +555,55 @@ class TestCliMutationLock:
             assert payload["result"]["pool"] == "fast"
             assert payload["result"]["resolved_device"] == "/dev/nvme1n1"
             assert prov.wipe_calls == [("gpu-01", "fast")]
+        finally:
+            harness.runtime.close()
+
+    def test_rename_vm_cli_human_json_and_mutation_lock(self, tmp_path: Path):
+        hv = _LockCheckingHypervisor()
+        harness = _make_harness(tmp_path, hypervisor=hv)
+        hv.lock_ref = harness.runtime.mutation_lock
+        try:
+            code_reg, _, _ = _run_cli(
+                [
+                    "--as",
+                    "1001",
+                    "register",
+                    "--username",
+                    "alice",
+                    "--email",
+                    "alice@example.com",
+                    "--key",
+                    _KEY_1,
+                ],
+                harness,
+            )
+            assert code_reg == 0
+            code_req, _, _ = _run_cli(
+                ["--as", "1001", "request", "4090-1", "--name", "old"],
+                harness,
+            )
+            assert code_req == 0
+            hv.lock_states.clear()
+
+            code_j, out_j, err_j = _run_cli(
+                ["--as", "1001", "--json", "rename", "alice-old", "new1"],
+                harness,
+            )
+            assert code_j == 0 and err_j == ""
+            assert hv.lock_states == [True]
+            assert not harness.runtime.mutation_lock.locked()
+            payload = cast(dict[str, object], json.loads(out_j))
+            assert payload["ok"] is True
+            res = cast(dict[str, object], payload["result"])
+            assert res["old_name"] == "alice-old"
+            assert res["new_name"] == "alice-new1"
+
+            code_h, out_h, err_h = _run_cli(
+                ["--as", "1001", "rename", "alice-new1", "new2"],
+                harness,
+            )
+            assert code_h == 0 and err_h == ""
+            assert hv.lock_states == [True, True]
+            assert "alice-new1" in out_h and "alice-new2" in out_h
         finally:
             harness.runtime.close()
