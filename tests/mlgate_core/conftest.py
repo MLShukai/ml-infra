@@ -222,6 +222,14 @@ class FakeHypervisor:
         self.vms.pop((node.name, vmid), None)
         self.vm_statuses.pop((node.name, vmid), None)
 
+    async def rename_vm(self, node: Node, *, vmid: int, new_name: str) -> None:
+        self.calls.append(
+            ("rename_vm", node.name, {"vmid": vmid, "new_name": new_name})
+        )
+        self._maybe_fail("rename_vm", node.name, vmid)
+        entry = self.vms.setdefault((node.name, vmid), {})
+        entry["name"] = new_name
+
     async def get_vm_status(
         self, node: Node, *, vmid: int
     ) -> Literal["running", "stopped", "missing"]:

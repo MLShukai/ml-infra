@@ -56,6 +56,7 @@ from mlgate_core.types import (
     ExtendVmResult,
     Node,
     Notification,
+    RenameVmResult,
     RequestVmResult,
     ShutdownVmResult,
     StartVmResult,
@@ -1225,6 +1226,70 @@ async def clone_vm(
         payload={"source_vm": source.name, "ip": cloned_vm.ip},
     )
     return CloneVmResult(source_vm=source, cloned_vm=cloned_vm)
+
+
+async def rename_vm(
+    actor: Actor,
+    vm_name: str,
+    new_name: str,
+    *,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    metrics: MetricsClient,
+    clock: Clock,
+) -> RenameVmResult:
+    """Rename a live VM owned by ``actor`` in Proxmox (if materialized) and registry."""
+    user = require_actor_user(actor, registry)
+
+    vm = registry.get_vm_by_name(vm_name.strip())
+    if vm is None or vm.state == "destroyed":
+        raise NotFoundError(f"VM '{vm_name}' が見つかりません")
+    if vm.user_id != user.id:
+        raise PermissionDeniedError("他の利用者の VM の名称は変更できません")
+
+    if not new_name.strip():
+        raise ValidationError("新しい VM 名を指定してください")
+
+    existing_names = {v.name for v in registry.list_vms()}
+    normalized_name = normalize_vm_name(user.username, new_name, existing_names)
+    if normalized_name == vm.name:
+        raise ValidationError(f"新しい VM 名が現在の名前 '{vm.name}' と同じです")
+    if normalized_name in existing_names:
+        raise ConflictError(f"VM 名 '{normalized_name}' はすでに使用されています")
+
+    old_name = vm.name
+    node: Node | None = None
+    if vm.state != "create_queued":
+        if vm.node is None or vm.vmid is None:
+            raise StateError(f"VM '{vm.name}' の配置ノードが未設定です")
+        node = registry.get_node(vm.node)
+        if node is None:
+            raise StateError(f"ノード '{vm.node}' が見つかりません")
+        await hypervisor.rename_vm(node, vmid=vm.vmid, new_name=normalized_name)
+
+    try:
+        updated = registry.update_vm(vm.id, name=normalized_name)
+    except Exception:
+        if node is not None and vm.vmid is not None:
+            try:
+                await hypervisor.rename_vm(node, vmid=vm.vmid, new_name=old_name)
+            except Exception:
+                pass
+        raise
+
+    registry.record_event(
+        at=clock.now(),
+        kind="vm_renamed",
+        user_id=user.id,
+        vm_id=updated.id,
+        node=updated.node,
+        payload={"old_name": old_name, "new_name": updated.name},
+    )
+
+    if updated.state == "running":
+        await sync_prometheus_targets(registry, metrics)
+
+    return RenameVmResult(vm=updated, old_name=old_name, new_name=updated.name)
 
 
 async def destroy_vm(

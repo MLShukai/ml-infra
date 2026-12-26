@@ -20,6 +20,7 @@ Discord から自分専用の GPU VM を借りて、SSH・VSCode・リモート�
 - `/shutdown <vm>` : 環境と固定 IP を残して GPU 返却（期限切れ時は自動実行）
 - `/start <vm> [duration] [flavor]` : 停止中 VM を再開（マルチ GPU 機は `flavor` 変更可）
 - `/extend <vm> <duration>` : 稼働中の期限延長 ／ `/clone <元VM> [新VM]` : 停止中 VM の複製
+- `/rename <vm> <new_name>` : 自分の VM の名称変更（稼働中・停止中・予約中いずれも可）
 - `/destroy <vm>` : VM とローカルディスクを破棄（上限 5 台。`~/nas` は残ります）
 - `/desktop <vm>` : GUI 一時パスワード再発行 ／ `/key list|add|remove` : SSH 公開鍵管理
 

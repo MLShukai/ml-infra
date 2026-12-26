@@ -21,6 +21,7 @@ from mlgate_core.usecases.vms import (
     destroy_vm,
     dispatch_queue,
     extend_vm,
+    rename_vm,
     request_vm,
     shutdown_vm,
     start_vm,
@@ -1459,3 +1460,628 @@ class TestDesktopDisplayGpuUseCases:
         )
         reissue_call = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
         assert reissue_call[2]["display_gpu_index"] == 1
+
+
+class TestRenameVm:
+    async def test_rename_running_stopped_start_queued_and_create_queued_vms(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # 1. running VM -> Proxmox rename_vm + SQLite + Prometheus sync + event, no channel notifications
+        req_run = await request_vm(
+            alice,
+            "4090-1",
+            name="work",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req_run.status == "running"
+        assert req_run.vm.name == "alice-work"
+
+        # 2. create_queued VM while gpu-01 is full
+        req_q = await request_vm(
+            alice,
+            "4090-1",
+            name="queued-old",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req_q.status == "create_queued"
+        assert req_q.vm.name == "alice-queued-old"
+
+        hypervisor.calls.clear()
+        metrics.synced_targets.clear()
+        notifier.sent.clear()
+
+        # Rename running VM using slug (auto-prefixed)
+        res_run = await rename_vm(
+            alice,
+            "alice-work",
+            "train-v2",
+            registry=registry,
+            hypervisor=hypervisor,
+            metrics=metrics,
+            clock=clock,
+        )
+        assert res_run.old_name == "alice-work"
+        assert res_run.new_name == "alice-train-v2"
+        assert res_run.vm.name == "alice-train-v2"
+        assert res_run.vm.id == req_run.vm.id
+        assert res_run.vm.ip == req_run.vm.ip
+        assert registry.get_vm_by_name("alice-work") is None
+        assert registry.get_vm_by_name("alice-train-v2") == res_run.vm
+        assert [c for c in hypervisor.calls if c[0] == "rename_vm"] == [
+            (
+                "rename_vm",
+                "gpu-01",
+                {"vmid": req_run.vm.vmid, "new_name": "alice-train-v2"},
+            )
+        ]
+        assert hypervisor.vms[("gpu-01", req_run.vm.vmid or 0)]["name"] == (
+            "alice-train-v2"
+        )
+        assert len(metrics.synced_targets) == 1
+        assert metrics.synced_targets[-1][1] == ["alice-train-v2"]
+        assert notifier.sent == []
+        ev = registry.list_events(limit=1)[0]
+        assert ev.kind == "vm_renamed"
+        assert ev.vm_id == res_run.vm.id
+        assert ev.payload == {
+            "old_name": "alice-work",
+            "new_name": "alice-train-v2",
+        }
+
+        # Rename create_queued VM using full prefixed name -> no hypervisor or metrics call
+        hypervisor.calls.clear()
+        metrics.synced_targets.clear()
+        res_q = await rename_vm(
+            alice,
+            "alice-queued-old",
+            "alice-queued-new",
+            registry=registry,
+            hypervisor=hypervisor,
+            metrics=metrics,
+            clock=clock,
+        )
+        assert res_q.old_name == "alice-queued-old"
+        assert res_q.new_name == "alice-queued-new"
+        assert [c for c in hypervisor.calls if c[0] == "rename_vm"] == []
+        assert metrics.synced_targets == []
+
+        # Shutdown running VM (dispatches queued VM with its new name!)
+        shut_res = await shutdown_vm(
+            alice,
+            "alice-train-v2",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert [v.name for v in shut_res.dispatched] == ["alice-queued-new"]
+        create_calls = [c for c in hypervisor.calls if c[0] == "create_vm"]
+        assert create_calls[-1][2]["name"] == "alice-queued-new"
+
+        # Rename stopped VM -> calls hypervisor.rename_vm, does NOT call sync_targets
+        hypervisor.calls.clear()
+        metrics.synced_targets.clear()
+        res_stopped = await rename_vm(
+            alice,
+            "alice-train-v2",
+            "archive",
+            registry=registry,
+            hypervisor=hypervisor,
+            metrics=metrics,
+            clock=clock,
+        )
+        assert res_stopped.new_name == "alice-archive"
+        assert len([c for c in hypervisor.calls if c[0] == "rename_vm"]) == 1
+        assert metrics.synced_targets == []
+
+        # Queue stopped VM for start -> start_queued -> rename still works without sync_targets
+        start_q = await start_vm(
+            alice,
+            "alice-archive",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert start_q.status == "start_queued"
+
+        hypervisor.calls.clear()
+        metrics.synced_targets.clear()
+        res_sq = await rename_vm(
+            alice,
+            "alice-archive",
+            "next-run",
+            registry=registry,
+            hypervisor=hypervisor,
+            metrics=metrics,
+            clock=clock,
+        )
+        assert res_sq.new_name == "alice-next-run"
+        assert res_sq.vm.state == "start_queued"
+        assert len([c for c in hypervisor.calls if c[0] == "rename_vm"]) == 1
+        assert metrics.synced_targets == []
+
+    async def test_rename_validation_permissions_conflicts_and_failure_rollback(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        bob = await _register_user(
+            "d-bob",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        admin = await _register_user(
+            "d-admin",
+            "ops",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+            is_admin=True,
+        )
+
+        vm1 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="one",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        vm2 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="two",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+
+        # NotFound for missing or destroyed VM
+        with pytest.raises(NotFoundError):
+            await rename_vm(
+                alice,
+                "alice-missing",
+                "other",
+                registry=registry,
+                hypervisor=hypervisor,
+                metrics=metrics,
+                clock=clock,
+            )
+
+        await destroy_vm(
+            alice,
+            vm2.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        with pytest.raises(NotFoundError):
+            await rename_vm(
+                alice,
+                vm2.name,
+                "revived",
+                registry=registry,
+                hypervisor=hypervisor,
+                metrics=metrics,
+                clock=clock,
+            )
+
+        # Destroyed VM name can be reused
+        reused = await rename_vm(
+            alice,
+            vm1.name,
+            "two",
+            registry=registry,
+            hypervisor=hypervisor,
+            metrics=metrics,
+            clock=clock,
+        )
+        assert reused.new_name == "alice-two"
+
+        # Other user AND admin cannot rename alice's VM
+        for other_actor in (bob, admin):
+            with pytest.raises(PermissionDeniedError):
+                await rename_vm(
+                    other_actor,
+                    "alice-two",
+                    "hijack",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    metrics=metrics,
+                    clock=clock,
+                )
+
+        # Empty / invalid / identical name rejected with ValidationError (covered by parametrized test below)
+        # Conflict with own live VM and another user's live VM
+        vm3 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="three",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        assert vm3.name == "alice-three"
+        with pytest.raises(ConflictError):
+            await rename_vm(
+                alice,
+                "alice-two",
+                "three",
+                registry=registry,
+                hypervisor=hypervisor,
+                metrics=metrics,
+                clock=clock,
+            )
+
+        # Cross-user name collision (alice-bob's VM "alice-bob-1" vs alice renaming to "bob-1")
+        alice_bob = await _register_user(
+            "d-alice-bob",
+            "alice-bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        other_vm = (
+            await request_vm(
+                alice_bob,
+                "4090-1",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        assert other_vm.name == "alice-bob-1"
+        with pytest.raises(ConflictError):
+            await rename_vm(
+                alice,
+                "alice-two",
+                "bob-1",
+                registry=registry,
+                hypervisor=hypervisor,
+                metrics=metrics,
+                clock=clock,
+            )
+
+        # Hypervisor failure keeps SQLite unchanged
+        hypervisor.fail_methods.add(("rename_vm", "gpu-01"))
+        try:
+            with pytest.raises(RuntimeError, match="Simulated rename_vm failure"):
+                await rename_vm(
+                    alice,
+                    "alice-two",
+                    "fail-name",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    metrics=metrics,
+                    clock=clock,
+                )
+        finally:
+            hypervisor.fail_methods.discard(("rename_vm", "gpu-01"))
+
+        assert registry.get_vm_by_name("alice-two") is not None
+        assert registry.get_vm_by_name("alice-fail-name") is None
+
+    @pytest.mark.parametrize(
+        "bad_name",
+        [
+            "",
+            "   ",
+            "UPPER",
+            "-bad",
+            "a" * 36,
+            "alice-two",
+            "two",
+        ],
+    )
+    async def test_rename_rejects_invalid_and_identical_names(
+        self,
+        bad_name: str,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        await request_vm(
+            alice,
+            "4090-1",
+            name="two",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        with pytest.raises(ValidationError):
+            await rename_vm(
+                alice,
+                "alice-two",
+                bad_name,
+                registry=registry,
+                hypervisor=hypervisor,
+                metrics=metrics,
+                clock=clock,
+            )
+
+    async def test_rename_rolls_back_hypervisor_on_db_failure_and_checks_node_state(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        user = registry.get_user_by_username("alice")
+        assert user is not None
+
+        # 1. Materialized VM missing node/vmid or unknown node -> StateError
+        registry.create_vm(
+            name="alice-unplaced",
+            user_id=user.id,
+            node=None,
+            vmid=None,
+            ip="192.168.249.50",
+            flavor="4090-1",
+            image="default",
+            state="stopped",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=None,
+            expires_at=None,
+            created_at=clock.now(),
+        )
+        with pytest.raises(StateError, match="配置ノードが未設定"):
+            await rename_vm(
+                alice,
+                "alice-unplaced",
+                "fixed",
+                registry=registry,
+                hypervisor=hypervisor,
+                metrics=metrics,
+                clock=clock,
+            )
+
+        registry.create_vm(
+            name="alice-orphan",
+            user_id=user.id,
+            node="ghost-node",
+            vmid=150,
+            ip="192.168.249.51",
+            flavor="4090-1",
+            image="default",
+            state="stopped",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=None,
+            expires_at=None,
+            created_at=clock.now(),
+        )
+        with pytest.raises(StateError, match="ghost-node"):
+            await rename_vm(
+                alice,
+                "alice-orphan",
+                "fixed",
+                registry=registry,
+                hypervisor=hypervisor,
+                metrics=metrics,
+                clock=clock,
+            )
+
+        # 2. DB update failure rolls Proxmox VM name back to old_name
+        vm = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="primary",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        assert vm.vmid is not None
+
+        def _failing_update_vm(*args: object, **kwargs: object) -> object:
+            _ = (args, kwargs)
+            raise RuntimeError("Simulated DB write failure")
+
+        monkeypatch.setattr(registry, "update_vm", _failing_update_vm)
+
+        hypervisor.calls.clear()
+        with pytest.raises(RuntimeError, match="Simulated DB write failure"):
+            await rename_vm(
+                alice,
+                "alice-primary",
+                "db-fail",
+                registry=registry,
+                hypervisor=hypervisor,
+                metrics=metrics,
+                clock=clock,
+            )
+        rename_calls = [c for c in hypervisor.calls if c[0] == "rename_vm"]
+        assert rename_calls == [
+            ("rename_vm", "gpu-01", {"vmid": vm.vmid, "new_name": "alice-db-fail"}),
+            ("rename_vm", "gpu-01", {"vmid": vm.vmid, "new_name": "alice-primary"}),
+        ]
+        assert hypervisor.vms[("gpu-01", vm.vmid)]["name"] == "alice-primary"
+
+        # 3. Even if rollback itself fails on Proxmox, the original DB error propagates
+        orig_rename = hypervisor.rename_vm
+        call_count = 0
+
+        async def _fail_second_rename(node, *, vmid: int, new_name: str) -> None:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise RuntimeError("Rollback Proxmox error")
+            await orig_rename(node, vmid=vmid, new_name=new_name)
+
+        monkeypatch.setattr(hypervisor, "rename_vm", _fail_second_rename)
+        with pytest.raises(RuntimeError, match="Simulated DB write failure"):
+            await rename_vm(
+                alice,
+                "alice-primary",
+                "db-fail-2",
+                registry=registry,
+                hypervisor=hypervisor,
+                metrics=metrics,
+                clock=clock,
+            )
+        assert call_count == 2

@@ -180,6 +180,7 @@ class Registry(Protocol):
         self,
         vm_id: int,
         *,
+        name: str | UnsetType = UNSET,
         node: str | None | UnsetType = UNSET,
         vmid: int | None | UnsetType = UNSET,
         flavor: str | UnsetType = UNSET,
@@ -297,6 +298,14 @@ class Hypervisor(Protocol):
     ) -> None: ...
 
     async def destroy_vm(self, node: Node, *, vmid: int) -> None: ...
+
+    async def rename_vm(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        new_name: str,
+    ) -> None: ...
 
     async def get_vm_status(
         self, node: Node, *, vmid: int

@@ -736,6 +736,15 @@ class CloneVmResult:
 
 
 @dataclass(frozen=True, slots=True)
+class RenameVmResult:
+    """Outcome of ``rename_vm``."""
+
+    vm: Vm
+    old_name: str
+    new_name: str
+
+
+@dataclass(frozen=True, slots=True)
 class DestroyVmResult:
     """Outcome of ``destroy_vm``."""
 
