@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import discord
@@ -25,6 +26,7 @@ from mlgate_adapters.discord import (
 from mlgate_adapters.notify import DiscordNotifier
 from mlgate_adapters.runtime import RuntimeContainer, build_runtime
 from mlgate_adapters.sqlite import SqliteRegistry
+from mlgate_core.errors import ExternalServiceError
 from mlgate_core.render import render_status_board_page
 from mlgate_core.types import (
     ActionRowSpec,
@@ -128,9 +130,13 @@ class _FakeInteraction:
         user: _FakeMember,
         *,
         client: discord.Client | None = None,
+        command: Any = None,
+        namespace: Any = None,
     ) -> None:
         self.user = user
         self.client = client
+        self.command = command
+        self.namespace = namespace
         self.response = _FakeInteractionResponse()
         self.followup = _FakeFollowup()
         self.original_edits: list[dict[str, Any]] = []
@@ -815,6 +821,350 @@ class TestDiscordBotBoundaries:
             )
             assert ix_denied.last_payload()["ephemeral"] is True
             assert "❌" in _payload_text(ix_denied.last_payload())
+        finally:
+            await bot.close()
+            runtime.close()
+
+
+class TestUserCommandErrorAlerts:
+    async def test_slash_command_errors_notify_alerts_for_non_admin_only(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        runtime, clock, notifier = _make_runtime()
+        bot = MlgateDiscordBot(runtime)
+        try:
+            runtime.registry.create_user(
+                discord_id="11",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=False,
+                created_at=clock.now(),
+            )
+            runtime.registry.create_user(
+                discord_id="12",
+                username="bob",
+                uid=20001,
+                ts_email="bob@example.com",
+                is_admin=True,
+                created_at=clock.now(),
+            )
+            alice = _member(11, "alice", user_role=True, admin_role=False)
+            bob_admin = _member(12, "bob", user_role=True, admin_role=True)
+            request_cmd = cast(Any, bot.tree.get_command("request"))
+            assert request_cmd is not None
+
+            # 1. Domain error (ValidationError) by regular user -> alert with warning icon
+            ix_domain = _FakeInteraction(
+                alice,
+                command=SimpleNamespace(qualified_name="request"),
+                namespace=SimpleNamespace(flavor="unknown-flavor", duration=None),
+            )
+            await request_cmd.callback(_as_interaction(ix_domain), "unknown-flavor")
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 1
+            assert alerts[0].message.suppress_mentions is True
+            assert alerts[0].message.content.startswith("⚠️")
+            assert "`/request`" in alerts[0].message.content
+            assert "`@alice`" in alerts[0].message.content
+            assert "ValidationError" in alerts[0].message.content
+            assert "flavor=unknown-flavor" in alerts[0].message.content
+
+            # 2. Admin triggering the same error -> no alert
+            ix_admin = _FakeInteraction(
+                bob_admin,
+                command=SimpleNamespace(qualified_name="request"),
+                namespace=SimpleNamespace(flavor="unknown-flavor"),
+            )
+            await request_cmd.callback(_as_interaction(ix_admin), "unknown-flavor")
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 1
+
+            # 3. ExternalServiceError by regular user -> alert with system icon
+            async def _fail_external(*args: Any, **kwargs: Any) -> Any:
+                raise ExternalServiceError("Proxmox API 500")
+
+            monkeypatch.setattr(runtime.hypervisor, "create_vm", _fail_external)
+            ix_ext = _FakeInteraction(
+                alice,
+                command=SimpleNamespace(qualified_name="request"),
+                namespace=SimpleNamespace(flavor="4090-1", image="default"),
+            )
+            await request_cmd.callback(_as_interaction(ix_ext), "4090-1")
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 2
+            assert alerts[-1].message.content.startswith("🚨")
+            assert "ExternalServiceError" in alerts[-1].message.content
+            assert "Proxmox API 500" in alerts[-1].message.content
+            assert "flavor=4090-1" in alerts[-1].message.content
+
+            # 4. Unexpected RuntimeError by regular user -> alert with system icon
+            async def _fail_runtime(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError("unexpected boom")
+
+            monkeypatch.setattr(runtime.hypervisor, "create_vm", _fail_runtime)
+            ix_unexp = _FakeInteraction(
+                alice,
+                command=SimpleNamespace(qualified_name="request"),
+                namespace=SimpleNamespace(flavor="4090-1"),
+            )
+            await request_cmd.callback(_as_interaction(ix_unexp), "4090-1")
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 3
+            assert alerts[-1].message.content.startswith("🚨")
+            assert "RuntimeError" in alerts[-1].message.content
+            assert "unexpected boom" in alerts[-1].message.content
+
+            # 5. Unexpected RuntimeError by admin -> still no alert
+            ix_admin_unexp = _FakeInteraction(
+                bob_admin,
+                command=SimpleNamespace(qualified_name="request"),
+                namespace=SimpleNamespace(flavor="4090-1"),
+            )
+            await request_cmd.callback(_as_interaction(ix_admin_unexp), "4090-1")
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 3
+        finally:
+            await bot.close()
+            runtime.close()
+
+    async def test_sensitive_arguments_are_redacted_in_key_add_and_register_modal(self):
+        runtime, _, notifier = _make_runtime()
+        bot = MlgateDiscordBot(runtime)
+        try:
+            # Unregistered user invoking /key add raises PermissionDeniedError; key arg must be redacted
+            alice = _member(11, "alice", user_role=True)
+            key_group = cast(Any, bot.tree.get_command("key"))
+            key_add_cmd = key_group.get_command("add")
+            secret_like_key = "ssh-ed25519 AAAAC3SecretKeyBody12345 alice@pc"
+
+            ix_key = _FakeInteraction(
+                alice,
+                command=SimpleNamespace(qualified_name="key add"),
+                namespace=SimpleNamespace(key=secret_like_key),
+            )
+            await key_add_cmd.callback(_as_interaction(ix_key), secret_like_key)
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 1
+            assert "`/key add`" in alerts[0].message.content
+            assert "key=<redacted>" in alerts[0].message.content
+            assert secret_like_key not in alerts[0].message.content
+
+            # RegisterModal failure redacts ssh_keys
+            charlie = _member(13, "charlie", user_role=True)
+            modal = RegisterModal(runtime)
+            modal.username._value = "INVALID_UPPER"  # type: ignore[attr-defined]
+            modal.ssh_keys._value = "ssh-ed25519 AAAAC3SecretMaterial charlie@pc"  # type: ignore[attr-defined]
+            modal.ts_email._value = "charlie@example.com"  # type: ignore[attr-defined]
+            ix_modal = _FakeInteraction(charlie)
+            await modal.on_submit(_as_interaction(ix_modal))
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 2
+            assert "`/register`" in alerts[-1].message.content
+            assert "ssh_keys=<redacted>" in alerts[-1].message.content
+            assert "AAAAC3SecretMaterial" not in alerts[-1].message.content
+
+            # Role-less user rejected on /register -> also notified
+            register_cmd = cast(Any, bot.tree.get_command("register"))
+            stranger = _FakeInteraction(
+                _member(10, "stranger", user_role=False, admin_role=False)
+            )
+            await register_cmd.callback(_as_interaction(stranger))
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 3
+            assert "PermissionDeniedError" in alerts[-1].message.content
+        finally:
+            await bot.close()
+            runtime.close()
+
+    async def test_destroy_confirm_board_and_tree_on_error_notify_alerts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        runtime, clock, notifier = _make_runtime()
+        bot = MlgateDiscordBot(runtime)
+        try:
+            alice_user = runtime.registry.create_user(
+                discord_id="11",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=False,
+                created_at=clock.now(),
+            )
+            runtime.registry.create_vm(
+                name="alice-1",
+                user_id=alice_user.id,
+                node="gpu-01",
+                vmid=101,
+                ip="192.168.249.10",
+                flavor="4090-1",
+                image="default",
+                state="running",
+                assigned_gpus=("gpu-0",),
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=clock.now(),
+                expires_at=clock.now(),
+                created_at=clock.now(),
+            )
+            alice = _member(11, "alice", user_role=True)
+            bob_admin = _member(12, "bob", user_role=True, admin_role=True)
+            destroy_cmd = cast(Any, bot.tree.get_command("destroy"))
+
+            # Pre-confirm error on /destroy
+            ix_missing = _FakeInteraction(alice)
+            await destroy_cmd.callback(_as_interaction(ix_missing), "alice-missing")
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 1
+            assert "`/destroy`" in alerts[-1].message.content
+            assert "NotFoundError" in alerts[-1].message.content
+
+            # ConfirmView execution failure on /destroy
+            async def _fail_destroy(*args: Any, **kwargs: Any) -> Any:
+                raise ExternalServiceError("proxmox destroy timeout")
+
+            monkeypatch.setattr(runtime.hypervisor, "destroy_vm", _fail_destroy)
+            ix_prompt = _FakeInteraction(alice)
+            await destroy_cmd.callback(_as_interaction(ix_prompt), "alice-1")
+            confirm_view = cast(ConfirmView, ix_prompt.last_payload()["view"])
+            confirm_btn = next(
+                b
+                for b in confirm_view.children
+                if isinstance(b, discord.ui.Button)
+                and b.style == discord.ButtonStyle.danger
+            )
+            ix_confirm = _FakeInteraction(alice)
+            await confirm_btn.callback(_as_interaction(ix_confirm))
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 2
+            assert alerts[-1].message.content.startswith("🚨")
+            assert "`/destroy`" in alerts[-1].message.content
+            assert "proxmox destroy timeout" in alerts[-1].message.content
+
+            # Status board button failure by regular user
+            board_view = StatusBoardView(runtime)
+            mine_btn = next(
+                b
+                for b in board_view.children
+                if isinstance(b, discord.ui.Button) and b.custom_id == "board:mine"
+            )
+            ix_board = _FakeInteraction(_member(10, "stranger", user_role=False))
+            await mine_btn.callback(_as_interaction(ix_board))
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 3
+            assert "PermissionDeniedError" in alerts[-1].message.content
+
+            # CommandTree.on_error unwraps CommandInvokeError for regular user only
+            cmd_obj = cast(
+                discord.app_commands.Command[Any, Any, Any],
+                bot.tree.get_command("status"),
+            )
+            wrapped = discord.app_commands.CommandInvokeError(
+                cmd_obj, ValueError("inner failure")
+            )
+            ix_err_user = _FakeInteraction(
+                alice, command=SimpleNamespace(qualified_name="status")
+            )
+            await bot.tree.on_error(_as_interaction(ix_err_user), wrapped)
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 4
+            assert alerts[-1].message.content.startswith("🚨")
+            assert "`/status`" in alerts[-1].message.content
+            assert "ValueError" in alerts[-1].message.content
+            assert "inner failure" in alerts[-1].message.content
+
+            # Admin on_error does not alert
+            ix_err_admin = _FakeInteraction(
+                bob_admin, command=SimpleNamespace(qualified_name="status")
+            )
+            await bot.tree.on_error(_as_interaction(ix_err_admin), wrapped)
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts" and n.kind == "user_command_error"
+            ]
+            assert len(alerts) == 4
+        finally:
+            await bot.close()
+            runtime.close()
+
+    async def test_alert_delivery_failure_does_not_break_ephemeral_reply(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        runtime, clock, notifier = _make_runtime()
+        bot = MlgateDiscordBot(runtime)
+        try:
+            runtime.registry.create_user(
+                discord_id="11",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=False,
+                created_at=clock.now(),
+            )
+
+            called = 0
+
+            async def _broken_send(*args: Any, **kwargs: Any) -> Any:
+                nonlocal called
+                called += 1
+                raise RuntimeError("discord channel unreachable")
+
+            monkeypatch.setattr(notifier, "send", _broken_send)
+            request_cmd = cast(Any, bot.tree.get_command("request"))
+            ix = _FakeInteraction(_member(11, "alice", user_role=True))
+            await request_cmd.callback(_as_interaction(ix), "unknown-flavor")
+            assert called == 1
+            assert ix.last_payload()["ephemeral"] is True
+            assert "❌" in _payload_text(ix.last_payload())
         finally:
             await bot.close()
             runtime.close()

@@ -39,6 +39,7 @@ from mlgate_core.render import (
     render_status_detail,
     render_status_list,
     render_template_rebuild_result,
+    render_user_command_error_alert,
 )
 from mlgate_core.types import (
     BuiltTemplateInfo,
@@ -753,3 +754,50 @@ class TestRenderRenameVm:
             assert msg.content.endswith(env_tag)
         else:
             assert "[test]" not in msg.content
+
+
+class TestRenderUserCommandErrorAlert:
+    @pytest.mark.parametrize(
+        ("is_system_error", "expected_icon"),
+        [(False, "⚠️"), (True, "🚨")],
+    )
+    def test_renders_severity_actor_args_and_env_tag(
+        self, is_system_error: bool, expected_icon: str
+    ):
+        msg = render_user_command_error_alert(
+            command="/request",
+            actor_name="alice",
+            actor_discord_id="11",
+            error_type="ExternalServiceError" if is_system_error else "ValidationError",
+            error_message="Proxmox API returned 500\nwith `backticks`",
+            is_system_error=is_system_error,
+            arguments={"flavor": "4090-1", "key": "<redacted>"},
+            env_tag="[test]",
+        )
+        assert msg.ephemeral is False
+        assert msg.suppress_mentions is True
+        assert msg.content.startswith(expected_icon)
+        assert "`/request`" in msg.content
+        assert "`@alice`" in msg.content
+        assert "`11`" in msg.content
+        assert "flavor=4090-1" in msg.content
+        assert "key=<redacted>" in msg.content
+        assert "Proxmox API returned 500 with 'backticks'" in msg.content
+        assert msg.content.endswith("[test]")
+
+    def test_omits_empty_arguments_and_truncates_oversized_error(self):
+        msg = render_user_command_error_alert(
+            command="/start",
+            actor_name="alice",
+            actor_discord_id="11",
+            error_type="RuntimeError",
+            error_message="@everyone " + ("x" * 2500),
+            is_system_error=True,
+            arguments=None,
+            env_tag="[dev]",
+        )
+        assert msg.ephemeral is False
+        assert msg.suppress_mentions is True
+        assert "- 引数:" not in msg.content
+        assert len(msg.content) < 2000
+        assert msg.content.endswith("[dev]")

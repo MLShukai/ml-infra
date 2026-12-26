@@ -1,7 +1,7 @@
 """Pure presentation functions converting core results into ``DiscordMessage`` specs."""
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta, timezone
 
 from mlgate_core.types import (
@@ -1963,6 +1963,48 @@ def render_error(message: str, *, env_tag: str = "") -> DiscordMessage:
     """Render ephemeral error message."""
     return _apply_env_tag(
         DiscordMessage(content=f"❌ {message}", ephemeral=True), env_tag
+    )
+
+
+def render_user_command_error_alert(
+    *,
+    command: str,
+    actor_name: str,
+    actor_discord_id: str,
+    error_type: str,
+    error_message: str,
+    is_system_error: bool = False,
+    arguments: Mapping[str, str] | None = None,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render ``#ml-alerts`` notice when a non-admin user's command fails."""
+    icon = "🚨" if is_system_error else "⚠️"
+    safe_cmd = _sanitize_guest_text(command, max_len=80)
+    safe_actor = _sanitize_guest_text(actor_name, max_len=80)
+    safe_id = _sanitize_guest_text(actor_discord_id, max_len=40)
+    safe_type = _sanitize_guest_text(error_type, max_len=80)
+    safe_err = _sanitize_guest_text(error_message, max_len=1000)
+
+    lines = [
+        f"{icon} 一般ユーザーのコマンド実行がエラーで失敗しました: `{safe_cmd}`",
+        f"- 実行者: `@{safe_actor}` (Discord ID: `{safe_id}`)",
+    ]
+    if arguments:
+        arg_parts = [
+            f"`{_sanitize_guest_text(k, max_len=40)}={_sanitize_guest_text(v, max_len=120)}`"
+            for k, v in arguments.items()
+        ]
+        lines.append(f"- 引数: {', '.join(arg_parts)}")
+    lines.append(f"- エラー種別: `{safe_type}`")
+    lines.append(f"- エラー内容: {safe_err}")
+
+    return _apply_env_tag(
+        DiscordMessage(
+            content=_truncate_alert("\n".join(lines)),
+            ephemeral=False,
+            suppress_mentions=True,
+        ),
+        env_tag,
     )
 
 

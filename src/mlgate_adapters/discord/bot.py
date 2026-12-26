@@ -8,6 +8,7 @@ import discord
 from discord import app_commands
 
 from mlgate_adapters.discord.commands import register_commands
+from mlgate_adapters.discord.error_alert import notify_user_command_error
 from mlgate_adapters.discord.translator import send_interaction_message
 from mlgate_adapters.discord.views import (
     StatusBoardDetailSelect,
@@ -94,6 +95,7 @@ class MlgateDiscordBot(discord.Client):
             await send_interaction_message(interaction, msg)
         except (discord.HTTPException, discord.NotFound):
             pass
+        await notify_user_command_error(self._runtime, interaction, error)
 
     @override
     async def setup_hook(self) -> None:
