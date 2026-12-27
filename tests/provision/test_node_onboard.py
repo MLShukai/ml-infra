@@ -1748,7 +1748,7 @@ class TestExecutableGuestScripts:
         assert "[利用可能]" in nas_line
         assert "/desktop" not in default_text
         assert "GPU 電力制限" not in default_text
-        assert "#ml-readme" in default_text
+        assert "#readme" in default_text
         assert "docs/user-guide.md" in default_text
 
         # 2. Re-run on same home dir with desktop image, ~/hdd mounted, SMB automount

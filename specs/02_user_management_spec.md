@@ -161,7 +161,7 @@ CREATE TABLE events (
 
 コマンドの返信はすべて本人にだけ見える（ephemeral）。非同期の通知は DM で送る（`05_discord_spec.md`）。
 
-- **Tailscale 招待完了前ガード**: `/register` 完了後、登録済みメールアドレスが ML 専用 Tailnet の有効メンバー（`status` が `active` または `idle`）として確認されるまでは、**`/register` 以外のコマンド・UI 操作（`/key`・`/request`・`/shutdown`・`/start`・`/extend`・`/clone`・`/rename`・`/destroy`・`/desktop`・`/status` および `#ml-status` のボタン／セレクト操作）を実行不可**とする。実行を試みた場合は本人に Tailscale 招待の完了（およびメールアドレス修正用の `/register`）を案内するエラーを返し、同時に `#ml-alerts` へ通知する。Tailnet への参加確認が取れ次第自動で解除され、`bot_state` に確認済みメールアドレスを記録する（`/register` でメールアドレスを変更した場合は再確認する）
+- **Tailscale 招待完了前ガード**: `/register` 完了後、登録済みメールアドレスが ML 専用 Tailnet の有効メンバー（`status` が `active` または `idle`）として確認されるまでは、**`/register` 以外のコマンド・UI 操作（`/key`・`/request`・`/shutdown`・`/start`・`/extend`・`/clone`・`/rename`・`/destroy`・`/desktop`・`/status` および `#status` のボタン／セレクト操作）を実行不可**とする。実行を試みた場合は本人に Tailscale 招待の完了（およびメールアドレス修正用の `/register`）を案内するエラーを返し、同時に `#alerts` へ通知する。Tailnet への参加確認が取れ次第自動で解除され、`bot_state` に確認済みメールアドレスを記録する（`/register` でメールアドレスを変更した場合は再確認する）
 
 ### `/register`
 

@@ -40,5 +40,5 @@ Linux ホスト（x86-64、/dev/kvm、nested virtualization 有効）
 | 6 | `/extend` の競合判定 | 予約待ちが 0 件なら延長でき、競合予約があるときは拒否される |
 | 7 | `/clone`（システム環境のみ複製＋空の `~/fast`・`~/hdd`） | `stopped` の VM を `/clone` すると新しい固定 IP の独立 VM ができ、**`~`（システム環境）のファイルは引き継がれ、`~/fast` と `~/hdd` は空の新規領域になり**、元 VM を `/destroy` しても壊れない |
 | 8 | マルチ GPU ノードでの枚数変更 `/start` と `allow_flavors` 制限 | マルチ GPU ノードでは `/start` 時に枚数を変更でき、`allow_flavors: [4060-2]` のノードには `4060-1` が割り当てられない |
-| 9 | 無人導入 HTTP エンドポイント（`POST /pve-install`） | 登録済み未ロック MAC には `install_disk` のみを指定した `answer.toml`（200）を返し、2 回目の POST は 403 でブロック、未知 MAC は 404 を返して `#ml-admin` 通知が出る |
+| 9 | 無人導入 HTTP エンドポイント（`POST /pve-install`） | 登録済み未ロック MAC には `install_disk` のみを指定した `answer.toml`（200）を返し、2 回目の POST は 403 でブロック、未知 MAC は 404 を返して `#admin` 通知が出る |
 | 10 | `/destroy` と `/delete` → `/restore` → 完全削除 | `/destroy` で `/`・`~/fast`・`~/hdd` の全ボリュームが消え IP がプールに戻り、`~/nas` は残る。利用者削除の実行で全 VM と `~/nas` が消える |

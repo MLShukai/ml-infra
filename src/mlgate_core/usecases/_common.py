@@ -95,7 +95,7 @@ async def _ensure_tailscale_member_confirmed(
             alert_notified = True
         except Exception as exc:
             _LOGGER.warning(
-                "Failed to send Tailscale invite pending alert to #ml-alerts: %s",
+                "Failed to send Tailscale invite pending alert to #alerts: %s",
                 exc,
             )
 
@@ -235,7 +235,7 @@ async def send_background_dm(
     kind: str,
     message: DiscordMessage,
 ) -> bool:
-    """Deliver a background DM enabling ``#ml-general`` fallback on DM block."""
+    """Deliver a background DM enabling ``#general`` fallback on DM block."""
     if user.deleted:
         return False
     msg_id = await notifier.send(
@@ -257,7 +257,7 @@ async def send_interactive_dm(
     kind: str,
     message: DiscordMessage,
 ) -> bool:
-    """Deliver an interactive-command DM without public ``#ml-general`` fallback."""
+    """Deliver an interactive-command DM without public ``#general`` fallback."""
     if user.deleted:
         return False
     msg_id = await notifier.send(

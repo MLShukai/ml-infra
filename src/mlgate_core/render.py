@@ -316,7 +316,7 @@ def render_status_board_page(
     total_pages: int = 1,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render one page for the persistent ``#ml-status`` board."""
+    """Render one page for the persistent ``#status`` board."""
     lines = [_format_node_status_line(e, collected_at) for e in entries]
     if lines:
         lines.append("")
@@ -848,7 +848,7 @@ def render_admin_user_registered(
     is_email_update: bool = False,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` audit message for registration or email update."""
+    """Render ``#admin`` audit message for registration or email update."""
     prefix = "📧 Tailscale メール変更" if is_email_update else "🆕 新規利用者登録"
     content = (
         f"{prefix}: `{user.username}` (<@{user.discord_id}>, "
@@ -892,7 +892,7 @@ def render_admin_delete_scheduled(
     cancelled_queues: Sequence[str] = (),
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` notice for scheduled deletion."""
+    """Render ``#admin`` notice for scheduled deletion."""
     lines = [
         f"🗑️ 削除予定を登録しました: `{user.username}` (<@{user.discord_id}>)",
         f"削除実行予定日時: {_format_dt(delete_at)}",
@@ -920,7 +920,7 @@ def render_restore_user_reply(
 
 
 def render_admin_user_restored(user: User, *, env_tag: str = "") -> DiscordMessage:
-    """Render ``#ml-admin`` audit message for user restore."""
+    """Render ``#admin`` audit message for user restore."""
     content = f"♻️ 利用者を復元しました: `{user.username}` (<@{user.discord_id}>)"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
@@ -928,7 +928,7 @@ def render_admin_user_restored(user: User, *, env_tag: str = "") -> DiscordMessa
 def render_admin_user_purged(
     summary: PurgedUserSummary, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` report when due deletion executes."""
+    """Render ``#admin`` report when due deletion executes."""
     lines = [f"🧹 利用者 `{summary.user.username}` の本削除を実行しました。"]
     lines.append(f"- SMB 個人領域削除: {'完了' if summary.smb_deleted else '失敗'}")
     if summary.destroyed_vms:
@@ -1160,7 +1160,7 @@ def render_desktop_reply(
 
 
 # ---------------------------------------------------------------------------
-# DMs & #ml-general fallback
+# DMs & #general fallback
 # ---------------------------------------------------------------------------
 
 
@@ -1168,7 +1168,7 @@ def render_user_guide_dm(
     user_guide_url: str | None, *, env_tag: str = ""
 ) -> DiscordMessage:
     """Render first-request DM containing the user guide URL."""
-    guide = user_guide_url or "#ml-general のピン留め案内"
+    guide = user_guide_url or "#general のピン留め案内"
     content = (
         "📖 ML クラスタの初回 VM 利用ありがとうございます！\n"
         f"使い方・ストレージ構成の案内はこちらです: {guide}"
@@ -1253,7 +1253,7 @@ def render_retire_notice_dm(node_name: str, *, env_tag: str = "") -> DiscordMess
 
 
 def render_dm_blocked_fallback(discord_id: str, *, env_tag: str = "") -> DiscordMessage:
-    """Render ``#ml-general`` fallback reminder without any IP, password, or secrets."""
+    """Render ``#general`` fallback reminder without any IP, password, or secrets."""
     content = (
         f"<@{discord_id}> DM を受け取れる設定にしてください"
         "（`/status mine` で現在の VM 状態を確認できます）"
@@ -1262,14 +1262,14 @@ def render_dm_blocked_fallback(discord_id: str, *, env_tag: str = "") -> Discord
 
 
 # ---------------------------------------------------------------------------
-# #ml-activity (always suppress_mentions=True)
+# #activity (always suppress_mentions=True)
 # ---------------------------------------------------------------------------
 
 
 def render_activity_vm_started(
     vm: Vm, username: str, flavor: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for VM start or creation."""
+    """Render ``#activity`` message for VM start or creation."""
     content = (
         f"🔴 `{vm.node}`: @{username} が `{vm.name}` (`{flavor}`) を起動しました"
         f"（期限: {_format_dt(vm.expires_at)}）"
@@ -1283,7 +1283,7 @@ def render_activity_vm_started(
 def render_activity_vm_queued(
     vm: Vm, username: str, flavor: str, position: int, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for queued VM booking."""
+    """Render ``#activity`` message for queued VM booking."""
     target = f"`{vm.node}`" if vm.node else "クラスタ"
     content = (
         f"🟡 {target}: @{username} が `{vm.name}` (`{flavor}`) を予約しました"
@@ -1298,7 +1298,7 @@ def render_activity_vm_queued(
 def render_activity_vm_stopped(
     vm_name: str, username: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for VM shutdown."""
+    """Render ``#activity`` message for VM shutdown."""
     content = f"🟢 @{username} の `{vm_name}` が停止し、GPU が解放されました"
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
@@ -1309,7 +1309,7 @@ def render_activity_vm_stopped(
 def render_activity_vm_extended(
     vm_name: str, username: str, expires_at: datetime, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for VM lease extension."""
+    """Render ``#activity`` message for VM lease extension."""
     content = f"⏰ @{username} が `{vm_name}` の期限を延長しました（新期限: {_format_dt(expires_at)}）"
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
@@ -1320,7 +1320,7 @@ def render_activity_vm_extended(
 def render_activity_vm_destroyed(
     vm_name: str, username: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for VM destruction releasing GPU/resources."""
+    """Render ``#activity`` message for VM destruction releasing GPU/resources."""
     content = f"🗑️ @{username} の `{vm_name}` が破棄され、枠が解放されました"
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
@@ -1331,7 +1331,7 @@ def render_activity_vm_destroyed(
 def render_activity_vm_expired(
     vm_name: str, username: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for VM expiry auto-shutdown."""
+    """Render ``#activity`` message for VM expiry auto-shutdown."""
     content = f"⏰ @{username} の `{vm_name}` が期限切れにより自動停止しました"
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
@@ -1342,7 +1342,7 @@ def render_activity_vm_expired(
 def render_activity_vm_poweroff(
     vm_name: str, username: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for guest ``sudo poweroff``."""
+    """Render ``#activity`` message for guest ``sudo poweroff``."""
     content = f"⏸️ @{username} の `{vm_name}` がゲスト内 `poweroff` により停止しました"
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
@@ -1353,7 +1353,7 @@ def render_activity_vm_poweroff(
 def render_activity_maintenance(
     node_name: str, enabled: bool, actor_name: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message for maintenance mode transition."""
+    """Render ``#activity`` message for maintenance mode transition."""
     state = "開始" if enabled else "終了"
     content = f"🔧 `{node_name}`: @{actor_name} がメンテナンスを{state}しました"
     return _apply_env_tag(
@@ -1365,7 +1365,7 @@ def render_activity_maintenance(
 def render_activity_node_published(
     node_name: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message when a new node becomes active."""
+    """Render ``#activity`` message when a new node becomes active."""
     content = f"🚀 新しいノード `{node_name}` が公開され、利用可能になりました"
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
@@ -1376,7 +1376,7 @@ def render_activity_node_published(
 def render_activity_vms_stopped_for_delete(
     username: str, vm_names: Sequence[str], *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-activity`` message when user deletion stops running VMs."""
+    """Render ``#activity`` message when user deletion stops running VMs."""
     vms_text = ", ".join(f"`{v}`" for v in vm_names)
     content = f"🟢 利用者削除予定に伴い @{username} の VM ({vms_text}) を停止しました"
     return _apply_env_tag(
@@ -1386,14 +1386,14 @@ def render_activity_vms_stopped_for_delete(
 
 
 # ---------------------------------------------------------------------------
-# #ml-admin, #ml-alerts, Config, Nodes, Confirmation & Errors
+# #admin, #alerts, Config, Nodes, Confirmation & Errors
 # ---------------------------------------------------------------------------
 
 
 def render_admin_vm_stopped_by_admin(
     vm_name: str, owner_username: str, admin_name: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` audit message when admin stops another user's VM."""
+    """Render ``#admin`` audit message when admin stops another user's VM."""
     content = f"🛡️ 管理者 `{admin_name}` が `{owner_username}` の VM `{vm_name}` を停止しました。"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
@@ -1401,13 +1401,13 @@ def render_admin_vm_stopped_by_admin(
 def render_admin_vm_destroyed_by_admin(
     vm_name: str, owner_username: str, admin_name: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` audit message when admin destroys another user's VM."""
+    """Render ``#admin`` audit message when admin destroys another user's VM."""
     content = f"🛡️ 管理者 `{admin_name}` が `{owner_username}` の VM `{vm_name}` を破棄しました。"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
 def render_admin_vm_missing(vm: Vm, *, env_tag: str = "") -> DiscordMessage:
-    """Render ``#ml-admin`` alert when a running VM disappears from Proxmox."""
+    """Render ``#admin`` alert when a running VM disappears from Proxmox."""
     content = (
         f"🚨 VM `{vm.name}` (`{vm.node}` / VMID `{vm.vmid}`) が Proxmox 上で見つかりません（`missing`）。"
         "状態を `stopped` に戻し、Tailscale ACL を閉じました。"
@@ -1418,7 +1418,7 @@ def render_admin_vm_missing(vm: Vm, *, env_tag: str = "") -> DiscordMessage:
 def render_admin_queue_dispatch_failed(
     vm: Vm, error: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` alert when dispatching a queued VM fails."""
+    """Render ``#admin`` alert when dispatching a queued VM fails."""
     content = f"🚨 予約 VM `{vm.name}` (`{vm.flavor}`) の自動起動に失敗しロールバックしました: {error}"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
@@ -1426,7 +1426,7 @@ def render_admin_queue_dispatch_failed(
 def render_admin_pve_install_served(
     node: Node, mac: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` notice when ``answer.toml`` is served to a node."""
+    """Render ``#admin`` notice when ``answer.toml`` is served to a node."""
     content = (
         f"💿 Proxmox 自動インストール応答 (`200`) を送信しました: "
         f"`{node.name}` (`{node.ip}`, MAC: `{mac}`, ディスク: `{node.install_disk}`)"
@@ -1437,7 +1437,7 @@ def render_admin_pve_install_served(
 def render_admin_pve_install_locked(
     node: Node, mac: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` notice when a locked node requests ``/pve-install``."""
+    """Render ``#admin`` notice when a locked node requests ``/pve-install``."""
     content = f"🔒 ロック済みノード `{node.name}` (MAC: `{mac}`) からの再インストール要求を `403` で拒否しました。"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
@@ -1445,7 +1445,7 @@ def render_admin_pve_install_locked(
 def render_admin_unknown_pve_install(
     probe: PveInstallProbe, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` notice with MAC/DMI/disks for unknown installer POST."""
+    """Render ``#admin`` notice with MAC/DMI/disks for unknown installer POST."""
     macs_str = ", ".join(f"`{m}`" for m in probe.macs) or "(なし)"
     dmi_str = (
         " / ".join(p for p in (probe.dmi_manufacturer, probe.dmi_product) if p)
@@ -1471,7 +1471,7 @@ def render_admin_unknown_pve_install(
 def render_admin_pve_rescue_report(
     report: PveRescueReport, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` notice when a rescue SSH live ISO finishes booting."""
+    """Render ``#admin`` notice when a rescue SSH live ISO finishes booting."""
     ssh_ips: list[str] = []
     for ip in report.ipv4_addresses:
         if ip and ip not in ssh_ips:
@@ -1555,7 +1555,7 @@ def render_admin_pve_rescue_report(
 def render_admin_extra_pool_wiped(
     result: WipeExtraPoolResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` audit notice after wiping an unmounted extra pool disk."""
+    """Render ``#admin`` audit notice after wiping an unmounted extra pool disk."""
     content = (
         f"🧹 ノード `{result.node.name}` の追加プール `{result.pool}` 用ディスクを初期化しました: "
         f"`{result.device}` (`{result.resolved_device}`)"
@@ -1566,7 +1566,7 @@ def render_admin_extra_pool_wiped(
 def render_node_sync_admin(
     result: SyncMachinesResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` summary for ``machines.yaml`` & alerts sync."""
+    """Render ``#admin`` summary for ``machines.yaml`` & alerts sync."""
     if result.error:
         content = f"🚨 git 同期に失敗しました: {result.error}"
         return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
@@ -1587,7 +1587,7 @@ def render_node_sync_admin(
 def render_onboard_result(
     result: OnboardNodeResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` onboarding completion/failure message."""
+    """Render ``#admin`` onboarding completion/failure message."""
     steps_str = (
         " → ".join(result.completed_steps) if result.completed_steps else "開始前"
     )
@@ -1607,7 +1607,7 @@ def render_onboard_result(
 def render_retire_completed(
     result_or_name: RetireNodeResult | str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` message when node retirement completes."""
+    """Render ``#admin`` message when node retirement completes."""
     node_name = (
         result_or_name.node.name
         if isinstance(result_or_name, RetireNodeResult)
@@ -1629,7 +1629,7 @@ def render_maintenance_reply(
 def render_admin_maintenance(
     node_name: str, enabled: bool, actor_name: str, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` audit message for ``/maintenance``."""
+    """Render ``#admin`` audit message for ``/maintenance``."""
     state_label = "開始" if enabled else "終了"
     content = f"🔧 管理者 `{actor_name}` がノード `{node_name}` のメンテナンスを{state_label}しました。"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
@@ -1685,7 +1685,7 @@ def render_admin_config_changed(
     *,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` audit post for ``/config`` mutation."""
+    """Render ``#admin`` audit post for ``/config`` mutation."""
     content = (
         f"⚙️ 設定変更 by `{actor_name}`: `{key}` (`{scope}`) `{old_val}` → `{new_val}`"
     )
@@ -1695,7 +1695,7 @@ def render_admin_config_changed(
 def render_backup_failed_alert(
     result: BackupResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-alerts`` message when restic backup fails."""
+    """Render ``#alerts`` message when restic backup fails."""
     parts: list[str] = []
     if not result.local_ok:
         parts.append(f"ローカル NAS: {result.local_error or '失敗'}")
@@ -1734,7 +1734,7 @@ def render_gpu_power_limit_reset_alert(
     *,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render ``#ml-alerts`` warning when a VM's GPU power limit drifted or was tampered with."""
+    """Render ``#alerts`` warning when a VM's GPU power limit drifted or was tampered with."""
     lines = [
         f"⚠️ GPU 電力制限の変更を検知しました: `{vm.name}` "
         f"(node: `{vm.node or '-'}`, owner: `@{owner_username}`)"
@@ -1811,7 +1811,7 @@ def render_gpu_power_limit_check_failed_alert(
     *,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render ``#ml-alerts`` warning when GPU power limit enforcement cannot run on a VM."""
+    """Render ``#alerts`` warning when GPU power limit enforcement cannot run on a VM."""
     safe_err = _sanitize_guest_text(error, max_len=300)
     content = (
         f"⚠️ GPU 電力制限の監視・適用に失敗しました: `{vm.name}` "
@@ -1846,7 +1846,7 @@ def render_git_sync_admin(
     ci_passed: bool | None = None,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` notice when git tracking syncs or advances."""
+    """Render ``#admin`` notice when git tracking syncs or advances."""
     if old_sha and old_sha != new_sha:
         header = (
             f"🔄 git `{branch}` に追従しました: "
@@ -1876,7 +1876,7 @@ def render_git_sync_admin(
             parts.append(f"再投稿 {readme_sync.reposted}")
         if readme_sync.deleted:
             parts.append(f"削除 {readme_sync.deleted}")
-        lines.append(f"- `#ml-readme` を同期しました（{' / '.join(parts)}）")
+        lines.append(f"- `#readme` を同期しました（{' / '.join(parts)}）")
     if ci_passed is True:
         lines.append("- CI: 通過済み")
     elif ci_passed is False:
@@ -1889,7 +1889,7 @@ def render_git_sync_admin(
 def render_self_update_failed(
     error: str | None, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` / ``#ml-alerts`` message when self-update fails or rolls back."""
+    """Render ``#admin`` / ``#alerts`` message when self-update fails or rolls back."""
     content = f"🚨 `ml-gate` 自動更新エラー/ロールバック: {error or '不明'}"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
@@ -1900,7 +1900,7 @@ def render_self_updated(
     old_sha: str | None = None,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` message when ``ml-gate`` self-update succeeds."""
+    """Render ``#admin`` message when ``ml-gate`` self-update succeeds."""
     if old_sha and old_sha != new_sha:
         content = (
             f"🔄 `ml-gate` を自動更新しました"
@@ -1920,7 +1920,7 @@ def render_admin_startup(
     env_name: str = "prod",
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` notice when ``ml-gate`` starts up and connects to Discord."""
+    """Render ``#admin`` notice when ``ml-gate`` starts up and connects to Discord."""
     meta_parts = [f"env: `{env_name}`"]
     if commit_sha:
         commit_part = f"commit: `{_short_sha(commit_sha)}`"
@@ -1977,7 +1977,7 @@ def render_user_command_error_alert(
     arguments: Mapping[str, str] | None = None,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render ``#ml-alerts`` notice when a non-admin user's command fails."""
+    """Render ``#alerts`` notice when a non-admin user's command fails."""
     icon = "🚨" if is_system_error else "⚠️"
     safe_cmd = _sanitize_guest_text(command, max_len=80)
     safe_actor = _sanitize_guest_text(actor_name, max_len=80)
@@ -2016,7 +2016,7 @@ def render_tailscale_invite_pending_alert(
     ts_email: str,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render ``#ml-alerts`` notice when a user runs a command before Tailscale invite completion."""
+    """Render ``#alerts`` notice when a user runs a command before Tailscale invite completion."""
     safe_cmd = _sanitize_guest_text(command, max_len=80)
     safe_user = _sanitize_guest_text(username, max_len=80)
     safe_id = _sanitize_guest_text(discord_id, max_len=40)
@@ -2039,7 +2039,7 @@ def render_tailscale_invite_pending_alert(
 
 
 # ---------------------------------------------------------------------------
-# Persistent #ml-readme channel
+# Persistent #readme channel
 # ---------------------------------------------------------------------------
 
 README_MAX_MESSAGE_LEN = 1900
@@ -2132,7 +2132,7 @@ def _split_oversized_block(block: str, max_len: int) -> list[str]:
 def render_readme_pages(
     markdown_text: str, *, env_tag: str = ""
 ) -> tuple[DiscordMessage, ...]:
-    """Split a Markdown user guide into Discord-safe ``#ml-readme`` pages."""
+    """Split a Markdown user guide into Discord-safe ``#readme`` pages."""
     cleaned = _MERMAID_BLOCK_RE.sub("", markdown_text)
     cleaned = _MULTI_BLANK_RE.sub("\n\n", cleaned).strip()
     if not cleaned:
@@ -2177,7 +2177,7 @@ def render_readme_pages(
 def render_template_rebuild_result(
     result: RebuildNodeTemplatesResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ``#ml-admin`` / ``#ml-alerts`` report for VM template rebuild."""
+    """Render ``#admin`` / ``#alerts`` report for VM template rebuild."""
     if result.error is not None:
         content = (
             f"🚨 ノード `{result.node.name}` のベースイメージ（VM テンプレート）再構築に失敗しました。\n"

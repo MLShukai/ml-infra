@@ -1,4 +1,4 @@
-"""Discord UI Views for confirmations, ``/status``, and the ``#ml-status`` board."""
+"""Discord UI Views for confirmations, ``/status``, and the ``#status`` board."""
 
 import asyncio
 import logging
@@ -641,7 +641,7 @@ async def _reply_board_mine(
             )
         finally:
             await notify_user_command_error(
-                runtime, interaction, exc, command="#ml-status (自分の VM)"
+                runtime, interaction, exc, command="#status (自分の VM)"
             )
         return
     except Exception as exc:
@@ -656,7 +656,7 @@ async def _reply_board_mine(
             )
         finally:
             await notify_user_command_error(
-                runtime, interaction, exc, command="#ml-status (自分の VM)"
+                runtime, interaction, exc, command="#status (自分の VM)"
             )
         return
 
@@ -695,7 +695,7 @@ async def _reply_board_detail(
                 runtime,
                 interaction,
                 exc,
-                command="#ml-status (ノード詳細)",
+                command="#status (ノード詳細)",
                 arguments={"node": node_name},
             )
         return
@@ -714,7 +714,7 @@ async def _reply_board_detail(
                 runtime,
                 interaction,
                 exc,
-                command="#ml-status (ノード詳細)",
+                command="#status (ノード詳細)",
                 arguments={"node": node_name},
             )
         return
@@ -728,7 +728,7 @@ class StatusBoardDetailSelect(
     discord.ui.DynamicItem[discord.ui.Select[discord.ui.View]],
     template=r"^board:detail:(?P<page>\d+)$",
 ):
-    """Persistent dynamic node-detail select menu for ``#ml-status`` board pages."""
+    """Persistent dynamic node-detail select menu for ``#status`` board pages."""
 
     def __init__(
         self,
@@ -779,7 +779,7 @@ class StatusBoardDetailSelect(
 
 
 class StatusBoardView(discord.ui.View):
-    """Persistent view (``timeout=None``) attached to ``#ml-status`` board messages."""
+    """Persistent view (``timeout=None``) attached to ``#status`` board messages."""
 
     def __init__(
         self,

@@ -1,4 +1,4 @@
-"""Cluster status query and persistent ``#ml-status`` board synchronization."""
+"""Cluster status query and persistent ``#status`` board synchronization."""
 
 import asyncio
 import hashlib
@@ -621,7 +621,7 @@ async def sync_status_board(
     channel_id: str = "channel:status",
     config: CoreConfig | None = None,
 ) -> StatusBoardSyncResult:
-    """Synchronize persistent ``#ml-status`` board messages."""
+    """Synchronize persistent ``#status`` board messages."""
     cfg = effective_config(config)
     nodes = sorted(
         registry.list_nodes(states=frozenset({"active", "retiring"})),
@@ -739,7 +739,7 @@ async def sync_readme_channel(
     channel_id: str = "channel:readme",
     config: CoreConfig | None = None,
 ) -> ReadmeSyncResult:
-    """Reconcile persistent ``#ml-readme`` messages directly against live channel state."""
+    """Reconcile persistent ``#readme`` messages directly against live channel state."""
     cfg = effective_config(config)
     pages = render_readme_pages(markdown_text, env_tag=cfg.env_tag)
 

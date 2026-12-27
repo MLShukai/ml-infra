@@ -115,7 +115,7 @@ def _load_optional_readme(path: Path | None) -> tuple[str | None, str]:
 
 
 def read_local_readme(repo_dir: Path, user_guide_path: Path | None) -> str | None:
-    """Read the local ``#ml-readme`` Markdown file under ``repo_dir`` if present."""
+    """Read the local ``#readme`` Markdown file under ``repo_dir`` if present."""
     guide_path = _resolve_guide_path(repo_dir, user_guide_path)
     try:
         markdown, _ = _load_optional_readme(guide_path)

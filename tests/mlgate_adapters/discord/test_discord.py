@@ -771,7 +771,7 @@ class TestDiscordBotBoundaries:
         )
         admin_ch = _FakeChannel(_ADMIN_CH_ID)
         readme_ch = _FakeChannel(_README_CH_ID)
-        # Non-bot message in #ml-readme must be ignored and preserved
+        # Non-bot message in #readme must be ignored and preserved
         human_note = _FakeMessage(
             id=999,
             channel=readme_ch,
@@ -792,7 +792,7 @@ class TestDiscordBotBoundaries:
             monkeypatch.setattr(bot.tree, "sync", _fake_sync)
             monkeypatch.setattr(bot, "get_channel", lambda cid: channels.get(cid))
 
-            # 1st on_ready sees no bot message in #ml-readme -> posts immediately
+            # 1st on_ready sees no bot message in #readme -> posts immediately
             await bot.on_ready()
             assert len(readme_ch.sent) == 1
             assert "Quick Guide" in str(readme_ch.sent[0]["content"])
@@ -804,7 +804,7 @@ class TestDiscordBotBoundaries:
         finally:
             await bot.close()
 
-        # Fresh bot sees identical message in #ml-readme -> no repost, no edit
+        # Fresh bot sees identical message in #readme -> no repost, no edit
         bot2 = MlgateDiscordBot(runtime)
         try:
             monkeypatch.setattr(bot2.tree, "sync", _fake_sync)
@@ -1432,7 +1432,7 @@ class TestTailscaleInviteGuardDiscord:
             assert len(all_alerts) == 1
             assert all_alerts[0].kind == "tailscale_invite_pending"
 
-            # #ml-status board [自分の VM] button -> blocked + single alert
+            # #status board [自分の VM] button -> blocked + single alert
             notifier.sent.clear()
             board_view = StatusBoardView(runtime)
             mine_btn = next(
