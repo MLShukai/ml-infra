@@ -55,6 +55,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Normalized underscore-containing usernames to hyphens in VM name prefixes (`src/mlgate_core/validation.py`)**:
+
+  - Updated `normalize_vm_name` to convert `_` to `-` in the `<username>` prefix (and accept either `<dns-username>-` or `<username>-` when a caller includes the prefix explicitly) so users registered with underscore usernames (e.g. `singup_009`) can run `/request`, `/clone`, and `/rename` with Proxmox VE / RFC 1123 compliant VM names (e.g. `singup-009-singup-001`, `singup-009-1`) while keeping their POSIX/SMB username unchanged.
+
 - **Reconciled `#ml-readme` directly against live Discord channel messages instead of DB hash cache (`src/mlgate_core/usecases/status.py`, `src/mlgate_core/ports.py`, `src/mlgate_core/types.py`, `src/mlgate_adapters/notify/`)**:
 
   - Added `ChannelMessage` and `Notifier.list_channel_messages` (filtering to the bot's own messages in `DiscordNotifier`, returning `None` in `ConsoleNotifier`, and tracking live messages in `MemoryNotifier`), and simplified `sync_readme_channel` (dropping unused `registry` and `clock` parameters in 0.x) to inspect actual channel messages before deciding to post, edit on diff, or delete surplus pages. Prevents stale or non-Discord `status_messages` entries (such as `console-1` from CLI runs) and manual Discord deletions from silently blocking `#ml-readme` delivery.

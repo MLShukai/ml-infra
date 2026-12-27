@@ -86,6 +86,44 @@ class TestNormalizeVmName:
         with pytest.raises(ValidationError):
             normalize_vm_name("alice", bad_name, set())
 
+    def test_auto_numbers_underscore_username_with_hyphen_prefix(self):
+        assert normalize_vm_name("singup_009", None, set()) == "singup-009-1"
+        assert (
+            normalize_vm_name("singup_009", " ", {"singup-009-1", "singup-009-2"})
+            == "singup-009-3"
+        )
+        assert normalize_vm_name("a_b_c", None, set()) == "a-b-c-1"
+
+    @pytest.mark.parametrize(
+        ("username", "raw_name", "expected"),
+        [
+            ("singup_009", "singup-001", "singup-009-singup-001"),
+            ("singup_009", "singup-009-train", "singup-009-train"),
+            ("singup_009", "singup_009-train", "singup-009-train"),
+            ("a_b_c", "exp01", "a-b-c-exp01"),
+            # Max length boundary: 21-char username + "-" + 19-char slug = 41 chars
+            ("a" + "_b" * 10, "x" * 19, "a" + "-b" * 10 + "-" + "x" * 19),
+        ],
+    )
+    def test_normalizes_underscore_username_names(self, username, raw_name, expected):
+        assert normalize_vm_name(username, raw_name, set()) == expected
+
+    @pytest.mark.parametrize(
+        ("username", "bad_name"),
+        [
+            ("singup_009", "singup_009-"),
+            ("singup_009", "singup-009-"),
+            ("singup_009", "singup_009-Bad"),
+            ("singup_009", "singup_009-a_b"),
+            ("singup_009", "my_exp"),
+            # Exceeds 41-char max VM name length (21 + 1 + 20 = 42)
+            ("a" + "_b" * 10, "x" * 20),
+        ],
+    )
+    def test_rejects_invalid_vm_names_for_underscore_username(self, username, bad_name):
+        with pytest.raises(ValidationError):
+            normalize_vm_name(username, bad_name, set())
+
 
 class TestSshKeyParsing:
     @pytest.mark.parametrize("algo", sorted(ALLOWED_SSH_KEY_TYPES))
