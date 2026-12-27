@@ -680,6 +680,9 @@ async def _dispatch_async(
                     key_inspector=container.key_inspector,
                     hypervisor=container.hypervisor,
                     clock=container.clock,
+                    tailscale=container.tailscale,
+                    notifier=container.notifier,
+                    config=cfg,
                 )
             return add_res, _format_discord_message(
                 render_add_keys_reply(add_res, env_tag=cfg.env_tag)
@@ -692,11 +695,20 @@ async def _dispatch_async(
                     registry=container.registry,
                     hypervisor=container.hypervisor,
                     clock=container.clock,
+                    tailscale=container.tailscale,
+                    notifier=container.notifier,
+                    config=cfg,
                 )
             return rm_res, _format_discord_message(
                 render_remove_key_reply(rm_res, env_tag=cfg.env_tag)
             )
-        list_res = await list_keys(actor, registry=container.registry)
+        list_res = await list_keys(
+            actor,
+            registry=container.registry,
+            tailscale=container.tailscale,
+            notifier=container.notifier,
+            config=cfg,
+        )
         return list_res, _format_discord_message(
             render_list_keys_reply(list_res, env_tag=cfg.env_tag)
         )
@@ -769,6 +781,7 @@ async def _dispatch_async(
                 registry=container.registry,
                 notifier=container.notifier,
                 clock=container.clock,
+                tailscale=container.tailscale,
                 config=cfg,
             )
         return ext_res, _format_discord_message(
@@ -784,6 +797,8 @@ async def _dispatch_async(
                 registry=container.registry,
                 hypervisor=container.hypervisor,
                 clock=container.clock,
+                tailscale=container.tailscale,
+                notifier=container.notifier,
                 config=cfg,
             )
         return clone_res, _format_discord_message(
@@ -800,6 +815,9 @@ async def _dispatch_async(
                 hypervisor=container.hypervisor,
                 metrics=container.metrics,
                 clock=container.clock,
+                tailscale=container.tailscale,
+                notifier=container.notifier,
+                config=cfg,
             )
         return ren_res, _format_discord_message(
             render_rename_vm_reply(ren_res, env_tag=cfg.env_tag)
@@ -839,6 +857,7 @@ async def _dispatch_async(
                 registry=container.registry,
                 hypervisor=container.hypervisor,
                 notifier=container.notifier,
+                tailscale=container.tailscale,
                 config=cfg,
             )
         return desk_res, _format_discord_message(
@@ -856,6 +875,8 @@ async def _dispatch_async(
                 metrics=container.metrics,
                 clock=container.clock,
                 hypervisor=container.hypervisor,
+                tailscale=container.tailscale,
+                notifier=container.notifier,
                 config=cfg,
             )
             return list_st, _format_discord_message(
@@ -867,6 +888,8 @@ async def _dispatch_async(
             registry=container.registry,
             metrics=container.metrics,
             clock=container.clock,
+            tailscale=container.tailscale,
+            notifier=container.notifier,
             config=cfg,
         )
         return detail_st, _format_discord_message(

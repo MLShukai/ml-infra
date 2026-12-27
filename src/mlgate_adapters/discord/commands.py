@@ -291,6 +291,9 @@ def register_commands(
                 key_inspector=runtime.key_inspector,
                 hypervisor=runtime.hypervisor,
                 clock=runtime.clock,
+                tailscale=runtime.tailscale,
+                notifier=runtime.notifier,
+                config=runtime.core_config,
             )
             return render_add_keys_reply(res, env_tag=runtime.settings.env_tag)
 
@@ -314,6 +317,9 @@ def register_commands(
                 registry=runtime.registry,
                 hypervisor=runtime.hypervisor,
                 clock=runtime.clock,
+                tailscale=runtime.tailscale,
+                notifier=runtime.notifier,
+                config=runtime.core_config,
             )
             return render_remove_key_reply(res, env_tag=runtime.settings.env_tag)
 
@@ -341,7 +347,13 @@ def register_commands(
         actor = actor_from_interaction(interaction, runtime.settings)
 
         async def _action() -> DiscordMessage:
-            res = await list_keys(actor, registry=runtime.registry)
+            res = await list_keys(
+                actor,
+                registry=runtime.registry,
+                tailscale=runtime.tailscale,
+                notifier=runtime.notifier,
+                config=runtime.core_config,
+            )
             return render_list_keys_reply(res, env_tag=runtime.settings.env_tag)
 
         await _run_ephemeral(
@@ -526,6 +538,7 @@ def register_commands(
                 registry=runtime.registry,
                 notifier=runtime.notifier,
                 clock=runtime.clock,
+                tailscale=runtime.tailscale,
                 config=runtime.core_config,
             )
             return render_extend_vm_reply(res, env_tag=runtime.settings.env_tag)
@@ -566,6 +579,8 @@ def register_commands(
                 registry=runtime.registry,
                 hypervisor=runtime.hypervisor,
                 clock=runtime.clock,
+                tailscale=runtime.tailscale,
+                notifier=runtime.notifier,
                 config=runtime.core_config,
             )
             return render_clone_vm_reply(res, env_tag=runtime.settings.env_tag)
@@ -603,6 +618,9 @@ def register_commands(
                 hypervisor=runtime.hypervisor,
                 metrics=runtime.metrics,
                 clock=runtime.clock,
+                tailscale=runtime.tailscale,
+                notifier=runtime.notifier,
+                config=runtime.core_config,
             )
             return render_rename_vm_reply(res, env_tag=runtime.settings.env_tag)
 
@@ -631,12 +649,21 @@ def register_commands(
     )
     @app_commands.describe(vm="破棄する VM 名")
     async def cmd_destroy(interaction: discord.Interaction, vm: str) -> None:
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
         actor = actor_from_interaction(interaction, runtime.settings)
         try:
             actor_user = (
                 require_admin_actor(actor, runtime.registry)
                 if actor.has_admin_role
-                else require_actor_user(actor, runtime.registry)
+                else await require_actor_user(
+                    actor,
+                    runtime.registry,
+                    tailscale=runtime.tailscale,
+                    notifier=runtime.notifier,
+                    command="/destroy",
+                    config=runtime.core_config,
+                )
             )
             target_vm = runtime.registry.get_vm_by_name(vm.strip())
             if target_vm is None or target_vm.state == "destroyed":
@@ -646,17 +673,19 @@ def register_commands(
             ):
                 raise PermissionDeniedError("他の利用者の VM は破棄できません")
         except MlgateError as exc:
-            await send_interaction_message(
-                interaction,
-                render_error(str(exc), env_tag=runtime.settings.env_tag),
-            )
-            await notify_user_command_error(
-                runtime,
-                interaction,
-                exc,
-                command="/destroy",
-                arguments={"vm": vm},
-            )
+            try:
+                await send_interaction_message(
+                    interaction,
+                    render_error(str(exc), env_tag=runtime.settings.env_tag),
+                )
+            finally:
+                await notify_user_command_error(
+                    runtime,
+                    interaction,
+                    exc,
+                    command="/destroy",
+                    arguments={"vm": vm},
+                )
             return
 
         async def _confirm_destroy() -> DiscordMessage:
@@ -738,6 +767,7 @@ def register_commands(
                 registry=runtime.registry,
                 hypervisor=runtime.hypervisor,
                 notifier=runtime.notifier,
+                tailscale=runtime.tailscale,
                 config=runtime.core_config,
             )
             return render_desktop_reply(res, env_tag=runtime.settings.env_tag)
@@ -786,6 +816,8 @@ def register_commands(
                     metrics=runtime.metrics,
                     clock=runtime.clock,
                     hypervisor=runtime.hypervisor,
+                    tailscale=runtime.tailscale,
+                    notifier=runtime.notifier,
                     config=runtime.core_config,
                 )
                 return render_status_list(res, env_tag=runtime.settings.env_tag)
@@ -795,6 +827,8 @@ def register_commands(
                 registry=runtime.registry,
                 metrics=runtime.metrics,
                 clock=runtime.clock,
+                tailscale=runtime.tailscale,
+                notifier=runtime.notifier,
                 config=runtime.core_config,
             )
             return render_status_detail(detail, env_tag=runtime.settings.env_tag)

@@ -1,12 +1,14 @@
 """Shared internal helpers for ``mlgate_core.usecases``."""
 
 import json
+import logging
 from collections.abc import Mapping, Set as AbstractSet
 from typing import cast
 
-from mlgate_core.errors import PermissionDeniedError
+from mlgate_core.errors import PermissionDeniedError, TailscaleInvitePendingError
 from mlgate_core.machines import MachinesConfig
 from mlgate_core.ports import MetricsClient, Notifier, Registry, TailscaleClient
+from mlgate_core.render import render_tailscale_invite_pending_alert
 from mlgate_core.types import (
     Actor,
     CoreConfig,
@@ -15,6 +17,8 @@ from mlgate_core.types import (
     User,
 )
 from mlgate_core.validation import resolve_setting
+
+_LOGGER = logging.getLogger(__name__)
 
 MACHINES_CONFIG_STATE_KEY = "machines_config_json"
 LAST_GIT_SHA_KEY = "last_git_sha"
@@ -37,11 +41,86 @@ def sync_actor_admin_flag(
     return updated, True
 
 
-def require_actor_user(
+def ts_member_confirmed_state_key(user_id: int) -> str:
+    """Return ``bot_state`` key caching confirmed Tailscale membership email."""
+    return f"ts_member_confirmed:{user_id}"
+
+
+def record_ts_member_confirmed(registry: Registry, user_id: int, ts_email: str) -> None:
+    """Persist that ``user_id`` has completed Tailscale invite for ``ts_email``."""
+    registry.set_bot_state(ts_member_confirmed_state_key(user_id), ts_email)
+
+
+def clear_ts_member_confirmed(registry: Registry, user_id: int) -> None:
+    """Clear cached Tailscale membership confirmation for ``user_id``."""
+    registry.set_bot_state(ts_member_confirmed_state_key(user_id), None)
+
+
+async def _ensure_tailscale_member_confirmed(
+    user: User,
+    registry: Registry,
+    *,
+    tailscale: TailscaleClient,
+    notifier: Notifier | None,
+    command: str | None,
+    config: CoreConfig | None,
+) -> None:
+    """Ensure ``user`` has completed Tailscale Tailnet invite; alert and raise if not."""
+    confirmed = registry.get_bot_state(ts_member_confirmed_state_key(user.id))
+    if confirmed == user.ts_email:
+        return
+    if await tailscale.is_member(user.ts_email):
+        record_ts_member_confirmed(registry, user.id, user.ts_email)
+        return
+
+    cfg = effective_config(config)
+    cmd_label = command or "(不明なコマンド)"
+    alert_notified = False
+    if notifier is not None:
+        try:
+            await notifier.send(
+                Notification(
+                    destination="channel:alerts",
+                    kind="tailscale_invite_pending",
+                    message=render_tailscale_invite_pending_alert(
+                        command=cmd_label,
+                        username=user.username,
+                        discord_id=user.discord_id,
+                        ts_email=user.ts_email,
+                        env_tag=cfg.env_tag,
+                    ),
+                    target_user_discord_id=user.discord_id,
+                )
+            )
+            alert_notified = True
+        except Exception as exc:
+            _LOGGER.warning(
+                "Failed to send Tailscale invite pending alert to #ml-alerts: %s",
+                exc,
+            )
+
+    raise TailscaleInvitePendingError(
+        "Tailscale（ML 専用 Tailnet）への参加（招待の承諾）が完了していないため、このコマンドは実行できません。\n"
+        f"先に登録メールアドレス（`{user.ts_email}`）宛ての招待から Tailnet への参加を完了してください"
+        "（招待メールが届いていない場合は管理者へご連絡ください）。\n"
+        "メールアドレスを修正する場合は `/register` を実行してください。",
+        username=user.username,
+        discord_id=user.discord_id,
+        ts_email=user.ts_email,
+        alert_notified=alert_notified,
+    )
+
+
+async def require_actor_user(
     actor: Actor,
     registry: Registry,
+    *,
+    tailscale: TailscaleClient | None = None,
+    notifier: Notifier | None = None,
+    command: str | None = None,
+    config: CoreConfig | None = None,
 ) -> User:
-    """Validate role + active registration and block pending/completed deletions."""
+    """Validate role, registration, deletion state, and completed Tailscale invite."""
     if not actor.has_user_role and not actor.has_admin_role:
         raise PermissionDeniedError("権限がありません（ml-user ロールが必要です）")
     user = registry.get_user_by_discord_id(actor.discord_id)
@@ -51,6 +130,17 @@ def require_actor_user(
         raise PermissionDeniedError("現在アカウント削除予定のため操作できません")
     synced, _ = sync_actor_admin_flag(actor, user, registry)
     assert synced is not None
+
+    if tailscale is not None:
+        await _ensure_tailscale_member_confirmed(
+            synced,
+            registry,
+            tailscale=tailscale,
+            notifier=notifier,
+            command=command,
+            config=config,
+        )
+
     return synced
 
 

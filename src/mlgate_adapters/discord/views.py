@@ -268,6 +268,8 @@ async def _handle_status_button(
                 registry=runtime.registry,
                 metrics=runtime.metrics,
                 clock=runtime.clock,
+                tailscale=runtime.tailscale,
+                notifier=runtime.notifier,
                 config=runtime.core_config,
             )
             reply = render_status_detail(detail, env_tag=runtime.settings.env_tag)
@@ -283,6 +285,8 @@ async def _handle_status_button(
                 metrics=runtime.metrics,
                 clock=runtime.clock,
                 hypervisor=runtime.hypervisor,
+                tailscale=runtime.tailscale,
+                notifier=runtime.notifier,
                 config=runtime.core_config,
             )
             reply = render_status_list(status_res, env_tag=runtime.settings.env_tag)
@@ -344,6 +348,8 @@ async def _handle_status_select(
             registry=runtime.registry,
             metrics=runtime.metrics,
             clock=runtime.clock,
+            tailscale=runtime.tailscale,
+            notifier=runtime.notifier,
             config=runtime.core_config,
         )
         reply = render_status_detail(detail, env_tag=runtime.settings.env_tag)
@@ -623,6 +629,8 @@ async def _reply_board_mine(
             metrics=runtime.metrics,
             clock=runtime.clock,
             hypervisor=runtime.hypervisor,
+            tailscale=runtime.tailscale,
+            notifier=runtime.notifier,
             config=runtime.core_config,
         )
         reply = render_status_list(result, env_tag=runtime.settings.env_tag)
@@ -672,6 +680,8 @@ async def _reply_board_detail(
             registry=runtime.registry,
             metrics=runtime.metrics,
             clock=runtime.clock,
+            tailscale=runtime.tailscale,
+            notifier=runtime.notifier,
             config=runtime.core_config,
         )
         reply = render_status_detail(detail, env_tag=runtime.settings.env_tag)

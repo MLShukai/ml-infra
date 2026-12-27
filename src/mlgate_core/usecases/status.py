@@ -7,7 +7,14 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 
 from mlgate_core.errors import NotFoundError
-from mlgate_core.ports import Clock, Hypervisor, MetricsClient, Notifier, Registry
+from mlgate_core.ports import (
+    Clock,
+    Hypervisor,
+    MetricsClient,
+    Notifier,
+    Registry,
+    TailscaleClient,
+)
 from mlgate_core.render import (
     STATUS_PAGE_SIZE,
     USERS_PAGE_SIZE,
@@ -314,6 +321,8 @@ async def get_status_list(
     metrics: MetricsClient,
     clock: Clock,
     hypervisor: Hypervisor | None = None,
+    tailscale: TailscaleClient | None = None,
+    notifier: Notifier | None = None,
     config: CoreConfig | None = None,
 ) -> StatusListResult:
     """Return cluster status overview, caller's own VM list (``mine``), or admin ``users`` view."""
@@ -327,12 +336,26 @@ async def get_status_list(
         require_admin_actor(actor, registry)
         user = None
     elif is_mine:
-        user = require_actor_user(actor, registry)
+        user = await require_actor_user(
+            actor,
+            registry,
+            tailscale=tailscale,
+            notifier=notifier,
+            command="/status mine",
+            config=cfg,
+        )
     elif actor.has_admin_role:
         require_admin_actor(actor, registry)
         user = None
     else:
-        user = require_actor_user(actor, registry)
+        user = await require_actor_user(
+            actor,
+            registry,
+            tailscale=tailscale,
+            notifier=notifier,
+            command="/status",
+            config=cfg,
+        )
 
     nodes = sorted(
         registry.list_nodes(states=frozenset({"active", "retiring"})),
@@ -517,14 +540,24 @@ async def get_status_detail(
     registry: Registry,
     metrics: MetricsClient,
     clock: Clock,
+    tailscale: TailscaleClient | None = None,
+    notifier: Notifier | None = None,
     config: CoreConfig | None = None,
 ) -> StatusDetailResult:
     """Return detailed status for a single Proxmox node."""
-    _ = effective_config(config), clock
+    cfg = effective_config(config)
+    _ = clock
     if actor.has_admin_role:
         require_admin_actor(actor, registry)
     else:
-        require_actor_user(actor, registry)
+        await require_actor_user(
+            actor,
+            registry,
+            tailscale=tailscale,
+            notifier=notifier,
+            command="/status",
+            config=cfg,
+        )
 
     node = registry.get_node(node_name.strip())
     if node is None:

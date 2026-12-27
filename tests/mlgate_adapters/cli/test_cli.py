@@ -607,3 +607,72 @@ class TestCliMutationLock:
             assert "alice-new1" in out_h and "alice-new2" in out_h
         finally:
             harness.runtime.close()
+
+    def test_tailscale_invite_pending_blocks_non_register_commands_and_alerts(
+        self, tmp_path: Path
+    ):
+        harness = _make_harness(tmp_path)
+        ts = cast(FakeTailscaleClient, harness.runtime.tailscale)
+        notifier = cast(FakeNotifier, harness.runtime.notifier)
+        ts.strict_membership = True
+        try:
+            code_reg, _, err_reg = _run_cli(
+                [
+                    "--as",
+                    "1001",
+                    "register",
+                    "--username",
+                    "alice",
+                    "--email",
+                    "alice@example.com",
+                    "--key",
+                    _KEY_1,
+                ],
+                harness,
+            )
+            assert code_reg == 0 and err_reg == ""
+            notifier.sent.clear()
+
+            for argv in (
+                ["--as", "1001", "status"],
+                ["--as", "1001", "key", "list"],
+                ["--as", "1001", "request", "4090-1"],
+            ):
+                notifier.sent.clear()
+                code, _, err = _run_cli(argv, harness)
+                assert code == 1
+                assert "Tailscale" in err
+                assert "alice@example.com" in err
+                alerts = [
+                    n
+                    for n in notifier.sent
+                    if n.destination == "channel:alerts"
+                    and n.kind == "tailscale_invite_pending"
+                ]
+                assert len(alerts) == 1
+
+            # Register update remains allowed while invite is pending
+            code_upd, _, err_upd = _run_cli(
+                [
+                    "--as",
+                    "1001",
+                    "register",
+                    "--username",
+                    "alice",
+                    "--email",
+                    "alice-fixed@example.com",
+                ],
+                harness,
+            )
+            assert code_upd == 0 and err_upd == ""
+
+            # After joining Tailnet, commands succeed
+            ts.existing_members.add("alice-fixed@example.com")
+            code_ok, out_ok, err_ok = _run_cli(
+                ["--as", "1001", "key", "list"],
+                harness,
+            )
+            assert code_ok == 0 and err_ok == ""
+            assert "alice" in out_ok
+        finally:
+            harness.runtime.close()

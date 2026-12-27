@@ -438,8 +438,18 @@ class FakeTailscaleClient:
         self.invites: list[TailscaleInvite] = []
         self.acl_syncs: list[dict[str, object]] = []
         self.existing_members: set[str] = set()
+        self.pending_members: set[str] = set()
+        self.strict_membership: bool = False
+        self.member_checks: list[str] = []
         self.manual_invite_only: bool = False
         self._next_id = 1
+
+    async def is_member(self, email: str) -> bool:
+        cleaned = email.strip().lower()
+        self.member_checks.append(cleaned)
+        if self.strict_membership:
+            return cleaned in self.existing_members
+        return cleaned not in self.pending_members
 
     async def invite_user(self, email: str) -> TailscaleInvite:
         if email.strip().lower() in self.existing_members:
