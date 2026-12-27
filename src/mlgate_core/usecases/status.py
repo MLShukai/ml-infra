@@ -702,16 +702,23 @@ async def sync_status_board(
 async def sync_readme_channel(
     markdown_text: str,
     *,
-    registry: Registry,
     notifier: Notifier,
-    clock: Clock,
     channel_id: str = "channel:readme",
     config: CoreConfig | None = None,
 ) -> ReadmeSyncResult:
-    """Post, edit, or trim persistent ``#ml-readme`` guide messages from Markdown."""
+    """Reconcile persistent ``#ml-readme`` messages directly against live channel state."""
     cfg = effective_config(config)
-    now = clock.now()
     pages = render_readme_pages(markdown_text, env_tag=cfg.env_tag)
+
+    actual = await notifier.list_channel_messages(channel_id)
+    if actual is None:
+        return ReadmeSyncResult(
+            pages_synced=len(pages),
+            reposted=0,
+            edited=0,
+            unchanged=0,
+            deleted=0,
+        )
 
     reposted = 0
     edited = 0
@@ -719,71 +726,29 @@ async def sync_readme_channel(
     deleted = 0
 
     for page_idx, rendered in enumerate(pages):
-        content_hash = _board_message_hash(rendered)
-        existing = registry.get_status_message(channel_id, page_idx)
+        if page_idx < len(actual):
+            existing = actual[page_idx]
+            if existing.content.strip() == rendered.content.strip():
+                unchanged += 1
+                continue
+            ok = await notifier.edit(channel_id, existing.message_id, rendered)
+            if ok:
+                edited += 1
+                continue
 
-        if existing is None:
-            msg_id = await notifier.send(
-                Notification(
-                    destination=channel_id,
-                    kind="readme",
-                    message=rendered,
-                )
+        msg_id = await notifier.send(
+            Notification(
+                destination=channel_id,
+                kind="readme",
+                message=rendered,
             )
-            if msg_id is not None:
-                registry.upsert_status_message(
-                    StatusMessageRecord(
-                        channel_id=channel_id,
-                        page_index=page_idx,
-                        message_id=msg_id,
-                        content_hash=content_hash,
-                        updated_at=now,
-                    )
-                )
-                reposted += 1
-            continue
-
-        if existing.content_hash == content_hash:
-            unchanged += 1
-            continue
-
-        ok = await notifier.edit(channel_id, existing.message_id, rendered)
-        if ok:
-            registry.upsert_status_message(
-                StatusMessageRecord(
-                    channel_id=channel_id,
-                    page_index=page_idx,
-                    message_id=existing.message_id,
-                    content_hash=content_hash,
-                    updated_at=now,
-                )
-            )
-            edited += 1
-        else:
-            msg_id = await notifier.send(
-                Notification(
-                    destination=channel_id,
-                    kind="readme",
-                    message=rendered,
-                )
-            )
-            if msg_id is not None:
-                registry.upsert_status_message(
-                    StatusMessageRecord(
-                        channel_id=channel_id,
-                        page_index=page_idx,
-                        message_id=msg_id,
-                        content_hash=content_hash,
-                        updated_at=now,
-                    )
-                )
-                reposted += 1
+        )
+        if msg_id is not None:
+            reposted += 1
 
     total_pages = len(pages)
-    for existing_rec in registry.list_status_messages(channel_id):
-        if existing_rec.page_index >= total_pages:
-            await notifier.delete_message(channel_id, existing_rec.message_id)
-            registry.delete_status_message(channel_id, existing_rec.page_index)
+    for extra in actual[total_pages:]:
+        if await notifier.delete_message(channel_id, extra.message_id):
             deleted += 1
 
     return ReadmeSyncResult(

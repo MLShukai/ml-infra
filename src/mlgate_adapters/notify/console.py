@@ -3,7 +3,7 @@
 import sys
 from typing import TextIO
 
-from mlgate_core.types import ButtonSpec, DiscordMessage, Notification
+from mlgate_core.types import ButtonSpec, ChannelMessage, DiscordMessage, Notification
 
 
 def _format_discord_message(message: DiscordMessage) -> list[str]:
@@ -65,6 +65,13 @@ class ConsoleNotifier:
         self._stream.write(f"[DELETE {message_id}] dest={channel}\n")
         self._stream.flush()
         return True
+
+    async def list_channel_messages(
+        self, channel: str, *, limit: int = 50
+    ) -> tuple[ChannelMessage, ...] | None:
+        """Return ``None`` because ``ConsoleNotifier`` has no live Discord channel."""
+        _ = (channel, limit)
+        return None
 
     async def test_dm(self, discord_id: str) -> bool:
         """Log a simulated DM connectivity probe and return ``True``."""

@@ -55,6 +55,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Reconciled `#ml-readme` directly against live Discord channel messages instead of DB hash cache (`src/mlgate_core/usecases/status.py`, `src/mlgate_core/ports.py`, `src/mlgate_core/types.py`, `src/mlgate_adapters/notify/`)**:
+
+  - Added `ChannelMessage` and `Notifier.list_channel_messages` (filtering to the bot's own messages in `DiscordNotifier`, returning `None` in `ConsoleNotifier`, and tracking live messages in `MemoryNotifier`), and simplified `sync_readme_channel` (dropping unused `registry` and `clock` parameters in 0.x) to inspect actual channel messages before deciding to post, edit on diff, or delete surplus pages. Prevents stale or non-Discord `status_messages` entries (such as `console-1` from CLI runs) and manual Discord deletions from silently blocking `#ml-readme` delivery.
+
 - **Synced `#ml-readme` immediately on Discord bot startup and logged Discord channel delivery failures (`src/mlgate_adapters/discord/bot.py`, `src/mlgate_adapters/git/source.py`, `src/mlgate_adapters/notify/discord_notifier.py`)**:
 
   - Updated `MlgateDiscordBot.on_ready` to load the local `user_guide_path` (`read_local_readme`) and run `sync_readme_channel` under `mutation_lock` once on startup when `channel_readme` is configured, eliminating the 5-minute wait after `ml-gate` restarts or `just gate-discord prod` profile switches and decoupling initial posting from remote `git pull`. Added warning logs in `DiscordNotifier` when channel resolution, sending, editing, or deletion fails with Discord API errors (`NotFound` / `Forbidden` / `HTTPException`) so permission or channel-ID issues are visible in `journalctl`.

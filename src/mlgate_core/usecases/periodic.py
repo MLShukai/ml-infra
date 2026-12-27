@@ -693,9 +693,7 @@ async def run_5m_tasks(
     if git_state.readme_markdown is not None:
         readme_sync = await sync_readme_channel(
             git_state.readme_markdown,
-            registry=registry,
             notifier=notifier,
-            clock=clock,
             config=cfg,
         )
 

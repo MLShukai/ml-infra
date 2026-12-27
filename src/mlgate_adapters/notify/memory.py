@@ -1,7 +1,7 @@
 """In-memory ``Notifier`` implementation for deterministic unit tests."""
 
 from mlgate_core.render import render_dm_blocked_fallback
-from mlgate_core.types import DiscordMessage, Notification
+from mlgate_core.types import ChannelMessage, DiscordMessage, Notification
 
 
 class MemoryNotifier:
@@ -20,6 +20,7 @@ class MemoryNotifier:
             set(blocked_dm_targets) if blocked_dm_targets is not None else set()
         )
         self._deleted_message_ids: set[str] = set()
+        self._channel_messages: dict[str, list[ChannelMessage]] = {}
         self._env_tag = env_tag
         self._next_msg_id = 1
 
@@ -84,6 +85,10 @@ class MemoryNotifier:
         self._sent.append(notification)
         msg_id = f"mem-{self._next_msg_id}"
         self._next_msg_id += 1
+        if not notification.destination.startswith("dm:"):
+            self._channel_messages.setdefault(notification.destination, []).append(
+                ChannelMessage(message_id=msg_id, content=notification.message.content)
+            )
         return msg_id
 
     async def edit(
@@ -93,6 +98,14 @@ class MemoryNotifier:
         if message_id in self._deleted_message_ids:
             return False
         self._edited.append((channel, message_id, message))
+        msgs = self._channel_messages.get(channel)
+        if msgs is not None:
+            for idx, existing in enumerate(msgs):
+                if existing.message_id == message_id:
+                    msgs[idx] = ChannelMessage(
+                        message_id=message_id, content=message.content
+                    )
+                    break
         return True
 
     async def delete_message(self, channel: str, message_id: str) -> bool:
@@ -101,7 +114,23 @@ class MemoryNotifier:
             return False
         self._deleted_message_ids.add(message_id)
         self._deleted.append((channel, message_id))
+        msgs = self._channel_messages.get(channel)
+        if msgs is not None:
+            self._channel_messages[channel] = [
+                m for m in msgs if m.message_id != message_id
+            ]
         return True
+
+    async def list_channel_messages(
+        self, channel: str, *, limit: int = 50
+    ) -> tuple[ChannelMessage, ...] | None:
+        """Return live in-memory messages posted to ``channel`` (oldest first)."""
+        msgs = [
+            m
+            for m in self._channel_messages.get(channel, [])
+            if m.message_id not in self._deleted_message_ids
+        ]
+        return tuple(msgs[:limit])
 
     async def test_dm(self, discord_id: str) -> bool:
         """Return whether DMs to ``discord_id`` are currently allowed."""

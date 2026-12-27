@@ -1,6 +1,7 @@
 """Contract tests for ``MemoryNotifier`` and ``DiscordNotifier``."""
 
 import logging
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import override
 
@@ -8,10 +9,11 @@ import discord
 import pytest
 
 from mlgate_adapters.config import DiscordConfig
-from mlgate_adapters.notify import DiscordNotifier, MemoryNotifier
+from mlgate_adapters.notify import ConsoleNotifier, DiscordNotifier, MemoryNotifier
 from mlgate_core.types import (
     ActionRowSpec,
     ButtonSpec,
+    ChannelMessage,
     DiscordMessage,
     EmbedSpec,
     Notification,
@@ -26,8 +28,16 @@ class _DummyResponse:
 
 
 @dataclass
+class _FakeAuthor:
+    id: int
+    bot: bool = True
+
+
+@dataclass
 class _FakeSentMsg:
     id: int
+    content: str = ""
+    author: _FakeAuthor = field(default_factory=lambda: _FakeAuthor(id=777, bot=True))
     edits: list[dict[str, object]] = field(default_factory=list)
     deleted: bool = False
 
@@ -39,6 +49,8 @@ class _FakeSentMsg:
         allowed_mentions: object = None,
         view: object = None,
     ) -> None:
+        if content is not None:
+            self.content = content
         self.edits.append(
             {
                 "content": content,
@@ -66,7 +78,7 @@ class _FakeChannel:
         allowed_mentions: object = None,
         view: object = None,
     ) -> _FakeSentMsg:
-        msg = _FakeSentMsg(id=self._next_id)
+        msg = _FakeSentMsg(id=self._next_id, content=content or "")
         self._next_id += 1
         self.messages[msg.id] = msg
         self.sent_calls.append(
@@ -83,6 +95,20 @@ class _FakeChannel:
         if message_id not in self.messages:
             raise discord.NotFound(_DummyResponse(404, "Not Found"), "missing")  # type: ignore[arg-type]
         return self.messages[message_id]
+
+    async def history(
+        self, *, limit: int | None = 50, oldest_first: bool | None = True
+    ) -> AsyncIterator[_FakeSentMsg]:
+        live = [m for m in self.messages.values() if not m.deleted]
+        ordered = (
+            sorted(live, key=lambda m: m.id)
+            if oldest_first
+            else sorted(live, key=lambda m: m.id, reverse=True)
+        )
+        if limit is not None:
+            ordered = ordered[:limit]
+        for msg in ordered:
+            yield msg
 
 
 class _FakeDmUser:
@@ -115,7 +141,8 @@ class _FakeDmUser:
 
 
 class _FakeDiscordClient:
-    def __init__(self) -> None:
+    def __init__(self, *, bot_user_id: int = 777) -> None:
+        self.user = _FakeAuthor(id=bot_user_id, bot=True)
         self.channels: dict[int, _FakeChannel] = {}
         self.users: dict[int, _FakeDmUser] = {}
 
@@ -337,3 +364,78 @@ class TestDiscordNotifier:
         messages = [rec.getMessage() for rec in caplog.records]
         assert any("channel:readme" in m for m in messages)
         assert any("channel:status" in m or "40" in m for m in messages)
+
+    async def test_list_channel_messages_filters_own_bot_and_handles_errors(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        class _ForbiddenHistoryChannel(_FakeChannel):
+            @override
+            async def history(
+                self, *, limit: int | None = 50, oldest_first: bool | None = True
+            ) -> AsyncIterator[_FakeSentMsg]:
+                _ = (limit, oldest_first)
+                if False:
+                    yield _FakeSentMsg(id=0)
+                raise discord.Forbidden(
+                    _DummyResponse(403, "Missing Read Message History"),  # type: ignore[arg-type]
+                    "forbidden",
+                )
+
+        client = _FakeDiscordClient(bot_user_id=777)
+        readme_ch = _FakeChannel()
+        readme_ch.messages[10] = _FakeSentMsg(
+            id=10, content="human note", author=_FakeAuthor(id=1, bot=False)
+        )
+        readme_ch.messages[11] = _FakeSentMsg(
+            id=11, content="page 1", author=_FakeAuthor(id=777, bot=True)
+        )
+        readme_ch.messages[12] = _FakeSentMsg(
+            id=12, content="other bot", author=_FakeAuthor(id=888, bot=True)
+        )
+        readme_ch.messages[13] = _FakeSentMsg(
+            id=13, content="page 2", author=_FakeAuthor(id=777, bot=True)
+        )
+        client.channels[30] = readme_ch
+        client.channels[31] = _ForbiddenHistoryChannel()
+
+        notifier = DiscordNotifier(
+            client, DiscordConfig(channel_readme=30, channel_status=31)
+        )
+
+        # Returns only this bot's messages in oldest-first order
+        listed = await notifier.list_channel_messages("channel:readme")
+        assert listed == (
+            ChannelMessage(message_id="11", content="page 1"),
+            ChannelMessage(message_id="13", content="page 2"),
+        )
+
+        # Unconfigured channel returns None quietly
+        assert await notifier.list_channel_messages("channel:admin") is None
+
+        # Forbidden on history logs warning and returns None
+        with caplog.at_level(logging.WARNING):
+            assert await notifier.list_channel_messages("channel:status") is None
+        assert any("channel:status" in rec.getMessage() for rec in caplog.records)
+
+        # ConsoleNotifier returns None (no live Discord channel)
+        assert await ConsoleNotifier().list_channel_messages("channel:readme") is None
+
+        # MemoryNotifier tracks channel messages across send, edit, and delete
+        mem = MemoryNotifier()
+        mid = await mem.send(
+            Notification(
+                destination="channel:readme",
+                kind="readme",
+                message=DiscordMessage(content="v1"),
+            )
+        )
+        assert mid is not None
+        assert await mem.list_channel_messages("channel:readme") == (
+            ChannelMessage(message_id=mid, content="v1"),
+        )
+        await mem.edit("channel:readme", mid, DiscordMessage(content="v2"))
+        assert await mem.list_channel_messages("channel:readme") == (
+            ChannelMessage(message_id=mid, content="v2"),
+        )
+        await mem.delete_message("channel:readme", mid)
+        assert await mem.list_channel_messages("channel:readme") == ()

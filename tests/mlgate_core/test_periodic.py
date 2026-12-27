@@ -13,6 +13,7 @@ from mlgate_core.types import (
     GpuPowerLimitCheckResult,
     GpuPowerLimitEntry,
     NodeStorageMetric,
+    StatusMessageRecord,
     UpdateResult,
 )
 from mlgate_core.usecases._common import record_vm_power_limit_target
@@ -846,7 +847,18 @@ class TestPeriodic5mAnd1hTasks:
             )
         )
 
-        # 1st tick: posts 2 pages to channel:readme
+        # Seed a stale console-1 DB cache record to prove channel inspection ignores DB cache
+        registry.upsert_status_message(
+            StatusMessageRecord(
+                channel_id="channel:readme",
+                page_index=0,
+                message_id="console-1",
+                content_hash="stale-hash",
+                updated_at=clock.now(),
+            )
+        )
+
+        # 1st tick: actual channel is empty -> posts 2 pages to channel:readme
         r1 = await run_5m_tasks(
             git_source=git_src,
             registry=registry,
@@ -859,12 +871,10 @@ class TestPeriodic5mAnd1hTasks:
         assert r1.readme_sync.pages_synced == 2
         assert r1.readme_sync.reposted == 2
         assert r1.readme_sync.edited == 0
-        posted_ids = [
-            rec.message_id for rec in registry.list_status_messages("channel:readme")
-        ]
-        assert len(posted_ids) == 2
+        posted = await notifier.list_channel_messages("channel:readme")
+        assert posted is not None and len(posted) == 2
 
-        # 2nd tick with unchanged content: zero Discord calls
+        # 2nd tick with unchanged content present in channel: zero send/edit calls
         notifier.sent.clear()
         notifier.edited.clear()
         r2 = await run_5m_tasks(
@@ -880,8 +890,23 @@ class TestPeriodic5mAnd1hTasks:
         assert notifier.sent == []
         assert notifier.edited == []
 
-        # 3rd tick: edit page 0, repost page 1 (manually deleted on Discord)
-        notifier.deleted_messages.add(posted_ids[1])
+        # Manual deletion on Discord with UNCHANGED markdown -> detects missing page and reposts
+        notifier.deleted_messages.add(posted[1].message_id)
+        r2b = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r2b.readme_sync is not None
+        assert r2b.readme_sync.unchanged == 1
+        assert r2b.readme_sync.reposted == 1
+        posted_after_recover = await notifier.list_channel_messages("channel:readme")
+        assert posted_after_recover is not None and len(posted_after_recover) == 2
+
+        # 3rd tick: edit page 0 & page 1 when markdown changes
         git_src.state = GitSyncState(
             commit_sha="sha-doc-2",
             machines_config=cfg,
@@ -900,10 +925,10 @@ class TestPeriodic5mAnd1hTasks:
             config=core_config,
         )
         assert r3.readme_sync is not None
-        assert r3.readme_sync.edited == 1
-        assert r3.readme_sync.reposted == 1
+        assert r3.readme_sync.edited == 2
+        assert r3.readme_sync.reposted == 0
 
-        # 4th tick: shrink to 1 page -> deletes surplus page 1 from Discord and DB
+        # 4th tick: shrink to 1 page -> edits page 0 and deletes surplus page 1 from Discord
         git_src.state = GitSyncState(
             commit_sha="sha-doc-3",
             machines_config=cfg,
@@ -923,8 +948,11 @@ class TestPeriodic5mAnd1hTasks:
         )
         assert r4.readme_sync is not None
         assert r4.readme_sync.pages_synced == 1
+        assert r4.readme_sync.edited == 1
         assert r4.readme_sync.deleted == 1
-        assert len(registry.list_status_messages("channel:readme")) == 1
+        remaining = await notifier.list_channel_messages("channel:readme")
+        assert remaining is not None and len(remaining) == 1
+        assert "Short Guide" in remaining[0].content
         assert any(ch == "channel:readme" for ch, _ in notifier.deleted)
 
     async def test_5m_readme_sync_is_noop_when_channel_unconfigured(
@@ -957,7 +985,7 @@ class TestPeriodic5mAnd1hTasks:
         )
         assert res.readme_sync is not None
         assert res.readme_sync.reposted == 0
-        assert registry.list_status_messages("channel:readme") == []
+        assert not any(n.destination == "channel:readme" for n in notifier.sent)
 
     async def test_5m_notifies_admin_on_git_main_advance_without_spurious_alert_sync(
         self,

@@ -1,6 +1,7 @@
 """Contract tests for ``mlgate_adapters.discord`` adapter boundaries and views."""
 
 import re
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +38,7 @@ from mlgate_core.types import (
     EmbedSpec,
     SelectMenuSpec,
     SelectOptionSpec,
+    StatusMessageRecord,
 )
 from mlgate_core.usecases.status import get_status_list
 from tests.mlgate_core.conftest import (
@@ -165,15 +167,40 @@ class _FakeInteraction:
 class _FakeChannel:
     id: int
     sent: list[dict[str, Any]] = field(default_factory=list)
+    messages: list["_FakeMessage"] = field(default_factory=list)
 
     async def send(self, content: str | None = None, **kwargs: Any) -> "_FakeMessage":
         self.sent.append({"content": content, **kwargs})
-        return _FakeMessage(
+        msg = _FakeMessage(
             id=len(self.sent),
             channel=self,
             author=_FakeMember(id=0, name="bot", bot=True),
             content=content or "",
         )
+        self.messages.append(msg)
+        return msg
+
+    async def fetch_message(self, message_id: int) -> "_FakeMessage":
+        for msg in self.messages:
+            if msg.id == message_id and not msg.deleted:
+                return msg
+        raise discord.NotFound(
+            cast(Any, _FakeHttpResponse(404, "Not Found")), "missing"
+        )
+
+    async def history(
+        self, *, limit: int | None = 50, oldest_first: bool | None = True
+    ) -> AsyncIterator["_FakeMessage"]:
+        live = [m for m in self.messages if not m.deleted]
+        ordered = (
+            sorted(live, key=lambda m: m.id)
+            if oldest_first
+            else sorted(live, key=lambda m: m.id, reverse=True)
+        )
+        if limit is not None:
+            ordered = ordered[:limit]
+        for msg in ordered:
+            yield msg
 
 
 @dataclass
@@ -183,7 +210,13 @@ class _FakeMessage:
     author: _FakeMember
     content: str = "hello"
     deleted: bool = False
+    edits: list[dict[str, Any]] = field(default_factory=list)
     raise_on_delete: Exception | None = None
+
+    async def edit(self, *, content: str | None = None, **kwargs: Any) -> None:
+        if content is not None:
+            self.content = content
+        self.edits.append({"content": content, **kwargs})
 
     async def delete(self) -> None:
         if self.raise_on_delete is not None:
@@ -719,34 +752,51 @@ class TestDiscordBotBoundaries:
         guide.parent.mkdir(parents=True)
         guide.write_text("## Quick Guide\n\nUse `/request`.\n", encoding="utf-8")
 
-        runtime, _, _ = _make_runtime(
+        runtime, clock, _ = _make_runtime(
             extra_env={
                 "MLGATE_DISCORD__CHANNEL_README": str(_README_CH_ID),
                 "MLGATE_PATHS__GIT_REPO_DIR": str(tmp_path),
                 "MLGATE_PATHS__USER_GUIDE_PATH": "docs/discord-readme.md",
             }
         )
+        # Stale console-1 record in SQLite must NOT block real channel posting
+        runtime.registry.upsert_status_message(
+            StatusMessageRecord(
+                channel_id="channel:readme",
+                page_index=0,
+                message_id="console-1",
+                content_hash="stale",
+                updated_at=clock.now(),
+            )
+        )
         admin_ch = _FakeChannel(_ADMIN_CH_ID)
         readme_ch = _FakeChannel(_README_CH_ID)
+        # Non-bot message in #ml-readme must be ignored and preserved
+        human_note = _FakeMessage(
+            id=999,
+            channel=readme_ch,
+            author=_member(11, "alice"),
+            content="Pinned note",
+        )
+        readme_ch.messages.append(human_note)
         channels = {_ADMIN_CH_ID: admin_ch, _README_CH_ID: readme_ch}
+
+        async def _fake_sync(
+            *, guild: discord.abc.Snowflake | None = None
+        ) -> list[Any]:
+            _ = guild
+            return []
 
         bot = MlgateDiscordBot(runtime)
         try:
-
-            async def _fake_sync(
-                *, guild: discord.abc.Snowflake | None = None
-            ) -> list[Any]:
-                _ = guild
-                return []
-
             monkeypatch.setattr(bot.tree, "sync", _fake_sync)
             monkeypatch.setattr(bot, "get_channel", lambda cid: channels.get(cid))
 
-            # 1st on_ready posts #ml-readme immediately and records status_messages
+            # 1st on_ready sees no bot message in #ml-readme -> posts immediately
             await bot.on_ready()
             assert len(readme_ch.sent) == 1
             assert "Quick Guide" in str(readme_ch.sent[0]["content"])
-            assert len(runtime.registry.list_status_messages("channel:readme")) == 1
+            assert human_note.deleted is False
 
             # Reconnect does not repost
             await bot.on_ready()
@@ -754,22 +804,42 @@ class TestDiscordBotBoundaries:
         finally:
             await bot.close()
 
-        # Fresh bot instance against the same registry sees unchanged hash -> no repost
+        # Fresh bot sees identical message in #ml-readme -> no repost, no edit
         bot2 = MlgateDiscordBot(runtime)
         try:
-
-            async def _fake_sync2(
-                *, guild: discord.abc.Snowflake | None = None
-            ) -> list[Any]:
-                _ = guild
-                return []
-
-            monkeypatch.setattr(bot2.tree, "sync", _fake_sync2)
+            monkeypatch.setattr(bot2.tree, "sync", _fake_sync)
             monkeypatch.setattr(bot2, "get_channel", lambda cid: channels.get(cid))
             await bot2.on_ready()
             assert len(readme_ch.sent) == 1
+            assert readme_ch.messages[-1].edits == []
         finally:
             await bot2.close()
+
+        # Updated markdown -> edits existing message in place (preserving message ID)
+        guide.write_text("## Quick Guide v2\n\nUpdated.\n", encoding="utf-8")
+        bot3 = MlgateDiscordBot(runtime)
+        try:
+            monkeypatch.setattr(bot3.tree, "sync", _fake_sync)
+            monkeypatch.setattr(bot3, "get_channel", lambda cid: channels.get(cid))
+            await bot3.on_ready()
+            assert len(readme_ch.sent) == 1
+            assert len(readme_ch.messages[-1].edits) == 1
+            assert "Quick Guide v2" in readme_ch.messages[-1].content
+        finally:
+            await bot3.close()
+
+        # Manually deleted on Discord with unchanged markdown -> reposts immediately
+        readme_ch.messages[-1].deleted = True
+        bot4 = MlgateDiscordBot(runtime)
+        try:
+            monkeypatch.setattr(bot4.tree, "sync", _fake_sync)
+            monkeypatch.setattr(bot4, "get_channel", lambda cid: channels.get(cid))
+            await bot4.on_ready()
+            assert len(readme_ch.sent) == 2
+            assert "Quick Guide v2" in str(readme_ch.sent[-1]["content"])
+            assert human_note.deleted is False
+        finally:
+            await bot4.close()
             runtime.close()
 
     async def test_bot_ready_handles_missing_readme_channel_or_file_gracefully(

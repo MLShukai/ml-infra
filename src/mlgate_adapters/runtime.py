@@ -35,6 +35,7 @@ from mlgate_core.ports import (
 )
 from mlgate_core.types import (
     BackupResult,
+    ChannelMessage,
     CoreConfig,
     DiscordMessage,
     Node,
@@ -144,6 +145,11 @@ class _DelegatingNotifier:
 
     async def delete_message(self, channel: str, message_id: str) -> bool:
         return await self._target.delete_message(channel, message_id)
+
+    async def list_channel_messages(
+        self, channel: str, *, limit: int = 50
+    ) -> tuple[ChannelMessage, ...] | None:
+        return await self._target.list_channel_messages(channel, limit=limit)
 
     async def test_dm(self, discord_id: str) -> bool:
         return await self._target.test_dm(discord_id)
