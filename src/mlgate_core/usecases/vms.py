@@ -429,7 +429,14 @@ async def request_vm(
 ) -> RequestVmResult:
     """Provision an on-demand GPU VM or enqueue a ``create_queued`` reservation."""
     cfg = effective_config(config)
-    user = require_actor_user(actor, registry)
+    user = await require_actor_user(
+        actor,
+        registry,
+        tailscale=tailscale,
+        notifier=notifier,
+        command="/request",
+        config=cfg,
+    )
 
     if image not in {"default", "desktop"}:
         raise ValidationError(f"イメージ '{image}' は無効です（default / desktop）")
@@ -712,7 +719,14 @@ async def shutdown_vm(
     if actor.has_admin_role:
         actor_user = require_admin_actor(actor, registry)
     else:
-        actor_user = require_actor_user(actor, registry)
+        actor_user = await require_actor_user(
+            actor,
+            registry,
+            tailscale=tailscale,
+            notifier=notifier,
+            command="/shutdown",
+            config=cfg,
+        )
 
     vm = registry.get_vm_by_name(vm_name.strip())
     if vm is None or vm.state == "destroyed":
@@ -830,7 +844,14 @@ async def start_vm(
 ) -> StartVmResult:
     """Start a ``stopped`` VM (with optional in-node flavor change) or enqueue ``start_queued``."""
     cfg = effective_config(config)
-    user = require_actor_user(actor, registry)
+    user = await require_actor_user(
+        actor,
+        registry,
+        tailscale=tailscale,
+        notifier=notifier,
+        command="/start",
+        config=cfg,
+    )
 
     vm = registry.get_vm_by_name(vm_name.strip())
     if vm is None or vm.state == "destroyed":
@@ -1054,11 +1075,19 @@ async def extend_vm(
     registry: Registry,
     notifier: Notifier,
     clock: Clock,
+    tailscale: TailscaleClient | None = None,
     config: CoreConfig | None = None,
 ) -> ExtendVmResult:
     """Extend a running VM's lease if within ``max_duration`` and no queue conflicts."""
     cfg = effective_config(config)
-    user = require_actor_user(actor, registry)
+    user = await require_actor_user(
+        actor,
+        registry,
+        tailscale=tailscale,
+        notifier=notifier,
+        command="/extend",
+        config=cfg,
+    )
 
     vm = registry.get_vm_by_name(vm_name.strip())
     if vm is None or vm.state == "destroyed":
@@ -1135,11 +1164,20 @@ async def clone_vm(
     registry: Registry,
     hypervisor: Hypervisor,
     clock: Clock,
+    tailscale: TailscaleClient | None = None,
+    notifier: Notifier | None = None,
     config: CoreConfig | None = None,
 ) -> CloneVmResult:
     """Clone a ``stopped`` VM's ``scsi0`` root disk on the same node."""
     cfg = effective_config(config)
-    user = require_actor_user(actor, registry)
+    user = await require_actor_user(
+        actor,
+        registry,
+        tailscale=tailscale,
+        notifier=notifier,
+        command="/clone",
+        config=cfg,
+    )
 
     source = registry.get_vm_by_name(source_vm_name.strip())
     if source is None or source.state == "destroyed":
@@ -1237,9 +1275,19 @@ async def rename_vm(
     hypervisor: Hypervisor,
     metrics: MetricsClient,
     clock: Clock,
+    tailscale: TailscaleClient | None = None,
+    notifier: Notifier | None = None,
+    config: CoreConfig | None = None,
 ) -> RenameVmResult:
     """Rename a live VM owned by ``actor`` in Proxmox (if materialized) and registry."""
-    user = require_actor_user(actor, registry)
+    user = await require_actor_user(
+        actor,
+        registry,
+        tailscale=tailscale,
+        notifier=notifier,
+        command="/rename",
+        config=config,
+    )
 
     vm = registry.get_vm_by_name(vm_name.strip())
     if vm is None or vm.state == "destroyed":
@@ -1310,7 +1358,14 @@ async def destroy_vm(
     if actor.has_admin_role:
         actor_user = require_admin_actor(actor, registry)
     else:
-        actor_user = require_actor_user(actor, registry)
+        actor_user = await require_actor_user(
+            actor,
+            registry,
+            tailscale=tailscale,
+            notifier=notifier,
+            command="/destroy",
+            config=cfg,
+        )
 
     vm = registry.get_vm_by_name(vm_name.strip())
     if vm is None or vm.state == "destroyed":
@@ -1447,11 +1502,19 @@ async def desktop_control(
     registry: Registry,
     hypervisor: Hypervisor,
     notifier: Notifier,
+    tailscale: TailscaleClient | None = None,
     config: CoreConfig | None = None,
 ) -> DesktopInfoResult:
     """Re-issue and DM temporary RDP/Sunshine credentials for a running ``desktop`` VM."""
     cfg = effective_config(config)
-    user = require_actor_user(actor, registry)
+    user = await require_actor_user(
+        actor,
+        registry,
+        tailscale=tailscale,
+        notifier=notifier,
+        command="/desktop",
+        config=cfg,
+    )
 
     vm = registry.get_vm_by_name(vm_name.strip())
     if vm is None or vm.state == "destroyed":

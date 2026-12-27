@@ -161,6 +161,8 @@ CREATE TABLE events (
 
 コマンドの返信はすべて本人にだけ見える（ephemeral）。非同期の通知は DM で送る（`05_discord_spec.md`）。
 
+- **Tailscale 招待完了前ガード**: `/register` 完了後、登録済みメールアドレスが ML 専用 Tailnet の有効メンバー（`status` が `active` または `idle`）として確認されるまでは、**`/register` 以外のコマンド・UI 操作（`/key`・`/request`・`/shutdown`・`/start`・`/extend`・`/clone`・`/rename`・`/destroy`・`/desktop`・`/status` および `#ml-status` のボタン／セレクト操作）を実行不可**とする。実行を試みた場合は本人に Tailscale 招待の完了（およびメールアドレス修正用の `/register`）を案内するエラーを返し、同時に `#ml-alerts` へ通知する。Tailnet への参加確認が取れ次第自動で解除され、`bot_state` に確認済みメールアドレスを記録する（`/register` でメールアドレスを変更した場合は再確認する）
+
 ### `/register`
 
 - **入力**（モーダル）: ユーザー名（`^[a-z][a-z0-9_-]{1,20}$`）、SSH 公開鍵（1 本以上）、Tailscale のメールアドレス
@@ -258,6 +260,7 @@ CREATE TABLE events (
 ## 8. Tailscale ACL 連携
 
 - 管理者は `192.168.200.0/22:*` 全体にアクセス可とし、有効な一般利用者（`delete_at IS NULL` かつ `deleted = 0`）は自分が所有する `state = 'running'` の VM の IP 一覧（`<ip>:*`）にのみ通信を許可する
+- `/register` 以外のユーザーコマンド実行前には `GET /api/v2/tailnet/{tailnet}/users` により登録メールアドレスの Tailnet 参加完了（`status` が `active` または `idle`）を確認し、未参加のまま VM 作成・ACL 同期等へ進むのを防ぐ（API 障害時は未参加と誤認せずエラーとして安全側で中断する）
 
 ## 9. ホーム直下のストレージ構成と `ml-smb`（NAS 連携）
 

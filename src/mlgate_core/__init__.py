@@ -7,6 +7,7 @@ from mlgate_core.errors import (
     NotFoundError,
     PermissionDeniedError,
     StateError,
+    TailscaleInvitePendingError,
     ValidationError,
 )
 from mlgate_core.machines import (
@@ -36,6 +37,7 @@ __all__ = [
     "Notification",
     "PermissionDeniedError",
     "StateError",
+    "TailscaleInvitePendingError",
     "UNSET",
     "ValidationError",
     "normalize_mac",

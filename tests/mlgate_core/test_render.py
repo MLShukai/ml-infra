@@ -38,6 +38,7 @@ from mlgate_core.render import (
     render_status_board_page,
     render_status_detail,
     render_status_list,
+    render_tailscale_invite_pending_alert,
     render_template_rebuild_result,
     render_user_command_error_alert,
 )
@@ -799,5 +800,41 @@ class TestRenderUserCommandErrorAlert:
         assert msg.ephemeral is False
         assert msg.suppress_mentions is True
         assert "- 引数:" not in msg.content
+        assert len(msg.content) < 2000
+        assert msg.content.endswith("[dev]")
+
+
+class TestRenderTailscaleInvitePendingAlert:
+    def test_renders_command_user_email_guidance_and_env_tag(self):
+        msg = render_tailscale_invite_pending_alert(
+            command="/request",
+            username="alice",
+            discord_id="11",
+            ts_email="alice@example.com",
+            env_tag="[test]",
+        )
+        assert msg.ephemeral is False
+        assert msg.suppress_mentions is True
+        assert msg.content.startswith("⚠️")
+        assert "`/request`" in msg.content
+        assert "`@alice`" in msg.content
+        assert "<@11>" in msg.content
+        assert "`11`" in msg.content
+        assert "`alice@example.com`" in msg.content
+        assert "Invite external users" in msg.content
+        assert msg.content.endswith("[test]")
+
+    def test_sanitizes_control_chars_and_truncates_oversized_fields(self):
+        msg = render_tailscale_invite_pending_alert(
+            command="/request\n`injected`",
+            username="alice`" + ("x" * 200),
+            discord_id="11\n22",
+            ts_email="alice@example.com\n`bad`",
+            env_tag="[dev]",
+        )
+        assert msg.ephemeral is False
+        assert msg.suppress_mentions is True
+        assert "injected" in msg.content
+        assert "`/request 'injected'`" in msg.content
         assert len(msg.content) < 2000
         assert msg.content.endswith("[dev]")

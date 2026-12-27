@@ -205,6 +205,127 @@ class TestHttpxTailscaleClient:
             assert res.accepted is False
             assert res.manual_invite_required is True
 
+    @pytest.mark.parametrize(
+        ("users_payload", "expected"),
+        [
+            (
+                [{"id": "u1", "loginName": "Alice@Example.com", "status": "active"}],
+                True,
+            ),
+            (
+                [{"id": "u1", "loginName": "alice@example.com", "status": "idle"}],
+                True,
+            ),
+            (
+                [
+                    {
+                        "id": "u1",
+                        "loginName": "alice@example.com",
+                        "status": "needs-approval",
+                    }
+                ],
+                False,
+            ),
+            (
+                [{"id": "u1", "loginName": "alice@example.com", "status": "suspended"}],
+                False,
+            ),
+            (
+                [
+                    {
+                        "id": "u1",
+                        "loginName": "alice@example.com",
+                        "status": "over-billing-limit",
+                    }
+                ],
+                False,
+            ),
+            (
+                [{"id": "u1", "loginName": "alice@example.com", "status": "deleted"}],
+                False,
+            ),
+            ([], False),
+        ],
+    )
+    async def test_is_member_checks_active_and_idle_status_only(
+        self, users_payload: list[dict[str, object]], expected: bool
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200, json={"access_token": "tok", "expires_in": 3600}
+                )
+            assert request.method == "GET"
+            assert request.url.path == "/api/v2/tailnet/test.ts.net/users"
+            return httpx.Response(200, json={"users": users_payload})
+
+        async with _build_client(handler) as client:
+            assert await client.is_member("alice@example.com") is expected
+            assert await client.is_member("Alice@Example.COM") is expected
+
+    async def test_is_member_raises_external_service_error_on_api_failure(self):
+        mode = "http_500"
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200, json={"access_token": "tok", "expires_in": 3600}
+                )
+            if mode == "http_500":
+                return httpx.Response(500, json={"message": "upstream failure"})
+            if mode == "bad_json":
+                return httpx.Response(200, content=b"not-json")
+            return httpx.Response(200, json={"users": "not-a-list"})
+
+        async with _build_client(handler) as client:
+            with pytest.raises(ExternalServiceError) as exc_info:
+                await client.is_member("alice@example.com")
+            assert "500" in str(exc_info.value)
+
+            mode = "bad_json"
+            with pytest.raises(ExternalServiceError):
+                await client.is_member("alice@example.com")
+
+            mode = "bad_shape"
+            with pytest.raises(ExternalServiceError):
+                await client.is_member("alice@example.com")
+
+            with pytest.raises(ValidationError):
+                await client.is_member("invalid-email")
+
+    async def test_invite_user_does_not_treat_needs_approval_as_accepted_member(self):
+        seen_paths: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200, json={"access_token": "tok", "expires_in": 3600}
+                )
+            seen_paths.append((request.method, request.url.path))
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "users": [
+                            {
+                                "id": "u-pending",
+                                "loginName": "alice@example.com",
+                                "status": "needs-approval",
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404, json={"message": "not found"})
+
+        async with _build_client(handler) as client:
+            res = await client.invite_user("alice@example.com")
+            assert res.accepted is False
+            assert res.manual_invite_required is True
+            assert seen_paths == [
+                ("GET", "/api/v2/tailnet/test.ts.net/users"),
+                ("POST", "/api/v2/tailnet/test.ts.net/user-invites"),
+            ]
+
     async def test_sync_acl_preserves_unmanaged_sections_and_replaces_managed_rules(
         self,
     ):

@@ -2008,6 +2008,36 @@ def render_user_command_error_alert(
     )
 
 
+def render_tailscale_invite_pending_alert(
+    *,
+    command: str,
+    username: str,
+    discord_id: str,
+    ts_email: str,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render ``#ml-alerts`` notice when a user runs a command before Tailscale invite completion."""
+    safe_cmd = _sanitize_guest_text(command, max_len=80)
+    safe_user = _sanitize_guest_text(username, max_len=80)
+    safe_id = _sanitize_guest_text(discord_id, max_len=40)
+    safe_email = _sanitize_guest_text(ts_email, max_len=160)
+
+    lines = [
+        f"⚠️ Tailscale 招待未完了のユーザーがコマンドを実行しました: `{safe_cmd}`",
+        f"- 実行者: `@{safe_user}` (<@{safe_id}>, Discord ID: `{safe_id}`)",
+        f"- Tailscale メール: `{safe_email}`",
+        "- 対応: Tailscale 管理画面の **Users → Invite external users** で招待済みか確認するか、本人に招待メールからの参加完了を案内してください。",
+    ]
+    return _apply_env_tag(
+        DiscordMessage(
+            content=_truncate_alert("\n".join(lines)),
+            ephemeral=False,
+            suppress_mentions=True,
+        ),
+        env_tag,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Persistent #ml-readme channel
 # ---------------------------------------------------------------------------
