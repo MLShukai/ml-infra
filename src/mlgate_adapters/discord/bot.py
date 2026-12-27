@@ -30,7 +30,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class MlgateDiscordBot(discord.Client):
-    """``discord.Client`` hosting ``ml-gate`` slash commands and ``#ml-status`` board."""
+    """``discord.Client`` hosting ``ml-gate`` slash commands and ``#status`` board."""
 
     def __init__(
         self,
@@ -125,7 +125,7 @@ class MlgateDiscordBot(discord.Client):
                 )
             )
         except Exception as exc:
-            _LOGGER.warning("Failed to send startup notification to #ml-admin: %s", exc)
+            _LOGGER.warning("Failed to send startup notification to #admin: %s", exc)
 
     async def _sync_readme_on_startup(self) -> None:
         settings = self._runtime.settings
@@ -139,7 +139,7 @@ class MlgateDiscordBot(discord.Client):
             )
             if markdown_text is None:
                 _LOGGER.warning(
-                    "Local #ml-readme file not found (repo=%s, path=%s); skipping startup sync",
+                    "Local #readme file not found (repo=%s, path=%s); skipping startup sync",
                     settings.paths.git_repo_dir,
                     settings.paths.user_guide_path,
                 )
@@ -151,7 +151,7 @@ class MlgateDiscordBot(discord.Client):
                     config=self._runtime.core_config,
                 )
         except Exception as exc:
-            _LOGGER.warning("Failed to sync #ml-readme on startup: %s", exc)
+            _LOGGER.warning("Failed to sync #readme on startup: %s", exc)
 
     async def on_ready(self) -> None:
         """Ensure notifier & persistent views are bound and sync slash commands once."""
@@ -173,7 +173,7 @@ class MlgateDiscordBot(discord.Client):
         _LOGGER.info("MlgateDiscordBot ready (user=%s)", self.user)
 
     async def on_message(self, message: discord.Message) -> None:
-        """Delete stray non-bot human text messages posted in ``#ml-status``."""
+        """Delete stray non-bot human text messages posted in ``#status``."""
         status_channel_id = self._runtime.settings.discord.channel_status
         if status_channel_id is None:
             return
@@ -187,7 +187,7 @@ class MlgateDiscordBot(discord.Client):
             return
         except (discord.Forbidden, discord.HTTPException) as exc:
             _LOGGER.warning(
-                "Failed to delete stray message in #ml-status (id=%s): %s",
+                "Failed to delete stray message in #status (id=%s): %s",
                 getattr(message, "id", "?"),
                 exc,
             )

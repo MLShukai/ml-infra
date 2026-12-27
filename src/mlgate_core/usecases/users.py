@@ -38,9 +38,11 @@ from mlgate_core.types import (
     RestoreUserResult,
 )
 from mlgate_core.usecases._common import (
+    clear_ts_member_confirmed,
     clear_vm_power_limit_state,
     effective_config,
     rebuild_tailscale_acl,
+    record_ts_member_confirmed,
     require_admin_actor,
     sync_actor_admin_flag,
     sync_prometheus_targets,
@@ -104,6 +106,10 @@ async def register(
             ts_already_member = invite.accepted
             ts_manual_invite_required = invite.manual_invite_required
             ts_invite_sent = not invite.accepted and not invite.manual_invite_required
+            if ts_already_member:
+                record_ts_member_confirmed(registry, updated_user.id, normalized_email)
+            else:
+                clear_ts_member_confirmed(registry, updated_user.id)
             await rebuild_tailscale_acl(registry, tailscale, cfg)
             registry.record_event(
                 at=now,
@@ -226,6 +232,10 @@ async def register(
     ts_already_member = invite.accepted
     ts_manual_invite_required = invite.manual_invite_required
     ts_invite_sent = not invite.accepted and not invite.manual_invite_required
+    if ts_already_member:
+        record_ts_member_confirmed(registry, user.id, normalized_email)
+    else:
+        clear_ts_member_confirmed(registry, user.id)
     if user.is_admin:
         await rebuild_tailscale_acl(registry, tailscale, cfg)
 
@@ -499,6 +509,7 @@ async def process_due_deletions(
             smb_deleted = False
 
         registry.delete_user_ssh_keys(user.id)
+        clear_ts_member_confirmed(registry, user.id)
         marked = registry.mark_user_deleted(user.id, now)
         registry.record_event(
             at=now,

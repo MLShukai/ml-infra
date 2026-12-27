@@ -771,7 +771,7 @@ class TestDiscordBotBoundaries:
         )
         admin_ch = _FakeChannel(_ADMIN_CH_ID)
         readme_ch = _FakeChannel(_README_CH_ID)
-        # Non-bot message in #ml-readme must be ignored and preserved
+        # Non-bot message in #readme must be ignored and preserved
         human_note = _FakeMessage(
             id=999,
             channel=readme_ch,
@@ -792,7 +792,7 @@ class TestDiscordBotBoundaries:
             monkeypatch.setattr(bot.tree, "sync", _fake_sync)
             monkeypatch.setattr(bot, "get_channel", lambda cid: channels.get(cid))
 
-            # 1st on_ready sees no bot message in #ml-readme -> posts immediately
+            # 1st on_ready sees no bot message in #readme -> posts immediately
             await bot.on_ready()
             assert len(readme_ch.sent) == 1
             assert "Quick Guide" in str(readme_ch.sent[0]["content"])
@@ -804,7 +804,7 @@ class TestDiscordBotBoundaries:
         finally:
             await bot.close()
 
-        # Fresh bot sees identical message in #ml-readme -> no repost, no edit
+        # Fresh bot sees identical message in #readme -> no repost, no edit
         bot2 = MlgateDiscordBot(runtime)
         try:
             monkeypatch.setattr(bot2.tree, "sync", _fake_sync)
@@ -1335,6 +1335,169 @@ class TestUserCommandErrorAlerts:
             assert called == 1
             assert ix.last_payload()["ephemeral"] is True
             assert "❌" in _payload_text(ix.last_payload())
+        finally:
+            await bot.close()
+            runtime.close()
+
+
+class TestTailscaleInviteGuardDiscord:
+    async def test_pending_invite_blocks_commands_and_board_with_single_alert(self):
+        runtime, clock, notifier = _make_runtime()
+        ts = cast(FakeTailscaleClient, runtime.tailscale)
+        ts.strict_membership = True
+        bot = MlgateDiscordBot(runtime)
+        try:
+            alice_user = runtime.registry.create_user(
+                discord_id="11",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=False,
+                created_at=clock.now(),
+            )
+            runtime.registry.create_vm(
+                name="alice-1",
+                user_id=alice_user.id,
+                node="gpu-01",
+                vmid=101,
+                ip="192.168.249.10",
+                flavor="4090-1",
+                image="default",
+                state="running",
+                assigned_gpus=("gpu-0",),
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=clock.now(),
+                expires_at=clock.now(),
+                created_at=clock.now(),
+            )
+            alice = _member(11, "alice", user_role=True, admin_role=False)
+
+            request_cmd = cast(Any, bot.tree.get_command("request"))
+            key_group = cast(Any, bot.tree.get_command("key"))
+            key_list_cmd = key_group.get_command("list")
+            status_cmd = cast(Any, bot.tree.get_command("status"))
+            destroy_cmd = cast(Any, bot.tree.get_command("destroy"))
+            register_cmd = cast(Any, bot.tree.get_command("register"))
+
+            # /request -> blocked with ephemeral invite guidance + single alert (no duplicate)
+            ix_req = _FakeInteraction(
+                alice,
+                command=SimpleNamespace(qualified_name="request"),
+                namespace=SimpleNamespace(flavor="4090-1"),
+            )
+            await request_cmd.callback(_as_interaction(ix_req), "4090-1")
+            assert ix_req.last_payload()["ephemeral"] is True
+            req_text = _payload_text(ix_req.last_payload())
+            assert "❌" in req_text
+            assert "Tailscale" in req_text
+            assert "alice@example.com" in req_text
+            assert "/register" in req_text
+            all_alerts = [n for n in notifier.sent if n.destination == "channel:alerts"]
+            assert len(all_alerts) == 1
+            assert all_alerts[0].kind == "tailscale_invite_pending"
+            assert "`/request`" in all_alerts[0].message.content
+            assert "`alice@example.com`" in all_alerts[0].message.content
+
+            # /key list -> blocked + single alert
+            notifier.sent.clear()
+            ix_key = _FakeInteraction(
+                alice, command=SimpleNamespace(qualified_name="key list")
+            )
+            await key_list_cmd.callback(_as_interaction(ix_key))
+            assert "Tailscale" in _payload_text(ix_key.last_payload())
+            all_alerts = [n for n in notifier.sent if n.destination == "channel:alerts"]
+            assert len(all_alerts) == 1
+            assert all_alerts[0].kind == "tailscale_invite_pending"
+
+            # /status -> blocked + single alert
+            notifier.sent.clear()
+            ix_status = _FakeInteraction(
+                alice, command=SimpleNamespace(qualified_name="status")
+            )
+            await status_cmd.callback(_as_interaction(ix_status))
+            assert "Tailscale" in _payload_text(ix_status.last_payload())
+            all_alerts = [n for n in notifier.sent if n.destination == "channel:alerts"]
+            assert len(all_alerts) == 1
+            assert all_alerts[0].kind == "tailscale_invite_pending"
+
+            # /destroy -> blocked before confirm prompt + single alert
+            notifier.sent.clear()
+            ix_destroy = _FakeInteraction(
+                alice, command=SimpleNamespace(qualified_name="destroy")
+            )
+            await destroy_cmd.callback(_as_interaction(ix_destroy), "alice-1")
+            assert "Tailscale" in _payload_text(ix_destroy.last_payload())
+            all_alerts = [n for n in notifier.sent if n.destination == "channel:alerts"]
+            assert len(all_alerts) == 1
+            assert all_alerts[0].kind == "tailscale_invite_pending"
+
+            # #status board [自分の VM] button -> blocked + single alert
+            notifier.sent.clear()
+            board_view = StatusBoardView(runtime)
+            mine_btn = next(
+                c
+                for c in board_view.children
+                if isinstance(c, discord.ui.Button) and c.custom_id == "board:mine"
+            )
+            ix_board = _FakeInteraction(alice)
+            await mine_btn.callback(_as_interaction(ix_board))
+            assert "Tailscale" in _payload_text(ix_board.last_payload())
+            all_alerts = [n for n in notifier.sent if n.destination == "channel:alerts"]
+            assert len(all_alerts) == 1
+            assert all_alerts[0].kind == "tailscale_invite_pending"
+
+            # /register -> still opens modal (not blocked)
+            notifier.sent.clear()
+            ix_reg = _FakeInteraction(alice)
+            await register_cmd.callback(_as_interaction(ix_reg))
+            assert len(ix_reg.response.modals) == 1
+            assert [n for n in notifier.sent if n.destination == "channel:alerts"] == []
+
+            # Once alice joins Tailnet, /key list succeeds
+            ts.existing_members.add("alice@example.com")
+            ix_ok = _FakeInteraction(
+                alice, command=SimpleNamespace(qualified_name="key list")
+            )
+            await key_list_cmd.callback(_as_interaction(ix_ok))
+            assert "❌" not in _payload_text(ix_ok.last_payload())
+        finally:
+            await bot.close()
+            runtime.close()
+
+    async def test_tailscale_api_failure_during_member_check_sends_system_error_alert(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        runtime, clock, notifier = _make_runtime()
+        bot = MlgateDiscordBot(runtime)
+        try:
+            runtime.registry.create_user(
+                discord_id="11",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=False,
+                created_at=clock.now(),
+            )
+
+            async def _ts_down(email: str) -> bool:
+                _ = email
+                raise ExternalServiceError("Tailscale users API returned 503")
+
+            monkeypatch.setattr(runtime.tailscale, "is_member", _ts_down)
+            key_group = cast(Any, bot.tree.get_command("key"))
+            key_list_cmd = key_group.get_command("list")
+            ix = _FakeInteraction(
+                _member(11, "alice", user_role=True),
+                command=SimpleNamespace(qualified_name="key list"),
+            )
+            await key_list_cmd.callback(_as_interaction(ix))
+            assert "❌" in _payload_text(ix.last_payload())
+            alerts = [n for n in notifier.sent if n.destination == "channel:alerts"]
+            assert len(alerts) == 1
+            assert alerts[0].kind == "user_command_error"
+            assert alerts[0].message.content.startswith("🚨")
+            assert "ExternalServiceError" in alerts[0].message.content
         finally:
             await bot.close()
             runtime.close()

@@ -34,6 +34,7 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
   - One-command Discord profile switching (`just gate-discord dev|prod|status` / `./install.sh discord`) overlaying `/etc/ml-gate/discord.{dev,prod}.env` via `/etc/ml-gate/discord.env`, clearing `status_messages` cache, updating Alertmanager webhook routing, and restarting `ml-gate.service`.
   - `#ml-admin` git `main` tracking notifications (`render_git_sync_admin`) showing `old_sha -> new_sha`, commit subject, actual diff summary (`machines.yaml`, `alerts/`, `#ml-readme`), and CI status without spurious alert-rule re-syncs, plus one-shot `ml-gate` startup notifications (`render_admin_startup`) on Discord ready.
   - `#ml-alerts` error capture notifications for non-admin Discord commands and UI interactions (`render_user_command_error_alert`, `notify_user_command_error`): posts command name, caller, redacted safe arguments, error type, and error details (distinguishing `🚨` system/external errors from `⚠️` domain errors with `suppress_mentions=True`) whenever a non-`ml-admin` user's command fails, ensuring ephemeral errors are visible to operators without affecting user replies.
+  - Tailscale invite completion guard for all non-`/register` user commands and UI actions (`TailscaleClient.is_member`, `HttpxTailscaleClient.is_member`, `TailscaleInvitePendingError`, `render_tailscale_invite_pending_alert`, `require_actor_user`): verifies that a registered user's `ts_email` is an `active`/`idle` Tailnet member before running `/key`, `/request`, `/shutdown`, `/start`, `/extend`, `/clone`, `/rename`, `/destroy`, `/desktop`, `/status`, or `#ml-status` UI interactions (caching confirmed emails in `bot_state` and resetting on `/register` email change), instructs the user to finish Tailscale onboarding first, and emits a single deduplicated alert to `#ml-alerts`.
 - **Disposable Proxmox VE E2E suite & documentation**:
   - Updated `e2e/`, `compose.e2e.yaml`, and `tests/e2e/test_scenarios.py` for `t-gate`, `t-smb`, and single-node Proxmox VE (`local-zfs` + `fast` + `hdd`) covering 10 E2E scenarios (`specs/07_test_environment.md`).
   - Rewrote `README.md`, `docs/operator-setup.md`, and `docs/os-install.md` for the v2 Proxmox VE architecture.
@@ -57,8 +58,16 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 - Replaced `machines.yaml` with the v2 schema (`gpu_types`, `nodes`, `flavors`) and `SqliteRegistry` with the fresh v2 schema (`SCHEMA_VERSION = 1`).
 - Updated `install.sh` and `provision/templates/` (`prometheus.yml.j2`, `alertmanager.yml.j2`) for `/etc/ml-gate/`, `PROMETHEUS_TSDB_PATH` support, `pve_node`/`ml_vm` targets, and `NodeDown` Alertmanager routing.
 - Strengthened `tests/test_layers.py` and `.agents/hooks/posttooluse-boundary-guard.py` to keep `src/mlgate_core/` stdlib-only (forbidding `pydantic`, `pydantic_settings`, and `yaml`).
+- Restructured and streamlined `README.md`, `docs/` (`user-guide.md`, `discord-readme.md`, `operator-setup.md`, `os-install.md`), and `specs/12_user_guide.md` with curated content, collapsible details, quote-faded notes, and targeted emoji callouts.
+- Renamed Discord channel references across docs, specs, guest `~/README.txt`, renderer messages, and logs to `#readme`, `#status`, `#activity`, `#general`, `#admin`, and `#alerts` (keeping `MLGATE_DISCORD__CHANNEL_*` config/env keys unchanged).
 
 ### Fixed
+
+- **Prevented Windows Git CRLF checkouts from breaking `just ts-up` WireGuard gateway startup (`.gitattributes`, `.pre-commit-config.yaml`, `provision/tailscale_proxy/`, `docs/user-guide.md`)**:
+
+  - Added `.gitattributes` (`* text=auto eol=lf` and explicit `eol=lf` for `*.sh`, `justfile`, and `Dockerfile*`) and configured `mixed-line-ending --fix=lf` in `.pre-commit-config.yaml` so Windows clones with `core.autocrlf=true` preserve LF line endings.
+  - Updated `provision/tailscale_proxy/Dockerfile` to strip CR bytes (`tr -d '\r'`) from `entrypoint.sh` at image build time so existing CRLF Windows clones still start cleanly on `just ts-up`.
+  - Updated `provision/tailscale_proxy/proxy_ctl.py` to emit a stderr warning when `provision/tailscale_proxy/entrypoint.sh` contains CRLF and to write `artifacts/ml-infra-wg.conf` with normalized LF line endings.
 
 - **Normalized underscore-containing usernames to hyphens in VM name prefixes (`src/mlgate_core/validation.py`)**:
 

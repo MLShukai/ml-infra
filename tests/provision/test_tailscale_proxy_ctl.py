@@ -258,6 +258,81 @@ class TestRunUpAndConfigExport:
 
         assert wg_config.read_text(encoding="utf-8") == _SAMPLE_CLIENT_CONF
 
+    def test_run_up_warns_on_crlf_entrypoint_and_writes_lf_wg_config(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        wg_config = tmp_path / "ml-infra-wg.conf"
+        crlf_entrypoint = tmp_path / "entrypoint.sh"
+        crlf_entrypoint.write_bytes(b"#!/bin/sh\r\nset -eu\r\n")
+        crlf_conf = _SAMPLE_CLIENT_CONF.replace("\n", "\r\n")
+
+        def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            cmd = list(args)
+            if "up" in cmd:
+                return _completed(cmd, returncode=0)
+            if "status" in cmd:
+                return _completed(
+                    cmd,
+                    returncode=0,
+                    stdout=json.dumps(
+                        {"BackendState": "Running", "TailscaleIPs": ["100.64.0.99"]}
+                    ),
+                )
+            if "cat" in cmd:
+                return _completed(cmd, returncode=0, stdout=crlf_conf)
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        run_up(
+            compose_file=Path("compose.tailscale-proxy.yaml"),
+            wg_config=wg_config,
+            entrypoint_path=crlf_entrypoint,
+            timeout_seconds=10.0,
+            runner=runner,
+            platform="win32",
+        )
+
+        captured = capsys.readouterr()
+        assert "WARNING:" in captured.err
+        assert "CRLF" in captured.err
+        assert str(crlf_entrypoint) in captured.err
+        raw_written = wg_config.read_bytes()
+        assert b"\r" not in raw_written
+        assert raw_written == _SAMPLE_CLIENT_CONF.encode("utf-8")
+
+    def test_run_up_does_not_warn_on_lf_entrypoint(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        wg_config = tmp_path / "ml-infra-wg.conf"
+        lf_entrypoint = tmp_path / "entrypoint.sh"
+        lf_entrypoint.write_bytes(b"#!/bin/sh\nset -eu\n")
+
+        def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            cmd = list(args)
+            if "up" in cmd:
+                return _completed(cmd, returncode=0)
+            if "status" in cmd:
+                return _completed(
+                    cmd,
+                    returncode=0,
+                    stdout=json.dumps(
+                        {"BackendState": "Running", "TailscaleIPs": ["100.64.0.99"]}
+                    ),
+                )
+            if "cat" in cmd:
+                return _completed(cmd, returncode=0, stdout=_SAMPLE_CLIENT_CONF)
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        run_up(
+            compose_file=Path("compose.tailscale-proxy.yaml"),
+            wg_config=wg_config,
+            entrypoint_path=lf_entrypoint,
+            timeout_seconds=10.0,
+            runner=runner,
+            platform="win32",
+        )
+
+        assert capsys.readouterr().err == ""
+
 
 class TestRunDownStatusAndWgToggle:
     def test_run_down_keeps_wg_config_by_default_and_removes_on_volumes_reset(

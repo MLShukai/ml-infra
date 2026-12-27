@@ -386,6 +386,8 @@ class TailscaleClient(Protocol):
 
     async def invite_user(self, email: str) -> TailscaleInvite: ...
 
+    async def is_member(self, email: str) -> bool: ...
+
     async def sync_acl(
         self,
         admin_emails: Sequence[str],

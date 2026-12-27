@@ -116,7 +116,7 @@ class TestRequestAndRollback:
         notifier.dm_allowed["d-alice"] = False
         notifier.sent.clear()
 
-        # First request with desktop image and DM blocked -> ephemeral fallback, NO #ml-general post
+        # First request with desktop image and DM blocked -> ephemeral fallback, NO #general post
         res1 = await request_vm(
             alice,
             "4090-1",
@@ -427,7 +427,7 @@ class TestVmLifecycleStartExtendCloneDestroy:
                 config=core_config,
             )
 
-        # Admin shutdown of alice's VM logs to #ml-admin
+        # Admin shutdown of alice's VM logs to #admin
         notifier.sent.clear()
         sd = await shutdown_vm(
             admin,

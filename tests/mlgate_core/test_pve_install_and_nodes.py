@@ -143,7 +143,7 @@ class TestPveInstallAndFirstboot:
         )
         registry.upsert_node(node)
 
-        # 1. Unknown MAC -> 404 + #ml-admin notice with MAC/DMI/disks
+        # 1. Unknown MAC -> 404 + #admin notice with MAC/DMI/disks
         res_unknown = await handle_pve_install(
             PveInstallProbe(
                 macs=("ff:ee:dd:cc:bb:aa",),
@@ -988,7 +988,7 @@ class TestNodeLifecycleUseCases:
                 config=core_config,
             )
 
-        # Once VM is destroyed, wiping fast succeeds, records event, notifies #ml-admin
+        # Once VM is destroyed, wiping fast succeeds, records event, notifies #admin
         registry.update_vm(vm.id, state="destroyed", destroyed_at=clock.now())
         provisioner.wipe_results[("gpu-01", "fast")] = "/dev/nvme1n1"
         notifier.sent.clear()

@@ -9,17 +9,30 @@ from mlgate_core.errors import (
     NotFoundError,
     PermissionDeniedError,
     StateError,
+    TailscaleInvitePendingError,
     ValidationError,
 )
 from mlgate_core.ports import Registry
 from mlgate_core.types import Actor, CoreConfig
+from mlgate_core.usecases.config_ops import list_config
+from mlgate_core.usecases.keys import add_keys, list_keys, remove_key
+from mlgate_core.usecases.status import get_status_detail, get_status_list
 from mlgate_core.usecases.users import (
     delete_user,
     process_due_deletions,
     register,
     restore_user,
 )
-from mlgate_core.usecases.vms import request_vm
+from mlgate_core.usecases.vms import (
+    clone_vm,
+    desktop_control,
+    destroy_vm,
+    extend_vm,
+    rename_vm,
+    request_vm,
+    shutdown_vm,
+    start_vm,
+)
 from tests.mlgate_core.conftest import (
     FakeClock,
     FakeHypervisor,
@@ -495,3 +508,441 @@ class TestUsersUseCases:
                 clock=clock,
                 config=core_config,
             )
+
+
+class TestTailscaleInviteGuard:
+    async def test_pending_invite_blocks_all_non_register_commands_and_notifies_alerts(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        tailscale.strict_membership = True
+
+        alice = Actor("d-alice", has_user_role=True, has_admin_role=False)
+        reg = await register(
+            alice,
+            "alice",
+            "ssh-ed25519 AAAAC3NzaAliceKey alice@pc",
+            "alice@example.com",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert reg.ts_already_member is False
+        notifier.sent.clear()
+
+        invocations = [
+            (
+                "/key add",
+                lambda: add_keys(
+                    alice,
+                    "ssh-ed25519 AAAAC3NzaSecondKey alice@pc2",
+                    registry=registry,
+                    key_inspector=key_inspector,
+                    hypervisor=hypervisor,
+                    clock=clock,
+                    tailscale=tailscale,
+                    notifier=notifier,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/key remove",
+                lambda: remove_key(
+                    alice,
+                    "1",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    clock=clock,
+                    tailscale=tailscale,
+                    notifier=notifier,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/key list",
+                lambda: list_keys(
+                    alice,
+                    registry=registry,
+                    tailscale=tailscale,
+                    notifier=notifier,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/request",
+                lambda: request_vm(
+                    alice,
+                    "4090-1",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    smb=smb,
+                    tailscale=tailscale,
+                    metrics=metrics,
+                    notifier=notifier,
+                    clock=clock,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/shutdown",
+                lambda: shutdown_vm(
+                    alice,
+                    "alice-1",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    smb=smb,
+                    tailscale=tailscale,
+                    metrics=metrics,
+                    notifier=notifier,
+                    clock=clock,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/start",
+                lambda: start_vm(
+                    alice,
+                    "alice-1",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    smb=smb,
+                    tailscale=tailscale,
+                    metrics=metrics,
+                    notifier=notifier,
+                    clock=clock,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/extend",
+                lambda: extend_vm(
+                    alice,
+                    "alice-1",
+                    "1h",
+                    registry=registry,
+                    notifier=notifier,
+                    clock=clock,
+                    tailscale=tailscale,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/clone",
+                lambda: clone_vm(
+                    alice,
+                    "alice-1",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    clock=clock,
+                    tailscale=tailscale,
+                    notifier=notifier,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/rename",
+                lambda: rename_vm(
+                    alice,
+                    "alice-1",
+                    "new",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    metrics=metrics,
+                    clock=clock,
+                    tailscale=tailscale,
+                    notifier=notifier,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/destroy",
+                lambda: destroy_vm(
+                    alice,
+                    "alice-1",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    smb=smb,
+                    tailscale=tailscale,
+                    metrics=metrics,
+                    notifier=notifier,
+                    clock=clock,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/desktop",
+                lambda: desktop_control(
+                    alice,
+                    "alice-1",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    notifier=notifier,
+                    tailscale=tailscale,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/status",
+                lambda: get_status_list(
+                    alice,
+                    "all",
+                    registry=registry,
+                    metrics=metrics,
+                    clock=clock,
+                    tailscale=tailscale,
+                    notifier=notifier,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/status mine",
+                lambda: get_status_list(
+                    alice,
+                    "mine",
+                    registry=registry,
+                    metrics=metrics,
+                    clock=clock,
+                    tailscale=tailscale,
+                    notifier=notifier,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/status detail",
+                lambda: get_status_detail(
+                    alice,
+                    "gpu-01",
+                    registry=registry,
+                    metrics=metrics,
+                    clock=clock,
+                    tailscale=tailscale,
+                    notifier=notifier,
+                    config=core_config,
+                ),
+            ),
+        ]
+
+        for expected_cmd, invoke in invocations:
+            notifier.sent.clear()
+            with pytest.raises(TailscaleInvitePendingError) as exc_info:
+                await invoke()
+            err = exc_info.value
+            assert err.username == "alice"
+            assert err.discord_id == "d-alice"
+            assert err.ts_email == "alice@example.com"
+            assert err.alert_notified is True
+            assert "Tailscale" in str(err)
+            assert "alice@example.com" in str(err)
+            assert "/register" in str(err)
+
+            alerts = [
+                n
+                for n in notifier.sent
+                if n.destination == "channel:alerts"
+                and n.kind == "tailscale_invite_pending"
+            ]
+            assert len(alerts) == 1, f"Missing alert for {expected_cmd}"
+            assert "`@alice`" in alerts[0].message.content
+            assert "`alice@example.com`" in alerts[0].message.content
+            assert alerts[0].message.suppress_mentions is True
+
+        # /register remains allowed while pending (e.g. to fix email typo)
+        upd = await register(
+            alice,
+            "alice",
+            "",
+            "alice-fixed@example.com",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert upd.is_update is True
+        assert upd.user.ts_email == "alice-fixed@example.com"
+
+    async def test_membership_confirmation_unlocks_caches_and_resets_on_email_change(
+        self,
+        registry: Registry,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        tailscale.strict_membership = True
+
+        # Existing member on /register is confirmed immediately (zero is_member calls)
+        tailscale.existing_members.add("existing@example.com")
+        existing_actor = Actor("d-ex", has_user_role=True, has_admin_role=False)
+        await register(
+            existing_actor,
+            "existing",
+            "ssh-ed25519 AAAAC3NzaExistingKey",
+            "existing@example.com",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        res_keys = await list_keys(
+            existing_actor,
+            registry=registry,
+            tailscale=tailscale,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert len(res_keys.keys) == 1
+        assert tailscale.member_checks == []
+
+        # Pending user becomes a member -> first command checks API, caches, 2nd skips API
+        alice = Actor("d-alice", has_user_role=True, has_admin_role=False)
+        await register(
+            alice,
+            "alice",
+            "ssh-ed25519 AAAAC3NzaAliceKey",
+            "alice@example.com",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        with pytest.raises(TailscaleInvitePendingError):
+            await list_keys(
+                alice,
+                registry=registry,
+                tailscale=tailscale,
+                notifier=notifier,
+                config=core_config,
+            )
+        assert tailscale.member_checks == ["alice@example.com"]
+
+        tailscale.existing_members.add("alice@example.com")
+        keys_1 = await list_keys(
+            alice,
+            registry=registry,
+            tailscale=tailscale,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert len(keys_1.keys) == 1
+        assert tailscale.member_checks == ["alice@example.com", "alice@example.com"]
+
+        # Second call uses cached confirmation (no extra Tailscale API call)
+        keys_2 = await list_keys(
+            alice,
+            registry=registry,
+            tailscale=tailscale,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert len(keys_2.keys) == 1
+        assert tailscale.member_checks == ["alice@example.com", "alice@example.com"]
+
+        # Updating email to a non-member clears cache and blocks again
+        await register(
+            alice,
+            "alice",
+            "",
+            "alice2@example.com",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        with pytest.raises(TailscaleInvitePendingError) as exc_info:
+            await list_keys(
+                alice,
+                registry=registry,
+                tailscale=tailscale,
+                notifier=notifier,
+                config=core_config,
+            )
+        assert exc_info.value.ts_email == "alice2@example.com"
+        assert tailscale.member_checks[-1] == "alice2@example.com"
+
+        # Admin-only operations are not blocked even for unregistered/unconfirmed admin
+        admin = Actor("d-admin", has_user_role=True, has_admin_role=True)
+        cfg_res = await list_config(admin, None, registry=registry)
+        assert cfg_res.items
+        status_admin = await get_status_list(
+            admin,
+            "all",
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            tailscale=tailscale,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert status_admin.mode == "cluster"
+
+    async def test_alert_send_failure_still_raises_invite_pending_error(
+        self,
+        registry: Registry,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        tailscale.strict_membership = True
+        alice = Actor("d-alice", has_user_role=True, has_admin_role=False)
+        await register(
+            alice,
+            "alice",
+            "ssh-ed25519 AAAAC3NzaAliceKey",
+            "alice@example.com",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        async def _boom(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("alerts channel down")
+
+        monkeypatch.setattr(notifier, "send", _boom)
+        with pytest.raises(TailscaleInvitePendingError) as exc_info:
+            await list_keys(
+                alice,
+                registry=registry,
+                tailscale=tailscale,
+                notifier=notifier,
+                config=core_config,
+            )
+        assert exc_info.value.alert_notified is False

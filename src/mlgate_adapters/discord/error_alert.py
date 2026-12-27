@@ -1,4 +1,4 @@
-"""Alert notifications to ``#ml-alerts`` when non-admin Discord commands fail."""
+"""Alert notifications to ``#alerts`` when non-admin Discord commands fail."""
 
 import logging
 from collections.abc import Mapping
@@ -9,7 +9,11 @@ from discord import app_commands
 
 from mlgate_adapters.discord.translator import actor_from_interaction
 from mlgate_adapters.runtime import RuntimeContainer
-from mlgate_core.errors import ExternalServiceError, MlgateError
+from mlgate_core.errors import (
+    ExternalServiceError,
+    MlgateError,
+    TailscaleInvitePendingError,
+)
 from mlgate_core.render import render_user_command_error_alert
 from mlgate_core.types import Notification
 from mlgate_core.usecases._common import actor_display_name
@@ -77,12 +81,14 @@ async def notify_user_command_error(
     command: str | None = None,
     arguments: Mapping[str, object] | None = None,
 ) -> None:
-    """Notify ``#ml-alerts`` when a non-admin user's command or UI action fails."""
+    """Notify ``#alerts`` when a non-admin user's command or UI action fails."""
     actor = actor_from_interaction(interaction, runtime.settings)
     if actor.has_admin_role:
         return
 
     cause = _unwrap_error(error)
+    if isinstance(cause, TailscaleInvitePendingError) and cause.alert_notified:
+        return
     is_system_error = isinstance(cause, ExternalServiceError) or not isinstance(
         cause, MlgateError
     )
@@ -116,6 +122,4 @@ async def notify_user_command_error(
             )
         )
     except Exception as exc:
-        _LOGGER.warning(
-            "Failed to send user command error alert to #ml-alerts: %s", exc
-        )
+        _LOGGER.warning("Failed to send user command error alert to #alerts: %s", exc)

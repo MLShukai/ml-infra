@@ -247,7 +247,7 @@ async def handle_pve_rescue_report(
     notifier: Notifier,
     config: CoreConfig | None = None,
 ) -> None:
-    """Handle ``POST /pve-rescue-report`` by posting SSH & hardware details to ``#ml-admin``."""
+    """Handle ``POST /pve-rescue-report`` by posting SSH & hardware details to ``#admin``."""
     cfg = effective_config(config)
     await notifier.send(
         Notification(

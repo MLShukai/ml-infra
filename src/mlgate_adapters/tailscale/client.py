@@ -17,6 +17,7 @@ from mlgate_core.validation import validate_ts_email
 _ADMIN_GROUP = "group:mlgate-admins"
 _ACL_MAX_RETRIES = 3
 _MANAGED_MARKER = "#ml-gate-managed"
+_ACTIVE_MEMBER_STATUSES: frozenset[str] = frozenset({"active", "idle"})
 
 
 type _IpNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -189,7 +190,9 @@ class HttpxTailscaleClient:
         """Close the underlying ``httpx.AsyncClient``."""
         await self._client.aclose()
 
-    async def _find_existing_member_id(self, cleaned_email: str) -> str | None:
+    async def _find_existing_member_id(
+        self, cleaned_email: str, *, strict: bool = False
+    ) -> str | None:
         path = f"/api/v2/tailnet/{self._encoded_tailnet}/users"
         response = await self._request_with_auth(
             "GET",
@@ -197,16 +200,34 @@ class HttpxTailscaleClient:
             headers={"Accept": "application/json"},
         )
         if not (200 <= response.status_code < 300):
+            if strict:
+                raise ExternalServiceError(
+                    f"Tailscale users list failed ({response.status_code}): "
+                    f"{_extract_error_message(response)}"
+                )
             return None
         try:
             payload = cast(object, response.json())
-        except ValueError:
+        except ValueError as exc:
+            if strict:
+                raise ExternalServiceError(
+                    f"Tailscale users response is not valid JSON: {exc}"
+                ) from exc
             return None
         if not isinstance(payload, dict):
+            if strict:
+                raise ExternalServiceError(
+                    "Tailscale users response must be a JSON object"
+                )
             return None
         raw_users = cast(dict[object, object], payload).get("users")
         if not isinstance(raw_users, list):
+            if strict:
+                raise ExternalServiceError(
+                    "Tailscale users response missing 'users' list"
+                )
             return None
+        target_email = cleaned_email.lower()
         for entry in cast(list[object], raw_users):
             if not isinstance(entry, dict):
                 continue
@@ -215,12 +236,20 @@ class HttpxTailscaleClient:
             status = user_map.get("status")
             if (
                 isinstance(login_name, str)
-                and login_name.strip().lower() == cleaned_email
-                and status != "deleted"
+                and login_name.strip().lower() == target_email
+                and isinstance(status, str)
+                and status.strip().lower() in _ACTIVE_MEMBER_STATUSES
             ):
                 user_id = user_map.get("id")
                 return user_id if isinstance(user_id, str) else ""
         return None
+
+    async def is_member(self, email: str) -> bool:
+        """Return whether ``email`` is an active/idle member of the tailnet."""
+        cleaned_email = validate_ts_email(email)
+        return (
+            await self._find_existing_member_id(cleaned_email, strict=True) is not None
+        )
 
     async def invite_user(self, email: str) -> TailscaleInvite:
         """Invite ``email`` as a tailnet member idempotently."""

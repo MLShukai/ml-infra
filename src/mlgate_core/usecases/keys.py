@@ -1,10 +1,18 @@
 """SSH public key management use cases (``/key add|remove|list``)."""
 
 from mlgate_core.errors import NotFoundError, ValidationError
-from mlgate_core.ports import Clock, Hypervisor, KeyInspector, Registry
+from mlgate_core.ports import (
+    Clock,
+    Hypervisor,
+    KeyInspector,
+    Notifier,
+    Registry,
+    TailscaleClient,
+)
 from mlgate_core.types import (
     Actor,
     AddKeysResult,
+    CoreConfig,
     KeyLineResult,
     ListKeysResult,
     RemoveKeyResult,
@@ -91,9 +99,19 @@ async def add_keys(
     key_inspector: KeyInspector,
     hypervisor: Hypervisor,
     clock: Clock,
+    tailscale: TailscaleClient | None = None,
+    notifier: Notifier | None = None,
+    config: CoreConfig | None = None,
 ) -> AddKeysResult:
     """Validate and add SSH public keys, then push to all running/stopped VMs."""
-    user = require_actor_user(actor, registry)
+    user = await require_actor_user(
+        actor,
+        registry,
+        tailscale=tailscale,
+        notifier=notifier,
+        command="/key add",
+        config=config,
+    )
     parsed_lines = parse_ssh_keys(raw_keys, key_inspector)
     if not parsed_lines:
         raise ValidationError("追加する SSH 公開鍵を 1 本以上入力してください")
@@ -176,10 +194,20 @@ async def remove_key(
     registry: Registry,
     hypervisor: Hypervisor,
     clock: Clock,
+    tailscale: TailscaleClient | None = None,
+    notifier: Notifier | None = None,
+    config: CoreConfig | None = None,
 ) -> RemoveKeyResult:
     """Remove an SSH public key (forbidding removal of the last key)."""
     _ = clock
-    user = require_actor_user(actor, registry)
+    user = await require_actor_user(
+        actor,
+        registry,
+        tailscale=tailscale,
+        notifier=notifier,
+        command="/key remove",
+        config=config,
+    )
     keys = registry.list_ssh_keys(user.id)
     target = _find_matching_key(keys, key_selector)
     if len(keys) <= 1:
@@ -203,7 +231,17 @@ async def list_keys(
     actor: Actor,
     *,
     registry: Registry,
+    tailscale: TailscaleClient | None = None,
+    notifier: Notifier | None = None,
+    config: CoreConfig | None = None,
 ) -> ListKeysResult:
     """Return all SSH public keys registered for the caller."""
-    user = require_actor_user(actor, registry)
+    user = await require_actor_user(
+        actor,
+        registry,
+        tailscale=tailscale,
+        notifier=notifier,
+        command="/key list",
+        config=config,
+    )
     return ListKeysResult(user=user, keys=tuple(registry.list_ssh_keys(user.id)))

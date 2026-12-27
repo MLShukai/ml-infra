@@ -454,7 +454,7 @@ class AuditEvent:
 
 @dataclass(frozen=True, slots=True)
 class StatusMessageRecord:
-    """Persisted Discord message ID and content hash for ``#ml-status``."""
+    """Persisted Discord message ID and content hash for ``#status``."""
 
     channel_id: str
     page_index: int

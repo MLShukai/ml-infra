@@ -9,6 +9,25 @@ class PermissionDeniedError(MlgateError):
     """Raised when an actor lacks required role or account status."""
 
 
+class TailscaleInvitePendingError(PermissionDeniedError):
+    """Raised when a registered user invokes a command before joining the Tailnet."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        username: str,
+        discord_id: str,
+        ts_email: str,
+        alert_notified: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.username = username
+        self.discord_id = discord_id
+        self.ts_email = ts_email
+        self.alert_notified = alert_notified
+
+
 class ValidationError(MlgateError):
     """Raised when user-supplied input fails domain validation."""
 
