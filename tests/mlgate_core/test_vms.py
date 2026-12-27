@@ -2085,3 +2085,160 @@ class TestRenameVm:
                 clock=clock,
             )
         assert call_count == 2
+
+
+class TestUnderscoreUsernameVmLifecycle:
+    async def test_underscore_user_can_request_clone_rename_and_avoid_collisions(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(
+            make_node("gpu-01", gpus={"rtx4090": 4}, cpu_cores=64, ram_gb=256)
+        )
+
+        underscore_user = await _register_user(
+            "d-singup-u",
+            "singup_009",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        hyphen_user = await _register_user(
+            "d-singup-h",
+            "singup-009",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # 1. Request with explicit slug -> VM name uses hyphen prefix while guest/SMB username stays 'singup_009'
+        req_named = await request_vm(
+            underscore_user,
+            "4090-1",
+            "1h",
+            "default",
+            "singup-001",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req_named.vm.name == "singup-009-singup-001"
+        assert req_named.vm.vmid is not None
+        create_calls = [c for c in hypervisor.calls if c[0] == "create_vm"]
+        assert create_calls[-1][2]["name"] == "singup-009-singup-001"
+        assert create_calls[-1][2]["username"] == "singup_009"
+        guest_init_calls = [c for c in hypervisor.calls if c[0] == "configure_guest"]
+        assert guest_init_calls[-1][2]["username"] == "singup_009"
+
+        # 2. Auto-numbered request collides safely with hyphen user's existing 'singup-009-1'
+        req_hyphen = await request_vm(
+            hyphen_user,
+            "4090-1",
+            "1h",
+            "default",
+            None,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req_hyphen.vm.name == "singup-009-1"
+
+        req_auto = await request_vm(
+            underscore_user,
+            "4090-1",
+            "1h",
+            "default",
+            None,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req_auto.vm.name == "singup-009-2"
+
+        # Explicit name colliding with hyphen user's VM is rejected with ConflictError
+        with pytest.raises(ConflictError):
+            await request_vm(
+                underscore_user,
+                "4090-1",
+                "1h",
+                "default",
+                "1",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # 3. Shutdown, clone (with raw username prefix), and rename
+        await shutdown_vm(
+            underscore_user,
+            req_named.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        cloned = await clone_vm(
+            underscore_user,
+            req_named.vm.name,
+            "singup_009-copy",
+            registry=registry,
+            hypervisor=hypervisor,
+            clock=clock,
+            config=core_config,
+        )
+        assert cloned.cloned_vm.name == "singup-009-copy"
+        clone_calls = [c for c in hypervisor.calls if c[0] == "clone_vm"]
+        assert clone_calls[-1][2]["new_name"] == "singup-009-copy"
+        assert clone_calls[-1][2]["username"] == "singup_009"
+
+        renamed = await rename_vm(
+            underscore_user,
+            cloned.cloned_vm.name,
+            "singup_009-renamed",
+            registry=registry,
+            hypervisor=hypervisor,
+            metrics=metrics,
+            clock=clock,
+        )
+        assert renamed.vm.name == "singup-009-renamed"
