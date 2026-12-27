@@ -1,8 +1,11 @@
 """Contract tests for ``MemoryNotifier`` and ``DiscordNotifier``."""
 
+import logging
 from dataclasses import dataclass, field
+from typing import override
 
 import discord
+import pytest
 
 from mlgate_adapters.config import DiscordConfig
 from mlgate_adapters.notify import DiscordNotifier, MemoryNotifier
@@ -288,3 +291,49 @@ class TestDiscordNotifier:
         act_am = activity_ch.sent_calls[0]["allowed_mentions"]
         assert isinstance(act_am, discord.AllowedMentions)
         assert act_am.users is False
+
+    async def test_discord_notifier_logs_warning_on_channel_errors(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        class _ForbiddenChannel(_FakeChannel):
+            @override
+            async def send(
+                self,
+                content: str | None = None,
+                *,
+                embeds: object = None,
+                allowed_mentions: object = None,
+                view: object = None,
+            ) -> _FakeSentMsg:
+                _ = (content, embeds, allowed_mentions, view)
+                raise discord.Forbidden(
+                    _DummyResponse(403, "Missing Permissions"),  # type: ignore[arg-type]
+                    "forbidden",
+                )
+
+        client = _FakeDiscordClient()
+        client.channels[30] = _ForbiddenChannel()
+        cfg = DiscordConfig(channel_readme=30, channel_status=40)
+        notifier = DiscordNotifier(client, cfg)
+
+        with caplog.at_level(logging.WARNING):
+            res_forbidden = await notifier.send(
+                Notification(
+                    destination="channel:readme",
+                    kind="readme",
+                    message=DiscordMessage(content="hello"),
+                )
+            )
+            res_missing = await notifier.send(
+                Notification(
+                    destination="channel:status",
+                    kind="status_board",
+                    message=DiscordMessage(content="board"),
+                )
+            )
+
+        assert res_forbidden is None
+        assert res_missing is None
+        messages = [rec.getMessage() for rec in caplog.records]
+        assert any("channel:readme" in m for m in messages)
+        assert any("channel:status" in m or "40" in m for m in messages)

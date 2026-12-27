@@ -99,11 +99,29 @@ def read_repo_head_info(
     return commit_sha, commit_subject
 
 
+def _resolve_guide_path(repo_dir: Path, user_guide_path: Path | None) -> Path | None:
+    if user_guide_path is None:
+        return None
+    if user_guide_path.is_absolute():
+        return user_guide_path
+    return repo_dir / user_guide_path
+
+
 def _load_optional_readme(path: Path | None) -> tuple[str | None, str]:
     if path is None or not path.is_file():
         return None, ""
     raw_bytes = path.read_bytes()
     return raw_bytes.decode("utf-8"), _sha256_bytes(raw_bytes)
+
+
+def read_local_readme(repo_dir: Path, user_guide_path: Path | None) -> str | None:
+    """Read the local ``#ml-readme`` Markdown file under ``repo_dir`` if present."""
+    guide_path = _resolve_guide_path(repo_dir, user_guide_path)
+    try:
+        markdown, _ = _load_optional_readme(guide_path)
+    except OSError:
+        return None
+    return markdown
 
 
 class LocalGitSource:
@@ -217,13 +235,7 @@ class LocalGitSource:
 
         machines_path = _resolve_repo_subpath(self._repo_dir, self._machines_yaml)
         alerts_path = _resolve_repo_subpath(self._repo_dir, self._alerts_dir)
-        guide_path: Path | None
-        if self._user_guide_path is None:
-            guide_path = None
-        elif self._user_guide_path.is_absolute():
-            guide_path = self._user_guide_path
-        else:
-            guide_path = self._repo_dir / self._user_guide_path
+        guide_path = _resolve_guide_path(self._repo_dir, self._user_guide_path)
 
         try:
             machines_config, machines_hash = _load_machines_file(machines_path)

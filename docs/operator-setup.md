@@ -217,7 +217,7 @@ ______________________________________________________________________
 
    - **権限設定の要点**:
      - 全チャンネルで `@everyone` の **チャンネルを見る**（`View Channels`）を **✕（拒否）** にし、許可するロールのみ **✓（許可）** にします。
-     - `#ml-readme` は読み取り専用の案内チャンネルとして `ml-user` / `ml-admin` の **メッセージを送信** を **✕（拒否）** にし、Bot に送信・履歴閲覧・メッセージ管理権限を付与します（`MLGATE_DISCORD__CHANNEL_README` を設定すると 5 分周期の git 同期で `docs/discord-readme.md` が自動投稿・更新されます）。
+     - `#ml-readme` は読み取り専用の案内チャンネルとして `ml-user` / `ml-admin` の **メッセージを送信** を **✕（拒否）** にし、Bot に送信・履歴閲覧・メッセージ管理権限を付与します（`MLGATE_DISCORD__CHANNEL_README` を設定すると Bot 起動時に即時投稿され、以降は 5 分周期の git 同期で `docs/discord-readme.md` の変更に自動追従します）。
      - `#ml-status` では利用者が `/status` などのスラッシュコマンドを実行できるよう `ml-user` / `ml-admin` の **メッセージを送信**（`Send Messages`）を **✓（許可）** にし、Bot に **メッセージの管理**（`Manage Messages`）を付与します（人間の通常テキスト投稿は Bot が自動削除し、常設ボードを維持します）。
      - `#ml-activity` では `ml-user` / `ml-admin` の **メッセージを送信**（`Send Messages`）を **✕（拒否）** にし、Bot のみ **✓** にします。
      - `#ml-alerts` では `ml-admin` の **メッセージを送信** を **✕** にし、Bot のみ **✓** にします（Alertmanager からの通知は後述の Webhook 経由で投稿されます）。
@@ -245,7 +245,7 @@ ______________________________________________________________________
 
 7. **利用者向け案内（`#ml-readme` 自動同期と初回 DM リンク）**
 
-   - `MLGATE_DISCORD__CHANNEL_README` に `#ml-readme` のチャンネル ID を設定すると、`ml-gate` が 5 分周期の git 同期で最小限の概要 [`docs/discord-readme.md`](discord-readme.md)（GitHub 上の [`docs/user-guide.md`](user-guide.md) へのリンク付き）を自動的に投稿・編集同期します（即時反映したい場合は `just ctl tick --kind 5m` を実行します）。
+   - `MLGATE_DISCORD__CHANNEL_README` に `#ml-readme` のチャンネル ID を設定すると、`ml-gate` が Bot 起動時に即時同期し、以降も 5 分周期の git 同期で最小限の概要 [`docs/discord-readme.md`](discord-readme.md)（GitHub 上の [`docs/user-guide.md`](user-guide.md) へのリンク付き）を自動的に投稿・編集同期します。
    - 必要に応じて [`specs/12_user_guide.md`](../specs/12_user_guide.md) の 1 画面サマリーも `#ml-general` にピン留めできます。
    - `#ml-readme` の先頭メッセージ（または `#ml-general` のピン留め投稿）を右クリック → **メッセージリンクをコピー** で URL（`https://discord.com/channels/<guild_id>/<channel_id>/<message_id>`）を取得し、`MLGATE_DOCS__USER_GUIDE_URL`（または `config/prod.toml` の `[docs] user_guide_url`）に設定すると、初回 `/request` 時の DM に案内リンクが自動で添えられます。
 
