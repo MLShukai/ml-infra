@@ -182,7 +182,7 @@ class TestMemoryNotifier:
         assert res_interactive is None
         assert notifier.sent == ()
 
-        # Background DM (fallback_on_dm_block=True) returns None and posts #ml-general fallback
+        # Background DM (fallback_on_dm_block=True) returns None and posts #commands fallback
         res_bg = await notifier.send(
             Notification(
                 destination="dm:200",
@@ -228,7 +228,7 @@ class TestDiscordNotifier:
         cfg = DiscordConfig(channel_general=222)
         notifier = DiscordNotifier(client, cfg, env_tag="[test]")
 
-        # Interactive DM block -> None, nothing sent to #ml-general
+        # Interactive DM block -> None, nothing sent to #commands
         res_interactive = await notifier.send(
             Notification(
                 destination="dm:999",
@@ -240,7 +240,7 @@ class TestDiscordNotifier:
         assert res_interactive is None
         assert general_ch.sent_calls == []
 
-        # Background DM block -> None, fallback posted to #ml-general with no secret
+        # Background DM block -> None, fallback posted to #commands with no secret
         res_bg = await notifier.send(
             Notification(
                 destination="dm:999",

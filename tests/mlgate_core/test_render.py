@@ -673,7 +673,7 @@ class TestRenderGitSyncAdmin:
         assert "`1111111` → `2222222`" in advanced.content
         assert "gpu-03" in advanced.content and "gpu-02" in advanced.content
         assert "Prometheus アラートルール" in advanced.content
-        assert "#ml-readme" in advanced.content
+        assert "#readme" in advanced.content
         assert "CI: 未完了/失敗" in advanced.content
         assert advanced.content.endswith("[test]")
 
@@ -692,7 +692,7 @@ class TestRenderGitSyncAdmin:
         assert "→" not in initial.content
         assert "CI: 通過済み" in initial.content
         assert "Prometheus アラートルール" not in initial.content
-        assert "#ml-readme" not in initial.content
+        assert "#readme" not in initial.content
 
 
 class TestRenderTemplateRebuildResult:

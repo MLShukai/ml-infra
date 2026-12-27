@@ -1,6 +1,6 @@
 # 利用者向けの案内（v2.2）
 
-> *最終更新: 2026-12-27 / 置き場所: `#ml-general` ピン留め（1 画面サマリー）。`#ml-readme` 自動同期は [`docs/discord-readme.md`](../docs/discord-readme.md)、詳細手順は [`docs/user-guide.md`](../docs/user-guide.md) を参照。*
+> *最終更新: 2026-12-27 / 置き場所: `#commands` ピン留め（1 画面サマリー）。`#readme` 自動同期は [`docs/discord-readme.md`](../docs/discord-readme.md)、詳細手順は [`docs/user-guide.md`](../docs/user-guide.md) を参照。*
 
 ______________________________________________________________________
 
@@ -15,7 +15,7 @@ ______________________________________________________________________
 
 ### 2. VM を作って使う
 
-- **`#ml-status`**（または **`/status`** / **`/status mine`**）で空きを確認し、**`/request flavor:4060-1 duration:1d`** で作成します（*期間は `1h`〜`14d`、省略時 `1d`／`image:desktop` で GUI・RDP・Sunshine 対応*）。
+- **`#status`**（または **`/status`** / **`/status mine`**）で空きを確認し、**`/request flavor:4060-1 duration:1d`** で作成します（*期間は `1h`〜`14d`、省略時 `1d`／`image:desktop` で GUI・RDP・Sunshine 対応*）。
 - 数十秒で **固定 IP（`192.168.201.x`〜`203.x`）** と `ssh` コマンドが届きます（*満杯時は先着予約になり、起動時に DM 通知*）。
 - VM 内は自由な Linux 環境です（**`sudo`**・**`apt`**・**Docker**・**`sudo reboot`** 可）。
 > ⚠️ *電源保護のため GPU 電力制限（Power Limit）は変更しないでください（変更時は自動リセット＋警告通知）。*

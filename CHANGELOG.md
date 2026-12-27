@@ -54,6 +54,7 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 - Updated `install.sh` and `provision/templates/` (`prometheus.yml.j2`, `alertmanager.yml.j2`) for `/etc/ml-gate/`, `PROMETHEUS_TSDB_PATH` support, `pve_node`/`ml_vm` targets, and `NodeDown` Alertmanager routing.
 - Strengthened `tests/test_layers.py` and `.agents/hooks/posttooluse-boundary-guard.py` to keep `src/mlgate_core/` stdlib-only (forbidding `pydantic`, `pydantic_settings`, and `yaml`).
 - Restructured and streamlined `README.md`, `docs/` (`user-guide.md`, `discord-readme.md`, `operator-setup.md`, `os-install.md`), and `specs/12_user_guide.md` with curated content, collapsible details, quote-faded notes, and targeted emoji callouts.
+- Renamed Discord channel references across docs, specs, guest `~/README.txt`, renderer messages, and logs to `#readme`, `#status`, `#activity`, `#commands`, `#admin`, and `#alerts` (keeping `MLGATE_DISCORD__CHANNEL_*` config/env keys unchanged).
 
 ### Fixed
 

@@ -19,7 +19,7 @@ Proxmox 公式の `proxmox-auto-install-assistant`（`--fetch-from http`）と�
 <summary>answer.toml で自動構成される項目と事前調査用 SystemRescue ISO の仕組み</summary>
 
 - **自動構成される項目**: FQDN（`<node>.ml.local`）、キーボード（`en-us`）、タイムゾーン（`Asia/Tokyo`）、`root` パスワードハッシュ、管理用 SSH 公開鍵（`/etc/ml-gate/ssh/id_ed25519.pub`・アクティブな `ml-admin` 公開鍵・任意の `admin_authorized_keys`）、静的 IP（`192.168.200.xx/22`）、**`install_disk` 1 本のみ**への ZFS（`raid0`/single）構成、`[first-boot]` フック。
-- **SystemRescue SSH ライブ ISO（任意・推奨）**: `http://192.168.200.2:8880/pve-rescue-init` のみを埋め込み、起動時に `GET /pve-ssh-keys` で管理鍵を取得して `sshd` を立ち上げ、`ssh root@<ip>`・MAC・`/dev/disk/by-id/...`（FS 状態付き）・GPU PCI/IOMMU を `#ml-admin` に自動投稿します。
+- **SystemRescue SSH ライブ ISO（任意・推奨）**: `http://192.168.200.2:8880/pve-rescue-init` のみを埋め込み、起動時に `GET /pve-ssh-keys` で管理鍵を取得して `sshd` を立ち上げ、`ssh root@<ip>`・MAC・`/dev/disk/by-id/...`（FS 状態付き）・GPU PCI/IOMMU を `#admin` に自動投稿します。
 
 </details>
 
@@ -68,12 +68,12 @@ ______________________________________________________________________
 
 1. **初回ブート（事前調査・ディスク特定）**
 
-   - **方法 A（推奨・SystemRescue SSH ISO）**: 起動すると `#ml-admin` に `ssh root@192.168.200.2xx`・MAC・全ディスク `/dev/disk/by-id/...`・GPU PCI/IOMMU が投稿されます。再利用ディスクはそのまま SSH 接続して `wipefs -a` / `sgdisk --zap-all` で初期化できます。
-   - **方法 B（Proxmox ISO のみ）**: LAN 接続のうえ起動すると一時 DHCP から `POST /pve-install` が呼ばれ、未登録 MAC は誤消去防止のため `404` で停止し MAC・DMI 情報を `#ml-admin` へ通知します。
+   - **方法 A（推奨・SystemRescue SSH ISO）**: 起動すると `#admin` に `ssh root@192.168.200.2xx`・MAC・全ディスク `/dev/disk/by-id/...`・GPU PCI/IOMMU が投稿されます。再利用ディスクはそのまま SSH 接続して `wipefs -a` / `sgdisk --zap-all` で初期化できます。
+   - **方法 B（Proxmox ISO のみ）**: LAN 接続のうえ起動すると一時 DHCP から `POST /pve-install` が呼ばれ、未登録 MAC は誤消去防止のため `404` で停止し MAC・DMI 情報を `#admin` へ通知します。
 
 2. **`machines.yaml` への追記と同期**
 
-   `#ml-admin` の情報を元に [`machines.yaml`](../machines.yaml) の `nodes:`（`ip`・`mac`・`install_disk`・`gpus`、必要に応じ `extra_pools`・`allow_flavors`・`pci_devices`）を追記して push し、同期します。
+   `#admin` の情報を元に [`machines.yaml`](../machines.yaml) の `nodes:`（`ip`・`mac`・`install_disk`・`gpus`、必要に応じ `extra_pools`・`allow_flavors`・`pci_devices`）を追記して push し、同期します。
 
    ```bash
    vim machines.yaml
@@ -96,7 +96,7 @@ ______________________________________________________________________
 
 ## 5. 再インストール保護と導入後のディスク初期化
 
-- **再インストール保護（`403 Forbidden`）**: `install_locked = 1` のノードが再び共通 USB から起動すると `POST /pve-install` は `403` を返して即停止し、`#ml-admin` へ警告します。意図的に OS を入れ直す場合のみロックを解除してください。
+- **再インストール保護（`403 Forbidden`）**: `install_locked = 1` のノードが再び共通 USB から起動すると `POST /pve-install` は `403` を返して即停止し、`#admin` へ警告します。意図的に OS を入れ直す場合のみロックを解除してください。
 
   ```bash
   just ctl node unlock-install <node-name>
@@ -110,4 +110,4 @@ ______________________________________________________________________
   just ctl node onboard <node-name>
   ```
 
-> *受け入れ進捗と公開通知は `#ml-admin` / `#ml-activity` で確認できます。手動再実行などの詳細は [`docs/operator-setup.md`](operator-setup.md) の **「3. Proxmox VE ノードの無人導入と受け入れ・取り外し」** を参照してください。*
+> *受け入れ進捗と公開通知は `#admin` / `#activity` で確認できます。手動再実行などの詳細は [`docs/operator-setup.md`](operator-setup.md) の **「3. Proxmox VE ノードの無人導入と受け入れ・取り外し」** を参照してください。*

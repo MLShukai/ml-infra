@@ -250,7 +250,7 @@ class TestHttpInstallServer:
                 assert health.status_code == 200
                 assert health.json() == {"ok": True}
 
-                # Unknown MAC -> 404 + #ml-admin notice
+                # Unknown MAC -> 404 + #admin notice
                 unknown_resp = await client.post(
                     "/pve-install",
                     json={
@@ -625,7 +625,7 @@ class TestHttpInstallServer:
                 )
                 compile(py_body, "<pve-rescue-init-python>", "exec")
 
-                # POST /pve-rescue-report sends formatted hardware + SSH report to #ml-admin
+                # POST /pve-rescue-report sends formatted hardware + SSH report to #admin
                 report_resp = await client.post(
                     "/pve-rescue-report",
                     json={

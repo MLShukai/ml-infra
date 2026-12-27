@@ -341,7 +341,7 @@ EOF
 EOF
         fi
         cat <<'EOF'
-* コマンド・詳細: #ml-readme / https://github.com/MLShukai/ml-infra/blob/main/docs/user-guide.md
+* コマンド・詳細: #readme / https://github.com/MLShukai/ml-infra/blob/main/docs/user-guide.md
 EOF
     ) > "$tmp_guide"; then
         rm -f "$tmp_guide"

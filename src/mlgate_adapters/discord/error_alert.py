@@ -1,4 +1,4 @@
-"""Alert notifications to ``#ml-alerts`` when non-admin Discord commands fail."""
+"""Alert notifications to ``#alerts`` when non-admin Discord commands fail."""
 
 import logging
 from collections.abc import Mapping
@@ -81,7 +81,7 @@ async def notify_user_command_error(
     command: str | None = None,
     arguments: Mapping[str, object] | None = None,
 ) -> None:
-    """Notify ``#ml-alerts`` when a non-admin user's command or UI action fails."""
+    """Notify ``#alerts`` when a non-admin user's command or UI action fails."""
     actor = actor_from_interaction(interaction, runtime.settings)
     if actor.has_admin_role:
         return
@@ -122,6 +122,4 @@ async def notify_user_command_error(
             )
         )
     except Exception as exc:
-        _LOGGER.warning(
-            "Failed to send user command error alert to #ml-alerts: %s", exc
-        )
+        _LOGGER.warning("Failed to send user command error alert to #alerts: %s", exc)

@@ -82,7 +82,7 @@ class TestPeriodic1mTasks:
             is_admin=False,
             created_at=now,
         )
-        # Bob blocks DMs -> background notifications must fall back to #ml-general with no IP/secret
+        # Bob blocks DMs -> background notifications must fall back to #commands with no IP/secret
         notifier.dm_allowed["d-bob"] = False
 
         # VM1 on gpu-01: expired -> auto-shutdown
@@ -215,7 +215,7 @@ class TestPeriodic1mTasks:
             n.destination == "channel:admin" and n.kind == "vm_missing"
             for n in notifier.sent
         )
-        # Bob's expired DM requests #ml-general fallback on DM block
+        # Bob's expired DM requests #commands fallback on DM block
         assert any(
             n.destination == "dm:d-bob"
             and n.kind == "expired_shutdown"
@@ -998,7 +998,7 @@ class TestPeriodic5mAnd1hTasks:
         cfg = sample_machines_config()
         alerts = (AlertRuleFile("mlgate.rules.yml", "groups: []"),)
 
-        # 1st tick: initial sync at sha1 -> syncs machines & alerts, notifies #ml-admin once
+        # 1st tick: initial sync at sha1 -> syncs machines & alerts, notifies #admin once
         git_src = FakeGitSource(
             GitSyncState(
                 commit_sha="1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1029,9 +1029,9 @@ class TestPeriodic5mAnd1hTasks:
         assert "`1111111`" in admin_msgs_1[0].message.content
         assert "chore: initial deploy" in admin_msgs_1[0].message.content
         assert "Prometheus アラートルール" in admin_msgs_1[0].message.content
-        assert "#ml-readme" in admin_msgs_1[0].message.content
+        assert "#readme" in admin_msgs_1[0].message.content
 
-        # 2nd tick: same commit -> no #ml-admin notification
+        # 2nd tick: same commit -> no #admin notification
         notifier.sent.clear()
         r2 = await run_5m_tasks(
             git_source=git_src,

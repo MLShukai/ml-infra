@@ -313,7 +313,7 @@ DISCORD_TOKEN=pending-discord-setup
 # MLGATE_DISCORD__CHANNEL_ALERTS=
 # MLGATE_DOCS__USER_GUIDE_URL=
 
-# Alertmanager Discord webhook URL for #ml-alerts
+# Alertmanager Discord webhook URL for #alerts
 # DISCORD_ALERT_WEBHOOK_URL=
 EOF
 }
@@ -1176,7 +1176,7 @@ finally:
     fcntl.flock(lock_fd, fcntl.LOCK_UN)
     os.close(lock_fd)
 ' "${db_path}"
-                log "Cleared cached status_messages in ${db_path} for immediate #ml-status repost."
+                log "Cleared cached status_messages in ${db_path} for immediate #status repost."
             fi
 
             if run_priv test -f "${PROMETHEUS_ETC_DIR}/alertmanager.yml"; then

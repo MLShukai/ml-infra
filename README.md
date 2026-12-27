@@ -90,7 +90,7 @@ docker compose -f compose.e2e.yaml down
 ## 利用者と運用者のガイド
 
 - **利用者ガイド**: [`docs/user-guide.md`](docs/user-guide.md) — 登録、Tailnet 切替（*任意の Docker + WireGuard 経由 [`compose.tailscale-proxy.yaml`](compose.tailscale-proxy.yaml) 含む*）、`/request`、フォルダ寿命、VM 管理、トラブル対応。
-  > *`#ml-readme` 自動同期用の最小案内は [`docs/discord-readme.md`](docs/discord-readme.md)、Discord ピン留め用サマリーは [`specs/12_user_guide.md`](specs/12_user_guide.md) にあります。*
+  > *`#readme` 自動同期用の最小案内は [`docs/discord-readme.md`](docs/discord-readme.md)、Discord ピン留め用サマリーは [`specs/12_user_guide.md`](specs/12_user_guide.md) にあります。*
 - **運用者ガイド**: [`docs/operator-setup.md`](docs/operator-setup.md)（`ml-gate` / `ml-smb` / 監視 / Discord 構築）、[`docs/os-install.md`](docs/os-install.md)（共用 USB による Proxmox VE 無人導入）、[`specs/`](specs/)（日本語設計仕様書）。
 
 ## 開発への参加
