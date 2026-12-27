@@ -65,4 +65,3 @@
 - `src/mlgate_core/validation.py` の `normalize_vm_name` docstring を更新。
 - `specs/02_user_management_spec.md` §5.1 に `<dns-username>`（`_` → `-` 変換）の規則を明記。
 - `CHANGELOG.md` の `## [Unreleased]` → `### Fixed` に追記。
-
