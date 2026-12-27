@@ -1,6 +1,6 @@
 # 利用者向けの案内（v2.2）
 
-> *最終更新: 2026-12-27 / 置き場所: `#commands` ピン留め（1 画面サマリー）。`#readme` 自動同期は [`docs/discord-readme.md`](../docs/discord-readme.md)、詳細手順は [`docs/user-guide.md`](../docs/user-guide.md) を参照。*
+> *最終更新: 2026-12-27 / 置き場所: `#general` ピン留め（1 画面サマリー）。`#readme` 自動同期は [`docs/discord-readme.md`](../docs/discord-readme.md)、詳細手順は [`docs/user-guide.md`](../docs/user-guide.md) を参照。*
 
 ______________________________________________________________________
 

@@ -3,7 +3,7 @@
 Discord から自分専用の GPU VM を確保し、SSH・VSCode・リモートデスクトップで開発するためのガイドです。
 
 > *初めての方は「1. 初回準備と登録」から順に進めてください。コマンド一覧は [末尾](#%E3%82%B3%E3%83%9E%E3%83%B3%E3%83%89%E6%97%A9%E8%A6%8B%E8%A1%A8) にあります。*
-> *`#readme` 用の最小案内は [`docs/discord-readme.md`](discord-readme.md)、`#commands` ピン留め用サマリーは [`specs/12_user_guide.md`](../specs/12_user_guide.md) を参照してください。*
+> *`#readme` 用の最小案内は [`docs/discord-readme.md`](discord-readme.md)、`#general` ピン留め用サマリーは [`specs/12_user_guide.md`](../specs/12_user_guide.md) を参照してください。*
 
 ## 目次
 
@@ -55,7 +55,7 @@ Get-Content $HOME\.ssh\id_ed25519.pub
 
 2. **`/register` で登録する**
 
-   `#commands` または `#status` で **`/register`** を実行し、モーダルに以下を入力します。
+   `#general` または `#status` で **`/register`** を実行し、モーダルに以下を入力します。
 
    - **ユーザー名**: *英小文字で始まり、英小文字・数字・`_`・`-` の 2〜21 文字（例: `alice`／登録後の変更不可）*
    - **SSH 公開鍵**: *1 行に 1 本、複数行で最大 10 本まで一括登録可*
@@ -253,7 +253,7 @@ ______________________________________________________________________
 | `#readme`   | 最小限の利用案内（`docs/discord-readme.md` に自動追従）           |
 | `#status`   | 全ノード稼働状況の常設ボード・コマンド実行（通常投稿は自動削除）  |
 | `#activity` | VM 起動・予約・停止・破棄の履歴（Bot 専用・メンション通知なし）   |
-| `#commands` | 連絡・相談・雑談・コマンド実行・案内ピン留め                      |
+| `#general`  | 連絡・相談・雑談・コマンド実行・案内ピン留め                      |
 | Bot DM      | 予約起動完了、期限間近・自動 `shutdown`、`desktop` 一時パスワード |
 
 ### よくあるトラブルと対処法

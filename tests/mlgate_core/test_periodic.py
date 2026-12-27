@@ -82,7 +82,7 @@ class TestPeriodic1mTasks:
             is_admin=False,
             created_at=now,
         )
-        # Bob blocks DMs -> background notifications must fall back to #commands with no IP/secret
+        # Bob blocks DMs -> background notifications must fall back to #general with no IP/secret
         notifier.dm_allowed["d-bob"] = False
 
         # VM1 on gpu-01: expired -> auto-shutdown
@@ -215,7 +215,7 @@ class TestPeriodic1mTasks:
             n.destination == "channel:admin" and n.kind == "vm_missing"
             for n in notifier.sent
         )
-        # Bob's expired DM requests #commands fallback on DM block
+        # Bob's expired DM requests #general fallback on DM block
         assert any(
             n.destination == "dm:d-bob"
             and n.kind == "expired_shutdown"

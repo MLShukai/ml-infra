@@ -1160,7 +1160,7 @@ def render_desktop_reply(
 
 
 # ---------------------------------------------------------------------------
-# DMs & #commands fallback
+# DMs & #general fallback
 # ---------------------------------------------------------------------------
 
 
@@ -1168,7 +1168,7 @@ def render_user_guide_dm(
     user_guide_url: str | None, *, env_tag: str = ""
 ) -> DiscordMessage:
     """Render first-request DM containing the user guide URL."""
-    guide = user_guide_url or "#commands のピン留め案内"
+    guide = user_guide_url or "#general のピン留め案内"
     content = (
         "📖 ML クラスタの初回 VM 利用ありがとうございます！\n"
         f"使い方・ストレージ構成の案内はこちらです: {guide}"
@@ -1253,7 +1253,7 @@ def render_retire_notice_dm(node_name: str, *, env_tag: str = "") -> DiscordMess
 
 
 def render_dm_blocked_fallback(discord_id: str, *, env_tag: str = "") -> DiscordMessage:
-    """Render ``#commands`` fallback reminder without any IP, password, or secrets."""
+    """Render ``#general`` fallback reminder without any IP, password, or secrets."""
     content = (
         f"<@{discord_id}> DM を受け取れる設定にしてください"
         "（`/status mine` で現在の VM 状態を確認できます）"

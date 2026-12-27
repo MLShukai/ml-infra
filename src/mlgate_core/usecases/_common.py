@@ -235,7 +235,7 @@ async def send_background_dm(
     kind: str,
     message: DiscordMessage,
 ) -> bool:
-    """Deliver a background DM enabling ``#commands`` fallback on DM block."""
+    """Deliver a background DM enabling ``#general`` fallback on DM block."""
     if user.deleted:
         return False
     msg_id = await notifier.send(
@@ -257,7 +257,7 @@ async def send_interactive_dm(
     kind: str,
     message: DiscordMessage,
 ) -> bool:
-    """Deliver an interactive-command DM without public ``#commands`` fallback."""
+    """Deliver an interactive-command DM without public ``#general`` fallback."""
     if user.deleted:
         return False
     msg_id = await notifier.send(

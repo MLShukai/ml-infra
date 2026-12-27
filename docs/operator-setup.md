@@ -174,7 +174,7 @@ ______________________________________________________________________
    | `#readme`   | 閲覧不可    | 閲覧可 / 送信拒否 | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可 / メッセージ管理可 | 最小案内（`docs/discord-readme.md` を 5 分周期で自動同期）              |
    | `#status`   | 閲覧不可    | 閲覧可 / 送信可   | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可 / メッセージ管理可 | 全ノード常設ボード・コマンド実行（*人間の通常投稿は自動削除*）          |
    | `#activity` | 閲覧不可    | 閲覧可 / 送信拒否 | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可                                             | VM 作成・起動・予約・停止・破棄・メンテナンス履歴                       |
-   | `#commands` | 閲覧不可    | 閲覧可 / 送信可   | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可                    | 連絡・相談・雑談・利用案内ピン留め・コマンド実行                        |
+   | `#general`  | 閲覧不可    | 閲覧可 / 送信可   | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可                    | 連絡・相談・雑談・利用案内ピン留め・コマンド実行                        |
    | `#admin`    | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信可   | 閲覧可 / 送信可 / 埋め込みリンク可 / メッセージ履歴を読む可                    | 利用者登録・無人導入・監査ログ・git 同期結果                            |
    | `#alerts`   | 閲覧不可    | 閲覧不可          | 閲覧可 / 送信拒否 | 閲覧可 / 送信可 / 埋め込みリンク可（Webhook 含む）                             | `NodeDown`・`NodeStorageHigh`・`GpuTemperatureHigh`・`BackupStale` 通知 |
 
@@ -193,7 +193,7 @@ ______________________________________________________________________
 
 5. **利用者案内リンクの取得（任意）**
 
-   - `MLGATE_DISCORD__CHANNEL_README` 設定後、`just ctl tick --kind 5m`（または 5 分待機）で `#readme` に [`docs/discord-readme.md`](discord-readme.md) が自動投稿されます（[`specs/12_user_guide.md`](../specs/12_user_guide.md) を `#commands` にピン留めしても可）。
+   - `MLGATE_DISCORD__CHANNEL_README` 設定後、`just ctl tick --kind 5m`（または 5 分待機）で `#readme` に [`docs/discord-readme.md`](discord-readme.md) が自動投稿されます（[`specs/12_user_guide.md`](../specs/12_user_guide.md) を `#general` にピン留めしても可）。
    - 投稿されたメッセージリンクをコピーし、`MLGATE_DOCS__USER_GUIDE_URL` に設定すると初回 `/request` 時の DM に案内リンクが添えられます。
 
 6. **Discord プロファイル設定・サービス起動・ワンコマンド切替**
@@ -211,7 +211,7 @@ MLGATE_DISCORD__ROLE_USER=<ml-user-role-id>
 MLGATE_DISCORD__ROLE_ADMIN=<ml-admin-role-id>
 MLGATE_DISCORD__CHANNEL_STATUS=<status-channel-id>
 MLGATE_DISCORD__CHANNEL_ACTIVITY=<activity-channel-id>
-MLGATE_DISCORD__CHANNEL_GENERAL=<commands-channel-id>
+MLGATE_DISCORD__CHANNEL_GENERAL=<general-channel-id>
 MLGATE_DISCORD__CHANNEL_README=<readme-channel-id>
 MLGATE_DISCORD__CHANNEL_ADMIN=<admin-channel-id>
 MLGATE_DISCORD__CHANNEL_ALERTS=<alerts-channel-id>
@@ -266,13 +266,13 @@ ______________________________________________________________________
 <details>
 <summary>specs/ 設計方針に対する既定値一覧（クリックして展開）</summary>
 
-| 項目                            | 採用した既定値                                                                          | 参照                                                           |
-| ------------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| Proxmox ノード構成              | 単体 Proxmox VE 独立ノード群（Corosync なし）                                           | `specs/01_resources.md` §1, `specs/08_core_tools.md`           |
-| ゲスト VM ベース OS             | Debian 13 (Trixie) Generic Cloud Image（`default`/`desktop`）                           | `specs/03_vm_templates.md` §1–2                                |
-| `expiring` DM 通知              | 有効、`notify.expiring_before = "1h"`（*DM 不可時は `#commands` に秘密情報なしで通知*） | `specs/02_user_management_spec.md`, `specs/05_discord_spec.md` |
-| Prometheus TSDB（Raspberry Pi） | `PROMETHEUS_TSDB_PATH` に USB SSD または `tmpfs`、保持 `2d`                             | `specs/04_status_spec.md` §3.1, `install.sh`                   |
-| `ml-gate` 起動方式              | `/etc/systemd/system/ml-gate.service`（`just gate-enable`）                             | `mlgate_adapters.daemon:main`                                  |
-| ベースイメージ定期リビルド      | 有効（`prod.toml`）、週 1 回（`7d`）、JST 04:00 台（UTC 19 時）                         | `specs/03_vm_templates.md` §5, `config/prod.toml`              |
+| 項目                            | 採用した既定値                                                                         | 参照                                                           |
+| ------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| Proxmox ノード構成              | 単体 Proxmox VE 独立ノード群（Corosync なし）                                          | `specs/01_resources.md` §1, `specs/08_core_tools.md`           |
+| ゲスト VM ベース OS             | Debian 13 (Trixie) Generic Cloud Image（`default`/`desktop`）                          | `specs/03_vm_templates.md` §1–2                                |
+| `expiring` DM 通知              | 有効、`notify.expiring_before = "1h"`（*DM 不可時は `#general` に秘密情報なしで通知*） | `specs/02_user_management_spec.md`, `specs/05_discord_spec.md` |
+| Prometheus TSDB（Raspberry Pi） | `PROMETHEUS_TSDB_PATH` に USB SSD または `tmpfs`、保持 `2d`                            | `specs/04_status_spec.md` §3.1, `install.sh`                   |
+| `ml-gate` 起動方式              | `/etc/systemd/system/ml-gate.service`（`just gate-enable`）                            | `mlgate_adapters.daemon:main`                                  |
+| ベースイメージ定期リビルド      | 有効（`prod.toml`）、週 1 回（`7d`）、JST 04:00 台（UTC 19 時）                        | `specs/03_vm_templates.md` §5, `config/prod.toml`              |
 
 </details>
