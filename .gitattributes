@@ -1,0 +1,9 @@
+# Force LF line endings for all text files across platforms (including Windows
+# Git with core.autocrlf=true) so shell scripts, Docker entrypoints, and
+# justfile recipes never fail with CRLF shebang/parsing errors.
+* text=auto eol=lf
+*.sh text eol=lf
+justfile text eol=lf
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+*.png binary

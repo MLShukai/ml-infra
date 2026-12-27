@@ -56,6 +56,12 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Prevented Windows Git CRLF checkouts from breaking `just ts-up` WireGuard gateway startup (`.gitattributes`, `.pre-commit-config.yaml`, `provision/tailscale_proxy/`, `docs/user-guide.md`)**:
+
+  - Added `.gitattributes` (`* text=auto eol=lf` and explicit `eol=lf` for `*.sh`, `justfile`, and `Dockerfile*`) and configured `mixed-line-ending --fix=lf` in `.pre-commit-config.yaml` so Windows clones with `core.autocrlf=true` preserve LF line endings.
+  - Updated `provision/tailscale_proxy/Dockerfile` to strip CR bytes (`tr -d '\r'`) from `entrypoint.sh` at image build time so existing CRLF Windows clones still start cleanly on `just ts-up`.
+  - Updated `provision/tailscale_proxy/proxy_ctl.py` to emit a stderr warning when `provision/tailscale_proxy/entrypoint.sh` contains CRLF and to write `artifacts/ml-infra-wg.conf` with normalized LF line endings.
+
 - **Normalized underscore-containing usernames to hyphens in VM name prefixes (`src/mlgate_core/validation.py`)**:
 
   - Updated `normalize_vm_name` to convert `_` to `-` in the `<username>` prefix (and accept either `<dns-username>-` or `<username>-` when a caller includes the prefix explicitly) so users registered with underscore usernames (e.g. `singup_009`) can run `/request`, `/clone`, and `/rename` with Proxmox VE / RFC 1123 compliant VM names (e.g. `singup-009-singup-001`, `singup-009-1`) while keeping their POSIX/SMB username unchanged.

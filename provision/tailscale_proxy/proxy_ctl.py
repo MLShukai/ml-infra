@@ -23,6 +23,7 @@ from typing import Any
 DEFAULT_COMPOSE_FILE = Path("compose.tailscale-proxy.yaml")
 # Keep the stem <= 15 chars so Linux wg-quick interface naming (IFNAMSIZ) succeeds.
 DEFAULT_WG_CONFIG = Path("artifacts/ml-infra-wg.conf")
+_DEFAULT_ENTRYPOINT = Path(__file__).resolve().with_name("entrypoint.sh")
 _CONTAINER_WG_CONFIG = "/var/lib/wireguard/client.conf"
 _TAILSCALE_SOCKET = "/tmp/tailscaled.sock"
 _LOGIN_URL_RE = re.compile(r"https://login\.tailscale\.com/\S+")
@@ -49,6 +50,7 @@ def _default_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
 
 def _atomic_write_private(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = content.replace("\r\n", "\n")
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
@@ -58,12 +60,30 @@ def _atomic_write_private(path: Path, content: str) -> None:
     tmp_path = Path(tmp_name)
     try:
         os.chmod(tmp_path, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(normalized)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _warn_if_crlf_entrypoint(entrypoint: Path) -> None:
+    """Warn if entrypoint.sh has CRLF line endings (e.g. legacy Windows Git checkout)."""
+    try:
+        raw = entrypoint.read_bytes()
+    except OSError:
+        return
+    if b"\r\n" not in raw:
+        return
+    print(
+        f"WARNING: {entrypoint} has CRLF line endings (likely from Windows Git "
+        "`core.autocrlf=true`). The Docker build strips CR automatically so "
+        "startup can continue, but normalizing your checkout to LF is recommended "
+        "(e.g. `git checkout-index --force -- provision/tailscale_proxy/entrypoint.sh`).",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def _extract_login_url_from_logs(
@@ -198,6 +218,7 @@ def run_up(
     *,
     compose_file: Path = DEFAULT_COMPOSE_FILE,
     wg_config: Path = DEFAULT_WG_CONFIG,
+    entrypoint_path: Path = _DEFAULT_ENTRYPOINT,
     timeout_seconds: float = 300.0,
     poll_interval_seconds: float = 1.0,
     runner: CommandRunner = _default_runner,
@@ -206,6 +227,8 @@ def run_up(
     platform: str = sys.platform,
 ) -> None:
     """Build/start ts-proxy, wait for Tailscale Running, and export WireGuard config."""
+    _warn_if_crlf_entrypoint(entrypoint_path)
+
     up_res = runner(
         ["docker", "compose", "-f", str(compose_file), "up", "-d", "--build"]
     )
