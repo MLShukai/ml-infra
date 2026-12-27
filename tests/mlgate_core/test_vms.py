@@ -1879,11 +1879,13 @@ class TestRenameVm:
         [
             "",
             "   ",
-            "UPPER",
             "-bad",
-            "a" * 36,
+            "bad-",
+            "my exp",
+            "a" * 58,
             "alice-two",
             "two",
+            "TWO",
         ],
     )
     async def test_rename_rejects_invalid_and_identical_names(
@@ -2242,3 +2244,34 @@ class TestUnderscoreUsernameVmLifecycle:
             clock=clock,
         )
         assert renamed.vm.name == "singup-009-renamed"
+
+        # 4. Slug containing underscores (e.g. 'g_s_n') normalizes cleanly and minute-based /extend works
+        req_slug_underscore = await request_vm(
+            underscore_user,
+            "4090-1",
+            "1H",
+            "default",
+            "g_s_n",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req_slug_underscore.vm.name == "singup-009-g-s-n"
+        extended = await extend_vm(
+            underscore_user,
+            req_slug_underscore.vm.name,
+            "30m",
+            registry=registry,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req_slug_underscore.vm.expires_at is not None
+        assert extended.new_expires_at == req_slug_underscore.vm.expires_at + timedelta(
+            minutes=30
+        )

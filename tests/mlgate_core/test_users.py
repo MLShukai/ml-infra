@@ -213,7 +213,7 @@ class TestUsersUseCases:
             await register(
                 user_actor,
                 "bob",
-                "ssh-rsa AAAAB3Nza2048weak",
+                "ssh-rsa AAAAB3Nza1024weak",
                 "bob@example.com",
                 registry=registry,
                 key_inspector=key_inspector,

@@ -55,7 +55,7 @@ data = json.loads(users_path.read_text(encoding="utf-8"))
 if not isinstance(data, dict):
     raise SystemExit(f"Invalid users.json structure in {users_path}")
 
-username_re = re.compile(r"^[a-z][a-z0-9_-]{1,20}$")
+username_re = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 for username, entry in data.items():
     if not isinstance(username, str) or not username_re.match(username):

@@ -40,7 +40,7 @@ username = str(data.get("username", "")).strip()
 password = data.get("password")
 raw_display_idx = data.get("display_gpu_index")
 
-if not re.fullmatch(r"[a-z][a-z0-9_-]{1,20}", username):
+if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", username):
     raise SystemExit(f"Invalid username: {username!r}")
 if not isinstance(password, str) or len(password) < 8:
     raise SystemExit("Temporary desktop password must be at least 8 characters")

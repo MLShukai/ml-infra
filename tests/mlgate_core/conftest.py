@@ -756,7 +756,12 @@ class FakeKeyInspector:
             raise ValueError("Invalid base64 key data")
         bits = 256
         if algo == "ssh-rsa":
-            bits = 2048 if "2048" in b64 else 4096
+            if "1024" in b64:
+                bits = 1024
+            elif "2048" in b64:
+                bits = 2048
+            else:
+                bits = 4096
         comment = " ".join(parts[2:]) if len(parts) >= 3 else None
         fp = f"SHA256:{b64[:16]}"
         return InspectedKey(

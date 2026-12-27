@@ -33,7 +33,7 @@ with os.fdopen(3, "r", encoding="utf-8") as stdin_fh:
 data = json.loads(raw)
 
 username = str(data.get("username", "")).strip()
-if not re.fullmatch(r"[a-z][a-z0-9_-]{1,20}", username):
+if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", username):
     raise SystemExit(f"Invalid username: {username!r}")
 
 uid = data.get("uid")

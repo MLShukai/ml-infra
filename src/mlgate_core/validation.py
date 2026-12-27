@@ -9,12 +9,11 @@ from mlgate_core.errors import ValidationError
 from mlgate_core.ports import KeyInspector
 from mlgate_core.types import ConfigScopeKind, SettingRecord
 
-USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,20}$")
-VM_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{2,40}$")
-VM_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
-REQUEST_DURATION_RE = re.compile(r"^(\d+)([hdw])$")
-CONFIG_DURATION_RE = re.compile(r"^(\d+)([mhdw])$")
+USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+VM_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+REQUEST_DURATION_RE = re.compile(r"^(\d+)([mhdw])$")
 GRACE_DURATION_RE = re.compile(r"^(\d+)([smhdw])$")
+MIN_RSA_KEY_BITS = 2048
 
 BASE_RESERVED_USERNAMES: frozenset[str] = frozenset(
     {
@@ -161,7 +160,7 @@ def validate_username(username: str, *, admin_user: str = "gop") -> str:
     cleaned = username.strip()
     if not USERNAME_RE.match(cleaned):
         raise ValidationError(
-            "ユーザー名は英小文字で始まり、英小文字・数字・'_'・'-' の 2〜21 文字にしてください"
+            "ユーザー名は英小文字で始まり、英小文字・数字・'_'・'-' の 1〜32 文字にしてください"
         )
     reserved = BASE_RESERVED_USERNAMES | {admin_user}
     if cleaned in reserved:
@@ -177,11 +176,9 @@ def validate_ts_email(email: str) -> str:
     parts = cleaned.split("@")
     if len(parts) != 2 or not parts[0] or "." not in parts[1]:
         raise ValidationError("Tailscale のメールアドレスの形式が正しくありません")
-    local, domain = parts
+    domain = parts[1]
     if domain.startswith(".") or domain.endswith(".") or ".." in domain:
         raise ValidationError("Tailscale のメールアドレスのドメインが不正です")
-    if not local:
-        raise ValidationError("Tailscale のメールアドレスが不正です")
     return cleaned
 
 
@@ -192,11 +189,13 @@ def normalize_vm_name(
 ) -> str:
     """Normalize or auto-number a tenant VM name as ``<dns-username>-<slug>``.
 
-    Underscores in ``username`` are converted to hyphens in the VM name prefix
-    so the resulting name satisfies Proxmox VE / RFC 1123 DNS-label rules while
+    Proxmox VE VM names must be valid RFC 1123 DNS labels (1-63 chars of
+    ``[a-z0-9-]``, starting and ending with ``[a-z0-9]``). Both ``username``
+    prefixes and user-supplied slugs have uppercase lowercased and ``_``
+    converted to ``-`` so inputs such as ``g_s_n`` normalize cleanly while
     keeping the POSIX/SMB username unchanged.
     """
-    prefix = f"{username.replace('_', '-')}-"
+    prefix = f"{username.lower().replace('_', '-')}-"
     if raw_name is None or not raw_name.strip():
         idx = 1
         while True:
@@ -208,31 +207,18 @@ def normalize_vm_name(
             idx += 1
 
     cleaned = raw_name.strip()
-    raw_prefix = f"{username}-"
-    matched_prefix = (
-        prefix
-        if cleaned.startswith(prefix)
-        else raw_prefix
-        if cleaned.startswith(raw_prefix)
-        else None
+    normalized = cleaned.lower().replace("_", "-")
+    slug = (
+        normalized.removeprefix(prefix) if normalized.startswith(prefix) else normalized
     )
-    if matched_prefix is not None:
-        slug = cleaned.removeprefix(matched_prefix)
-        candidate = f"{prefix}{slug}"
-        if not slug or not VM_SLUG_RE.match(slug) or not VM_NAME_RE.match(candidate):
-            raise ValidationError(
-                f"VM 名 '{cleaned}' は英小文字・数字・'-' の形式で指定してください"
-            )
-        return candidate
-
-    if not VM_SLUG_RE.match(cleaned):
+    if not slug or not VM_NAME_RE.match(slug):
         raise ValidationError(
-            f"VM 名 '{cleaned}' は英小文字・数字で始まり、英小文字・数字・'-' の 1〜31 文字にしてください"
+            f"VM 名 '{cleaned}' は英数字で始まり英数字で終わる英数字・'-'・'_' の形式で指定してください"
         )
-    candidate = f"{prefix}{cleaned}"
+    candidate = f"{prefix}{slug}"
     if not VM_NAME_RE.match(candidate):
         raise ValidationError(
-            f"VM 名 '{candidate}' は 3〜41 文字の英小文字・数字・'-' にしてください"
+            f"VM 名 '{candidate}' は 63 文字以内の英小文字・数字・'-' にしてください"
         )
     return candidate
 
@@ -281,13 +267,16 @@ def parse_ssh_keys(raw_keys: str, key_inspector: KeyInspector) -> list[ParsedKey
 
         algo_lower = inspected.algorithm.lower()
         if (key_type == "ssh-rsa" or algo_lower in {"rsa", "ssh-rsa"}) and (
-            inspected.bits < 3072
+            inspected.bits < MIN_RSA_KEY_BITS
         ):
             results.append(
                 ParsedKeyLine(
                     line_number=line_number,
                     ok=False,
-                    error=f"RSA 鍵は 3072 bit 以上が必要です（{inspected.bits} bit）",
+                    error=(
+                        f"RSA 鍵は {MIN_RSA_KEY_BITS} bit 以上が必要です"
+                        f"（{inspected.bits} bit）"
+                    ),
                 )
             )
             continue
@@ -312,29 +301,25 @@ def parse_ssh_keys(raw_keys: str, key_inspector: KeyInspector) -> list[ParsedKey
 def parse_duration(
     raw: str,
     *,
-    allow_minutes: bool = False,
     allow_seconds: bool = False,
     allow_zero: bool = False,
 ) -> int:
-    """Parse duration text into seconds."""
-    cleaned = raw.strip()
+    """Parse duration text into seconds (case-insensitive units)."""
+    cleaned = raw.strip().lower()
     if allow_zero and cleaned == "0":
         return 0
     if allow_seconds:
         pattern = GRACE_DURATION_RE
         units_label = "s / m / h / d / w"
-    elif allow_minutes:
-        pattern = CONFIG_DURATION_RE
-        units_label = "m / h / d / w"
     else:
         pattern = REQUEST_DURATION_RE
-        units_label = "h / d / w"
+        units_label = "m / h / d / w"
 
     match = pattern.match(cleaned)
     if match is None:
         extra = " または '0'" if allow_zero else ""
         raise ValidationError(
-            f"期間 '{cleaned}' が不正です（単位: {units_label}{extra}）"
+            f"期間 '{raw.strip()}' が不正です（単位: {units_label}{extra}）"
         )
     amount = int(match.group(1))
     unit = match.group(2)
@@ -369,20 +354,14 @@ def validate_config_value(key: str, raw_value: str) -> str:
         raise ValidationError(f"不明な設定キーです: '{key}'")
     cleaned = raw_value.strip()
     if spec.value_kind == "duration":
-        parse_duration(
-            cleaned, allow_minutes=True, allow_seconds=False, allow_zero=False
-        )
-        return cleaned
+        parse_duration(cleaned, allow_seconds=False, allow_zero=False)
+        return cleaned.lower()
     if spec.value_kind == "duration_or_zero":
-        parse_duration(
-            cleaned, allow_minutes=True, allow_seconds=False, allow_zero=True
-        )
-        return cleaned
+        parse_duration(cleaned, allow_seconds=False, allow_zero=True)
+        return cleaned.lower()
     if spec.value_kind == "grace_duration":
-        parse_duration(
-            cleaned, allow_minutes=True, allow_seconds=True, allow_zero=False
-        )
-        return cleaned
+        parse_duration(cleaned, allow_seconds=True, allow_zero=False)
+        return cleaned.lower()
     if not cleaned.isdigit() or int(cleaned) < 1:
         raise ValidationError(f"'{key}' は 1 以上の整数を指定してください")
     return str(int(cleaned))
@@ -392,17 +371,11 @@ def parse_setting_seconds(key: str, raw_value: str) -> int:
     """Convert a stored duration setting string into integer seconds."""
     spec = CONFIG_SPECS[key]
     if spec.value_kind == "duration":
-        return parse_duration(
-            raw_value, allow_minutes=True, allow_seconds=False, allow_zero=False
-        )
+        return parse_duration(raw_value, allow_seconds=False, allow_zero=False)
     if spec.value_kind == "duration_or_zero":
-        return parse_duration(
-            raw_value, allow_minutes=True, allow_seconds=False, allow_zero=True
-        )
+        return parse_duration(raw_value, allow_seconds=False, allow_zero=True)
     if spec.value_kind == "grace_duration":
-        return parse_duration(
-            raw_value, allow_minutes=True, allow_seconds=True, allow_zero=False
-        )
+        return parse_duration(raw_value, allow_seconds=True, allow_zero=False)
     raise ValidationError(f"キー '{key}' は期間ではありません")
 
 

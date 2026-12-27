@@ -96,7 +96,6 @@ class TestAsyncSshSmbGateway:
         "bad_username",
         [
             "",
-            "a",
             "Alice",
             "1alice",
             "alice ",
@@ -104,7 +103,7 @@ class TestAsyncSshSmbGateway:
             "alice; rm -rf /",
             "../datasets",
             "alice/bob",
-            "a" * 22,
+            "a" * 33,
         ],
     )
     async def test_rejects_invalid_username_before_running_commands(

@@ -22,17 +22,21 @@ from tests.mlgate_core.conftest import FakeClock, FakeKeyInspector
 
 
 class TestUsernameAndIdentifiers:
-    @pytest.mark.parametrize("name", ["alice", "bob_1", "ml-user01", "ab"])
+    @pytest.mark.parametrize(
+        "name", ["a", "alice", "bob_1", "ml-user01", "ab", "a" * 32]
+    )
     def test_valid_usernames(self, name):
         assert validate_username(name) == name
 
     @pytest.mark.parametrize(
         "name",
         [
-            "a",
+            "",
             "Alice",
             "1bob",
-            "a" * 22,
+            "-bob",
+            "_bob",
+            "a" * 33,
             "root",
             "admin",
             "mlgate",
@@ -67,20 +71,43 @@ class TestNormalizeVmName:
     def test_auto_numbers_when_omitted(self):
         assert normalize_vm_name("alice", None, set()) == "alice-1"
         assert normalize_vm_name("alice", " ", {"alice-1", "alice-2"}) == "alice-3"
+        assert normalize_vm_name("a", None, set()) == "a-1"
+        assert normalize_vm_name("a" * 32, None, set()) == f"{'a' * 32}-1"
 
     @pytest.mark.parametrize(
         ("raw_name", "expected"),
         [
             ("train", "alice-train"),
+            ("Train", "alice-train"),
+            ("g_s_n", "alice-g-s-n"),
+            ("My_Exp_01", "alice-my-exp-01"),
             ("alice-train", "alice-train"),
+            ("alice_train", "alice-train"),
+            ("ALICE-Train", "alice-train"),
             ("exp01-gpu", "alice-exp01-gpu"),
+            # Max DNS-label length: len("alice-") == 6, 6 + 57 == 63
+            ("x" * 57, f"alice-{'x' * 57}"),
         ],
     )
     def test_normalizes_prefixed_and_unprefixed_names(self, raw_name, expected):
         assert normalize_vm_name("alice", raw_name, set()) == expected
 
     @pytest.mark.parametrize(
-        "bad_name", ["Train", "-bad", "alice-", "alice-Bad", "a" * 35]
+        "bad_name",
+        [
+            "-bad",
+            "_bad",
+            "bad-",
+            "bad_",
+            "alice-",
+            "alice--bad",
+            "alice-bad-",
+            "my exp",
+            "a.b",
+            "日本語",
+            # Exceeds RFC 1123 63-char DNS-label limit: 6 + 58 == 64
+            "x" * 58,
+        ],
     )
     def test_rejects_invalid_vm_names(self, bad_name):
         with pytest.raises(ValidationError):
@@ -98,11 +125,13 @@ class TestNormalizeVmName:
         ("username", "raw_name", "expected"),
         [
             ("singup_009", "singup-001", "singup-009-singup-001"),
+            ("singup_009", "g_s_n", "singup-009-g-s-n"),
             ("singup_009", "singup-009-train", "singup-009-train"),
             ("singup_009", "singup_009-train", "singup-009-train"),
+            ("singup_009", "SINGUP_009-G_S_N", "singup-009-g-s-n"),
             ("a_b_c", "exp01", "a-b-c-exp01"),
-            # Max length boundary: 21-char username + "-" + 19-char slug = 41 chars
-            ("a" + "_b" * 10, "x" * 19, "a" + "-b" * 10 + "-" + "x" * 19),
+            # Max length boundary: 32-char username + "-" + 30-char slug = 63 chars
+            ("a" + "_b" * 15 + "c", "x" * 30, f"a{'-b' * 15}c-{'x' * 30}"),
         ],
     )
     def test_normalizes_underscore_username_names(self, username, raw_name, expected):
@@ -113,11 +142,11 @@ class TestNormalizeVmName:
         [
             ("singup_009", "singup_009-"),
             ("singup_009", "singup-009-"),
-            ("singup_009", "singup_009-Bad"),
-            ("singup_009", "singup_009-a_b"),
-            ("singup_009", "my_exp"),
-            # Exceeds 41-char max VM name length (21 + 1 + 20 = 42)
-            ("a" + "_b" * 10, "x" * 20),
+            ("singup_009", "singup_009-bad_"),
+            ("singup_009", "_leading"),
+            ("singup_009", "trailing_"),
+            # Exceeds 63-char max VM name length (32 + 1 + 31 = 64)
+            ("a" + "_b" * 15 + "c", "x" * 31),
         ],
     )
     def test_rejects_invalid_vm_names_for_underscore_username(self, username, bad_name):
@@ -144,12 +173,13 @@ class TestSshKeyParsing:
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIaliceKey alice@laptop\n"
             'from="1.2.3.4" ssh-ed25519 AAAAC3bad\n'
             'command="/bin/false" ssh-ed25519 AAAAC3bad2\n'
-            "ssh-rsa AAAAB3Nza2048weak weak@old\n"
+            "ssh-rsa AAAAB3Nza1024weak weak@old\n"
+            "ssh-rsa AAAAB3Nza2048ok ok@rsa\n"
             "ssh-rsa AAAAB3Nza4096strong strong@rsa\n"
             "ssh-dss AAAAB3dsa old@dss\n"
         )
         results = parse_ssh_keys(raw, key_inspector)
-        assert len(results) == 6
+        assert len(results) == 7
         assert results[0].ok is True
         assert (
             results[0].normalized_key == "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIaliceKey"
@@ -160,28 +190,38 @@ class TestSshKeyParsing:
         assert results[2].ok is False
         assert "先頭オプション" in (results[2].error or "")
         assert results[3].ok is False
-        assert "3072" in (results[3].error or "")
+        assert "2048" in (results[3].error or "")
         assert results[4].ok is True
-        assert results[4].normalized_key == "ssh-rsa AAAAB3Nza4096strong"
-        assert results[5].ok is False
+        assert results[4].normalized_key == "ssh-rsa AAAAB3Nza2048ok"
+        assert results[5].ok is True
+        assert results[5].normalized_key == "ssh-rsa AAAAB3Nza4096strong"
+        assert results[6].ok is False
 
 
 class TestDurationsAndConfigSpecs:
     @pytest.mark.parametrize(
         ("raw", "expected"),
-        [("1h", 3600), ("2d", 172800), ("1w", 604800)],
+        [
+            ("30m", 1800),
+            ("90M", 5400),
+            ("1h", 3600),
+            ("2H", 7200),
+            ("2d", 172800),
+            ("1W", 604800),
+        ],
     )
     def test_request_duration(self, raw, expected):
         assert parse_duration(raw) == expected
 
-    @pytest.mark.parametrize("raw", ["0h", "1m", "30m", "10s", "abc"])
+    @pytest.mark.parametrize("raw", ["0h", "0m", "10s", "abc", "-1h"])
     def test_invalid_request_duration(self, raw):
         with pytest.raises(ValidationError):
             parse_duration(raw)
 
     def test_duration_flags_and_format(self):
-        assert parse_duration("1m", allow_minutes=True) == 60
+        assert parse_duration("1m") == 60
         assert parse_duration("10s", allow_seconds=True) == 10
+        assert parse_duration("10S", allow_seconds=True) == 10
         assert parse_duration("0", allow_zero=True) == 0
         with pytest.raises(ValidationError):
             parse_duration("0", allow_zero=False)
