@@ -55,6 +55,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Synced `#ml-readme` immediately on Discord bot startup and logged Discord channel delivery failures (`src/mlgate_adapters/discord/bot.py`, `src/mlgate_adapters/git/source.py`, `src/mlgate_adapters/notify/discord_notifier.py`)**:
+
+  - Updated `MlgateDiscordBot.on_ready` to load the local `user_guide_path` (`read_local_readme`) and run `sync_readme_channel` under `mutation_lock` once on startup when `channel_readme` is configured, eliminating the 5-minute wait after `ml-gate` restarts or `just gate-discord prod` profile switches and decoupling initial posting from remote `git pull`. Added warning logs in `DiscordNotifier` when channel resolution, sending, editing, or deletion fails with Discord API errors (`NotFound` / `Forbidden` / `HTTPException`) so permission or channel-ID issues are visible in `journalctl`.
+
 - **Configured Sunshine VAAPI VBR rate control and Tailscale-safe UDP packet size (`provision/node_onboard/mlgate-desktop-init.sh`, `docs/user-guide.md`, `docs/operator-setup.md`)**:
 
   - Added `packetsize = 1200` as a non-overwriting default for all `desktop` VMs to prevent UDP fragmentation over Tailscale/WireGuard (MTU 1280), and enabled `vaapi_rc = vbr` and `vaapi_strict_rc_buffer = enabled` for non-NVIDIA VAAPI display GPUs (with automatic cleanup when switching back to NVIDIA), resolving AMD `radeonsi` CBR filler-data bandwidth saturation and packet drops. Documented recommended Moonlight bitrates over Tailscale in `docs/user-guide.md` and optional router UDP port forwarding (including MAP-E) for Tailscale Direct connections in `docs/operator-setup.md`.

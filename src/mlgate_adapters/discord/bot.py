@@ -17,11 +17,12 @@ from mlgate_adapters.discord.views import (
     StatusRefreshSelect,
     build_discord_notifier_callbacks,
 )
-from mlgate_adapters.git.source import read_repo_head_info
+from mlgate_adapters.git.source import read_local_readme, read_repo_head_info
 from mlgate_adapters.notify.discord_notifier import DiscordNotifier
 from mlgate_adapters.runtime import RuntimeContainer
 from mlgate_core.render import render_admin_startup, render_error
 from mlgate_core.types import Notification
+from mlgate_core.usecases.status import sync_readme_channel
 
 __all__ = ["MlgateDiscordBot"]
 
@@ -126,6 +127,34 @@ class MlgateDiscordBot(discord.Client):
         except Exception as exc:
             _LOGGER.warning("Failed to send startup notification to #ml-admin: %s", exc)
 
+    async def _sync_readme_on_startup(self) -> None:
+        settings = self._runtime.settings
+        if settings.discord.channel_readme is None:
+            return
+        try:
+            markdown_text = await asyncio.to_thread(
+                read_local_readme,
+                settings.paths.git_repo_dir,
+                settings.paths.user_guide_path,
+            )
+            if markdown_text is None:
+                _LOGGER.warning(
+                    "Local #ml-readme file not found (repo=%s, path=%s); skipping startup sync",
+                    settings.paths.git_repo_dir,
+                    settings.paths.user_guide_path,
+                )
+                return
+            async with self._runtime.mutation_lock:
+                await sync_readme_channel(
+                    markdown_text,
+                    registry=self._runtime.registry,
+                    notifier=self._runtime.notifier,
+                    clock=self._runtime.clock,
+                    config=self._runtime.core_config,
+                )
+        except Exception as exc:
+            _LOGGER.warning("Failed to sync #ml-readme on startup: %s", exc)
+
     async def on_ready(self) -> None:
         """Ensure notifier & persistent views are bound and sync slash commands once."""
         self._register_persistent_views()
@@ -142,6 +171,7 @@ class MlgateDiscordBot(discord.Client):
         if not self._startup_notified:
             self._startup_notified = True
             await self._notify_startup()
+            await self._sync_readme_on_startup()
         _LOGGER.info("MlgateDiscordBot ready (user=%s)", self.user)
 
     async def on_message(self, message: discord.Message) -> None:

@@ -1,5 +1,6 @@
 """Discord ``Notifier`` implementation translating ``DiscordMessage`` to ``discord.py``."""
 
+import logging
 from collections.abc import Callable, Sequence
 from typing import Protocol, cast
 
@@ -15,6 +16,8 @@ from mlgate_core.types import (
 )
 
 type ViewFactory = Callable[[DiscordMessage], discord.ui.View | None]
+
+_LOGGER = logging.getLogger(__name__)
 
 _BUTTON_STYLE_MAP: dict[ButtonStyle, discord.ButtonStyle] = {
     "primary": discord.ButtonStyle.primary,
@@ -186,7 +189,13 @@ class DiscordNotifier:
             return cached
         try:
             fetched = await self._client.fetch_channel(channel_id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+            _LOGGER.warning(
+                "Failed to fetch Discord channel %s (id=%s): %s",
+                destination,
+                channel_id,
+                exc,
+            )
             return None
         return _as_message_target(fetched)
 
@@ -270,7 +279,13 @@ class DiscordNotifier:
                 allowed_mentions=allowed_mentions,
                 view=view,
             )
-        except (discord.Forbidden, discord.HTTPException):
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            _LOGGER.warning(
+                "Failed to send Discord notification (kind=%s) to %s: %s",
+                notification.kind,
+                notification.destination,
+                exc,
+            )
             return None
         return str(posted.id)
 
@@ -286,7 +301,13 @@ class DiscordNotifier:
             return False
         try:
             existing = await target.fetch_message(int(message_id))
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+            _LOGGER.warning(
+                "Failed to fetch Discord message %s on %s for edit: %s",
+                message_id,
+                channel,
+                exc,
+            )
             return False
 
         embeds = build_discord_embeds(message)
@@ -299,7 +320,13 @@ class DiscordNotifier:
                 allowed_mentions=allowed_mentions,
                 view=view,
             )
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+            _LOGGER.warning(
+                "Failed to edit Discord message %s on %s: %s",
+                message_id,
+                channel,
+                exc,
+            )
             return False
         return True
 
@@ -320,7 +347,13 @@ class DiscordNotifier:
         try:
             existing = await target.fetch_message(int(message_id))
             await existing.delete()
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+            _LOGGER.warning(
+                "Failed to delete Discord message %s on %s: %s",
+                message_id,
+                channel,
+                exc,
+            )
             return False
         return True
 

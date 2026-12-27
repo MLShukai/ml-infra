@@ -9,6 +9,7 @@ import pytest
 
 from mlgate_adapters.git import GitSelfUpdater, LocalGitSource
 from mlgate_adapters.git.backup import CommandOutput
+from mlgate_adapters.git.source import read_local_readme
 from mlgate_adapters.notify import MemoryNotifier
 from mlgate_adapters.sqlite.registry import SqliteRegistry
 from mlgate_core.types import Node
@@ -182,6 +183,25 @@ class TestLocalGitSource:
         pull_err = src_pull_fail.fetch_and_check()
         assert pull_err.error is not None
         assert "git fetch failed" in pull_err.error
+
+    def test_read_local_readme_resolves_relative_and_absolute_without_cwd_fallback(
+        self, tmp_path: Path
+    ):
+        repo = tmp_path / "repo"
+        (repo / "docs").mkdir(parents=True)
+        guide = repo / "docs" / "discord-readme.md"
+        guide.write_text("# Cluster Guide\n", encoding="utf-8")
+
+        assert read_local_readme(repo, Path("docs/discord-readme.md")) == (
+            "# Cluster Guide\n"
+        )
+        assert read_local_readme(repo, guide) == "# Cluster Guide\n"
+        assert read_local_readme(repo, None) is None
+
+        # Missing file under repo_dir must NOT fall back to CWD's docs/discord-readme.md
+        empty_repo = tmp_path / "empty-repo"
+        empty_repo.mkdir()
+        assert read_local_readme(empty_repo, Path("docs/discord-readme.md")) is None
 
 
 class TestGitSelfUpdater:

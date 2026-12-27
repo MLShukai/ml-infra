@@ -57,6 +57,7 @@ _GUILD_ID = 7777
 _STATUS_CH_ID = 5001
 _GENERAL_CH_ID = 5002
 _ADMIN_CH_ID = 5003
+_README_CH_ID = 5004
 
 
 @dataclass
@@ -190,26 +191,31 @@ class _FakeMessage:
         self.deleted = True
 
 
-def _make_settings() -> AppSettings:
+def _make_settings(extra_env: dict[str, str] | None = None) -> AppSettings:
     repo_root = Path(__file__).resolve().parents[3]
+    env_map = {
+        "ML_GATE_ENV": "test",
+        "MLGATE_NOTIFIER": "memory",
+        "MLGATE_DISCORD__GUILD_ID": str(_GUILD_ID),
+        "MLGATE_DISCORD__ROLE_USER": str(_USER_ROLE_ID),
+        "MLGATE_DISCORD__ROLE_ADMIN": str(_ADMIN_ROLE_ID),
+        "MLGATE_DISCORD__CHANNEL_STATUS": str(_STATUS_CH_ID),
+        "MLGATE_DISCORD__CHANNEL_GENERAL": str(_GENERAL_CH_ID),
+        "MLGATE_DISCORD__CHANNEL_ADMIN": str(_ADMIN_CH_ID),
+    }
+    if extra_env:
+        env_map.update(extra_env)
     return load_settings(
         "test",
         config_dir=repo_root / "config",
-        environ={
-            "ML_GATE_ENV": "test",
-            "MLGATE_NOTIFIER": "memory",
-            "MLGATE_DISCORD__GUILD_ID": str(_GUILD_ID),
-            "MLGATE_DISCORD__ROLE_USER": str(_USER_ROLE_ID),
-            "MLGATE_DISCORD__ROLE_ADMIN": str(_ADMIN_ROLE_ID),
-            "MLGATE_DISCORD__CHANNEL_STATUS": str(_STATUS_CH_ID),
-            "MLGATE_DISCORD__CHANNEL_GENERAL": str(_GENERAL_CH_ID),
-            "MLGATE_DISCORD__CHANNEL_ADMIN": str(_ADMIN_CH_ID),
-        },
+        environ=env_map,
     )
 
 
-def _make_runtime() -> tuple[RuntimeContainer, FakeClock, FakeNotifier]:
-    settings = _make_settings()
+def _make_runtime(
+    *, extra_env: dict[str, str] | None = None
+) -> tuple[RuntimeContainer, FakeClock, FakeNotifier]:
+    settings = _make_settings(extra_env)
     clock = FakeClock()
     registry = SqliteRegistry(":memory:")
     notifier = FakeNotifier()
@@ -705,6 +711,100 @@ class TestDiscordBotBoundaries:
         finally:
             await bot.close()
             runtime.close()
+
+    async def test_bot_ready_syncs_readme_immediately_and_idempotently(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        guide = tmp_path / "docs" / "discord-readme.md"
+        guide.parent.mkdir(parents=True)
+        guide.write_text("## Quick Guide\n\nUse `/request`.\n", encoding="utf-8")
+
+        runtime, _, _ = _make_runtime(
+            extra_env={
+                "MLGATE_DISCORD__CHANNEL_README": str(_README_CH_ID),
+                "MLGATE_PATHS__GIT_REPO_DIR": str(tmp_path),
+                "MLGATE_PATHS__USER_GUIDE_PATH": "docs/discord-readme.md",
+            }
+        )
+        admin_ch = _FakeChannel(_ADMIN_CH_ID)
+        readme_ch = _FakeChannel(_README_CH_ID)
+        channels = {_ADMIN_CH_ID: admin_ch, _README_CH_ID: readme_ch}
+
+        bot = MlgateDiscordBot(runtime)
+        try:
+
+            async def _fake_sync(
+                *, guild: discord.abc.Snowflake | None = None
+            ) -> list[Any]:
+                _ = guild
+                return []
+
+            monkeypatch.setattr(bot.tree, "sync", _fake_sync)
+            monkeypatch.setattr(bot, "get_channel", lambda cid: channels.get(cid))
+
+            # 1st on_ready posts #ml-readme immediately and records status_messages
+            await bot.on_ready()
+            assert len(readme_ch.sent) == 1
+            assert "Quick Guide" in str(readme_ch.sent[0]["content"])
+            assert len(runtime.registry.list_status_messages("channel:readme")) == 1
+
+            # Reconnect does not repost
+            await bot.on_ready()
+            assert len(readme_ch.sent) == 1
+        finally:
+            await bot.close()
+
+        # Fresh bot instance against the same registry sees unchanged hash -> no repost
+        bot2 = MlgateDiscordBot(runtime)
+        try:
+
+            async def _fake_sync2(
+                *, guild: discord.abc.Snowflake | None = None
+            ) -> list[Any]:
+                _ = guild
+                return []
+
+            monkeypatch.setattr(bot2.tree, "sync", _fake_sync2)
+            monkeypatch.setattr(bot2, "get_channel", lambda cid: channels.get(cid))
+            await bot2.on_ready()
+            assert len(readme_ch.sent) == 1
+        finally:
+            await bot2.close()
+            runtime.close()
+
+    async def test_bot_ready_handles_missing_readme_channel_or_file_gracefully(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        # Configured channel_readme, but file missing -> no post, no crash
+        runtime_missing, _, _ = _make_runtime(
+            extra_env={
+                "MLGATE_DISCORD__CHANNEL_README": str(_README_CH_ID),
+                "MLGATE_PATHS__GIT_REPO_DIR": str(tmp_path),
+                "MLGATE_PATHS__USER_GUIDE_PATH": "docs/discord-readme.md",
+            }
+        )
+        readme_ch = _FakeChannel(_README_CH_ID)
+        bot = MlgateDiscordBot(runtime_missing)
+        try:
+
+            async def _fake_sync(
+                *, guild: discord.abc.Snowflake | None = None
+            ) -> list[Any]:
+                _ = guild
+                return []
+
+            monkeypatch.setattr(bot.tree, "sync", _fake_sync)
+            monkeypatch.setattr(
+                bot,
+                "get_channel",
+                lambda cid: readme_ch if cid == _README_CH_ID else None,
+            )
+            await bot.on_ready()
+            assert readme_ch.sent == []
+            assert runtime_missing.registry.list_status_messages("channel:readme") == []
+        finally:
+            await bot.close()
+            runtime_missing.close()
 
     async def test_app_command_error_handler_replies_ephemeral_when_unresponded(self):
         runtime, _, _ = _make_runtime()
