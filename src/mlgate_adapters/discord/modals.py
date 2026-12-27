@@ -36,8 +36,8 @@ class RegisterModal(discord.ui.Modal, title="利用者登録 (/register)"):
             label="ユーザー名（英小文字・数字・_-）",
             placeholder="例: alice",
             default=default_username,
-            min_length=2,
-            max_length=21,
+            min_length=1,
+            max_length=32,
             required=True,
         )
         self.ssh_keys: discord.ui.TextInput[Self] = discord.ui.TextInput(

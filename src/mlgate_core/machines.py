@@ -14,7 +14,7 @@ type GpuVendor = Literal["nvidia", "amd"]
 type ExtraPoolName = Literal["fast", "hdd"]
 type ExtraPoolKind = Literal["zfs", "lvmthin"]
 
-_NODE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+_NODE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _GPU_TYPE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _FLAVOR_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _DEVICE_PATH_RE = re.compile(r"^/dev/[A-Za-z0-9._:+/-]+$")

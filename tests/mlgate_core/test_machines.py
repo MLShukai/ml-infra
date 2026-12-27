@@ -314,3 +314,10 @@ class TestMachinesParser:
         raw["nodes"]["gpu-01"]["desktop_display_pci"] = bad_pci
         with pytest.raises(ValidationError):
             parse_machines_data(raw)
+
+    @pytest.mark.parametrize("bad_node_name", ["-gpu", "gpu-", "a" * 64])
+    def test_rejects_invalid_rfc1123_node_names(self, bad_node_name: str):
+        raw = copy.deepcopy(_valid_raw_machines())
+        raw["nodes"][bad_node_name] = raw["nodes"].pop("gpu-01")
+        with pytest.raises(ValidationError):
+            parse_machines_data(raw)

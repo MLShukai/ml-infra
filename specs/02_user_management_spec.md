@@ -153,9 +153,9 @@ CREATE TABLE events (
   - `/register` 時に **`20000` から `59999` までの連番で `uid` を採番し、個人グループの GID も同じ番号とする**
   - この `uid` は **① `ml-smb` コンテナ内の POSIX ユーザー（＝UGREEN NAS 実ファイル上の所有者 UID）** と **② その利用者が作るすべてのゲスト VM 内の `<username>` アカウントの UID / GID** の両方で共通して使う（Debian 既定の UID `1000` 等との衝突も防ぐ）
   - **削除完了（`deleted = 1`）後も `uid` は絶対に再利用しない**。削除された利用者が過去に共有領域 `~/datasets` に残したデータセットのファイル所有権（削除権限）が、後から登録された別人に誤って引き継がれるのを防ぐためである（同じ `username` で再登録した場合は新しい `uid` が振られる）
-- **ユーザー名**: `^[a-z][a-z0-9_-]{1,20}$`（`root` `ubuntu` `debian` `admin` `gop` `mlgate` `nobody` 等のシステム予約語は不可。削除予定の間はその名前を再取得できない）
-- **VM 名**: 利用者が `name` に `my-exp` を指定した場合、正式名は `<dns-username>-my-exp`（`^[a-z][a-z0-9-]{2,40}$`）とする。ここで `<dns-username>` は Proxmox VE / RFC 1123 ホスト名制約に合わせるため、`<username>` 中の `_` を `-` に置換した文字列を用いる（ゲスト OS・SMB のユーザー名は元の `<username>` のまま維持する）。既に `<dns-username>-` または `<username>-` で始まっていればプレフィックスを重複付与せず `<dns-username>-<slug>` に正規化し、省略時は `<dns-username>-1`、`<dns-username>-2` のようにクラスタ全体で未使用の最小連番を振る
-- **SSH 公開鍵**: `ssh-ed25519`、`ecdsa-sha2-nistp256/384/521`、`sk-ssh-ed25519@openssh.com`、`sk-ecdsa-sha2-nistp256@openssh.com`、`ssh-rsa`（3072 ビット以上）。オプション付き鍵は拒否し、`ssh-keygen -l -f -` で検証する（上限 `keys.max_per_user`、既定 10 本）
+- **ユーザー名**: `^[a-z][a-z0-9_-]{0,31}$`（1〜32 文字、Linux `useradd` / `utmp` 上限に準拠。`root` `ubuntu` `debian` `admin` `gop` `mlgate` `nobody` 等のシステム予約語は不可。削除予定の間はその名前を再取得できない）
+- **VM 名**: 利用者が `name` に `my-exp` や `g_s_n`、`My_Exp` を指定した場合、入力とプレフィックス双方の大文字を小文字化・`_` を `-` に正規化したうえで正式名を `<dns-username>-<slug>`（Proxmox VE / RFC 1123 単一 DNS ラベル上限に準拠した `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`、最大 63 文字）とする（ゲスト OS・SMB のユーザー名は元の `<username>` のまま維持する）。正規化後に `<dns-username>-` で始まっていればプレフィックスを重複付与せず、省略時は `<dns-username>-1`、`<dns-username>-2` のようにクラスタ全体で未使用の最小連番を振る
+- **SSH 公開鍵**: `ssh-ed25519`、`ecdsa-sha2-nistp256/384/521`、`sk-ssh-ed25519@openssh.com`、`sk-ecdsa-sha2-nistp256@openssh.com`、`ssh-rsa`（2048 ビット以上）。オプション付き鍵は拒否し、`ssh-keygen -l -f -` で検証する（上限 `keys.max_per_user`、既定 10 本）
 
 ## 6. コマンド仕様
 
@@ -165,7 +165,7 @@ CREATE TABLE events (
 
 ### `/register`
 
-- **入力**（モーダル）: ユーザー名（`^[a-z][a-z0-9_-]{1,20}$`）、SSH 公開鍵（1 本以上）、Tailscale のメールアドレス
+- **入力**（モーダル）: ユーザー名（`^[a-z][a-z0-9_-]{0,31}$`）、SSH 公開鍵（1 本以上）、Tailscale のメールアドレス
 - **初回**:
   1. 入力を検証し、一意な `uid`（20000〜59999）を採番して `users` と `ssh_keys` に登録する
   2. `ml-smb` 上に同じ `uid:uid` の Linux/Samba ユーザー（ランダム生成 SMB シークレット）と個人フォルダ `/srv/ml/users/<username>`（`0700`）を自動作成する（§9）
@@ -181,7 +181,7 @@ CREATE TABLE events (
 
 - **引数**:
   - `flavor`: `machines.yaml` に定義された Flavor 名（例: `4060-1`, `4060-2`, `radeon-set`, `5070ti-1`, `4090-2`）
-  - `duration`: `^\d+[hdw]$`。省略時は `request.default_duration`（既定 `1d`、範囲 `1h`〜`14d`）
+  - `duration`: `^\d+[mhdw]$`（大文字小文字不区別）。省略時は `request.default_duration`（既定 `1d`、範囲 `1h`〜`14d`）
   - `image`: `default`（既定）| `desktop`（内容は `03_vm_templates.md`）
   - `name`: 任意の識別名（省略時は `<username>-<連番>`）
 - **上限チェック**: 未破棄 VM 数が `vm.max_per_user`（既定 5 台）に達している場合はエラーを返す

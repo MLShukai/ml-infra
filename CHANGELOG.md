@@ -43,6 +43,11 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Changed
 
+- **Aligned input validations across core, Discord, and provisioning scripts with actual technical limits (`src/mlgate_core/validation.py`, `src/mlgate_core/machines.py`, `src/mlgate_adapters/discord/modals.py`, `provision/`)**:
+  - Expanded VM names (`VM_NAME_RE`, `normalize_vm_name`) from arbitrary 3–41 / 1–31 char caps to the full RFC 1123 / Proxmox VE single DNS label limit (1–63 chars, requiring alphanumeric start/end so trailing hyphens no longer fail at the Proxmox API), and normalized uppercase and `_` to `-` in user-supplied slugs (e.g. `g_s_n` → `<user>-g-s-n`, `My_Exp` → `<user>-my-exp`); removed redundant `VM_SLUG_RE` alias.
+  - Expanded POSIX/SMB usernames (`USERNAME_RE`, `RegisterModal`, `mlgate-guest-init.sh`, `mlgate-desktop-init.sh`, `provision/smb_container/entrypoint.sh`) from 2–21 chars to the Linux `useradd`/`utmp` limit of 1–32 chars (`^[a-z][a-z0-9_-]{0,31}$`).
+  - Relaxed `parse_duration` (removing redundant `allow_minutes` / `CONFIG_DURATION_RE` split) to accept case-insensitive `m / h / d / w` uniformly across `/request`, `/start`, `/extend`, and `/config` (resolving the mismatch where `request.min_duration` allowed minutes while requests rejected them).
+  - Lowered minimum accepted SSH RSA key size in `parse_ssh_keys` from 3072 bit to the standard OpenSSH/NIST 2048 bit minimum (`MIN_RSA_KEY_BITS = 2048`), and tightened `machines.yaml` `_NODE_NAME_RE` to reject trailing hyphens per RFC 1123.
 - Removed the `raw` VM image (VMID `9000`) so all tenant VMs run on `default` or `desktop` templates with GPU drivers, power-limit enforcement, and metrics tooling preinstalled (breaking change in 0.x; no compatibility shim retained).
 - **Switched VM base image from Ubuntu 24.04 LTS (`noble`) to Debian 13 (`trixie`) (`provision/node_onboard/`, `e2e/`)**:
   - Updated template base image to official Debian 13 Generic Cloud Image (`debian-13-generic-amd64.qcow2`), renamed Proxmox VM templates from `tpl-ubuntu-*` to `tpl-debian-*` (and E2E infra template `9900` to `e2e-infra-debian-13`), and expanded root partitions via `virt-resize --expand /dev/sda1` before `virt-customize`.
