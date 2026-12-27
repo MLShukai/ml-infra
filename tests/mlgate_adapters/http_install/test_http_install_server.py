@@ -21,6 +21,7 @@ from mlgate_core.machines import (
 )
 from mlgate_core.types import (
     AlertRuleFile,
+    ChannelMessage,
     ClusterMetricsSnapshot,
     CoreConfig,
     DiscordMessage,
@@ -60,6 +61,12 @@ class _FakeNotifier:
     async def delete_message(self, channel: str, message_id: str) -> bool:
         _ = (channel, message_id)
         return True
+
+    async def list_channel_messages(
+        self, channel: str, *, limit: int = 50
+    ) -> tuple[ChannelMessage, ...] | None:
+        _ = (channel, limit)
+        return ()
 
     async def test_dm(self, discord_id: str) -> bool:
         _ = discord_id

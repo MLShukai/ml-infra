@@ -1082,6 +1082,14 @@ class Periodic1mResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ChannelMessage:
+    """Existing message read back from a channel for live reconciliation."""
+
+    message_id: str
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
 class ReadmeSyncResult:
     """Outcome of ``sync_readme_channel``."""
 

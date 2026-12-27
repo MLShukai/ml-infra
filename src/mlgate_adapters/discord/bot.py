@@ -147,9 +147,7 @@ class MlgateDiscordBot(discord.Client):
             async with self._runtime.mutation_lock:
                 await sync_readme_channel(
                     markdown_text,
-                    registry=self._runtime.registry,
                     notifier=self._runtime.notifier,
-                    clock=self._runtime.clock,
                     config=self._runtime.core_config,
                 )
         except Exception as exc:

@@ -1,7 +1,7 @@
 """Discord ``Notifier`` implementation translating ``DiscordMessage`` to ``discord.py``."""
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Protocol, cast
 
 import discord
@@ -11,6 +11,7 @@ from mlgate_core.render import render_dm_blocked_fallback
 from mlgate_core.types import (
     ButtonSpec,
     ButtonStyle,
+    ChannelMessage,
     DiscordMessage,
     Notification,
 )
@@ -58,6 +59,26 @@ class _FetchableChannel(_MessageTarget, Protocol):
     async def fetch_message(self, id: int, /) -> _SentMessage: ...
 
 
+class _HistoryMessage(Protocol):
+    @property
+    def id(self) -> int: ...
+
+    @property
+    def content(self) -> str: ...
+
+    @property
+    def author(self) -> object: ...
+
+
+class _HistoryChannel(_MessageTarget, Protocol):
+    def history(
+        self,
+        *,
+        limit: int | None = ...,
+        oldest_first: bool | None = ...,
+    ) -> AsyncIterator[_HistoryMessage]: ...
+
+
 class _DiscordClientLike(Protocol):
     def get_user(self, id: int, /) -> object | None: ...
 
@@ -81,6 +102,16 @@ def _as_fetchable_channel(obj: object) -> _FetchableChannel | None:
         and callable(getattr(obj, "fetch_message", None))
     ):
         return cast(_FetchableChannel, obj)
+    return None
+
+
+def _as_history_channel(obj: object) -> _HistoryChannel | None:
+    if (
+        obj is not None
+        and callable(getattr(obj, "send", None))
+        and callable(getattr(obj, "history", None))
+    ):
+        return cast(_HistoryChannel, obj)
     return None
 
 
@@ -356,6 +387,37 @@ class DiscordNotifier:
             )
             return False
         return True
+
+    def _is_own_message(self, message: _HistoryMessage) -> bool:
+        bot_user = getattr(self._client, "user", None)
+        bot_id = getattr(bot_user, "id", None)
+        if isinstance(bot_id, int):
+            return getattr(message.author, "id", None) == bot_id
+        return bool(getattr(message.author, "bot", False))
+
+    async def list_channel_messages(
+        self, channel: str, *, limit: int = 50
+    ) -> tuple[ChannelMessage, ...] | None:
+        """Return existing messages posted by this bot on ``channel`` (oldest first)."""
+        resolved = await self._resolve_channel(channel)
+        target = _as_history_channel(resolved)
+        if target is None:
+            return None
+        try:
+            items: list[ChannelMessage] = []
+            async for msg in target.history(limit=limit, oldest_first=True):
+                if self._is_own_message(msg):
+                    items.append(
+                        ChannelMessage(message_id=str(msg.id), content=msg.content)
+                    )
+            return tuple(items)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+            _LOGGER.warning(
+                "Failed to read Discord channel history for %s: %s",
+                channel,
+                exc,
+            )
+            return None
 
     async def test_dm(self, discord_id: str) -> bool:
         """Send a DM connectivity check message to ``discord_id``."""

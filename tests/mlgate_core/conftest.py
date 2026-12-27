@@ -20,6 +20,7 @@ from mlgate_core.types import (
     AlertRuleFile,
     BackupResult,
     BuiltTemplateInfo,
+    ChannelMessage,
     ClusterMetricsSnapshot,
     CoreConfig,
     DesktopCredentials,
@@ -679,6 +680,7 @@ class FakeNotifier:
         self.deleted_messages: set[str] = set()
         self.deleted: list[tuple[str, str]] = []
         self.unconfigured_channels: set[str] = set()
+        self.channel_messages: dict[str, list[ChannelMessage]] = {}
         self._next_msg_id = 1
 
     async def send(self, notification: Notification) -> str | None:
@@ -692,6 +694,10 @@ class FakeNotifier:
         self.sent.append(notification)
         msg_id = f"msg-{self._next_msg_id}"
         self._next_msg_id += 1
+        if not notification.destination.startswith("dm:"):
+            self.channel_messages.setdefault(notification.destination, []).append(
+                ChannelMessage(message_id=msg_id, content=notification.message.content)
+            )
         return msg_id
 
     async def edit(
@@ -700,6 +706,14 @@ class FakeNotifier:
         if message_id in self.deleted_messages:
             return False
         self.edited.append((channel, message_id, message))
+        msgs = self.channel_messages.get(channel)
+        if msgs is not None:
+            for idx, existing in enumerate(msgs):
+                if existing.message_id == message_id:
+                    msgs[idx] = ChannelMessage(
+                        message_id=message_id, content=message.content
+                    )
+                    break
         return True
 
     async def delete_message(self, channel: str, message_id: str) -> bool:
@@ -707,7 +721,24 @@ class FakeNotifier:
             return False
         self.deleted_messages.add(message_id)
         self.deleted.append((channel, message_id))
+        msgs = self.channel_messages.get(channel)
+        if msgs is not None:
+            self.channel_messages[channel] = [
+                m for m in msgs if m.message_id != message_id
+            ]
         return True
+
+    async def list_channel_messages(
+        self, channel: str, *, limit: int = 50
+    ) -> tuple[ChannelMessage, ...] | None:
+        if channel in self.unconfigured_channels:
+            return None
+        msgs = [
+            m
+            for m in self.channel_messages.get(channel, [])
+            if m.message_id not in self.deleted_messages
+        ]
+        return tuple(msgs[:limit])
 
     async def test_dm(self, discord_id: str) -> bool:
         return self.dm_allowed.get(discord_id, True)

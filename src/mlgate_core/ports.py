@@ -16,6 +16,7 @@ from mlgate_core.types import (
     AlertRuleFile,
     AuditEvent,
     BackupResult,
+    ChannelMessage,
     ClusterMetricsSnapshot,
     DesktopCredentials,
     DiscordMessage,
@@ -465,6 +466,10 @@ class Notifier(Protocol):
     ) -> bool: ...
 
     async def delete_message(self, channel: str, message_id: str) -> bool: ...
+
+    async def list_channel_messages(
+        self, channel: str, *, limit: int = 50
+    ) -> tuple[ChannelMessage, ...] | None: ...
 
     async def test_dm(self, discord_id: str) -> bool: ...
 
