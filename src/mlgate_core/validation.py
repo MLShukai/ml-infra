@@ -190,8 +190,13 @@ def normalize_vm_name(
     raw_name: str | None,
     existing_names: AbstractSet[str],
 ) -> str:
-    """Normalize or auto-number a tenant VM name as ``<username>-<slug>``."""
-    prefix = f"{username}-"
+    """Normalize or auto-number a tenant VM name as ``<dns-username>-<slug>``.
+
+    Underscores in ``username`` are converted to hyphens in the VM name prefix
+    so the resulting name satisfies Proxmox VE / RFC 1123 DNS-label rules while
+    keeping the POSIX/SMB username unchanged.
+    """
+    prefix = f"{username.replace('_', '-')}-"
     if raw_name is None or not raw_name.strip():
         idx = 1
         while True:
@@ -203,13 +208,22 @@ def normalize_vm_name(
             idx += 1
 
     cleaned = raw_name.strip()
-    if cleaned.startswith(prefix):
-        slug = cleaned.removeprefix(prefix)
-        if not slug or not VM_SLUG_RE.match(slug) or not VM_NAME_RE.match(cleaned):
+    raw_prefix = f"{username}-"
+    matched_prefix = (
+        prefix
+        if cleaned.startswith(prefix)
+        else raw_prefix
+        if cleaned.startswith(raw_prefix)
+        else None
+    )
+    if matched_prefix is not None:
+        slug = cleaned.removeprefix(matched_prefix)
+        candidate = f"{prefix}{slug}"
+        if not slug or not VM_SLUG_RE.match(slug) or not VM_NAME_RE.match(candidate):
             raise ValidationError(
                 f"VM 名 '{cleaned}' は英小文字・数字・'-' の形式で指定してください"
             )
-        return cleaned
+        return candidate
 
     if not VM_SLUG_RE.match(cleaned):
         raise ValidationError(

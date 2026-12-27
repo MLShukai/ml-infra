@@ -154,7 +154,7 @@ CREATE TABLE events (
   - この `uid` は **① `ml-smb` コンテナ内の POSIX ユーザー（＝UGREEN NAS 実ファイル上の所有者 UID）** と **② その利用者が作るすべてのゲスト VM 内の `<username>` アカウントの UID / GID** の両方で共通して使う（Debian 既定の UID `1000` 等との衝突も防ぐ）
   - **削除完了（`deleted = 1`）後も `uid` は絶対に再利用しない**。削除された利用者が過去に共有領域 `~/datasets` に残したデータセットのファイル所有権（削除権限）が、後から登録された別人に誤って引き継がれるのを防ぐためである（同じ `username` で再登録した場合は新しい `uid` が振られる）
 - **ユーザー名**: `^[a-z][a-z0-9_-]{1,20}$`（`root` `ubuntu` `debian` `admin` `gop` `mlgate` `nobody` 等のシステム予約語は不可。削除予定の間はその名前を再取得できない）
-- **VM 名**: 利用者が `name` に `my-exp` を指定した場合、正式名は `<username>-my-exp`（既に `<username>-` で始まっていればそのまま、`^[a-z][a-z0-9-]{2,40}$`）とする。省略時は `<username>-1`、`<username>-2` のように未使用の最小連番を振る
+- **VM 名**: 利用者が `name` に `my-exp` を指定した場合、正式名は `<dns-username>-my-exp`（`^[a-z][a-z0-9-]{2,40}$`）とする。ここで `<dns-username>` は Proxmox VE / RFC 1123 ホスト名制約に合わせるため、`<username>` 中の `_` を `-` に置換した文字列を用いる（ゲスト OS・SMB のユーザー名は元の `<username>` のまま維持する）。既に `<dns-username>-` または `<username>-` で始まっていればプレフィックスを重複付与せず `<dns-username>-<slug>` に正規化し、省略時は `<dns-username>-1`、`<dns-username>-2` のようにクラスタ全体で未使用の最小連番を振る
 - **SSH 公開鍵**: `ssh-ed25519`、`ecdsa-sha2-nistp256/384/521`、`sk-ssh-ed25519@openssh.com`、`sk-ecdsa-sha2-nistp256@openssh.com`、`ssh-rsa`（3072 ビット以上）。オプション付き鍵は拒否し、`ssh-keygen -l -f -` で検証する（上限 `keys.max_per_user`、既定 10 本）
 
 ## 6. コマンド仕様
