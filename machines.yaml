@@ -22,7 +22,7 @@ nodes:
         device: "/dev/disk/by-id/ata-WDC_WD101EFBX-68B0AN0_VH13114M"
         kind: lvmthin
         vm_quota_gb: 8500
-    gpus: { rtx-3070: 7 }
+    gpus: { rtx-3070: 8 }
     power_limit_watts: { rtx-3070: 180 }
   pve-5070ti:
     ip: 192.168.200.104
@@ -86,5 +86,4 @@ flavors:
   3070-1: { gpus: { rtx-3070: 1 }, vcpus: 8, ram_gb: 7, disk_gb: 120 }
   3070-2: { gpus: { rtx-3070: 2 }, vcpus: 16, ram_gb: 14, disk_gb: 120 }
   3070-4: { gpus: { rtx-3070: 4 }, vcpus: 32, ram_gb: 28, disk_gb: 120 }
-  3070-7: { gpus: { rtx-3070: 7 }, vcpus: 56, ram_gb: 49, disk_gb: 120 }
   3070-8: { gpus: { rtx-3070: 8 }, vcpus: 60, ram_gb: 56, disk_gb: 120 }
