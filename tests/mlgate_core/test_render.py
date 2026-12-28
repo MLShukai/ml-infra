@@ -153,6 +153,33 @@ class TestRenderStatusContracts:
                 visual_status="free",
                 free_gpus={"radeon-pro": 1, "mi100": 1},
                 total_gpus={"radeon-pro": 1, "mi100": 1},
+                set_flavor_gpus={"radeon-pro": 1, "mi100": 1},
+            ),
+            NodeStatusEntry(
+                node=make_node(
+                    "pve-4060-dual",
+                    gpus={"rtx-4060": 2},
+                    allow_flavors=("4060-2",),
+                ),
+                metrics=NodeHostMetrics("pve-4060-dual", True, None, 32, 0.2, 4, 64),
+                visual_status="free",
+                free_gpus={"rtx-4060": 2},
+                total_gpus={"rtx-4060": 2},
+                set_flavor_gpus={"rtx-4060": 2},
+            ),
+            NodeStatusEntry(
+                node=make_node(
+                    "pve-4060-dual-busy",
+                    gpus={"rtx-4060": 2},
+                    allow_flavors=("4060-2",),
+                ),
+                metrics=NodeHostMetrics(
+                    "pve-4060-dual-busy", True, None, 32, 0.8, 32, 64
+                ),
+                visual_status="full",
+                free_gpus={"rtx-4060": 0},
+                total_gpus={"rtx-4060": 2},
+                set_flavor_gpus={"rtx-4060": 2},
             ),
             NodeStatusEntry(
                 node=make_node("gpu-down"),
@@ -178,7 +205,9 @@ class TestRenderStatusContracts:
         desc = board.embeds[0].description or ""
         assert len(desc) <= 4096
         assert f"{VISUAL_STATUS_ICON['partial']} **gpu-01**" in desc
-        assert "(セット枠)" in desc
+        assert "[mi100 + radeon-pro 空き 1/1 (セット枠)]" in desc
+        assert "[rtx-4060×2 空き 1/1 (セット枠)]" in desc
+        assert "[rtx-4060×2 空き 0/1 (セット枠)]" in desc
         assert "12分前から応答なし" in desc
         assert "予約待ち: rtx4090 (1件: @bob 4090-2)" in desc
         footer = board.embeds[0].footer or ""

@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 
 from mlgate_core.errors import NotFoundError
+from mlgate_core.machines import FlavorDef
 from mlgate_core.ports import (
     Clock,
     Hypervisor,
@@ -149,12 +150,27 @@ def _build_queue_and_available(
     return tuple(queue_entries), tuple(available_flavors)
 
 
+def _resolve_set_flavor_gpus(
+    node: Node,
+    flavors: Mapping[str, FlavorDef] | None,
+) -> dict[str, int] | None:
+    if not flavors or len(node.allow_flavors) != 1:
+        return None
+    flavor = flavors.get(node.allow_flavors[0])
+    if flavor is None or sum(flavor.gpus.values()) <= 1:
+        return None
+    if any(need <= 0 for need in flavor.gpus.values()):
+        return None
+    return dict(flavor.gpus)
+
+
 def _build_node_entries(
     nodes: Sequence[Node],
     all_live_vms: Sequence[Vm],
     node_metrics: Mapping[str, NodeHostMetrics],
     vm_metrics: Mapping[str, VmMetrics],
     users_by_id: Mapping[int, str],
+    flavors: Mapping[str, FlavorDef] | None = None,
 ) -> list[NodeStatusEntry]:
     entries: list[NodeStatusEntry] = []
     for node in nodes:
@@ -183,6 +199,7 @@ def _build_node_entries(
                 queued_start_count=queued_start_count,
                 free_gpus=free,
                 total_gpus=totals,
+                set_flavor_gpus=_resolve_set_flavor_gpus(node, flavors),
             )
         )
     return entries
@@ -532,8 +549,14 @@ async def get_status_list(
 
     snapshot = await metrics.query_cluster_metrics(nodes, running_vms)
     users_by_id = {u.id: u.username for u in registry.list_users(include_deleted=True)}
+    machines_cfg = get_machines_config(registry)
     entries = _build_node_entries(
-        nodes, all_live_vms, snapshot.nodes, snapshot.vms, users_by_id
+        nodes,
+        all_live_vms,
+        snapshot.nodes,
+        snapshot.vms,
+        users_by_id,
+        machines_cfg.flavors,
     )
     queue_items, available_flavors = _build_queue_and_available(
         registry,
@@ -659,8 +682,14 @@ async def sync_status_board(
     now = clock.now()
 
     users_by_id = {u.id: u.username for u in registry.list_users(include_deleted=True)}
+    machines_cfg = get_machines_config(registry)
     entries = _build_node_entries(
-        nodes, all_live_vms, snapshot.nodes, snapshot.vms, users_by_id
+        nodes,
+        all_live_vms,
+        snapshot.nodes,
+        snapshot.vms,
+        users_by_id,
+        machines_cfg.flavors,
     )
     queue_items, available_flavors = _build_queue_and_available(
         registry,
