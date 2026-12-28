@@ -176,6 +176,22 @@ def resolve_gpu_power_limits(
     return limits
 
 
+def flavor_total_vram_gb(
+    flavor: FlavorDef,
+    gpu_types: Mapping[str, GpuTypeDef],
+) -> int | None:
+    """Return total VRAM in GiB for ``flavor``, or ``None`` if empty or unknown GPU type."""
+    if not flavor.gpus:
+        return None
+    total = 0
+    for gpu_type, count in flavor.gpus.items():
+        gdef = gpu_types.get(gpu_type)
+        if gdef is None or count <= 0:
+            return None
+        total += gdef.vram_gb * count
+    return total
+
+
 @dataclass(frozen=True, slots=True)
 class MachinesConfig:
     """Validated ``machines.yaml`` cluster configuration."""

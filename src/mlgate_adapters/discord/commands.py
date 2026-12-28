@@ -23,6 +23,7 @@ from mlgate_core.errors import (
     PermissionDeniedError,
     ValidationError,
 )
+from mlgate_core.machines import flavor_total_vram_gb
 from mlgate_core.render import (
     render_add_keys_reply,
     render_clone_vm_reply,
@@ -159,7 +160,11 @@ def _flavor_choices(
             ):
                 continue
         gpu_desc = "+".join(f"{gt}x{cnt}" for gt, cnt in sorted(fdef.gpus.items()))
-        items.append((f"{fname} ({gpu_desc}, {fdef.vcpus}c/{fdef.ram_gb}GB)", fname))
+        total_vram = flavor_total_vram_gb(fdef, machines_cfg.gpu_types)
+        vram_part = f"VRAM {total_vram}GB, " if total_vram is not None else ""
+        items.append(
+            (f"{fname} ({vram_part}{gpu_desc}, {fdef.vcpus}c/{fdef.ram_gb}GB)", fname)
+        )
     return _match_choices(items, current)
 
 
@@ -795,10 +800,10 @@ def register_commands(
 
     @tree.command(
         name="status",
-        description="クラスタ稼働状況・自分の VM/容量一覧・ノード詳細を表示します",
+        description="クラスタ稼働状況・自分の VM/容量・現在設定・ノード詳細を表示します",
     )
     @app_commands.describe(
-        target="省略で全体一覧、'mine' で自分の VM/容量、'users' で全ユーザー一覧(管理者)、またはノード名"
+        target="省略で全体一覧、'mine' で自分の VM/容量、'config' で現在設定、'users' で全ユーザー一覧(管理者)、またはノード名"
     )
     async def cmd_status(
         interaction: discord.Interaction, target: str | None = None
@@ -808,8 +813,8 @@ def register_commands(
 
         async def _action() -> DiscordMessage:
             lowered = cleaned.lower()
-            if not cleaned or lowered in {"all", "mine", "users"}:
-                selector = lowered if lowered in {"mine", "users"} else "all"
+            if not cleaned or lowered in {"all", "mine", "users", "config"}:
+                selector = lowered if lowered in {"mine", "users", "config"} else "all"
                 res = await get_status_list(
                     actor,
                     selector,
@@ -848,7 +853,10 @@ def register_commands(
         interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         actor = actor_from_interaction(interaction, runtime.settings)
-        items: list[tuple[str, str]] = [("mine (自分の VM・容量一覧)", "mine")]
+        items: list[tuple[str, str]] = [
+            ("mine (自分の VM・容量一覧)", "mine"),
+            ("config (現在のクラスタ設定)", "config"),
+        ]
         if actor.has_admin_role:
             items.append(("users (全ユーザー VM・容量一覧 [管理者])", "users"))
         for node in runtime.registry.list_nodes(

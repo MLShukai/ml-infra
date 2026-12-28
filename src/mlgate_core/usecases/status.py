@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 
 from mlgate_core.errors import NotFoundError
-from mlgate_core.machines import FlavorDef
+from mlgate_core.machines import FlavorDef, MachinesConfig, flavor_total_vram_gb
 from mlgate_core.ports import (
     Clock,
     Hypervisor,
@@ -38,6 +38,7 @@ from mlgate_core.types import (
     Notification,
     QueueSummaryEntry,
     ReadmeSyncResult,
+    ResolvedSetting,
     StatusBoardSyncResult,
     StatusDetailResult,
     StatusListResult,
@@ -55,6 +56,7 @@ from mlgate_core.usecases._common import (
     require_actor_user,
     require_admin_actor,
 )
+from mlgate_core.validation import CONFIG_SPECS, resolve_setting
 
 
 def classify_node_visual_status(
@@ -99,13 +101,28 @@ def _node_gpu_totals_and_free(
     return totals, free
 
 
+def _build_flavor_vram_map(
+    flavor_names: Sequence[str],
+    machines_cfg: MachinesConfig,
+) -> dict[str, int]:
+    vram_map: dict[str, int] = {}
+    for fname in flavor_names:
+        fdef = machines_cfg.flavors.get(fname)
+        if fdef is None:
+            continue
+        total = flavor_total_vram_gb(fdef, machines_cfg.gpu_types)
+        if total is not None:
+            vram_map[fname] = total
+    return vram_map
+
+
 def _build_queue_and_available(
     registry: Registry,
     nodes: Sequence[Node],
     all_live_vms: Sequence[Vm],
     *,
     host_reserved_ram_gb: int,
-) -> tuple[tuple[QueueSummaryEntry, ...], tuple[str, ...]]:
+) -> tuple[tuple[QueueSummaryEntry, ...], tuple[str, ...], dict[str, int]]:
     machines_cfg = get_machines_config(registry)
     running_vms = [v for v in all_live_vms if v.state == "running"]
     queued_vms = sorted(
@@ -147,7 +164,11 @@ def _build_queue_and_available(
         ):
             available_flavors.append(fname)
 
-    return tuple(queue_entries), tuple(available_flavors)
+    return (
+        tuple(queue_entries),
+        tuple(available_flavors),
+        _build_flavor_vram_map(available_flavors, machines_cfg),
+    )
 
 
 def _resolve_set_flavor_gpus(
@@ -365,12 +386,13 @@ async def get_status_list(
     notifier: Notifier | None = None,
     config: CoreConfig | None = None,
 ) -> StatusListResult:
-    """Return cluster status overview, caller's own VM list (``mine``), or admin ``users`` view."""
+    """Return cluster status overview, caller's own VM list (``mine``), config view, or admin ``users`` view."""
     cfg = effective_config(config)
     cleaned = selector.strip() or "all"
     lowered = cleaned.lower()
     is_mine = lowered == "mine"
     is_users = lowered == "users"
+    is_config = lowered == "config"
 
     if is_users:
         require_admin_actor(actor, registry)
@@ -393,8 +415,40 @@ async def get_status_list(
             registry,
             tailscale=tailscale,
             notifier=notifier,
-            command="/status",
+            command="/status config" if is_config else "/status",
             config=cfg,
+        )
+
+    if is_config:
+        settings = registry.list_settings()
+        config_items: list[ResolvedSetting] = []
+        vm_limit = 5
+        for key, spec in CONFIG_SPECS.items():
+            val, src_scope = resolve_setting(key, settings)
+            if key == "vm.max_per_user":
+                vm_limit = int(val)
+            config_items.append(
+                ResolvedSetting(
+                    key=key,
+                    value=val,
+                    default_value=spec.default_value,
+                    source_scope=src_scope,
+                )
+            )
+        config_overrides = tuple(
+            sorted(
+                (r for r in settings if r.scope != "*" and r.key in CONFIG_SPECS),
+                key=lambda r: (r.scope, r.key),
+            )
+        )
+        return StatusListResult(
+            mode="config",
+            entries=(),
+            collected_at=clock.now(),
+            tailnet=cfg.tailnet,
+            vm_limit=vm_limit,
+            config_items=tuple(config_items),
+            config_overrides=config_overrides,
         )
 
     nodes = sorted(
@@ -558,11 +612,13 @@ async def get_status_list(
         users_by_id,
         machines_cfg.flavors,
     )
-    queue_items, available_flavors = _build_queue_and_available(
-        registry,
-        nodes,
-        all_live_vms,
-        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+    queue_items, available_flavors, available_flavor_vram_gb = (
+        _build_queue_and_available(
+            registry,
+            nodes,
+            all_live_vms,
+            host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        )
     )
 
     total_pages = max(1, (len(entries) + STATUS_PAGE_SIZE - 1) // STATUS_PAGE_SIZE)
@@ -577,6 +633,7 @@ async def get_status_list(
         tailnet=cfg.tailnet,
         queue_items=queue_items,
         available_flavors=available_flavors,
+        available_flavor_vram_gb=available_flavor_vram_gb,
         page=clamped_page,
         total_pages=total_pages,
     )
@@ -658,6 +715,7 @@ async def get_status_detail(
         used_ram_gb=used_ram_gb,
         total_ram_gb=total_ram_gb,
         collected_at=snapshot.collected_at,
+        allow_flavor_vram_gb=_build_flavor_vram_map(node.allow_flavors, machines_cfg),
     )
 
 
@@ -691,11 +749,13 @@ async def sync_status_board(
         users_by_id,
         machines_cfg.flavors,
     )
-    queue_items, available_flavors = _build_queue_and_available(
-        registry,
-        nodes,
-        all_live_vms,
-        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+    queue_items, available_flavors, available_flavor_vram_gb = (
+        _build_queue_and_available(
+            registry,
+            nodes,
+            all_live_vms,
+            host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        )
     )
 
     total_pages = max(1, (len(entries) + STATUS_PAGE_SIZE - 1) // STATUS_PAGE_SIZE)
@@ -711,6 +771,7 @@ async def sync_status_board(
             snapshot.collected_at,
             queue_items=queue_items,
             available_flavors=available_flavors,
+            available_flavor_vram_gb=available_flavor_vram_gb,
             page=page_idx,
             total_pages=total_pages,
             env_tag=cfg.env_tag,

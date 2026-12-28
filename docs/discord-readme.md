@@ -15,12 +15,12 @@ Discord から専用 GPU VM を借りて、SSH・VSCode・リモートデスク�
 ### コマンド早見表
 
 - **`/register`** : 初回登録・Tailscale アカウント変更
-- **`/status [mine | <ノード名>]`** : 空き状況・自分の VM/容量一覧・ノード詳細（*管理者は `users` で全体確認*）
+- **`/status [mine | config | <ノード名>]`** : 空き状況・自分の VM/容量・現在設定・ノード詳細（*管理者は `users` で全体確認*）
 - **`/request <flavor> [duration] [image] [name]`** : GPU VM 作成（*満杯時は自動予約、`image:desktop` で GUI*）
 - **`/shutdown <vm>`** : 環境と固定 IP を残して GPU 返却（*期限切れ時は自動実行*）
 - **`/start <vm> [duration] [flavor]`** : 停止中 VM を再開（*マルチ GPU 機は `flavor` 変更可*）
 - **`/extend <vm> <duration>`** : 期限延長 ／ **`/clone <元VM> [新VM]`** : 停止中 VM 複製 ／ **`/rename <vm> <新名>`** : 名称変更
-- **`/destroy <vm>`** : VM とローカルディスク破棄（*上限 5 台。`~/nas` は残ります*）
+- **`/destroy <vm>`** : VM とローカルディスク破棄（*保有上限あり。現在の上限・期間設定は `/status config` で確認、`~/nas` は残ります*）
 - **`/desktop <vm>`** : GUI 一時パスワード再発行 ／ **`/key list|add|remove`** : SSH 公開鍵管理
 
 > *詳細ガイド（SSH 鍵作成・VSCode・RDP / Sunshine・フォルダ寿命・Docker 経由接続・トラブル対応）は [GitHub の user-guide.md](https://github.com/MLShukai/ml-infra/blob/main/docs/user-guide.md) をご覧ください。*

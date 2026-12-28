@@ -169,6 +169,7 @@ class TestStatusUseCases:
         assert by_name["amd-set"].set_flavor_gpus == {"radeon-pro": 1, "mi100": 1}
         # Queue has bob-q wanting 4090-2 (blocks rtx4090 on gpu-01), so only radeon-set is available
         assert cluster.available_flavors == ("radeon-set",)
+        assert cluster.available_flavor_vram_gb == {"radeon-set": 80}
         assert len(cluster.queue_items) == 1
 
         bob = Actor("d-bob", has_user_role=True, has_admin_role=False)
@@ -195,6 +196,17 @@ class TestStatusUseCases:
         assert detail.used_vcpus == 8
         assert detail.used_ram_gb == 32
         assert detail.free_gpus == {"rtx4090": 1}
+        assert detail.allow_flavor_vram_gb == {}
+
+        detail_amd = await get_status_detail(
+            alice,
+            "amd-set",
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            config=core_config,
+        )
+        assert detail_amd.allow_flavor_vram_gb == {"radeon-set": 80}
 
     async def test_status_board_sync_pagination_unchanged_edit_repost_and_cleanup(
         self,
@@ -687,3 +699,113 @@ class TestStatusUseCases:
                 clock=clock,
                 config=core_config,
             )
+
+    async def test_status_config_accessible_to_all_users_with_overrides_and_without_prometheus(
+        self,
+        registry: Registry,
+        metrics: FakeMetricsClient,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+        admin_user = registry.create_user(
+            discord_id="d-admin",
+            username="admin",
+            uid=20000,
+            ts_email="admin@example.com",
+            is_admin=True,
+            created_at=now,
+        )
+        registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20001,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now,
+        )
+        registry.set_setting(
+            key="vm.max_per_user",
+            scope="*",
+            value="8",
+            updated_by=admin_user.id,
+            updated_at=now,
+        )
+        registry.set_setting(
+            key="request.max_duration",
+            scope="flavor:4090-2",
+            value="7d",
+            updated_by=admin_user.id,
+            updated_at=now,
+        )
+        registry.set_setting(
+            key="request.default_duration",
+            scope="node:gpu-01",
+            value="12h",
+            updated_by=admin_user.id,
+            updated_at=now,
+        )
+
+        # Config view must work even when Prometheus is unreachable
+        metrics.fail_query = True
+
+        # No-role or unregistered user is rejected
+        stranger = Actor("d-stranger", has_user_role=False, has_admin_role=False)
+        with pytest.raises(PermissionDeniedError):
+            await get_status_list(
+                stranger,
+                "config",
+                registry=registry,
+                metrics=metrics,
+                clock=clock,
+                config=core_config,
+            )
+
+        unregistered = Actor("d-new", has_user_role=True, has_admin_role=False)
+        with pytest.raises(PermissionDeniedError):
+            await get_status_list(
+                unregistered,
+                "config",
+                registry=registry,
+                metrics=metrics,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Regular registered ml-user can view effective settings and scoped overrides
+        alice = Actor("d-alice", has_user_role=True, has_admin_role=False)
+        cfg_res = await get_status_list(
+            alice,
+            "config",
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            config=core_config,
+        )
+        assert cfg_res.mode == "config"
+        assert cfg_res.vm_limit == 8
+        assert metrics.queried_targets == []
+        by_key = {item.key: item for item in cfg_res.config_items}
+        assert by_key["vm.max_per_user"].value == "8"
+        assert by_key["vm.max_per_user"].default_value == "5"
+        assert by_key["vm.max_per_user"].source_scope == "*"
+        assert by_key["request.default_duration"].value == "1d"
+        assert by_key["request.default_duration"].source_scope == "default"
+        assert [(ov.scope, ov.key, ov.value) for ov in cfg_res.config_overrides] == [
+            ("flavor:4090-2", "request.max_duration", "7d"),
+            ("node:gpu-01", "request.default_duration", "12h"),
+        ]
+
+        # Admin without registration can also view settings
+        admin_unreg = Actor("d-admin-only", has_user_role=False, has_admin_role=True)
+        admin_cfg = await get_status_list(
+            admin_unreg,
+            "config",
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            config=core_config,
+        )
+        assert admin_cfg.mode == "config"
+        assert admin_cfg.vm_limit == 8

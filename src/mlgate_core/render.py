@@ -86,6 +86,18 @@ _DM_BLOCKED_WARNING = (
     "サーバーのメンバーからのダイレクトメッセージを受け取れる設定にしてください。"
 )
 
+_CONFIG_KEY_LABELS: dict[str, tuple[str, str]] = {
+    "vm.max_per_user": ("1人あたりの VM 上限", " 台"),
+    "request.min_duration": ("最小利用期間", ""),
+    "request.default_duration": ("既定の利用期間", ""),
+    "request.max_duration": ("最大利用期間", ""),
+    "notify.expiring_before": ("期限切れ前の通知", ""),
+    "keys.max_per_user": ("SSH 公開鍵の上限", " 本"),
+    "shutdown.timeout": ("シャットダウン待機上限", ""),
+    "delete.grace_days": ("アカウント削除猶予", " 日"),
+    "templates.rebuild_interval": ("テンプレート自動更新間隔", ""),
+}
+
 
 def _apply_env_tag(msg: DiscordMessage, env_tag: str) -> DiscordMessage:
     tag = env_tag.strip()
@@ -293,9 +305,22 @@ def _format_desktop_creds_block(creds: DesktopCredentials) -> str:
     )
 
 
+def _format_flavor_with_vram(
+    flavor_name: str,
+    flavor_vram_gb: Mapping[str, int] | None = None,
+) -> str:
+    if flavor_vram_gb is not None:
+        vram = flavor_vram_gb.get(flavor_name)
+        if vram is not None and vram > 0:
+            return f"{flavor_name} (VRAM {vram}GB)"
+    return flavor_name
+
+
 def _build_cluster_summary_lines(
     queue_items: Sequence[QueueSummaryEntry],
     available_flavors: Sequence[str],
+    *,
+    available_flavor_vram_gb: Mapping[str, int] | None = None,
 ) -> list[str]:
     lines: list[str] = []
     if queue_items:
@@ -311,7 +336,11 @@ def _build_cluster_summary_lines(
         lines.append("予約待ち: なし")
 
     if available_flavors:
-        lines.append(f"利用可能な枠 (Flavor): {', '.join(available_flavors)}")
+        formatted = [
+            _format_flavor_with_vram(fname, available_flavor_vram_gb)
+            for fname in available_flavors
+        ]
+        lines.append(f"利用可能な枠 (Flavor): {', '.join(formatted)}")
     else:
         lines.append("利用可能な枠 (Flavor): 現在空きなし")
     return lines
@@ -328,6 +357,7 @@ def render_status_board_page(
     *,
     queue_items: Sequence[QueueSummaryEntry] = (),
     available_flavors: Sequence[str] = (),
+    available_flavor_vram_gb: Mapping[str, int] | None = None,
     page: int = 0,
     total_pages: int = 1,
     env_tag: str = "",
@@ -336,7 +366,13 @@ def render_status_board_page(
     lines = [_format_node_status_line(e, collected_at) for e in entries]
     if lines:
         lines.append("")
-        lines.extend(_build_cluster_summary_lines(queue_items, available_flavors))
+        lines.extend(
+            _build_cluster_summary_lines(
+                queue_items,
+                available_flavors,
+                available_flavor_vram_gb=available_flavor_vram_gb,
+            )
+        )
     body = "\n".join(lines) if lines else "登録されているノードはありません。"
     page_suffix = f" ({page + 1}/{total_pages})" if total_pages > 1 else ""
     embed = EmbedSpec(
@@ -351,6 +387,11 @@ def render_status_board_page(
                 ButtonSpec(
                     label="自分の VM",
                     custom_id="board:mine",
+                    style="secondary",
+                ),
+                ButtonSpec(
+                    label="現在の設定",
+                    custom_id="board:config",
                     style="secondary",
                 ),
             )
@@ -390,7 +431,52 @@ def render_status_board_page(
 def render_status_list(
     result: StatusListResult, *, env_tag: str = ""
 ) -> DiscordMessage:
-    """Render ephemeral ``/status``, ``/status mine``, or ``/status users`` with controls."""
+    """Render ephemeral ``/status``, ``/status mine``, ``/status config``, or ``/status users``."""
+    if result.mode == "config":
+        lines: list[str] = []
+        for item in result.config_items:
+            label, unit = _CONFIG_KEY_LABELS.get(item.key, (item.key, ""))
+            default_note = (
+                f"（既定: `{item.default_value}`）"
+                if item.value != item.default_value
+                else ""
+            )
+            lines.append(
+                f"- {label} (`{item.key}`): `{item.value}`{unit}{default_note}"
+            )
+        if result.config_overrides:
+            lines.append("")
+            lines.append("**個別上書き（Flavor / ノード）**")
+            for ov in result.config_overrides:
+                lines.append(f"- `{ov.scope}` / `{ov.key}` = `{ov.value}`")
+        body = "\n".join(lines) if lines else "表示できる設定はありません。"
+        embed = EmbedSpec(
+            title="現在のクラスタ設定",
+            description=body,
+            color=_COLOR_INFO,
+            footer=f"取得: {_format_collected_time(result.collected_at)}",
+        )
+        rows = (
+            ActionRowSpec(
+                components=(
+                    ButtonSpec(
+                        label="更新",
+                        custom_id="status:refresh:config:0",
+                        style="primary",
+                    ),
+                )
+            ),
+        )
+        return _apply_env_tag(
+            DiscordMessage(
+                embeds=(embed,),
+                components=rows,
+                ephemeral=True,
+                suppress_mentions=True,
+            ),
+            env_tag,
+        )
+
     if result.mode == "mine":
         lines: list[str] = []
         for item in result.my_vms:
@@ -614,7 +700,11 @@ def render_status_list(
     if lines:
         lines.append("")
         lines.extend(
-            _build_cluster_summary_lines(result.queue_items, result.available_flavors)
+            _build_cluster_summary_lines(
+                result.queue_items,
+                result.available_flavors,
+                available_flavor_vram_gb=result.available_flavor_vram_gb,
+            )
         )
     body = "\n".join(lines) if lines else "稼働中のノードはありません。"
     page_suffix = (
@@ -757,7 +847,14 @@ def render_status_detail(
         EmbedFieldSpec(name="ノード上の VM", value="\n".join(vm_summary_lines))
     )
 
-    allow_str = ", ".join(n.allow_flavors) if n.allow_flavors else "制限なし"
+    allow_str = (
+        ", ".join(
+            _format_flavor_with_vram(fname, result.allow_flavor_vram_gb)
+            for fname in n.allow_flavors
+        )
+        if n.allow_flavors
+        else "制限なし"
+    )
     fields.append(
         EmbedFieldSpec(
             name="ノード情報",
