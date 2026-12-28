@@ -64,6 +64,12 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Ensured Prometheus/Alertmanager survive reboots and made `/status mine` / `/status users` resilient to Prometheus outages (`install.sh`, `src/mlgate_adapters/prometheus/client.py`, `src/mlgate_core/usecases/status.py`)**:
+
+  - Updated `install.sh` (`stage_monitoring`, `render prometheus-dropin`) to write `/etc/systemd/system/prometheus.service.d/ml-gate.conf` with `RuntimeDirectory=<subpath>` and `RuntimeDirectoryPreserve=yes` whenever `PROMETHEUS_TSDB_PATH` resides under `/run/` (and remove stale drop-ins otherwise), fixing post-reboot Prometheus startup panics (`open /run/prometheus-tsdb/queries.active: no such file or directory`).
+  - Updated `install.sh` (`stage_monitoring`, `render alertmanager-default`) to configure `/etc/default/prometheus-alertmanager` with `ARGS="--cluster.listen-address="`, disabling the unused HA gossip mesh so single-node Alertmanager no longer fails on boot before DHCP assigns a private IP.
+  - Wrapped `httpx.HTTPError` in `HttpxMetricsClient` as `ExternalServiceError`, and updated `get_status_list` so `/status mine` (querying only the caller's running VMs) and `/status users` degrade gracefully when Prometheus is unreachable while keeping `/status` (cluster overview), `/status <node>`, and `#status` board sync fail-loudly rather than misreporting all nodes as down.
+
 - **Waited for external Proxmox HTTPS API readiness after VFIO reboot and allowed management ICMP in node `host.fw` (`provision/node_onboard/onboard.py`)**:
 
   - Extended `wait_for_node_recovery` with an optional `api_ready_check` callback (and real-time elapsed guard alongside `slept`) and wired `ProxmoxNodeProvisioner._wait_for_node_recovery` to probe `self._hypervisor.probe_node_inventory(node)` until `pveproxy` (`:8006`) actually responds, preventing immediate `All connection attempts failed` failures in Step 4 (`inventory`) when `pvesh` succeeds before `pveproxy` finishes binding.

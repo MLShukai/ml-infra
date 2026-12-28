@@ -188,3 +188,42 @@ class TestInstallScript:
         assert st.returncode == 0
         assert "prod" in st.stdout
         assert "READY" in st.stdout
+
+    def test_render_prometheus_dropin_and_alertmanager_default(self, tmp_path: Path):
+        # /run/<subpath> produces RuntimeDirectory drop-in with preservation enabled
+        res_run = _run_install(
+            ["render", "prometheus-dropin"],
+            env=_base_env(
+                tmp_path, extra={"PROMETHEUS_TSDB_PATH": "/run/prometheus-tsdb"}
+            ),
+        )
+        assert res_run.returncode == 0
+        assert "[Service]" in res_run.stdout
+        assert "RuntimeDirectory=prometheus-tsdb" in res_run.stdout
+        assert "RuntimeDirectoryPreserve=yes" in res_run.stdout
+
+        # Trailing slashes and nested /run paths are normalized
+        res_nested = _run_install(
+            ["render", "prometheus-dropin"],
+            env=_base_env(
+                tmp_path, extra={"PROMETHEUS_TSDB_PATH": "/run/prometheus/tsdb/"}
+            ),
+        )
+        assert res_nested.returncode == 0
+        assert "RuntimeDirectory=prometheus/tsdb" in res_nested.stdout
+
+        # Non-/run paths, bare /run, unset, or traversal paths produce no drop-in
+        for path_val in ("", "/var/lib/prometheus/metrics2", "/run", "/run/../tmp"):
+            res_empty = _run_install(
+                ["render", "prometheus-dropin"],
+                env=_base_env(tmp_path, extra={"PROMETHEUS_TSDB_PATH": path_val}),
+            )
+            assert res_empty.returncode == 0
+            assert res_empty.stdout.strip() == ""
+
+        # Alertmanager default disables gossip cluster mesh for single-node boot reliability
+        am_def = _run_install(
+            ["render", "alertmanager-default"], env=_base_env(tmp_path)
+        )
+        assert am_def.returncode == 0
+        assert am_def.stdout.strip() == 'ARGS="--cluster.listen-address="'

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 from collections import Counter
 from collections.abc import Mapping, Sequence
 
@@ -25,6 +26,7 @@ from mlgate_core.scheduler import compute_blocked_gpu_pairs, select_best_fit_nod
 from mlgate_core.types import (
     Actor,
     ButtonSpec,
+    ClusterMetricsSnapshot,
     CoreConfig,
     DiscordMessage,
     Node,
@@ -286,6 +288,27 @@ async def _collect_cluster_storage_pools(
     return tuple(pools)
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
+async def _query_metrics_optional(
+    metrics: MetricsClient,
+    nodes: Sequence[Node],
+    running_vms: Sequence[Vm],
+    clock: Clock,
+) -> ClusterMetricsSnapshot:
+    """Query Prometheus best-effort, falling back to an empty snapshot on outage."""
+    if not nodes and not running_vms:
+        return ClusterMetricsSnapshot(collected_at=clock.now(), nodes={}, vms={})
+    try:
+        return await metrics.query_cluster_metrics(nodes, running_vms)
+    except Exception as exc:
+        _LOGGER.warning(
+            "Prometheus metrics query failed; continuing without metrics: %s", exc
+        )
+        return ClusterMetricsSnapshot(collected_at=clock.now(), nodes={}, vms={})
+
+
 def _summarize_vm_entries(
     entries: Sequence[VmStatusEntry],
 ) -> tuple[int, int, int, int, int, int]:
@@ -363,7 +386,6 @@ async def get_status_list(
     )
     all_live_vms = registry.list_vms()
     running_vms = [v for v in all_live_vms if v.state == "running"]
-    snapshot = await metrics.query_cluster_metrics(nodes, running_vms)
 
     queued_order = {
         v.id: idx
@@ -383,6 +405,8 @@ async def get_status_list(
     if is_mine:
         assert user is not None
         user_vms = [v for v in all_live_vms if v.user_id == user.id]
+        my_running_vms = [v for v in user_vms if v.state == "running"]
+        snapshot = await _query_metrics_optional(metrics, [], my_running_vms, clock)
         vm_disks = await _fetch_vm_disks_for_nodes(nodes, user_vms, hypervisor)
         my_vms = tuple(
             VmStatusEntry(
@@ -415,6 +439,7 @@ async def get_status_list(
         )
 
     if is_users:
+        snapshot = await _query_metrics_optional(metrics, nodes, [], clock)
         vm_disks = await _fetch_vm_disks_for_nodes(nodes, all_live_vms, hypervisor)
         storage_pools = await _collect_cluster_storage_pools(
             nodes, snapshot.nodes, hypervisor
@@ -505,6 +530,7 @@ async def get_status_list(
             total_queued_count=total_q,
         )
 
+    snapshot = await metrics.query_cluster_metrics(nodes, running_vms)
     users_by_id = {u.id: u.username for u in registry.list_users(include_deleted=True)}
     entries = _build_node_entries(
         nodes, all_live_vms, snapshot.nodes, snapshot.vms, users_by_id
