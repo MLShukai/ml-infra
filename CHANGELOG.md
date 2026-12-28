@@ -66,6 +66,11 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Preserved 1-hour backup schedule across daemon restarts and isolated 1-hour task failures (`src/mlgate_core/scheduler.py`, `src/mlgate_core/usecases/periodic.py`, `src/mlgate_adapters/daemon.py`, `src/mlgate_core/types.py`)**:
+
+  - Persisted `last_1h_run_at` in `bot_state` at the end of `run_1h_tasks` and added `compute_initial_tick_delay` so `SchedulerLoop` waits only the remaining interval (clamped to at least `interval_1m` to avoid firing before Discord startup completes) after service restarts instead of resetting back to a full 3600s, preventing `BackupStale` alerts during consecutive self-updates.
+  - Isolated exceptions in preceding `run_1h_tasks` steps (`process_due_deletions`, per-node `retire_node`, `rebuild_tailscale_acl`, `sync_prometheus_targets`) and `backup.run_backup()` itself (logging and recording into `Periodic1hResult.errors`, while still sending `#alerts` notifications on backup failure) so transient errors in one step no longer skip scheduled restic backups.
+
 - **Supported non-email Tailscale IdP login names (`@github` / `@passkey`) during `/register`, membership checks, and ACL sync (`src/mlgate_core/validation.py`, `src/mlgate_adapters/tailscale/client.py`, `src/mlgate_adapters/discord/modals.py`, `src/mlgate_core/render.py`)**:
 
   - Added `TAILSCALE_IDP_LOGIN_DOMAINS = frozenset({"github", "passkey"})` and `is_tailscale_idp_login` in `mlgate_core.validation`, allowing `validate_ts_email` to accept Tailscale GitHub/Passkey login names (e.g. `myxyy@github`) while continuing to reject malformed domains like `a@localhost` or `alice@gmail`.

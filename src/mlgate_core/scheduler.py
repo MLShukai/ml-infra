@@ -13,6 +13,7 @@ from mlgate_core.types import CoreConfig, Node, NodeGpuInfo, Vm, VmImage
 
 _MIN_VMID = 100
 _MAX_VMID = 8999
+LAST_1H_RUN_AT_KEY = "last_1h_run_at"
 
 
 @dataclass(frozen=True, slots=True)
@@ -454,6 +455,30 @@ def parse_iso_utc(raw: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
+def compute_initial_tick_delay(
+    *,
+    interval_s: float,
+    last_run_at: datetime | None,
+    now: datetime,
+    min_delay_s: float = 0.0,
+) -> float:
+    """Return initial delay in seconds before the next periodic run after startup.
+
+    Preserves the remaining schedule across daemon restarts: if ``last_run_at``
+    is missing or at least ``interval_s`` has already elapsed, return
+    ``min(interval_s, max(0.0, min_delay_s))``; if the clock moved backwards
+    (``elapsed_s < 0``), wait a full ``interval_s``; otherwise wait the
+    remaining interval clamped to ``[floor_s, interval_s]``.
+    """
+    floor_s = max(0.0, min(interval_s, min_delay_s))
+    if last_run_at is None:
+        return floor_s
+    elapsed_s = (now - last_run_at).total_seconds()
+    if elapsed_s < 0:
+        return interval_s
+    return max(floor_s, min(interval_s, interval_s - elapsed_s))
 
 
 def is_template_rebuild_due(

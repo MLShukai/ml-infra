@@ -14,6 +14,11 @@ from mlgate_adapters.config import AppSettings, EnvironmentName, load_settings
 from mlgate_adapters.discord import MlgateDiscordBot
 from mlgate_adapters.http_install import HttpInstallServer
 from mlgate_adapters.runtime import RuntimeContainer, build_runtime
+from mlgate_core.scheduler import (
+    LAST_1H_RUN_AT_KEY,
+    compute_initial_tick_delay,
+    parse_iso_utc,
+)
 from mlgate_core.types import (
     ChannelMessage,
     DiscordMessage,
@@ -229,9 +234,24 @@ class SchedulerLoop:
                     await task
             raise
 
+    def _initial_wait_interval(self, kind: TickKind, interval: float) -> float:
+        if kind != "1h":
+            return interval
+        last_run_at = parse_iso_utc(
+            self._runtime.registry.get_bot_state(LAST_1H_RUN_AT_KEY)
+        )
+        return compute_initial_tick_delay(
+            interval_s=interval,
+            last_run_at=last_run_at,
+            now=self._runtime.clock.now(),
+            min_delay_s=self._interval_1m,
+        )
+
     async def _run_ticker(self, kind: TickKind, interval: float) -> None:
+        wait_s = self._initial_wait_interval(kind, interval)
         while not self._stop_event.is_set():
-            await self._wait_interval(interval)
+            await self._wait_interval(wait_s)
+            wait_s = interval
             if self._stop_event.is_set():
                 break
             if (

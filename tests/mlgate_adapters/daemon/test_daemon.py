@@ -413,6 +413,112 @@ class TestSchedulerLoop:
         finally:
             await runtime.aclose()
 
+    async def test_1h_ticker_preserves_remaining_delay_across_restarts(
+        self, tmp_path: Path
+    ):
+        runtime, clock, _, _ = _make_runtime(tmp_path)
+        try:
+            # Simulate a 1h run recorded 45 minutes before restart: first wait
+            # should be the remaining 15 minutes (900s), then 3600s thereafter.
+            runtime.registry.set_bot_state(
+                "last_1h_run_at", (clock.now() - timedelta(minutes=45)).isoformat()
+            )
+            stop_event = asyncio.Event()
+            observed_1h_waits: list[float] = []
+
+            async def fake_sleep(seconds: float) -> None:
+                await asyncio.sleep(0)
+                if seconds in (60.0, 300.0, 7200.0):
+                    await stop_event.wait()
+                    return
+                observed_1h_waits.append(seconds)
+                if len(observed_1h_waits) >= 2:
+                    stop_event.set()
+                    return
+                clock.advance(timedelta(seconds=seconds))
+
+            scheduler = SchedulerLoop(
+                runtime,
+                interval_1m=60.0,
+                interval_5m=300.0,
+                interval_1h=3600.0,
+                interval_templates=7200.0,
+                stop_event=stop_event,
+                sleep_fn=fake_sleep,
+            )
+            await asyncio.wait_for(scheduler.run(), timeout=3.0)
+
+            assert observed_1h_waits == [900.0, 3600.0]
+            bk = runtime.backup_runner
+            assert isinstance(bk, _TrackableBackupRunner)
+            assert bk.runs == 1
+
+            # Simulate rapid restarts every 20 minutes (e.g. consecutive self-updates)
+            # after the backup above: the 3rd restart (at +60m) must run 1h backup
+            # after min_delay (60s) instead of resetting back to 3600s.
+            for expected_wait in (2400.0, 1200.0):
+                clock.advance(timedelta(minutes=20))
+                restart_stop = asyncio.Event()
+                waits: list[float] = []
+
+                async def capture_first_1h_wait(
+                    seconds: float,
+                    *,
+                    ev: asyncio.Event = restart_stop,
+                    buf: list[float] = waits,
+                ) -> None:
+                    await asyncio.sleep(0)
+                    if seconds in (60.0, 300.0, 7200.0):
+                        await ev.wait()
+                        return
+                    buf.append(seconds)
+                    ev.set()
+
+                restarted = SchedulerLoop(
+                    runtime,
+                    interval_1m=60.0,
+                    interval_5m=300.0,
+                    interval_1h=3600.0,
+                    interval_templates=7200.0,
+                    stop_event=restart_stop,
+                    sleep_fn=capture_first_1h_wait,
+                )
+                await asyncio.wait_for(restarted.run(), timeout=3.0)
+                assert waits == [expected_wait]
+                assert bk.runs == 1
+
+            # Advance another 25 minutes (total 65 minutes since last_1h_run_at):
+            # next restart must schedule 1h after min_delay_s (60s) and run backup
+            # before resuming the regular 3600s interval.
+            clock.advance(timedelta(minutes=25))
+            final_stop = asyncio.Event()
+            final_waits: list[float] = []
+
+            async def final_sleep(seconds: float) -> None:
+                await asyncio.sleep(0)
+                if seconds in (300.0, 7200.0):
+                    await final_stop.wait()
+                    return
+                final_waits.append(seconds)
+                if seconds == 3600.0:
+                    final_stop.set()
+
+            final_sched = SchedulerLoop(
+                runtime,
+                interval_1m=60.0,
+                interval_5m=300.0,
+                interval_1h=3600.0,
+                interval_templates=7200.0,
+                stop_event=final_stop,
+                sleep_fn=final_sleep,
+            )
+            await asyncio.wait_for(final_sched.run(), timeout=3.0)
+            assert 60.0 in final_waits
+            assert 3600.0 in final_waits
+            assert bk.runs == 2
+        finally:
+            await runtime.aclose()
+
     async def test_templates_tick_releases_mutation_lock_and_respects_auto_rebuild_flag(
         self, tmp_path: Path
     ):

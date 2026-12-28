@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import datetime
@@ -39,12 +40,15 @@ from mlgate_core.render import (
     render_self_updated,
 )
 from mlgate_core.scheduler import (
+    LAST_1H_RUN_AT_KEY,
     compute_blocked_gpu_pairs,
     is_template_rebuild_due,
     parse_iso_utc,
 )
 from mlgate_core.types import (
+    BackupResult,
     CoreConfig,
+    DueDeletionsResult,
     GpuPowerLimitEntry,
     Node,
     NodeStorageMetric,
@@ -86,6 +90,8 @@ from mlgate_core.usecases.status import sync_readme_channel, sync_status_board
 from mlgate_core.usecases.users import process_due_deletions
 from mlgate_core.usecases.vms import dispatch_queue
 from mlgate_core.validation import parse_setting_seconds, resolve_setting
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _decode_saved_limits(raw_json: str | None) -> dict[str, int] | None:
@@ -790,50 +796,88 @@ async def run_1h_tasks(
 ) -> Periodic1hResult:
     """Run 1-hour due deletions, retiring node completion, reconcile, and restic backup."""
     cfg = effective_config(config)
+    errors: list[str] = []
 
-    due_res = await process_due_deletions(
-        registry=registry,
-        hypervisor=hypervisor,
-        smb=smb,
-        tailscale=tailscale,
-        metrics=metrics,
-        notifier=notifier,
-        clock=clock,
-        config=cfg,
-    )
-
-    retried_retired = 0
-    for node in registry.list_nodes(states=frozenset({"retiring"})):
-        res = await retire_node(
-            node.name,
+    try:
+        due_res = await process_due_deletions(
             registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
             metrics=metrics,
             notifier=notifier,
             clock=clock,
             config=cfg,
         )
-        if res.completed:
-            retried_retired += 1
+    except Exception as exc:
+        _LOGGER.exception("1h periodic task failed during due deletions")
+        errors.append(f"due_deletions: {exc}")
+        due_res = DueDeletionsResult(processed=())
 
-    await rebuild_tailscale_acl(registry, tailscale, cfg)
-    await sync_prometheus_targets(registry, metrics)
+    retried_retired = 0
+    for node in registry.list_nodes(states=frozenset({"retiring"})):
+        try:
+            res = await retire_node(
+                node.name,
+                registry=registry,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=cfg,
+            )
+            if res.completed:
+                retried_retired += 1
+        except Exception as exc:
+            _LOGGER.exception("1h periodic task failed retiring node %s", node.name)
+            errors.append(f"retire_node({node.name}): {exc}")
+
+    try:
+        await rebuild_tailscale_acl(registry, tailscale, cfg)
+    except Exception as exc:
+        _LOGGER.exception("1h periodic task failed rebuilding Tailscale ACL")
+        errors.append(f"rebuild_tailscale_acl: {exc}")
+
+    try:
+        await sync_prometheus_targets(registry, metrics)
+    except Exception as exc:
+        _LOGGER.exception("1h periodic task failed syncing Prometheus targets")
+        errors.append(f"sync_prometheus_targets: {exc}")
+
     reconciled_vms = len(registry.list_vms(states=frozenset({"running"})))
 
-    backup_res = await backup.run_backup()
-    if not backup_res.local_ok or not backup_res.remote_ok:
-        await notifier.send(
-            Notification(
-                destination="channel:alerts",
-                kind="backup_failed",
-                message=render_backup_failed_alert(backup_res, env_tag=cfg.env_tag),
-            )
+    try:
+        backup_res = await backup.run_backup()
+    except Exception as exc:
+        _LOGGER.exception("1h periodic task failed running restic backup")
+        errors.append(f"backup: {exc}")
+        backup_res = BackupResult(
+            local_ok=False,
+            remote_ok=False,
+            local_error=str(exc),
+            remote_error=str(exc),
         )
+
+    if not backup_res.local_ok or not backup_res.remote_ok:
+        try:
+            await notifier.send(
+                Notification(
+                    destination="channel:alerts",
+                    kind="backup_failed",
+                    message=render_backup_failed_alert(backup_res, env_tag=cfg.env_tag),
+                )
+            )
+        except Exception as exc:
+            _LOGGER.exception("1h periodic task failed sending backup alert")
+            errors.append(f"backup_alert: {exc}")
+
+    registry.set_bot_state(LAST_1H_RUN_AT_KEY, clock.now().isoformat())
 
     return Periodic1hResult(
         due_deletions=due_res,
         retried_retired_nodes=retried_retired,
         reconciled_vms=reconciled_vms,
         backup=backup_res,
+        errors=tuple(errors),
     )
 
 
