@@ -7,7 +7,9 @@ import pytest
 
 from mlgate_core.errors import ValidationError
 from mlgate_core.machines import (
+    FlavorDef,
     MachinesConfig,
+    flavor_total_vram_gb,
     node_wants_gpu_unlock,
     normalize_mac,
     normalize_pci_address,
@@ -321,3 +323,27 @@ class TestMachinesParser:
         raw["nodes"][bad_node_name] = raw["nodes"].pop("gpu-01")
         with pytest.raises(ValidationError):
             parse_machines_data(raw)
+
+    def test_flavor_total_vram_gb_sums_single_multi_heterogeneous_and_unknown(self):
+        cfg = parse_machines_data(_valid_raw_machines())
+
+        assert flavor_total_vram_gb(cfg.flavors["4090-1"], cfg.gpu_types) == 24
+        assert flavor_total_vram_gb(cfg.flavors["4090-2"], cfg.gpu_types) == 48
+        assert flavor_total_vram_gb(cfg.flavors["radeon-set"], cfg.gpu_types) == 80
+
+        unknown_flavor = FlavorDef(
+            name="mystery-1",
+            gpus={"nonexistent-gpu": 2},
+            vcpus=8,
+            ram_gb=32,
+            disk_gb=100,
+        )
+        assert flavor_total_vram_gb(unknown_flavor, cfg.gpu_types) is None
+        empty_flavor = FlavorDef(
+            name="empty",
+            gpus={},
+            vcpus=4,
+            ram_gb=16,
+            disk_gb=50,
+        )
+        assert flavor_total_vram_gb(empty_flavor, cfg.gpu_types) is None

@@ -573,6 +573,7 @@ class TestDiscordUiGuardsAndPersistence:
                 for custom_id, expected_text in (
                     ("status:refresh:all:0", "ML クラスタ稼働状況"),
                     ("status:refresh:mine:0", "あなたの VM"),
+                    ("status:refresh:config:0", "現在のクラスタ設定"),
                     ("status:page:users:0", "全ユーザー VM・ディスク使用状況"),
                     ("status:detail:gpu-01", "gpu-01"),
                 ):
@@ -1498,6 +1499,134 @@ class TestTailscaleInviteGuardDiscord:
             assert alerts[0].kind == "user_command_error"
             assert alerts[0].message.content.startswith("🚨")
             assert "ExternalServiceError" in alerts[0].message.content
+        finally:
+            await bot.close()
+            runtime.close()
+
+
+class TestFlavorVramAndUserConfigViewDiscord:
+    async def test_request_and_start_flavor_autocomplete_show_total_vram(self):
+        runtime, clock, _ = _make_runtime()
+        bot = MlgateDiscordBot(runtime)
+        try:
+            alice_user = runtime.registry.create_user(
+                discord_id="11",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=False,
+                created_at=clock.now(),
+            )
+            runtime.registry.create_vm(
+                name="alice-1",
+                user_id=alice_user.id,
+                node="gpu-01",
+                vmid=101,
+                ip="192.168.249.10",
+                flavor="4090-1",
+                image="default",
+                state="stopped",
+                assigned_gpus=None,
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=None,
+                expires_at=None,
+                created_at=clock.now(),
+            )
+            alice = _member(11, "alice", user_role=True)
+
+            request_cmd = cast(Any, bot.tree.get_command("request"))
+            req_ac = request_cmd._params["flavor"].autocomplete
+            assert req_ac is not None
+            req_choices = await req_ac(_as_interaction(_FakeInteraction(alice)), "")
+            by_val = {c.value: c.name for c in req_choices}
+            assert by_val["4090-1"].startswith("4090-1 (VRAM 24GB,")
+            assert by_val["4090-2"].startswith("4090-2 (VRAM 48GB,")
+            assert by_val["radeon-set"].startswith("radeon-set (VRAM 80GB,")
+
+            # Filtering by VRAM size works
+            vram_filtered = await req_ac(
+                _as_interaction(_FakeInteraction(alice)), "80GB"
+            )
+            assert [c.value for c in vram_filtered] == ["radeon-set"]
+
+            start_cmd = cast(Any, bot.tree.get_command("start"))
+            start_ac = start_cmd._params["flavor"].autocomplete
+            assert start_ac is not None
+            ix_start = _FakeInteraction(alice, namespace=SimpleNamespace(vm="alice-1"))
+            start_choices = await start_ac(_as_interaction(ix_start), "")
+            start_by_val = {c.value: c.name for c in start_choices}
+            assert start_by_val["4090-1"].startswith("4090-1 (VRAM 24GB,")
+            assert start_by_val["4090-2"].startswith("4090-2 (VRAM 48GB,")
+            assert "radeon-set" not in start_by_val
+        finally:
+            await bot.close()
+            runtime.close()
+
+    async def test_status_config_command_autocomplete_and_persistent_board_button(self):
+        runtime, clock, _ = _make_runtime()
+        bot = MlgateDiscordBot(runtime)
+        try:
+            now = clock.now()
+            admin_user = runtime.registry.create_user(
+                discord_id="12",
+                username="admin",
+                uid=20001,
+                ts_email="admin@example.com",
+                is_admin=True,
+                created_at=now,
+            )
+            runtime.registry.create_user(
+                discord_id="11",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=False,
+                created_at=now,
+            )
+            runtime.registry.set_setting(
+                key="vm.max_per_user",
+                scope="*",
+                value="9",
+                updated_by=admin_user.id,
+                updated_at=now,
+            )
+            alice = _member(11, "alice", user_role=True, admin_role=False)
+
+            status_cmd = cast(Any, bot.tree.get_command("status"))
+            target_ac = status_cmd._params["target"].autocomplete
+            assert target_ac is not None
+            ac_choices = await target_ac(_as_interaction(_FakeInteraction(alice)), "")
+            assert "config" in [c.value for c in ac_choices]
+
+            # Regular user invokes /status config
+            ix_cmd = _FakeInteraction(alice)
+            await status_cmd.callback(_as_interaction(ix_cmd), "config")
+            assert ix_cmd.last_payload()["ephemeral"] is True
+            cmd_text = _payload_text(ix_cmd.last_payload())
+            assert "現在のクラスタ設定" in cmd_text
+            assert "vm.max_per_user" in cmd_text
+            assert "`9`" in cmd_text
+
+            # Persistent board view (as registered on bot restart with message=None) has board:config button
+            persistent_view = StatusBoardView(runtime)
+            assert persistent_view.is_persistent() is True
+            cfg_btn = next(
+                b
+                for b in persistent_view.children
+                if isinstance(b, discord.ui.Button) and b.custom_id == "board:config"
+            )
+            ix_btn = _FakeInteraction(alice)
+            await cfg_btn.callback(_as_interaction(ix_btn))
+            assert ix_btn.response.defer_calls == [(True, True)]
+            assert ix_btn.last_payload()["ephemeral"] is True
+            assert "`9`" in _payload_text(ix_btn.last_payload())
+
+            # Role-less user is rejected on board:config button
+            stranger = _FakeInteraction(_member(10, "stranger", user_role=False))
+            await cfg_btn.callback(_as_interaction(stranger))
+            assert stranger.last_payload()["ephemeral"] is True
+            assert "❌" in _payload_text(stranger.last_payload())
         finally:
             await bot.close()
             runtime.close()

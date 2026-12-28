@@ -396,7 +396,7 @@ async def _handle_status_select(
 
 class StatusRefreshButton(
     discord.ui.DynamicItem[discord.ui.Button[discord.ui.View]],
-    template=r"^status:(?:(?:refresh|page):(?:all|mine|users):\d+|detail:.+)$",
+    template=r"^status:(?:(?:refresh|page):(?:all|mine|users|config):\d+|detail:.+)$",
 ):
     """Dynamic button for ephemeral ``/status`` refresh, pagination, and node detail."""
 
@@ -615,8 +615,13 @@ class StatusRefreshView(discord.ui.View):
         await _handle_view_error(self._runtime, interaction, error)
 
 
-async def _reply_board_mine(
-    runtime: RuntimeContainer, interaction: discord.Interaction
+async def _reply_board_status_list(
+    runtime: RuntimeContainer,
+    interaction: discord.Interaction,
+    *,
+    selector: str,
+    command_label: str,
+    error_prefix: str,
 ) -> None:
     if not interaction.response.is_done():
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -624,11 +629,11 @@ async def _reply_board_mine(
     try:
         result = await get_status_list(
             actor,
-            "mine",
+            selector,
             registry=runtime.registry,
             metrics=runtime.metrics,
             clock=runtime.clock,
-            hypervisor=runtime.hypervisor,
+            hypervisor=runtime.hypervisor if selector == "mine" else None,
             tailscale=runtime.tailscale,
             notifier=runtime.notifier,
             config=runtime.core_config,
@@ -641,22 +646,22 @@ async def _reply_board_mine(
             )
         finally:
             await notify_user_command_error(
-                runtime, interaction, exc, command="#status (自分の VM)"
+                runtime, interaction, exc, command=command_label
             )
         return
     except Exception as exc:
-        _LOGGER.exception("Board mine query failed")
+        _LOGGER.exception("Board %s query failed", selector)
         try:
             await send_interaction_message(
                 interaction,
                 render_error(
-                    f"VM 一覧の取得に失敗しました: {exc}",
+                    f"{error_prefix}: {exc}",
                     env_tag=runtime.settings.env_tag,
                 ),
             )
         finally:
             await notify_user_command_error(
-                runtime, interaction, exc, command="#status (自分の VM)"
+                runtime, interaction, exc, command=command_label
             )
         return
 
@@ -797,7 +802,15 @@ class StatusBoardView(discord.ui.View):
                 row=0,
                 handler=self._handle_mine,
             )
+            config_btn: discord.ui.Button[discord.ui.View] = _CallbackButton(
+                label="現在の設定",
+                custom_id="board:config",
+                style=discord.ButtonStyle.secondary,
+                row=0,
+                handler=self._handle_config,
+            )
             self.add_item(mine_btn)
+            self.add_item(config_btn)
             self.add_item(StatusBoardDetailSelect(runtime, page=0, row=1))
             return
 
@@ -880,10 +893,27 @@ class StatusBoardView(discord.ui.View):
     ) -> Callable[[discord.Interaction], Awaitable[None]] | None:
         if spec.custom_id == "board:mine":
             return self._handle_mine
+        if spec.custom_id == "board:config":
+            return self._handle_config
         return None
 
     async def _handle_mine(self, interaction: discord.Interaction) -> None:
-        await _reply_board_mine(self._runtime, interaction)
+        await _reply_board_status_list(
+            self._runtime,
+            interaction,
+            selector="mine",
+            command_label="#status (自分の VM)",
+            error_prefix="VM 一覧の取得に失敗しました",
+        )
+
+    async def _handle_config(self, interaction: discord.Interaction) -> None:
+        await _reply_board_status_list(
+            self._runtime,
+            interaction,
+            selector="config",
+            command_label="#status (現在の設定)",
+            error_prefix="設定の取得に失敗しました",
+        )
 
     @override
     async def on_error(

@@ -676,3 +676,52 @@ class TestCliMutationLock:
             assert "alice" in out_ok
         finally:
             harness.runtime.close()
+
+    def test_status_config_cli_readable_by_regular_user_in_human_and_json(
+        self, tmp_path: Path
+    ):
+        harness = _make_harness(tmp_path)
+        try:
+            code_reg, _, err_reg = _run_cli(
+                [
+                    "--as",
+                    "1001",
+                    "register",
+                    "--username",
+                    "alice",
+                    "--email",
+                    "alice@example.com",
+                    "--key",
+                    _KEY_1,
+                ],
+                harness,
+            )
+            assert code_reg == 0 and err_reg == ""
+
+            code_set, _, err_set = _run_cli(
+                ["--admin", "config", "set", "vm.max_per_user", "7"],
+                harness,
+            )
+            assert code_set == 0 and err_set == ""
+
+            code_h, out_h, err_h = _run_cli(
+                ["--as", "1001", "status", "config"],
+                harness,
+            )
+            assert code_h == 0 and err_h == ""
+            assert "現在のクラスタ設定" in out_h
+            assert "vm.max_per_user" in out_h
+            assert "7" in out_h
+
+            code_j, out_j, err_j = _run_cli(
+                ["--as", "1001", "--json", "status", "config"],
+                harness,
+            )
+            assert code_j == 0 and err_j == ""
+            payload = cast(dict[str, object], json.loads(out_j))
+            assert payload["ok"] is True
+            res = cast(dict[str, object], payload["result"])
+            assert res["mode"] == "config"
+            assert res["vm_limit"] == 7
+        finally:
+            harness.runtime.close()

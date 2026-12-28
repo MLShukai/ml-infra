@@ -836,9 +836,9 @@ class QueueSummaryEntry:
 
 @dataclass(frozen=True, slots=True)
 class StatusListResult:
-    """Result returned by ``get_status_list`` for cluster, ``mine``, or ``users``."""
+    """Result returned by ``get_status_list`` for cluster, ``mine``, ``users``, or ``config``."""
 
-    mode: Literal["cluster", "mine", "users"]
+    mode: Literal["cluster", "mine", "users", "config"]
     entries: tuple[NodeStatusEntry, ...]
     collected_at: datetime
     tailnet: str
@@ -846,6 +846,7 @@ class StatusListResult:
     vm_limit: int = 5
     queue_items: tuple[QueueSummaryEntry, ...] = ()
     available_flavors: tuple[str, ...] = ()
+    available_flavor_vram_gb: dict[str, int] = field(default_factory=dict[str, int])
     page: int = 0
     total_pages: int = 1
     user_summaries: tuple[UserStatusSummary, ...] = ()
@@ -856,6 +857,8 @@ class StatusListResult:
     total_running_count: int = 0
     total_stopped_count: int = 0
     total_queued_count: int = 0
+    config_items: tuple["ResolvedSetting", ...] = ()
+    config_overrides: tuple[SettingRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -875,6 +878,7 @@ class StatusDetailResult:
     used_ram_gb: int
     total_ram_gb: int
     collected_at: datetime
+    allow_flavor_vram_gb: dict[str, int] = field(default_factory=dict[str, int])
 
 
 @dataclass(frozen=True, slots=True)

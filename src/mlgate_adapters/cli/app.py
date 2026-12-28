@@ -409,7 +409,7 @@ def _build_parser() -> argparse.ArgumentParser:
     stat_p = subparsers.add_parser(
         "status",
         parents=[gp],
-        help="Show cluster, own VM ('mine'), all users ('users', admin), or node status.",
+        help="Show cluster, own VM ('mine'), cluster settings ('config'), all users ('users', admin), or node status.",
     )
     stat_p.add_argument("target", nargs="?", default="all")
     stat_p.add_argument("--page", type=int, default=0)
@@ -866,7 +866,7 @@ async def _dispatch_async(
 
     if cmd == "status":
         target = cast(str, args.target).strip() or "all"
-        if target.lower() in {"all", "mine", "users"}:
+        if target.lower() in {"all", "mine", "users", "config"}:
             list_st = await get_status_list(
                 actor,
                 target,

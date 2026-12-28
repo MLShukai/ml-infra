@@ -61,7 +61,9 @@ from mlgate_core.types import (
     RebuildNodeTemplatesResult,
     RenameVmResult,
     RequestVmResult,
+    ResolvedSetting,
     SelectMenuSpec,
+    SettingRecord,
     SshKey,
     StartVmResult,
     StatusDetailResult,
@@ -196,7 +198,8 @@ class TestRenderStatusContracts:
             entries,
             now,
             queue_items=queue_items,
-            available_flavors=("radeon-set",),
+            available_flavors=("radeon-set", "4060-2"),
+            available_flavor_vram_gb={"radeon-set": 80, "4060-2": 16},
             page=0,
             total_pages=1,
             env_tag=env_tag,
@@ -211,6 +214,12 @@ class TestRenderStatusContracts:
         assert "[rtx-4060×2 空き 0/1 (セット枠)]" in desc
         assert "12分前から応答なし" in desc
         assert "予約待ち: rtx4090 (1件: @bob 4090-2)" in desc
+        assert (
+            "利用可能な枠 (Flavor): radeon-set (VRAM 80GB), 4060-2 (VRAM 16GB)" in desc
+        )
+        board_btn_ids = [c.custom_id for c in board.components[0].components]
+        assert "board:mine" in board_btn_ids
+        assert "board:config" in board_btn_ids
         footer = board.embeds[0].footer or ""
         if env_tag:
             assert footer.endswith(env_tag)
@@ -225,19 +234,23 @@ class TestRenderStatusContracts:
                 tailnet="test.example.ts.net",
                 queue_items=queue_items,
                 available_flavors=("radeon-set",),
+                available_flavor_vram_gb={"radeon-set": 80},
                 page=0,
                 total_pages=2,
             ),
             env_tag=env_tag,
         )
         assert list_msg.ephemeral is True
+        assert "radeon-set (VRAM 80GB)" in (list_msg.embeds[0].description or "")
         assert list_msg.components[0].components[0].custom_id == "status:refresh:all:0"
         sel = list_msg.components[1].components[0]
         assert isinstance(sel, SelectMenuSpec) and sel.custom_id == "status:select"
 
         detail = render_status_detail(
             StatusDetailResult(
-                node=make_node("gpu-01", gpus={"rtx4090": 2}),
+                node=make_node(
+                    "gpu-01", gpus={"rtx4090": 2}, allow_flavors=("4090-2",)
+                ),
                 metrics=NodeHostMetrics(
                     "gpu-01",
                     True,
@@ -263,11 +276,16 @@ class TestRenderStatusContracts:
                 used_ram_gb=32,
                 total_ram_gb=128,
                 collected_at=now,
+                allow_flavor_vram_gb={"4090-2": 48},
             ),
             env_tag=env_tag,
         )
         assert detail.ephemeral is True
         assert detail.components[0].components[0].custom_id == "status:detail:gpu-01"
+        node_info_field = next(
+            f for f in detail.embeds[0].fields if f.name == "ノード情報"
+        )
+        assert "4090-2 (VRAM 48GB)" in node_info_field.value
 
     def test_status_mine_and_users_render_disk_usage_and_pagination(
         self, clock: FakeClock
@@ -426,6 +444,55 @@ class TestRenderStatusContracts:
         )
         for msg in (board, cluster, mine, users, detail):
             assert msg.embeds[0].footer == expected_footer
+
+    @pytest.mark.parametrize("env_tag", ["", "[test]"])
+    def test_status_config_renders_effective_settings_overrides_and_refresh(
+        self, clock: FakeClock, env_tag: str
+    ):
+        now = clock.now()
+        msg = render_status_list(
+            StatusListResult(
+                mode="config",
+                entries=(),
+                collected_at=now,
+                tailnet="test.example.ts.net",
+                vm_limit=8,
+                config_items=(
+                    ResolvedSetting("vm.max_per_user", "8", "5", "*"),
+                    ResolvedSetting("request.min_duration", "1h", "1h", "default"),
+                    ResolvedSetting("request.default_duration", "1d", "1d", "default"),
+                    ResolvedSetting("request.max_duration", "14d", "14d", "default"),
+                    ResolvedSetting("notify.expiring_before", "1h", "1h", "default"),
+                    ResolvedSetting("keys.max_per_user", "10", "10", "default"),
+                ),
+                config_overrides=(
+                    SettingRecord(
+                        key="request.max_duration",
+                        scope="flavor:4090-2",
+                        value="7d",
+                        updated_by=1,
+                        updated_at=now,
+                    ),
+                ),
+            ),
+            env_tag=env_tag,
+        )
+        assert msg.ephemeral is True
+        assert msg.suppress_mentions is True
+        assert msg.embeds[0].title == "現在のクラスタ設定"
+        desc = msg.embeds[0].description or ""
+        assert "vm.max_per_user" in desc
+        assert "`8`" in desc
+        assert "既定: `5`" in desc
+        assert "flavor:4090-2" in desc
+        assert "`7d`" in desc
+        assert msg.components[0].components[0].custom_id == "status:refresh:config:0"
+        footer = msg.embeds[0].footer or ""
+        assert "21:00 JST" in footer
+        if env_tag:
+            assert footer.endswith(env_tag)
+        else:
+            assert "[test]" not in footer
 
 
 class TestRenderJstTimestamps:
