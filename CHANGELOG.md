@@ -43,6 +43,7 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Changed
 
+- Updated `pve-3070` in `machines.yaml` from 7 to 8 `rtx-3070` GPUs and removed the `3070-7` flavor.
 - **Aligned input validations across core, Discord, and provisioning scripts with actual technical limits (`src/mlgate_core/validation.py`, `src/mlgate_core/machines.py`, `src/mlgate_adapters/discord/modals.py`, `provision/`)**:
   - Expanded VM names (`VM_NAME_RE`, `normalize_vm_name`) from arbitrary 3–41 / 1–31 char caps to the full RFC 1123 / Proxmox VE single DNS label limit (1–63 chars, requiring alphanumeric start/end so trailing hyphens no longer fail at the Proxmox API), and normalized uppercase and `_` to `-` in user-supplied slugs (e.g. `g_s_n` → `<user>-g-s-n`, `My_Exp` → `<user>-my-exp`); removed redundant `VM_SLUG_RE` alias.
   - Expanded POSIX/SMB usernames (`USERNAME_RE`, `RegisterModal`, `mlgate-guest-init.sh`, `mlgate-desktop-init.sh`, `provision/smb_container/entrypoint.sh`) from 2–21 chars to the Linux `useradd`/`utmp` limit of 1–32 chars (`^[a-z][a-z0-9_-]{0,31}$`).
