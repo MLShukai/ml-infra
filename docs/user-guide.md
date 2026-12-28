@@ -187,49 +187,117 @@ ______________________________________________________________________
 
 *ホスト PC で個人用や他組織の Tailnet を繋ぎっぱなしにしたい場合向けの任意オプションです。*
 
-リポジトリ直下の [`compose.tailscale-proxy.yaml`](../compose.tailscale-proxy.yaml) を使い、**Docker コンテナ側だけで `ML Infra` に参加してローカル WireGuard（`127.0.0.1:51820/udp`）経由で `192.168.200.0/22` のみ転送**します。`ping`・SSH・VSCode・RDP・Moonlight すべて通常どおり固定 IP で繋がり、個人 Tailnet の経路とは競合しません。
+リポジトリ直下の [`compose.tailscale-proxy.yaml`](../compose.tailscale-proxy.yaml) を使い、**Docker コンテナの中だけで `ML Infra` に参加し、ローカルの WireGuard（`127.0.0.1:51820/udp`）経由で `192.168.200.0/22` 宛ての通信だけ転送**します。ホスト側の個人 Tailnet を切り替えることなく、`ping`・SSH・VSCode・RDP・Moonlight のすべてが固定 IP のまま利用できます。
 
-<details>
-<summary>事前準備（OS 別 Docker / WireGuard 導入）</summary>
+![Docker + WireGuard ゲートウェイの仕組み](images/wireguard-overview.svg)
 
-`just` を入れると短縮コマンドが使えます。
+### ステップ 1: 必要なツールをインストールする（*初回のみ*）
 
-- **macOS**: [Docker Desktop](https://www.docker.com/products/docker-desktop/)（または [OrbStack](https://orbstack.dev/)）＋ App Store の [WireGuard](https://apps.apple.com/app/wireguard/id1451685025)（GUI・`sudo` 不要）または `brew install wireguard-tools`、`brew install just`（任意）
-- **Windows**: [Docker Desktop](https://www.docker.com/products/docker-desktop/)（WSL2）＋ [Git for Windows](https://gitforwindows.org/) ＋ Python 3.12+ ＋ [WireGuard for Windows](https://www.wireguard.com/install/)（`winget install WireGuard.WireGuard`）、`winget install Casey.Just`（任意）
-- **Linux**: Docker Engine + Compose プラグイン ＋ `wireguard-tools`（Debian/Ubuntu: `sudo apt install -y wireguard-tools`、Fedora: `dnf`、Arch: `pacman`）
+お使いの OS に合わせて、**Docker**・**WireGuard**・**`uv`**・**`just`** の 4 つを準備します。
 
-</details>
+1. **Docker**
 
-1. **ゲートウェイを起動する**
+   - **Windows / macOS**: [Docker 公式ドキュメント](https://docs.docker.com) から **Docker Desktop** をインストールして起動しておきます（*macOS は [OrbStack](https://orbstack.dev/) でも動作します*）。
+   - **Linux**: [Docker Engine 公式インストール手順](https://docs.docker.com/engine/install/) に従い、Docker Engine と Compose プラグインを導入します。
 
-   ```bash
-   just ts-up
-   # just がない場合: python3 provision/tailscale_proxy/proxy_ctl.py up（Windows は python）
-   ```
+2. **WireGuard**
 
-   *初回のみコンソールに `https://login.tailscale.com/...` が表示されます。タグ付き Auth Key は使わず、自分のアカウントで **`ML Infra`** を選択してログインしてください（2 回目以降は認証が永続化され即起動します）。*
+   - [WireGuard 公式インストールページ](https://www.wireguard.com/install/) からお使いの OS 向けパッケージを導入します。
+   - **Windows**: 公式インストーラ（GUI アプリ）を導入します。
+   - **macOS**: App Store の公式 WireGuard アプリ（GUI・`sudo` 不要）が簡単です（*CLI 派は `brew install wireguard-tools bash`*）。
+   - **Linux**: `wireguard-tools` を導入します（例: Ubuntu / Debian は `sudo apt install -y wireguard-tools`、Fedora は `sudo dnf install -y wireguard-tools`、Arch は `sudo pacman -S wireguard-tools`）。
 
-2. **ホストの WireGuard トンネルを ON にする**
+3. **`uv` と `just`**
 
-   - **macOS / Windows（GUI）**: 初回のみ `artifacts/ml-infra-wg.conf` を **「ファイルからトンネルをインポート」** してトグルを **ON** にします。
-   - **Linux / macOS（CLI）**: `just ts-wg-up`
-
-3. **疎通確認・接続する**
+   - [uv 公式インストール手順](https://docs.astral.sh/uv/getting-started/installation/) に従い `uv` を導入します（*`uv` が Python も自動で用意するため、別途 Python を入れなくて構いません*）。
+   - 続けて `uv` 経由で `just` をインストールします。
 
    ```bash
-   ping -c 2 10.200.200.1     # Docker ゲートウェイ確認
-   ssh alice@192.168.201.12   # 自分の VM へ接続
+   uv tool install rust-just
    ```
+
+   > *`uv` や `just` を入れた直後にコマンドが見つからない場合は、ターミナルを開き直すか `uv tool update-shell` を実行してください。*
+
+4. **（Windows のみ）Git for Windows**
+
+   - リポジトリの取得と `just` の実行に [Git for Windows](https://gitforwindows.org/) が必要です（既定のインストール先で構いません）。
+
+### ステップ 2: リポジトリを取得してゲートウェイを起動する
+
+ターミナル（Windows は PowerShell または Git Bash）を開き、**Docker が起動していること**を確認してから以下を実行します。
+
+```bash
+git clone https://github.com/MLShukai/ml-infra.git
+cd ml-infra
+uv run just ts-up
+```
+
+- **初回のみ**ターミナルに `https://login.tailscale.com/...` のログイン URL が表示されます。ブラウザで開き、自分のアカウントで **`ML Infra`** Tailnet を選択してログインしてください（*2 回目以降は認証情報が Docker ボリュームに保存され、自動で接続されます*）。
+- 接続が完了すると、リポジトリ内の **`artifacts/ml-infra-wg.conf`** が自動生成されます。
+
+### ステップ 3: `artifacts/ml-infra-wg.conf` をインポートして接続する
+
+生成された **`artifacts/ml-infra-wg.conf`** を WireGuard に読み込ませます（*インポートは初回のみ*）。
+
+#### Windows
+
+1. **WireGuard** アプリを起動します。
+2. 左下の **「トンネルのインポート」**（英語 UI: *Import tunnel(s) from file*）をクリックし、`ml-infra\artifacts\ml-infra-wg.conf` を選択します（*初回のみ*）。
+3. 一覧に **`ml-infra-wg`** が追加されたら、右側の **「有効化」**（*Activate*）をクリックします。
+4. 状態が緑色の **「有効」** になり、**「直近のハンドシェイク」** と送受信データが表示されれば接続完了です。
+
+![Windows 版 WireGuard のインポートと有効化手順](images/wireguard-windows.svg)
+
+#### macOS
+
+1. **WireGuard** アプリを起動します。
+2. 左下の **`+`** → **「ファイルからトンネルをインポート...」**（`⌘O`）を選び、`ml-infra/artifacts/ml-infra-wg.conf` を選択します（*初回のみ*）。
+3. **`ml-infra-wg`** を選び **「有効化」** をクリックします（*初回に macOS の VPN 構成追加ダイアログが出たら **「許可」** を選択*）。
+4. 状態が緑色の **「有効」** になり、`エンドポイント: 127.0.0.1:51820` と **「直近のハンドシェイク」** が表示されれば接続完了です。
+
+![macOS 版 WireGuard のインポートと接続完了画面](images/wireguard-macos.jpg)
+
+> *CLI で切り替えたい場合は、`brew install wireguard-tools bash` の後に `uv run just ts-wg-up` / `uv run just ts-wg-down` も使えます。*
+
+#### Linux
+
+1. `ml-infra` ディレクトリで以下を実行します（`sudo` パスワードが求められます）。
+
+   ```bash
+   uv run just ts-wg-up
+   ```
+
+2. `artifacts/ml-infra-wg.conf` が自動で `wg-quick` に適用され、`192.168.200.0/22` 宛ての経路だけが追加されます。
+
+![Linux ターミナルでの起動・接続・疎通確認の流れ](images/wireguard-linux.svg)
+
+> *GUI で管理したい場合は、デスクトップ環境のネットワーク設定（Ubuntu なら **設定 → ネットワーク → VPN の `+` → ファイルからインポート**）から `artifacts/ml-infra-wg.conf` を読み込むこともできます。*
+
+### ステップ 4: 疎通確認と接続する
+
+ゲートウェイ（`10.200.200.1`）へ `ping` が返れば準備完了です。そのまま自分の GPU VM の固定 IP へ接続できます。
+
+```bash
+# macOS / Linux
+ping -c 2 10.200.200.1
+# Windows（PowerShell / コマンドプロンプト）
+ping -n 2 10.200.200.1
+
+# 自分の VM へ接続
+ssh alice@192.168.201.12
+```
+
+> *2 回目以降は `artifacts/ml-infra-wg.conf` の再インポートは不要です。コンテナが動いていれば WireGuard を有効化するだけ、コンテナを止めていた場合は `uv run just ts-up` のあとに WireGuard を有効化するだけで繋がります。*
 
 <details>
 <summary>状態確認・停止・環境変数のカスタマイズ</summary>
 
 ```bash
-just ts-status     # Tailscale + WireGuard の状態確認
-just ts-logs       # ゲートウェイログ確認
-just ts-wg-down    # トンネル停止（GUI はトグル OFF）
-just ts-down       # コンテナ停止（認証と鍵は保持）
-just ts-down -v    # 認証と鍵を初期化（次回 GUI 再インポート必要）
+uv run just ts-status     # Tailscale + WireGuard の状態確認
+uv run just ts-logs       # ゲートウェイログ確認
+uv run just ts-wg-down    # トンネル停止（GUI は「無効化」をクリック）
+uv run just ts-down       # コンテナ停止（認証と鍵は保持）
+uv run just ts-down -v    # 認証と鍵を初期化（次回 GUI 再インポート必要）
 ```
 
 | 環境変数               | 既定値        | 用途                                       |
@@ -260,7 +328,7 @@ ______________________________________________________________________
 
 - **`192.168.201.x` にタイムアウトする**
   - *方法 A*: Tailscale アプリが **`ML Infra`** に切り替わっているか確認してください。
-  - *方法 B*: `just ts-status` と WireGuard トンネル ON、`ping 10.200.200.1` を確認してください。
+  - *方法 B*: `uv run just ts-status` と WireGuard トンネル ON、`ping 10.200.200.1` を確認してください。
   - **`/status mine`** で対象 VM が `running` か確認してください（`stopped` なら `/start` で再開）。
 - **`Permission denied (publickey)` が出る**
   - **`/key list`** で公開鍵の登録を確認し、なければ **`/key add`** で追加してください（`ssh -i ~/.ssh/id_ed25519 ...` で鍵明示も有効）。

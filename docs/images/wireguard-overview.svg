@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 310" width="920" height="310" role="img" aria-label="Docker と WireGuard を使って個人 Tailnet を維持したまま ML Infra へ接続する構成図">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#16a34a"/>
+    </marker>
+    <style>
+      .title { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; fill: #0f172a; }
+      .label { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; fill: #1e293b; }
+      .sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; fill: #475569; }
+      .mono { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #0f172a; }
+      .badge { font: 700 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; fill: #ffffff; }
+      .edge-blue { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; fill: #1d4ed8; }
+      .edge-green { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; fill: #15803d; }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="920" height="310" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Host PC outer container -->
+  <rect x="20" y="18" width="625" height="274" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="36" y="42" class="title">あなたの PC（Windows / macOS / Linux）</text>
+
+  <!-- User apps box -->
+  <rect x="38" y="96" width="166" height="114" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="121" y="124" text-anchor="middle" class="label">開発ツール</text>
+  <text x="121" y="148" text-anchor="middle" class="sub">SSH / VSCode</text>
+  <text x="121" y="168" text-anchor="middle" class="sub">RDP / Moonlight</text>
+  <text x="121" y="188" text-anchor="middle" class="sub">ブラウザ / ping</text>
+
+  <!-- Top path: Personal Tailscale -->
+  <path d="M 204 124 L 248 124 L 248 92 L 322 92" fill="none" stroke="#3b82f6" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+  <text x="260" y="82" class="edge-blue">通常の通信</text>
+
+  <rect x="328" y="60" width="290" height="64" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="473" y="84" text-anchor="middle" class="label" fill="#1e3a8a">個人 / 他組織の Tailscale（ホスト側）</text>
+  <text x="473" y="106" text-anchor="middle" class="sub">そのまま接続を維持（Switch 不要）</text>
+
+  <path d="M 618 92 L 694 92" fill="none" stroke="#3b82f6" stroke-width="2.2" marker-end="url(#arrow-blue)"/>
+
+  <rect x="700" y="60" width="198" height="64" rx="8" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/>
+  <text x="799" y="86" text-anchor="middle" class="label" fill="#1e40af">個人・他組織の機器</text>
+  <text x="799" y="106" text-anchor="middle" class="sub">影響を受けずに利用可能</text>
+
+  <!-- Bottom path: WireGuard -> Docker ts-proxy -> ML Infra -->
+  <path d="M 204 182 L 248 182 L 248 214 L 272 214" fill="none" stroke="#16a34a" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+  <text x="208" y="236" class="edge-green">192.168.200.0/22 のみ</text>
+
+  <!-- WireGuard client box -->
+  <rect x="278" y="166" width="154" height="96" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.8"/>
+  <rect x="290" y="154" width="74" height="20" rx="10" fill="#16a34a"/>
+  <text x="327" y="168" text-anchor="middle" class="badge">WireGuard</text>
+  <text x="355" y="196" text-anchor="middle" class="mono">ml-infra-wg</text>
+  <text x="355" y="218" text-anchor="middle" class="sub">10.200.200.2/32</text>
+  <text x="355" y="238" text-anchor="middle" class="sub">artifacts/*.conf</text>
+
+  <!-- Arrow WG -> Docker -->
+  <path d="M 432 214 L 464 214" fill="none" stroke="#16a34a" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+  <text x="448" y="203" text-anchor="middle" class="mono" style="font-size:10px">127.0.0.1</text>
+  <text x="448" y="230" text-anchor="middle" class="mono" style="font-size:10px">:51820</text>
+
+  <!-- Docker container box -->
+  <rect x="470" y="166" width="154" height="96" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.8"/>
+  <rect x="482" y="154" width="64" height="20" rx="10" fill="#0284c7"/>
+  <text x="514" y="168" text-anchor="middle" class="badge">Docker</text>
+  <text x="547" y="196" text-anchor="middle" class="mono">ts-proxy</text>
+  <text x="547" y="218" text-anchor="middle" class="sub">コンテナ内だけで</text>
+  <text x="547" y="238" text-anchor="middle" class="sub">ML Infra に参加</text>
+
+  <!-- Arrow Docker -> ML Infra -->
+  <path d="M 624 214 L 694 214" fill="none" stroke="#16a34a" stroke-width="2.5" marker-end="url(#arrow-green)"/>
+  <text x="659" y="203" text-anchor="middle" class="edge-green">Tailscale</text>
+
+  <!-- ML Infra GPU VM box -->
+  <rect x="700" y="166" width="198" height="96" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="1.8"/>
+  <text x="799" y="194" text-anchor="middle" class="label" fill="#14532d">ML Infra GPU VM</text>
+  <text x="799" y="218" text-anchor="middle" class="mono" fill="#14532d">192.168.201.x</text>
+  <text x="799" y="240" text-anchor="middle" class="sub">固定 IP でそのまま接続</text>
+</svg>
