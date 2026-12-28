@@ -102,6 +102,7 @@ def _write_textfile_atomic(textfile_path: Path, timestamps: dict[str, int]) -> N
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, textfile_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)

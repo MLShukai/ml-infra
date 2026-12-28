@@ -1,5 +1,6 @@
 """Tests for ``ResticBackupRunner``."""
 
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -102,6 +103,7 @@ class TestResticBackupRunner:
             f'mlgate_backup_last_success_timestamp_seconds{{target="remote"}} {ts}'
             in prom_text
         )
+        assert stat.S_IMODE(textfile.stat().st_mode) == 0o644
         assert list(textfile.parent.glob("*.tmp")) == []
 
     async def test_preserves_previous_remote_timestamp_when_remote_fails(

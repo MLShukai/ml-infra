@@ -64,6 +64,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Set `0644` permissions on `mlgate_backup.prom` textfile output (`src/mlgate_adapters/git/backup.py`)**:
+
+  - Added `os.chmod(tmp_path, 0o644)` before `os.replace` in `_write_textfile_atomic` so `tempfile.mkstemp`'s default `0600` mode no longer prevents `prometheus-node-exporter` (`User=prometheus`) from reading `mlgate_backup_last_success_timestamp_seconds` and triggering `node_textfile_scrape_error=1`.
+
 - **Ensured Prometheus/Alertmanager survive reboots and made `/status mine` / `/status users` resilient to Prometheus outages (`install.sh`, `src/mlgate_adapters/prometheus/client.py`, `src/mlgate_core/usecases/status.py`)**:
 
   - Updated `install.sh` (`stage_monitoring`, `render prometheus-dropin`) to write `/etc/systemd/system/prometheus.service.d/ml-gate.conf` with `RuntimeDirectory=<subpath>` and `RuntimeDirectoryPreserve=yes` whenever `PROMETHEUS_TSDB_PATH` resides under `/run/` (and remove stale drop-ins otherwise), fixing post-reboot Prometheus startup panics (`open /run/prometheus-tsdb/queries.active: no such file or directory`).
