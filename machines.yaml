@@ -35,6 +35,17 @@ nodes:
     mac: "10:ff:e0:35:7b:6a"
     install_disk: "/dev/disk/by-id/nvme-CT1000P3PSSD8_24084784867B"
     gpus: { rtx-4060: 1 }
+  pve-4060-dual:
+    ip: 192.168.200.102
+    mac: "cc:28:aa:3b:80:7e"
+    install_disk: "/dev/disk/by-id/nvme-CT1000P3PSSD8_2408478490A0"
+    extra_pools:
+      hdd:
+        device: "/dev/disk/by-id/ata-WDC_WD101EFBX-68B0AN0_VH137M7M"
+        kind: lvmthin
+        vm_quota_gb: 8500
+    gpus: { rtx-4060: 2 }
+    desktop_display_pci: "0000:05:00.0" # PCIe x4 slot card used for desktop display (0000:01:00.0 is primary)
   # Example node entries (uncomment and fill real MAC / disk IDs when onboarding):
   # pve-4060-a:
   #   ip: 192.168.200.21
