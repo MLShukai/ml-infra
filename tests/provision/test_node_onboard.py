@@ -11,6 +11,7 @@ from typing import Literal
 
 import pytest
 
+from mlgate_adapters.proxmox.tokens import PveNodeToken, PveTokenStore
 from mlgate_core.errors import ExternalServiceError, StateError
 from mlgate_core.machines import (
     ExtraPoolDef,
@@ -19,9 +20,10 @@ from mlgate_core.machines import (
     GpuTypeDef,
     NodeDef,
 )
-from mlgate_core.types import Node, NodeGpuInfo, NodeInventory
+from mlgate_core.types import CoreConfig, Node, NodeGpuInfo, NodeInventory
 from provision.node_onboard import (
     LvmThinLayout,
+    ProxmoxNodeProvisioner,
     SshResult,
     TemplateSpec,
     allocate_template_vmid,
@@ -597,6 +599,249 @@ class TestVfioAndGpuUnlockLogic:
         assert runner.boot_responses == []
         assert runner.sys_states == []
         assert runner.pvesh_calls == 1
+
+    async def test_wait_for_node_recovery_waits_for_external_api_and_reports_last_error(
+        self,
+    ):
+        class _ReadySshRunner:
+            def __init__(self) -> None:
+                self.pvesh_calls = 0
+
+            async def run(
+                self, command: str, *, input_data: str | None = None
+            ) -> SshResult:
+                _ = input_data
+                if "boot_id" in command:
+                    return SshResult(exit_status=0, stdout="new-boot-uuid\n", stderr="")
+                if "is-system-running" in command:
+                    return SshResult(exit_status=0, stdout="running\n", stderr="")
+                if command.startswith("pvesh get "):
+                    self.pvesh_calls += 1
+                    return SshResult(exit_status=0, stdout="{}", stderr="")
+                raise AssertionError(f"Unexpected command: {command}")
+
+        async def _no_sleep(_s: float) -> None:
+            return None
+
+        node = Node(
+            name="pve-test",
+            ip="192.168.250.25",
+            mac="aa:bb:cc:dd:ee:05",
+            state="onboarding",
+            install_locked=True,
+            maintenance=False,
+            onboard_step="vfio",
+            inventory=None,
+            templates_rev=None,
+        )
+
+        # Even after pvesh succeeds locally, wait until external HTTPS API responds.
+        attempts = 0
+
+        async def _flaky_api_check() -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise ExternalServiceError(
+                    "Proxmox API GET /nodes/pve-test/status failed: All connection attempts failed"
+                )
+
+        runner = _ReadySshRunner()
+        await wait_for_node_recovery(
+            runner,
+            node,
+            previous_boot_id="old-boot-uuid",
+            api_ready_check=_flaky_api_check,
+            sleep_fn=_no_sleep,
+            poll_interval_s=1.0,
+            timeout_s=30.0,
+        )
+        assert attempts == 3
+        assert runner.pvesh_calls == 3
+
+        # Timeout preserves the last external API error for operator diagnostics.
+        async def _always_refused() -> None:
+            raise ExternalServiceError(
+                "Proxmox API GET /nodes/pve-test/status failed: All connection attempts failed"
+            )
+
+        with pytest.raises(ExternalServiceError) as exc_info:
+            await wait_for_node_recovery(
+                _ReadySshRunner(),
+                node,
+                previous_boot_id="old-boot-uuid",
+                api_ready_check=_always_refused,
+                sleep_fn=_no_sleep,
+                poll_interval_s=1.0,
+                timeout_s=2.0,
+            )
+        assert "Timed out" in str(exc_info.value)
+        assert "All connection attempts failed" in str(exc_info.value)
+
+    async def test_onboard_waits_for_hypervisor_api_after_reboot_and_allows_mgmt_icmp(
+        self, tmp_path: Path
+    ):
+        class _FakeOnboardingHypervisor:
+            def __init__(self, inv: NodeInventory) -> None:
+                self._inv = inv
+                self.probe_calls = 0
+
+            async def probe_node_inventory(
+                self,
+                node: Node,
+                *,
+                pci_devices: tuple[str, ...] = (),
+                desktop_display_pci: str | None = None,
+                gpu_types: dict[str, GpuTypeDef] | None = None,
+            ) -> NodeInventory:
+                _ = (node, pci_devices, desktop_display_pci, gpu_types)
+                self.probe_calls += 1
+                if self.probe_calls <= 2:
+                    raise ExternalServiceError(
+                        "Proxmox API GET /nodes/pve-test/status failed: All connection attempts failed"
+                    )
+                return self._inv
+
+        class _MinimalOnboardRunner:
+            def __init__(self) -> None:
+                self.rebooted = False
+                self.written_files: dict[str, str] = {}
+
+            async def run(
+                self, command: str, *, input_data: str | None = None
+            ) -> SshResult:
+                if input_data is not None and 'mv -f "$tmp" ' in command:
+                    dest = command.rsplit('mv -f "$tmp" ', 1)[1].strip().strip("'")
+                    self.written_files[dest] = input_data
+                    return SshResult(exit_status=0, stdout="", stderr="")
+                if "pveum user token list" in command:
+                    return SshResult(
+                        exit_status=0, stdout='[{"tokenid":"ml-gate"}]', stderr=""
+                    )
+                if command == "cat /etc/os-release":
+                    return SshResult(
+                        exit_status=0, stdout="VERSION_CODENAME=bookworm\n", stderr=""
+                    )
+                if command == "cat /proc/cpuinfo":
+                    return SshResult(
+                        exit_status=0, stdout="vendor_id : AuthenticAMD\n", stderr=""
+                    )
+                if command == "lspci -Dnn":
+                    return SshResult(
+                        exit_status=0,
+                        stdout=(
+                            "0000:01:00.0 VGA compatible controller [0300]: "
+                            "NVIDIA Corporation GA104 [GeForce RTX 3070] [10de:2484]\n"
+                        ),
+                        stderr="",
+                    )
+                if "cat /etc/kernel/cmdline" in command:
+                    return SshResult(
+                        exit_status=0,
+                        stdout="root=ZFS=rpool/ROOT/pve-1 boot=zfs\n",
+                        stderr="",
+                    )
+                if "cat /etc/modules" in command or "cat /etc/modprobe.d/" in command:
+                    return SshResult(exit_status=1, stdout="", stderr="")
+                if "systemctl reboot" in command:
+                    self.rebooted = True
+                    return SshResult(exit_status=0, stdout="", stderr="")
+                if "boot_id" in command:
+                    boot = "boot-after\n" if self.rebooted else "boot-before\n"
+                    return SshResult(exit_status=0, stdout=boot, stderr="")
+                if "is-system-running" in command:
+                    return SshResult(exit_status=0, stdout="running\n", stderr="")
+                if command.startswith("pvesh get "):
+                    return SshResult(exit_status=0, stdout="{}", stderr="")
+                if command.startswith("qm config 9001"):
+                    return SshResult(
+                        exit_status=0,
+                        stdout="template: 1\nname: tpl-debian-nvidia-default\n",
+                        stderr="",
+                    )
+                if command.startswith("qm config 9002"):
+                    return SshResult(
+                        exit_status=0,
+                        stdout="template: 1\nname: tpl-debian-nvidia-desktop\n",
+                        stderr="",
+                    )
+                if command == "qm list":
+                    return SshResult(
+                        exit_status=0, stdout="VMID NAME STATUS\n", stderr=""
+                    )
+                return SshResult(exit_status=0, stdout="", stderr="")
+
+        async def _no_sleep(_s: float) -> None:
+            return None
+
+        node = Node(
+            name="pve-test",
+            ip="192.168.250.25",
+            mac="aa:bb:cc:dd:ee:05",
+            state="onboarding",
+            install_locked=True,
+            maintenance=False,
+            onboard_step="starting",
+            inventory=None,
+            templates_rev=None,
+            gpus={"rtx-3070": 1},
+        )
+        node_def = NodeDef(
+            name="pve-test",
+            ip="192.168.250.25",
+            mac="aa:bb:cc:dd:ee:05",
+            install_disk="/dev/disk/by-id/nvme-os",
+            gpus={"rtx-3070": 1},
+        )
+        gpu_types = {
+            "rtx-3070": GpuTypeDef(
+                name="rtx-3070", vendor="nvidia", vram_gb=8, gpu_unlock=False
+            )
+        }
+        flavors = {
+            "3070-1": FlavorDef(
+                name="3070-1", gpus={"rtx-3070": 1}, vcpus=8, ram_gb=8, disk_gb=120
+            )
+        }
+        expected_inv = NodeInventory(
+            cpu_cores=16,
+            ram_gb=64,
+            gpus=(NodeGpuInfo("gpu-0", "rtx-3070", "0000:01:00.0", 10, 8),),
+            iommu_isolated=True,
+        )
+        token_store = PveTokenStore(tmp_path / "pve-tokens.json")
+        token_store.set(
+            "pve-test",
+            PveNodeToken(token_id="ml-gate@pam!ml-gate", secret="test-secret-value"),
+        )
+        fake_hv = _FakeOnboardingHypervisor(expected_inv)
+        runner = _MinimalOnboardRunner()
+        core_cfg = CoreConfig(
+            ml_gate_ip="192.168.250.2",
+            corp_subnet_cidr="192.168.251.0/24",
+            vm_subnet_cidr="192.168.250.0/22",
+        )
+        provisioner = ProxmoxNodeProvisioner(
+            hypervisor=fake_hv,  # type: ignore[arg-type]  # Minimal onboarding Hypervisor stub
+            token_store=token_store,
+            core_config=core_cfg,
+            ssh_runner_factory=lambda _n: runner,
+            sleep_fn=_no_sleep,
+            reboot_poll_interval_s=1.0,
+            reboot_timeout_s=30.0,
+            smoke_poll_interval_s=0.1,
+        )
+
+        inv = await provisioner.onboard_node(node, node_def, gpu_types, flavors)
+        assert inv == expected_inv
+        assert runner.rebooted is True
+        # 2 failed recovery probes + 1 successful recovery probe + 1 Step 4 inventory probe
+        assert fake_hv.probe_calls == 4
+
+        host_fw = runner.written_files["/etc/pve/nodes/pve-test/host.fw"]
+        assert "IN ACCEPT -source 192.168.250.2 -p icmp" in host_fw
+        assert "IN ACCEPT -source 192.168.251.0/24 -p icmp" in host_fw
+        assert "192.168.250.0/22" not in host_fw
 
 
 class TestInventoryValidationAndTemplates:

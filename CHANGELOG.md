@@ -64,6 +64,11 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Waited for external Proxmox HTTPS API readiness after VFIO reboot and allowed management ICMP in node `host.fw` (`provision/node_onboard/onboard.py`)**:
+
+  - Extended `wait_for_node_recovery` with an optional `api_ready_check` callback (and real-time elapsed guard alongside `slept`) and wired `ProxmoxNodeProvisioner._wait_for_node_recovery` to probe `self._hypervisor.probe_node_inventory(node)` until `pveproxy` (`:8006`) actually responds, preventing immediate `All connection attempts failed` failures in Step 4 (`inventory`) when `pvesh` succeeds before `pveproxy` finishes binding.
+  - Added `IN ACCEPT -p icmp` rules for `ml_gate_ip` and `corp_subnet_cidr` in `_render_host_fw` so management hosts can `ping` Proxmox nodes while keeping tenant VM traffic blocked by default.
+
 - **Prevented Windows Git CRLF checkouts from breaking `just ts-up` WireGuard gateway startup (`.gitattributes`, `.pre-commit-config.yaml`, `provision/tailscale_proxy/`, `docs/user-guide.md`)**:
 
   - Added `.gitattributes` (`* text=auto eol=lf` and explicit `eol=lf` for `*.sh`, `justfile`, and `Dockerfile*`) and configured `mixed-line-ending --fix=lf` in `.pre-commit-config.yaml` so Windows clones with `core.autocrlf=true` preserve LF line endings.
