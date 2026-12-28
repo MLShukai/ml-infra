@@ -2,6 +2,7 @@
 
 import threading
 from datetime import timedelta
+from typing import override
 
 from mlgate_core.machines import parse_machines_data
 from mlgate_core.ports import Registry
@@ -1160,6 +1161,99 @@ class TestPeriodic5mAnd1hTasks:
         assert res.retried_retired_nodes == 1
         assert registry.get_node("gpu-ret").state == "retired"  # type: ignore[union-attr]
         assert backup.runs == 1
+        assert res.errors == ()
+        assert registry.get_bot_state("last_1h_run_at") == now.isoformat()
+        assert any(
+            n.destination == "channel:alerts" and n.kind == "backup_failed"
+            for n in notifier.sent
+        )
+
+    async def test_1h_runs_backup_even_when_preceding_steps_fail(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        notifier: FakeNotifier,
+        backup: FakeBackupRunner,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        class _FailingTailscale(FakeTailscaleClient):
+            @override
+            async def sync_acl(
+                self,
+                admin_emails,
+                user_vm_ips,
+                *,
+                vm_subnet_cidr,
+                infra_cidr,
+            ):
+                raise RuntimeError("tailscale api 503")
+
+        class _FailingMetrics(FakeMetricsClient):
+            @override
+            async def sync_targets(self, nodes, running_vms):
+                raise RuntimeError("prometheus reload failed")
+
+        now = clock.now()
+        registry.upsert_node(make_node("gpu-01", state="active"))
+
+        res = await run_1h_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=_FailingTailscale(),
+            metrics=_FailingMetrics(clock),
+            notifier=notifier,
+            backup=backup,
+            clock=clock,
+            config=core_config,
+        )
+
+        assert backup.runs == 1
+        assert res.backup == BackupResult(local_ok=True, remote_ok=True)
+        assert len(res.errors) == 2
+        assert any("tailscale api 503" in err for err in res.errors)
+        assert any("prometheus reload failed" in err for err in res.errors)
+        assert registry.get_bot_state("last_1h_run_at") == now.isoformat()
+
+    async def test_1h_handles_backup_exception_and_sends_alert(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        class _ExplodingBackup(FakeBackupRunner):
+            @override
+            async def run_backup(self) -> BackupResult:
+                self.runs += 1
+                raise RuntimeError("sqlite snapshot disk full")
+
+        now = clock.now()
+        exploding = _ExplodingBackup()
+        res = await run_1h_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            backup=exploding,
+            clock=clock,
+            config=core_config,
+        )
+
+        assert exploding.runs == 1
+        assert res.backup is not None
+        assert res.backup.local_ok is False
+        assert res.backup.remote_ok is False
+        assert any("sqlite snapshot disk full" in err for err in res.errors)
+        assert registry.get_bot_state("last_1h_run_at") == now.isoformat()
         assert any(
             n.destination == "channel:alerts" and n.kind == "backup_failed"
             for n in notifier.sent

@@ -1175,3 +1175,4 @@ class Periodic1hResult:
     retried_retired_nodes: int = 0
     reconciled_vms: int = 0
     backup: BackupResult | None = None
+    errors: tuple[str, ...] = ()

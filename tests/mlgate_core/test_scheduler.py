@@ -12,6 +12,7 @@ from mlgate_core.scheduler import (
     allocate_vmid,
     build_vm_firewall_rules,
     compute_blocked_gpu_pairs,
+    compute_initial_tick_delay,
     is_template_rebuild_due,
     plan_queue_dispatch,
     plan_vm_passthrough_gpus,
@@ -619,4 +620,39 @@ class TestDesktopDisplayGpuPlanAndExclusion:
                 image="desktop",
             )
             is not None
+        )
+
+
+class TestComputeInitialTickDelay:
+    @pytest.mark.parametrize(
+        ("elapsed_s", "interval_s", "min_delay_s", "expected_s"),
+        [
+            (None, 3600.0, 60.0, 60.0),
+            (None, 3600.0, 0.0, 0.0),
+            (0.0, 3600.0, 60.0, 3600.0),
+            (2700.0, 3600.0, 60.0, 900.0),
+            (3570.0, 3600.0, 60.0, 60.0),
+            (3600.0, 3600.0, 60.0, 60.0),
+            (7200.0, 3600.0, 60.0, 60.0),
+            (-120.0, 3600.0, 60.0, 3600.0),
+            (None, 10.0, 60.0, 10.0),
+        ],
+    )
+    def test_computes_remaining_delay_across_restarts(
+        self,
+        elapsed_s: float | None,
+        interval_s: float,
+        min_delay_s: float,
+        expected_s: float,
+    ):
+        now = datetime(2026, 12, 28, 15, 0, 0, tzinfo=UTC)
+        last_run_at = None if elapsed_s is None else now - timedelta(seconds=elapsed_s)
+        assert (
+            compute_initial_tick_delay(
+                interval_s=interval_s,
+                last_run_at=last_run_at,
+                now=now,
+                min_delay_s=min_delay_s,
+            )
+            == expected_s
         )
