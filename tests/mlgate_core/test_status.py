@@ -164,7 +164,9 @@ class TestStatusUseCases:
         by_name = {e.node.name: e for e in cluster.entries}
         assert by_name["gpu-01"].visual_status == "partial"
         assert by_name["gpu-01"].free_gpus == {"rtx4090": 1}
+        assert by_name["gpu-01"].set_flavor_gpus is None
         assert by_name["amd-set"].visual_status == "free"
+        assert by_name["amd-set"].set_flavor_gpus == {"radeon-pro": 1, "mi100": 1}
         # Queue has bob-q wanting 4090-2 (blocks rtx4090 on gpu-01), so only radeon-set is available
         assert cluster.available_flavors == ("radeon-set",)
         assert len(cluster.queue_items) == 1

@@ -822,6 +822,7 @@ class NodeStatusEntry:
     queued_start_count: int = 0
     free_gpus: dict[str, int] = field(default_factory=dict[str, int])
     total_gpus: dict[str, int] = field(default_factory=dict[str, int])
+    set_flavor_gpus: dict[str, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)

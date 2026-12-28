@@ -170,6 +170,21 @@ def _format_collected_time(dt: datetime) -> str:
 def _format_gpu_quota_bracket(entry: NodeStatusEntry) -> str:
     if not entry.total_gpus:
         return "[GPU なし]"
+    if entry.set_flavor_gpus:
+        positive_reqs = [
+            (gt, need) for gt, need in entry.set_flavor_gpus.items() if need > 0
+        ]
+        if positive_reqs:
+            total_slots = min(
+                entry.total_gpus.get(gt, 0) // need for gt, need in positive_reqs
+            )
+            free_slots = min(
+                entry.free_gpus.get(gt, 0) // need for gt, need in positive_reqs
+            )
+            label = " + ".join(
+                f"{gt}×{need}" if need > 1 else gt for gt, need in sorted(positive_reqs)
+            )
+            return f"[{label} 空き {free_slots}/{total_slots} (セット枠)]"
     if len(entry.total_gpus) == 1:
         gt, total = next(iter(entry.total_gpus.items()))
         free = entry.free_gpus.get(gt, 0)

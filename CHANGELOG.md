@@ -64,6 +64,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Displayed slot capacity instead of raw GPU count for single set-flavor nodes on `/status` and `#status` (`src/mlgate_core/types.py`, `src/mlgate_core/usecases/status.py`, `src/mlgate_core/render.py`)**:
+
+  - Added `NodeStatusEntry.set_flavor_gpus` resolved from `machines.yaml` when a node restricts leases to a single multi-GPU flavor (such as `pve-4060-dual` with `allow_flavors: [4060-2]`), so `_format_gpu_quota_bracket` renders `[rtx-4060×2 空き 1/1 (セット枠)]` (and `0/1` when occupied) instead of `空き 2/2`.
+
 - **Set `0644` permissions on `mlgate_backup.prom` textfile output (`src/mlgate_adapters/git/backup.py`)**:
 
   - Added `os.chmod(tmp_path, 0o644)` before `os.replace` in `_write_textfile_atomic` so `tempfile.mkstemp`'s default `0600` mode no longer prevents `prometheus-node-exporter` (`User=prometheus`) from reading `mlgate_backup_last_success_timestamp_seconds` and triggering `node_textfile_scrape_error=1`.
