@@ -101,9 +101,9 @@ async def _ensure_tailscale_member_confirmed(
 
     raise TailscaleInvitePendingError(
         "Tailscale（ML 専用 Tailnet）への参加（招待の承諾）が完了していないため、このコマンドは実行できません。\n"
-        f"先に登録メールアドレス（`{user.ts_email}`）宛ての招待から Tailnet への参加を完了してください"
-        "（招待メールが届いていない場合は管理者へご連絡ください）。\n"
-        "メールアドレスを修正する場合は `/register` を実行してください。",
+        f"先に登録アカウント（`{user.ts_email}`）で招待から Tailnet への参加を完了してください"
+        "（招待メールや招待リンクが届いていない場合は管理者へご連絡ください）。\n"
+        "Tailscale アカウントを修正する場合は `/register` を実行してください。",
         username=user.username,
         discord_id=user.discord_id,
         ts_email=user.ts_email,

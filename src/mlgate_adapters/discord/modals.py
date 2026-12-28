@@ -47,8 +47,8 @@ class RegisterModal(discord.ui.Modal, title="利用者登録 (/register)"):
             required=default_username is None,
         )
         self.ts_email: discord.ui.TextInput[Self] = discord.ui.TextInput(
-            label="Tailscale メールアドレス",
-            placeholder="alice@example.com",
+            label="Tailscale アカウント（メール / @github 等）",
+            placeholder="alice@example.com / username@github",
             default=default_ts_email,
             required=True,
         )

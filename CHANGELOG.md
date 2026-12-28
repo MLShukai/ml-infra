@@ -64,6 +64,11 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Supported non-email Tailscale IdP login names (`@github` / `@passkey`) during `/register`, membership checks, and ACL sync (`src/mlgate_core/validation.py`, `src/mlgate_adapters/tailscale/client.py`, `src/mlgate_adapters/discord/modals.py`, `src/mlgate_core/render.py`)**:
+
+  - Added `TAILSCALE_IDP_LOGIN_DOMAINS = frozenset({"github", "passkey"})` and `is_tailscale_idp_login` in `mlgate_core.validation`, allowing `validate_ts_email` to accept Tailscale GitHub/Passkey login names (e.g. `myxyy@github`) while continuing to reject malformed domains like `a@localhost` or `alice@gmail`.
+  - Updated `HttpxTailscaleClient.invite_user` to skip `POST /user-invites` and return `manual_invite_required=True` immediately for non-member `@github`/`@passkey` logins, and updated `#admin` manual-invite notices and `/register` UI guidance to instruct sharing an invite link.
+
 - **Displayed slot capacity instead of raw GPU count for single set-flavor nodes on `/status` and `#status` (`src/mlgate_core/types.py`, `src/mlgate_core/usecases/status.py`, `src/mlgate_core/render.py`)**:
 
   - Added `NodeStatusEntry.set_flavor_gpus` resolved from `machines.yaml` when a node restricts leases to a single multi-GPU flavor (such as `pve-4060-dual` with `allow_flavors: [4060-2]`), so `_format_gpu_quota_bracket` renders `[rtx-4060×2 空き 1/1 (セット枠)]` (and `0/1` when occupied) instead of `空き 2/2`.

@@ -8,13 +8,13 @@ Discord から専用 GPU VM を借りて、SSH・VSCode・リモートデスク�
 ### 最短スタート（初回〜接続）
 
 1. 手元で **SSH 公開鍵**・**Tailscale** を用意し、このサーバーの **DM 受信を ON** にします。
-2. **`/register`** で *ユーザー名・SSH 公開鍵・Tailscale メール* を登録します。
+2. **`/register`** で *ユーザー名・SSH 公開鍵・Tailscale アカウント*（メール、または GitHub 連携なら `username@github`）を登録します。
 3. 届いた招待から **`ML Infra`** に参加し、Tailscale アプリで **`ML Infra`** に切り替えます。
 4. **`#status`** で空きを確認 → **`/request flavor:4060-1 duration:1d`** → 届いた固定 IP へ **`ssh <ユーザー名>@<固定IP>`** で接続します。
 
 ### コマンド早見表
 
-- **`/register`** : 初回登録・Tailscale メール変更
+- **`/register`** : 初回登録・Tailscale アカウント変更
 - **`/status [mine | <ノード名>]`** : 空き状況・自分の VM/容量一覧・ノード詳細（*管理者は `users` で全体確認*）
 - **`/request <flavor> [duration] [image] [name]`** : GPU VM 作成（*満杯時は自動予約、`image:desktop` で GUI*）
 - **`/shutdown <vm>`** : 環境と固定 IP を残して GPU 返却（*期限切れ時は自動実行*）

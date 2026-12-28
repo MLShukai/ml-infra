@@ -165,12 +165,12 @@ CREATE TABLE events (
 
 ### `/register`
 
-- **入力**（モーダル）: ユーザー名（`^[a-z][a-z0-9_-]{0,31}$`）、SSH 公開鍵（1 本以上）、Tailscale のメールアドレス
+- **入力**（モーダル）: ユーザー名（`^[a-z][a-z0-9_-]{0,31}$`）、SSH 公開鍵（1 本以上）、Tailscale アカウント（通常のメールアドレス、または GitHub／Passkey 連携時の `<user>@github`・`<user>@passkey`）
 - **初回**:
   1. 入力を検証し、一意な `uid`（20000〜59999）を採番して `users` と `ssh_keys` に登録する
   2. `ml-smb` 上に同じ `uid:uid` の Linux/Samba ユーザー（ランダム生成 SMB シークレット）と個人フォルダ `/srv/ml/users/<username>`（`0700`）を自動作成する（§9）
-  3. ML 専用 Tailnet に未参加のメールアドレスであればメンバー招待を送る
-- **2 回目以降**: Tailscale メールアドレスの更新のみ行う
+  3. ML 専用 Tailnet に未参加のアカウントであればメンバー招待を送る（`@github`・`@passkey` 等の非メール形式や OAuth 非対応時は手動招待フォールバックとして `#admin` へ通知する）
+- **2 回目以降**: Tailscale アカウントの更新のみ行う
 
 ### `/key add` ／ `/key remove <鍵>` ／ `/key list`
 

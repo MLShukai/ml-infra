@@ -59,6 +59,9 @@ ALLOWED_SSH_KEY_TYPES: frozenset[str] = frozenset(
     }
 )
 
+# Non-email Tailscale IdP login suffixes (e.g. ``username@github``, ``username@passkey``).
+TAILSCALE_IDP_LOGIN_DOMAINS: frozenset[str] = frozenset({"github", "passkey"})
+
 _UNIT_SECONDS: dict[str, int] = {
     "s": 1,
     "m": 60,
@@ -168,17 +171,36 @@ def validate_username(username: str, *, admin_user: str = "gop") -> str:
     return cleaned
 
 
+def is_tailscale_idp_login(login_name: str) -> bool:
+    """Return whether ``login_name`` uses a non-email Tailscale IdP suffix (e.g. ``@github``)."""
+    local, sep, domain = login_name.strip().partition("@")
+    return bool(local) and sep == "@" and domain.lower() in TAILSCALE_IDP_LOGIN_DOMAINS
+
+
 def validate_ts_email(email: str) -> str:
-    """Validate Tailscale invitation email address."""
+    """Validate Tailscale login name (email address or ``@github`` / ``@passkey``)."""
     cleaned = email.strip()
     if not cleaned or any(ch.isspace() for ch in cleaned):
-        raise ValidationError("Tailscale のメールアドレスが不正です")
+        raise ValidationError("Tailscale のアカウント（メールアドレス等）が不正です")
     parts = cleaned.split("@")
-    if len(parts) != 2 or not parts[0] or "." not in parts[1]:
-        raise ValidationError("Tailscale のメールアドレスの形式が正しくありません")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValidationError(
+            "Tailscale のアカウント形式が正しくありません"
+            "（メールアドレス、または `username@github` / `username@passkey` を指定してください）"
+        )
     domain = parts[1]
-    if domain.startswith(".") or domain.endswith(".") or ".." in domain:
-        raise ValidationError("Tailscale のメールアドレスのドメインが不正です")
+    if domain.lower() in TAILSCALE_IDP_LOGIN_DOMAINS:
+        return cleaned
+    if (
+        "." not in domain
+        or domain.startswith(".")
+        or domain.endswith(".")
+        or ".." in domain
+    ):
+        raise ValidationError(
+            "Tailscale のアカウントのドメインが不正です"
+            "（メールアドレス、または `username@github` / `username@passkey` を指定してください）"
+        )
     return cleaned
 
 

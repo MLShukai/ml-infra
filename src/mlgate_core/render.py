@@ -53,6 +53,7 @@ from mlgate_core.types import (
     VmStatusEntry,
     WipeExtraPoolResult,
 )
+from mlgate_core.validation import is_tailscale_idp_login
 
 STATUS_PAGE_SIZE = 20
 USERS_PAGE_SIZE = 10
@@ -802,12 +803,12 @@ def render_register_reply(
     if result.is_update:
         msg = (
             f"登録情報を更新しました（ユーザー名: `{result.user.username}`, "
-            f"Tailscale メール: `{result.user.ts_email}`）。"
+            f"Tailscale: `{result.user.ts_email}`）。"
         )
         if result.ts_email_changed:
             if result.ts_already_member:
                 msg += (
-                    "\n新しいメールアドレスはすでに ML 専用 Tailnet に参加済みのため、"
+                    "\n新しい Tailscale アカウントはすでに ML 専用 Tailnet に参加済みのため、"
                     "ACL を更新しました。"
                 )
             elif result.ts_manual_invite_required:
@@ -826,7 +827,7 @@ def render_register_reply(
         elif result.ts_manual_invite_required:
             ts_line = (
                 "Tailscale への自動招待が利用できないため、管理者が Tailscale 管理画面から"
-                "招待メールを送信するまでお待ちください。"
+                "招待（メールまたは招待リンク）を共有するまでお待ちください。"
             )
         else:
             ts_line = (
@@ -835,7 +836,7 @@ def render_register_reply(
 
         lines = [
             f"利用者登録が完了しました（ユーザー名: `{result.user.username}`, "
-            f"UID: `{result.user.uid}`, Tailscale メール: `{result.user.ts_email}`）。",
+            f"UID: `{result.user.uid}`, Tailscale: `{result.user.ts_email}`）。",
             ts_line,
         ]
         for kr in result.key_results:
@@ -863,17 +864,24 @@ def render_admin_user_registered(
     is_email_update: bool = False,
     env_tag: str = "",
 ) -> DiscordMessage:
-    """Render ``#admin`` audit message for registration or email update."""
-    prefix = "📧 Tailscale メール変更" if is_email_update else "🆕 新規利用者登録"
+    """Render ``#admin`` audit message for registration or Tailscale account update."""
+    prefix = "📧 Tailscale アカウント変更" if is_email_update else "🆕 新規利用者登録"
     content = (
         f"{prefix}: `{user.username}` (<@{user.discord_id}>, "
         f"UID: `{user.uid}`, Tailscale: `{user.ts_email}`)"
     )
     if manual_invite_required:
-        content += (
-            "\n⚠️ Tailscale 自動招待が利用できません。Tailscale 管理画面の "
-            f"**Users → Invite external users** から `{user.ts_email}` を手動招待してください。"
-        )
+        if is_tailscale_idp_login(user.ts_email):
+            content += (
+                f"\n⚠️ 非メール形式の Tailscale アカウント（`{user.ts_email}`）のため自動招待できません。"
+                "Tailscale 管理画面の **Users → Invite external users** で招待リンクを発行し、"
+                "本人に共有してください。"
+            )
+        else:
+            content += (
+                "\n⚠️ Tailscale 自動招待が利用できません。Tailscale 管理画面の "
+                f"**Users → Invite external users** から `{user.ts_email}` を手動招待してください。"
+            )
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
@@ -2040,8 +2048,8 @@ def render_tailscale_invite_pending_alert(
     lines = [
         f"⚠️ Tailscale 招待未完了のユーザーがコマンドを実行しました: `{safe_cmd}`",
         f"- 実行者: `@{safe_user}` (<@{safe_id}>, Discord ID: `{safe_id}`)",
-        f"- Tailscale メール: `{safe_email}`",
-        "- 対応: Tailscale 管理画面の **Users → Invite external users** で招待済みか確認するか、本人に招待メールからの参加完了を案内してください。",
+        f"- Tailscale アカウント: `{safe_email}`",
+        "- 対応: Tailscale 管理画面の **Users → Invite external users** で招待済みか確認するか、本人に招待（メールまたは招待リンク）からの参加完了を案内してください。",
     ]
     return _apply_env_tag(
         DiscordMessage(
