@@ -207,6 +207,10 @@ def _render_host_fw(config: CoreConfig) -> str:
             f"IN ACCEPT -source {config.ml_gate_ip} -p tcp -dport 22 "
             "-log nolog # ml-gate SSH"
         ),
+        (
+            f"IN ACCEPT -source {config.ml_gate_ip} -p icmp "
+            "-log nolog # ml-gate ICMP ping"
+        ),
     ]
     if config.corp_subnet_cidr.strip():
         rules.extend(
@@ -218,6 +222,10 @@ def _render_host_fw(config: CoreConfig) -> str:
                 (
                     f"IN ACCEPT -source {config.corp_subnet_cidr} -p tcp -dport 22 "
                     "-log nolog # Admin corporate SSH"
+                ),
+                (
+                    f"IN ACCEPT -source {config.corp_subnet_cidr} -p icmp "
+                    "-log nolog # Admin corporate ICMP ping"
                 ),
             ]
         )
@@ -241,6 +249,7 @@ async def wait_for_node_recovery(
     node: Node,
     *,
     previous_boot_id: str | None = None,
+    api_ready_check: Callable[[], Awaitable[object]] | None = None,
     sleep_fn: SleepFn = asyncio.sleep,
     poll_interval_s: float = 5.0,
     timeout_s: float = 300.0,
@@ -249,7 +258,10 @@ async def wait_for_node_recovery(
     _LOGGER.info(
         "[%s] Waiting for node to reboot and Proxmox API to recover...", node.name
     )
+    loop = asyncio.get_running_loop()
+    start = loop.time()
     slept = 0.0
+    last_error: str | None = None
     initial_wait = min(poll_interval_s, 5.0)
     await sleep_fn(initial_wait)
     slept += initial_wait
@@ -269,13 +281,18 @@ async def wait_for_node_recovery(
                             f"pvesh get /nodes/{shlex.quote(node.name)}/status"
                         )
                         if api_res.exit_status == 0:
+                            if api_ready_check is not None:
+                                await api_ready_check()
                             _LOGGER.info("[%s] Node recovered after reboot.", node.name)
                             return
-        except ExternalServiceError:
-            pass
-        if slept >= timeout_s:
+        except ExternalServiceError as exc:
+            last_error = str(exc)
+            _LOGGER.debug("[%s] Recovery check not ready yet: %s", node.name, exc)
+        elapsed = max(loop.time() - start, slept)
+        if elapsed >= timeout_s:
+            detail = f" (last error: {last_error})" if last_error else ""
             raise ExternalServiceError(
-                f"Timed out waiting for node '{node.name}' to recover after reboot"
+                f"Timed out waiting for node '{node.name}' to recover after reboot{detail}"
             )
         await sleep_fn(poll_interval_s)
         slept += poll_interval_s
@@ -442,6 +459,7 @@ class ProxmoxNodeProvisioner:
             runner,
             node,
             previous_boot_id=previous_boot_id,
+            api_ready_check=lambda: self._hypervisor.probe_node_inventory(node),
             sleep_fn=self._sleep,
             poll_interval_s=self._reboot_poll_interval_s,
             timeout_s=self._reboot_timeout_s,
