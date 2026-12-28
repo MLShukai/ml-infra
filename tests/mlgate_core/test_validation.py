@@ -54,13 +54,35 @@ class TestUsernameAndIdentifiers:
             validate_username("opsadmin", admin_user="opsadmin")
         assert "予約語" in str(exc.value)
 
-    @pytest.mark.parametrize("email", ["alice@example.com", "a+b@sub.domain.jp"])
+    @pytest.mark.parametrize(
+        "email",
+        [
+            "alice@example.com",
+            "a+b@sub.domain.jp",
+            "myxyy@github",
+            "MyXyy@GitHub",
+            "alice@passkey",
+            "bob@PASSKEY",
+        ],
+    )
     def test_valid_ts_email(self, email):
         assert validate_ts_email(f" {email} ") == email
 
     @pytest.mark.parametrize(
         "email",
-        ["", "not-an-email", "a@localhost", "a b@c.com", "a@.b.com", "a@b..c.com"],
+        [
+            "",
+            "not-an-email",
+            "a@localhost",
+            "alice@gmail",
+            "@github",
+            "@passkey",
+            "a b@github",
+            "a b@c.com",
+            "a@.b.com",
+            "a@b..c.com",
+            "a@github.",
+        ],
     )
     def test_invalid_ts_email(self, email):
         with pytest.raises(ValidationError):

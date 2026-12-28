@@ -228,7 +228,8 @@ def register_commands(
     # ------------------------------------------------------------------
 
     @tree.command(
-        name="register", description="ML クラスタの利用者登録・メール更新を行います"
+        name="register",
+        description="ML クラスタの利用者登録・Tailscale アカウント更新を行います",
     )
     async def cmd_register(interaction: discord.Interaction) -> None:
         actor = actor_from_interaction(interaction, runtime.settings)

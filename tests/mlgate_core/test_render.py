@@ -19,6 +19,7 @@ from mlgate_core.render import (
     render_activity_vm_stopped,
     render_activity_vms_stopped_for_delete,
     render_admin_delete_scheduled,
+    render_admin_user_registered,
     render_confirm_prompt,
     render_delete_user_reply,
     render_desktop_reply,
@@ -867,3 +868,41 @@ class TestRenderTailscaleInvitePendingAlert:
         assert "`/request 'injected'`" in msg.content
         assert len(msg.content) < 2000
         assert msg.content.endswith("[dev]")
+
+
+class TestRenderAdminUserRegistered:
+    def test_mentions_invite_link_for_non_email_idp_login(self):
+        user = User(
+            1,
+            "11",
+            "myxyy",
+            20001,
+            "myxyy@github",
+            False,
+            datetime(2026, 12, 28, 12, 0, tzinfo=UTC),
+        )
+        msg = render_admin_user_registered(
+            user, manual_invite_required=True, env_tag="[test]"
+        )
+        assert msg.ephemeral is False
+        assert "`myxyy@github`" in msg.content
+        assert "Invite external users" in msg.content
+        assert "招待リンク" in msg.content
+        assert msg.content.endswith("[test]")
+
+    def test_standard_email_manual_invite_notice(self):
+        user = User(
+            1,
+            "11",
+            "alice",
+            20001,
+            "alice@example.com",
+            False,
+            datetime(2026, 12, 28, 12, 0, tzinfo=UTC),
+        )
+        msg = render_admin_user_registered(
+            user, manual_invite_required=True, env_tag="[test]"
+        )
+        assert "`alice@example.com`" in msg.content
+        assert "Invite external users" in msg.content
+        assert "招待リンク" not in msg.content

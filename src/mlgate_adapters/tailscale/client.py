@@ -12,7 +12,7 @@ import httpx
 
 from mlgate_core.errors import ExternalServiceError, ValidationError
 from mlgate_core.types import TailscaleInvite
-from mlgate_core.validation import validate_ts_email
+from mlgate_core.validation import is_tailscale_idp_login, validate_ts_email
 
 _ADMIN_GROUP = "group:mlgate-admins"
 _ACL_MAX_RETRIES = 3
@@ -262,6 +262,15 @@ class HttpxTailscaleClient:
                 invite_url=None,
                 accepted=True,
                 manual_invite_required=False,
+            )
+
+        if is_tailscale_idp_login(cleaned_email):
+            return TailscaleInvite(
+                id="",
+                email=cleaned_email,
+                invite_url=None,
+                accepted=False,
+                manual_invite_required=True,
             )
 
         path = f"/api/v2/tailnet/{self._encoded_tailnet}/user-invites"

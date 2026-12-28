@@ -32,7 +32,7 @@ ______________________________________________________________________
 
 1. **手元で 3 点を準備する**
    - **SSH 公開鍵**: 既存の `ed25519` 等の公開鍵（`.pub`）を用意します。
-   - **Tailscale アカウント**: [Tailscale](https://tailscale.com/download) を導入し、ログインに使う**メールアドレス**を確認します。
+   - **Tailscale アカウント**: [Tailscale](https://tailscale.com/download) を導入し、Tailscale 上のログイン名（通常は**メールアドレス**、GitHub 連携なら **`<GitHubユーザー名>@github`**、Passkey なら **`<ユーザー名>@passkey`**）を確認します。
    - **Discord DM 受信**: 予約起動や期限通知、`desktop` パスワードは DM で届くため、対象サーバーを右クリック → **プライバシー設定** → **ダイレクトメッセージ** を **ON** にします。
 
 <details>
@@ -59,11 +59,11 @@ Get-Content $HOME\.ssh\id_ed25519.pub
 
    - **ユーザー名**: *英小文字で始まり、英小文字・数字・`_`・`-` の 1〜32 文字（例: `alice`／登録後の変更不可）*
    - **SSH 公開鍵**: *1 行に 1 本、複数行で最大 10 本まで一括登録可*
-   - **Tailscale メールアドレス**: *Tailscale ログイン用メールアドレス*
+   - **Tailscale アカウント（メール / `@github` 等）**: *Tailscale ログイン名（例: `alice@example.com`、GitHub 連携なら `username@github`、Passkey なら `username@passkey`）*
 
    登録が完了すると専用の永続領域（`~/nas`）が作成され、テスト用 DM が届きます。
 
-   > *コマンドの返信はすべて **本人にしか見えない ephemeral メッセージ** です。Tailscale のメールアドレスを後から変更したい場合は、再度 **`/register`** を実行して上書きしてください。*
+   > *コマンドの返信はすべて **本人にしか見えない ephemeral メッセージ** です。Tailscale アカウントを後から変更したい場合は、再度 **`/register`** を実行して上書きしてください。*
 
 3. **`ML Infra` Tailnet へ参加・切替する**
 

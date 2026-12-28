@@ -205,6 +205,110 @@ class TestHttpxTailscaleClient:
             assert res.accepted is False
             assert res.manual_invite_required is True
 
+    @pytest.mark.parametrize("login_name", ["myxyy@github", "alice@passkey"])
+    async def test_invite_user_skips_email_invite_api_for_non_email_idp_login(
+        self, login_name: str
+    ):
+        seen_paths: list[tuple[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200, json={"access_token": "tok", "expires_in": 3600}
+                )
+            seen_paths.append((request.method, request.url.path))
+            if (
+                request.method == "GET"
+                and request.url.path == "/api/v2/tailnet/test.ts.net/users"
+            ):
+                return httpx.Response(200, json={"users": []})
+            raise AssertionError(
+                f"Unexpected request: {request.method} {request.url.path}"
+            )
+
+        async with _build_client(handler) as client:
+            res = await client.invite_user(login_name)
+            assert res.id == ""
+            assert res.email == login_name
+            assert res.invite_url is None
+            assert res.accepted is False
+            assert res.manual_invite_required is True
+            assert seen_paths == [("GET", "/api/v2/tailnet/test.ts.net/users")]
+
+    async def test_github_login_is_matched_for_membership_and_acl_sync(self):
+        posted_policies: list[dict[str, object]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v2/oauth/token":
+                return httpx.Response(
+                    200, json={"access_token": "tok", "expires_in": 3600}
+                )
+            if request.method == "GET" and request.url.path.endswith("/users"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "users": [
+                            {
+                                "id": "u-gh",
+                                "loginName": "myxyy@github",
+                                "status": "active",
+                            }
+                        ]
+                    },
+                )
+            if request.method == "GET" and request.url.path.endswith("/acl"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "groups": {},
+                        "acls": [
+                            {
+                                "action": "accept",
+                                "src": ["stale@github"],
+                                "dst": ["192.168.249.9:*"],
+                            }
+                        ],
+                    },
+                    headers={"ETag": '"etag-gh"'},
+                )
+            if request.method == "POST" and request.url.path.endswith("/acl"):
+                posted_policies.append(
+                    cast(dict[str, object], json.loads(request.content))
+                )
+                return httpx.Response(200, json={})
+            raise AssertionError(
+                f"Unexpected request: {request.method} {request.url.path}"
+            )
+
+        async with _build_client(handler) as client:
+            assert await client.is_member("MyXyy@GitHub") is True
+            inv = await client.invite_user("myxyy@github")
+            assert inv.accepted is True
+            assert inv.manual_invite_required is False
+
+            await client.sync_acl(
+                ["admin@github"],
+                {"myxyy@github": ["192.168.249.12"]},
+                vm_subnet_cidr="192.168.248.0/22",
+                infra_cidr="192.168.248.0/22",
+            )
+
+        assert posted_policies[-1]["groups"] == {
+            "group:mlgate-admins": ["admin@github"]
+        }
+        assert posted_policies[-1]["acls"] == [
+            {
+                "action": "accept",
+                "src": ["group:mlgate-admins"],
+                "dst": ["192.168.248.0/22:*"],
+            },
+            {
+                "action": "accept",
+                "src": ["myxyy@github"],
+                "dst": ["192.168.249.12:*"],
+            },
+        ]
+
     @pytest.mark.parametrize(
         ("users_payload", "expected"),
         [

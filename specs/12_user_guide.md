@@ -9,7 +9,7 @@ ______________________________________________________________________
 ### 1. 初回準備（*最初の一度だけ*）
 
 1. **Discord のサーバー DM 受信を ON** にし、手元で **SSH 公開鍵**（`ssh-keygen -t ed25519`）と **Tailscale** を用意します。
-2. **`/register`** で *ユーザー名・SSH 公開鍵・Tailscale メール* を登録します（鍵の追加・削除は **`/key add|remove|list`**）。
+2. **`/register`** で *ユーザー名・SSH 公開鍵・Tailscale アカウント*（メール、または GitHub 連携なら `username@github`）を登録します（鍵の追加・削除は **`/key add|remove|list`**）。
 3. 届いた招待から **`ML Infra`** Tailnet に参加し、Tailscale アプリで **`ML Infra`** を選択／**Switch** します。
 > 💡 *個人 Tailnet のままだと繋がりません。切り替えずに使いたい場合は [`docs/user-guide.md`](../docs/user-guide.md) の Docker + WireGuard 経由手順を利用できます。*
 
