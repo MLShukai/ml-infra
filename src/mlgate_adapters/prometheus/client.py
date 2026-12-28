@@ -12,6 +12,7 @@ from typing import cast
 
 import httpx
 
+from mlgate_core.errors import ExternalServiceError
 from mlgate_core.ports import Clock
 from mlgate_core.types import (
     AlertRuleFile,
@@ -94,11 +95,16 @@ class HttpxMetricsClient:
         return datetime.now(UTC)
 
     async def _query_instant(self, promql: str) -> list[PromSample]:
-        resp = await self._client.get(
-            "/api/v1/query",
-            params={"query": promql},
-        )
-        resp.raise_for_status()
+        try:
+            resp = await self._client.get(
+                "/api/v1/query",
+                params={"query": promql},
+            )
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise ExternalServiceError(
+                f"Prometheus request failed ({self._base_url}): {exc}"
+            ) from exc
         payload_obj: object = resp.json()
         if not isinstance(payload_obj, dict):
             raise RuntimeError(f"Unexpected Prometheus response for {promql!r}")
@@ -238,7 +244,7 @@ class HttpxMetricsClient:
                 prev = last_up_by_node.get(node_name)
                 if prev is None or ts_val > prev:
                     last_up_by_node[node_name] = ts_val
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ExternalServiceError):
             pass
         return last_up_by_node
 
@@ -421,8 +427,13 @@ class HttpxMetricsClient:
                 existing.unlink()
 
         if self._reload_url:
-            resp = await self._client.post(self._reload_url)
-            resp.raise_for_status()
+            try:
+                resp = await self._client.post(self._reload_url)
+                resp.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise ExternalServiceError(
+                    f"Prometheus reload request failed ({self._reload_url}): {exc}"
+                ) from exc
 
 
 def _escape_prom_label(value: str) -> str:

@@ -7,6 +7,7 @@ from typing import Literal
 import pytest
 
 from mlgate_adapters.sqlite import SqliteRegistry
+from mlgate_core.errors import ExternalServiceError
 from mlgate_core.machines import (
     ExtraPoolDef,
     ExtraPoolName,
@@ -506,6 +507,8 @@ class FakeMetricsClient:
         self.synced_targets: list[tuple[list[str], list[str]]] = []
         self.synced_alerts: list[list[AlertRuleFile]] = []
         self.published_storage: list[list[NodeStorageMetric]] = []
+        self.queried_targets: list[tuple[list[str], list[str]]] = []
+        self.fail_query = False
         self.fail_publish_storage = False
 
     async def query_cluster_metrics(
@@ -513,6 +516,11 @@ class FakeMetricsClient:
         nodes: Sequence[Node],
         running_vms: Sequence[Vm],
     ) -> ClusterMetricsSnapshot:
+        self.queried_targets.append(
+            ([n.name for n in nodes], [v.name for v in running_vms])
+        )
+        if self.fail_query:
+            raise ExternalServiceError("Prometheus unavailable")
         return ClusterMetricsSnapshot(
             collected_at=self._clock.now(),
             nodes={

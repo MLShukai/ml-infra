@@ -4,7 +4,7 @@ from datetime import timedelta
 
 import pytest
 
-from mlgate_core.errors import PermissionDeniedError
+from mlgate_core.errors import ExternalServiceError, PermissionDeniedError
 from mlgate_core.ports import Registry
 from mlgate_core.types import (
     Actor,
@@ -529,3 +529,159 @@ class TestStatusUseCases:
         assert page1.page == 1
         assert len(page1.user_summaries) == 2
         assert page1.total_disk_used_bytes == 80 * 1024**3
+
+    async def test_status_mine_and_users_survive_prometheus_outage_while_cluster_fails(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        metrics: FakeMetricsClient,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+        user_a = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now,
+        )
+        user_b = registry.create_user(
+            discord_id="d-bob",
+            username="bob",
+            uid=20001,
+            ts_email="bob@example.com",
+            is_admin=False,
+            created_at=now,
+        )
+        registry.create_user(
+            discord_id="d-admin",
+            username="admin",
+            uid=20002,
+            ts_email="admin@example.com",
+            is_admin=True,
+            created_at=now,
+        )
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        registry.create_vm(
+            name="alice-1",
+            user_id=user_a.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.1",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now,
+            expires_at=now + timedelta(hours=2),
+            created_at=now,
+        )
+        registry.create_vm(
+            name="bob-1",
+            user_id=user_b.id,
+            node="gpu-01",
+            vmid=101,
+            ip="192.168.249.2",
+            flavor="4090-1",
+            image="default",
+            state="stopped",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+        )
+
+        used_1 = 12 * 1024**3
+        alloc_1 = 120 * 1024**3
+        hypervisor.vm_disks[("gpu-01", 100)] = VmDiskUsage(
+            node="gpu-01",
+            vmid=100,
+            used_bytes=used_1,
+            allocated_bytes=alloc_1,
+            pools=(VmDiskPoolUsage("local-zfs", used_1, alloc_1),),
+        )
+        hypervisor.node_storage["gpu-01"] = (
+            NodeStorageMetric("gpu-01", "local-zfs", 30 * 1024**3, 200 * 1024**3),
+        )
+
+        metrics.fail_query = True
+
+        # /status mine with a running VM degrades gracefully (metrics=None, disk intact)
+        alice = Actor("d-alice", has_user_role=True, has_admin_role=False)
+        mine_alice = await get_status_list(
+            alice,
+            "mine",
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            hypervisor=hypervisor,
+            config=core_config,
+        )
+        assert mine_alice.mode == "mine"
+        assert len(mine_alice.my_vms) == 1
+        assert mine_alice.my_vms[0].vm.name == "alice-1"
+        assert mine_alice.my_vms[0].metrics is None
+        assert mine_alice.my_vms[0].disk is not None
+        assert mine_alice.my_vms[0].disk.used_bytes == used_1
+        assert metrics.queried_targets[-1] == ([], ["alice-1"])
+
+        # /status mine with no running VMs skips Prometheus completely
+        metrics.queried_targets.clear()
+        bob = Actor("d-bob", has_user_role=True, has_admin_role=False)
+        mine_bob = await get_status_list(
+            bob,
+            "mine",
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            hypervisor=hypervisor,
+            config=core_config,
+        )
+        assert mine_bob.mode == "mine"
+        assert len(mine_bob.my_vms) == 1
+        assert mine_bob.my_vms[0].vm.name == "bob-1"
+        assert metrics.queried_targets == []
+
+        # /status users degrades gracefully and falls back to hypervisor node storage
+        admin = Actor("d-admin", has_user_role=True, has_admin_role=True)
+        users_res = await get_status_list(
+            admin,
+            "users",
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            hypervisor=hypervisor,
+            config=core_config,
+        )
+        assert users_res.mode == "users"
+        assert users_res.total_vm_count == 2
+        assert len(users_res.cluster_storage_pools) == 1
+        assert users_res.cluster_storage_pools[0].pool == "local-zfs"
+
+        # Cluster overview and node detail still fail loudly instead of showing fake down nodes
+        with pytest.raises(ExternalServiceError):
+            await get_status_list(
+                alice,
+                "all",
+                registry=registry,
+                metrics=metrics,
+                clock=clock,
+                hypervisor=hypervisor,
+                config=core_config,
+            )
+        with pytest.raises(ExternalServiceError):
+            await get_status_detail(
+                alice,
+                "gpu-01",
+                registry=registry,
+                metrics=metrics,
+                clock=clock,
+                config=core_config,
+            )

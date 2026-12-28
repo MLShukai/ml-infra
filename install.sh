@@ -67,7 +67,7 @@ Stages (omitting <stage> runs 'bootstrap'):
   services                    Enable and start ml-gate.service (requires DISCORD_TOKEN)
   discord [dev|prod|status]   Show or hot-switch active Discord profile (dev <-> prod)
   render <target>             Print rendered config to stdout without modifying system
-                              Targets: env | discord-env | unit | prometheus | alertmanager
+                              Targets: env | discord-env | unit | prometheus | prometheus-dropin | alertmanager | alertmanager-default
 EOF
 }
 
@@ -477,6 +477,62 @@ EOF
     fi
 }
 
+_prometheus_runtime_dir_rel() {
+    local tsdb_path="${1:-}"
+    if [[ "${tsdb_path}" != /run/* ]]; then
+        return 0
+    fi
+    local rel="${tsdb_path#/run/}"
+    while [[ "${rel}" == */ ]]; do
+        rel="${rel%/}"
+    done
+    if [[ -z "${rel}" || "${rel}" =~ [[:space:]] ]]; then
+        return 0
+    fi
+    local seg
+    local -a segs=()
+    IFS='/' read -r -a segs <<<"${rel}"
+    for seg in "${segs[@]}"; do
+        if [[ -z "${seg}" || "${seg}" == "." || "${seg}" == ".." ]]; then
+            return 0
+        fi
+    done
+    printf '%s\n' "${rel}"
+}
+
+render_prometheus_dropin() {
+    local tsdb_set="${PROMETHEUS_TSDB_PATH+set}"
+    local tsdb_val="${PROMETHEUS_TSDB_PATH:-}"
+    if [[ -z "${tsdb_set}" ]]; then
+        local env_file="${MLGATE_ETC_DIR}/env"
+        local env_content=""
+        if [[ -r "${env_file}" ]] || { [[ -e "${env_file}" || ( -n "${SUDO}" && "${EUID}" -ne 0 ) ]]; }; then
+            if ! env_content="$(read_env_priv 2>/dev/null)"; then
+                env_content=""
+            fi
+        fi
+        if [[ -n "${env_content}" ]]; then
+            load_env_from_content "${env_content}"
+        fi
+        tsdb_val="${PROMETHEUS_TSDB_PATH:-}"
+    fi
+
+    local rel
+    rel="$(_prometheus_runtime_dir_rel "${tsdb_val}")"
+    if [[ -z "${rel}" ]]; then
+        return 0
+    fi
+    cat <<EOF
+[Service]
+RuntimeDirectory=${rel}
+RuntimeDirectoryPreserve=yes
+EOF
+}
+
+render_alertmanager_default() {
+    printf '%s\n' 'ARGS="--cluster.listen-address="'
+}
+
 _write_alertmanager_config() {
     local am_owner="root:root"
     local am_mode="0644"
@@ -494,9 +550,11 @@ stage_render() {
         discord-env) render_discord_env ;;
         unit) render_unit ;;
         prometheus) render_prometheus ;;
+        prometheus-dropin) render_prometheus_dropin ;;
         alertmanager) render_alertmanager ;;
+        alertmanager-default) render_alertmanager_default ;;
         *)
-            die "Unknown render target '${target}'. Expected: env | discord-env | unit | prometheus | alertmanager"
+            die "Unknown render target '${target}'. Expected: env | discord-env | unit | prometheus | prometheus-dropin | alertmanager | alertmanager-default"
             ;;
     esac
 }
@@ -1020,7 +1078,18 @@ stage_monitoring() {
         prom_args="--storage.tsdb.path=${PROMETHEUS_TSDB_PATH} ${prom_args}"
     fi
     write_file_priv "${DEFAULT_ETC_DIR}/prometheus" "0644" "ARGS=\"${prom_args}\""$'\n' "root:root"
+
+    local prom_dropin_path="${SYSTEMD_UNIT_DIR}/prometheus.service.d/ml-gate.conf"
+    local prom_dropin_content=""
+    prom_dropin_content="$(PROMETHEUS_TSDB_PATH="${PROMETHEUS_TSDB_PATH:-}" render_prometheus_dropin)"
+    if [[ -n "${prom_dropin_content}" ]]; then
+        write_file_priv "${prom_dropin_path}" "0644" "${prom_dropin_content}"$'\n' "root:root"
+    elif run_priv test -e "${prom_dropin_path}"; then
+        run_priv rm -f "${prom_dropin_path}"
+    fi
+
     write_file_priv "${DEFAULT_ETC_DIR}/prometheus-node-exporter" "0644" "ARGS=\"--collector.textfile.directory=${NODE_EXPORTER_TEXTFILE_DIR}\""$'\n' "root:root"
+    write_file_priv "${DEFAULT_ETC_DIR}/prometheus-alertmanager" "0644" "$(render_alertmanager_default)"$'\n' "root:root"
 
     _write_alertmanager_config
 

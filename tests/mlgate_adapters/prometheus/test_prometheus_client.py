@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from mlgate_adapters.prometheus import HttpxMetricsClient
+from mlgate_core.errors import ExternalServiceError
 from mlgate_core.types import AlertRuleFile, Node, NodeStorageMetric, Vm
 
 
@@ -403,3 +404,30 @@ class TestHttpxMetricsClientQueriesAndAlerts:
             await client_with_reload.aclose()
 
         assert reloads == ["http://prometheus.local/-/reload"]
+
+    async def test_connection_errors_raise_external_service_error(self, tmp_path: Path):
+        now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)
+
+        def fail_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("All connection attempts failed", request=request)
+
+        alerts_dir = tmp_path / "rules"
+        client = HttpxMetricsClient(
+            base_url="http://127.0.0.1:9090",
+            reload_url="http://127.0.0.1:9090/-/reload",
+            alerts_dir=alerts_dir,
+            transport=httpx.MockTransport(fail_handler),
+            clock=_StaticClock(now),
+        )
+        try:
+            with pytest.raises(ExternalServiceError, match="Prometheus"):
+                await client.query_cluster_metrics(
+                    [_make_node("gpu-01", ip="192.168.250.20")],
+                    [],
+                )
+            with pytest.raises(ExternalServiceError, match="Prometheus"):
+                await client.sync_alerts(
+                    [AlertRuleFile("mlgate.rules.yml", "groups: []\n")]
+                )
+        finally:
+            await client.aclose()
