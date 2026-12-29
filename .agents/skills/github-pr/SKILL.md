@@ -61,7 +61,7 @@ gh pr create \
 ## 注意点
 
 - **既定ではマージしない**。`main` への merge はユーザー判断（`AGENTS.md` の Git 運用に従う）。明示指示がない限り `gh pr merge` は実行しない
-- **ユーザーからマージまで明示指示された場合**：CI 通過を確認したうえで `gh pr merge <番号> --merge --delete-branch` を実行し、ローカルのマージ済みブランチ（および紐づく worktree があれば worktree）も削除して `git fetch --prune origin` する
+- **ユーザーからマージまで明示指示された場合**：CI 通過を確認したうえでマージし、リモート・ローカルのマージ済みブランチ（worktree 使用時は `git worktree remove` 後に `git branch -d`）を削除して `git fetch --prune origin` する。ルートがクリーンな `main` 上にある場合は `git pull --ff-only origin main` でローカル `main` も最新化する（進行中の別ブランチや未コミット変更がある場合は切り替えない）
 - 検証（`just run`）が未実施の変更を含む場合は、PR 作成前に実行する
 - push が reject された場合（remote が先行）は `git pull --rebase` の要否をユーザーに確認する。`--force` 系は使わない
 - `.github/workflows/` を変更する PR を push するには `gh auth` の token に `workflow` scope が要る
