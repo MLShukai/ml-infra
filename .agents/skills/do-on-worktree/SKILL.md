@@ -60,10 +60,18 @@ skill [github-pr](../github-pr/SKILL.md) の手順で worktree のブランチ�
 
 ### 7. 後始末
 
-worktree とブランチはディスクに残し、マージや削除はユーザー判断に任せる（`git worktree remove` はユーザーから明示指示があるまで実行しない）。
+- **PR 作成までで終える場合（既定）**：worktree とブランチはディスクに残し、マージや削除はユーザー判断に任せる（未マージの worktree に対する `git worktree remove` は明示指示なしに実行しない）。
+- **ユーザーからマージまで明示指示され、PR マージが完了した場合**：マージ済みブランチを残さない方針に従い、worktree とローカル・リモートブランチを削除して `git fetch --prune origin` で整理する。
+
+```bash
+git worktree remove .agents/worktrees/<slug>
+git branch -d <ブランチ名>
+git push origin --delete <ブランチ名> 2>/dev/null || true
+git fetch --prune origin
+```
 
 ## 注意点
 
 - 進行中タスクのブランチには絶対に commit しない
-- `main` へ直接 commit / merge しない（`AGENTS.md` の Git 運用）。PR の作成までにとどめる
+- `main` へ直接 commit / merge しない（`AGENTS.md` の Git 運用）。マージはユーザーから明示指示があるときのみ行う
 - worktree は `.agents/worktrees/<slug>/` に作られ、元タスクのファイルとは別物
