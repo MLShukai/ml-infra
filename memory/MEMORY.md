@@ -22,3 +22,4 @@
 - [ガードは提供シナリオの中だけ](feedback_guards_within_scenarios.md) — 入力検証・状態の検査は境界で起こりうる誤りに止め、重複する防御コードは書かない
 - [0.x の間は互換を残さない](feedback_no_compat_in_0x.md) — 0.x の破壊的変更に互換シムを残さず `CHANGELOG.md` に書く
 - [本質的で実質的なテストに絞る](feedback_substantive_tests.md) — 外部動作を仮定する偽 OS/モック追試や静的ファイルの文言ミラーを排除し、実 SQLite・実バイナリ・純粋ロジック・境界契約を検証する
+- [マージ済みブランチは原則削除する](feedback_delete_merged_branches.md) — PR マージ後はリモート・ローカルブランチおよび紐づく worktree を削除し `git fetch --prune origin` で整理する

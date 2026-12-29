@@ -66,7 +66,7 @@ Google Antigravity（Gemini）がこのリポジトリを扱う際の常駐ル�
 
 ## Git 運用
 
-- **ブランチ**：`main` から `<種別>/<日付>/<内容>` で分岐（種別: `feature`, `fix`, `refactor`, `docs`, `chore`）。`main` へ直接 commit せず、merge はユーザー判断（初期設定など明示指示があるときのみ例外）
+- **ブランチ**：`main` から `<種別>/<日付>/<内容>` で分岐（種別: `feature`, `fix`, `refactor`, `docs`, `chore`）。`main` へ直接 commit せず、merge はユーザー判断（初期設定など明示指示があるときのみ例外）。マージ完了したブランチは原則削除する（リモート・ローカルおよび紐づく worktree を含む）
 - **コミット**：`<種別>(<スコープ>): <内容>`、1 commit 1 関心事。`just run` 通過前に commit しない
 - **禁止**：force push、`git reset --hard`、`--no-verify`、未確認の破壊的操作
 - **変更履歴**：利用者・運用者に見える変更は `CHANGELOG.md` の `## [Unreleased]` に追記
