@@ -33,4 +33,3 @@
 - 段階 3: `machines.yaml` と `provision/node_onboard/vfio.py` を更新し、`just run` が green になったことを確認。
 - 段階 4: `git diff` を全行確認。整理点なし、設計境界・冪等性・要求トレースすべて適合。
 - 段階 5: `vfio.py` docstring、`specs/10_machine_onboarding.md`、`CHANGELOG.md` を同期。
-
