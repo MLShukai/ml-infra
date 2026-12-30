@@ -3,6 +3,7 @@
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1933,6 +1934,121 @@ class TestAutocompletePlainIdValues:
             assert [(c.name, c.value) for c in restore_choices] == [
                 ("charlie", "charlie")
             ]
+        finally:
+            await bot.close()
+            runtime.close()
+
+
+class TestDiscordNodeReboot:
+    async def test_reboot_command_admin_only_confirm_flow_and_autocomplete(self):
+        runtime, _, notifier = _make_runtime()
+        hv = runtime.hypervisor
+        assert isinstance(hv, FakeHypervisor)
+        runtime.registry.upsert_node(make_node(name="gpu-retiring", state="retiring"))
+        runtime.registry.upsert_node(
+            make_node(name="gpu-pending", state="pending_install")
+        )
+        runtime.registry.upsert_node(make_node(name="gpu-retired", state="retired"))
+        alice_user = runtime.registry.create_user(
+            discord_id="11",
+            username="alice",
+            uid=20001,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=runtime.clock.now(),
+        )
+        runtime.registry.create_vm(
+            name="alice-1",
+            user_id=alice_user.id,
+            node="gpu-01",
+            vmid=101,
+            ip="192.168.251.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=runtime.clock.now(),
+            expires_at=runtime.clock.now() + timedelta(hours=1),
+            created_at=runtime.clock.now(),
+        )
+
+        bot = MlgateDiscordBot(runtime)
+        try:
+            reboot_cmd = cast(Any, bot.tree.get_command("reboot"))
+            assert reboot_cmd is not None
+
+            alice = _member(11, "alice", user_role=True, admin_role=False)
+            admin = _member(99, "admin", user_role=True, admin_role=True)
+
+            # Autocomplete: non-admin sees nothing, admin sees active/retiring only
+            reboot_ac = reboot_cmd._params["node"].autocomplete
+            assert await reboot_ac(_as_interaction(_FakeInteraction(alice)), "") == []
+            admin_choices = await reboot_ac(
+                _as_interaction(_FakeInteraction(admin)), ""
+            )
+            assert [(c.name, c.value) for c in admin_choices] == [
+                ("gpu-01", "gpu-01"),
+                ("gpu-retiring", "gpu-retiring"),
+            ]
+
+            # Non-admin invocation rejected immediately without ConfirmView + alert sent
+            ix_denied = _FakeInteraction(alice)
+            await reboot_cmd.callback(_as_interaction(ix_denied), "gpu-01")
+            assert ix_denied.last_payload()["ephemeral"] is True
+            assert ix_denied.last_payload().get("view") is None
+            assert "管理者" in _payload_text(ix_denied.last_payload())
+            assert [c for c in hv.calls if c[0] == "reboot_node"] == []
+            assert any(
+                n.destination == "channel:alerts"
+                and n.kind == "user_command_error"
+                and "/reboot" in n.message.content
+                for n in notifier.sent
+            )
+
+            # Non-rebootable node state rejected before ConfirmView
+            ix_bad_state = _FakeInteraction(admin)
+            await reboot_cmd.callback(_as_interaction(ix_bad_state), "gpu-pending")
+            assert ix_bad_state.last_payload().get("view") is None
+            assert "再起動できません" in _payload_text(ix_bad_state.last_payload())
+
+            # Admin invocation opens 60s ConfirmView listing running VM; cancel does not reboot
+            ix_prompt = _FakeInteraction(admin)
+            await reboot_cmd.callback(_as_interaction(ix_prompt), "gpu-01")
+            prompt_payload = ix_prompt.last_payload()
+            assert prompt_payload["ephemeral"] is True
+            assert "alice-1" in _payload_text(prompt_payload)
+            view_cancel = cast(ConfirmView, prompt_payload["view"])
+            assert isinstance(view_cancel, ConfirmView)
+
+            cancel_btn = next(
+                c
+                for c in view_cancel.children
+                if isinstance(c, discord.ui.Button)
+                and c.custom_id == "cancel:reboot:gpu-01"
+            )
+            ix_cancel = _FakeInteraction(admin)
+            await cancel_btn.callback(_as_interaction(ix_cancel))
+            assert "キャンセル" in _payload_text(ix_cancel.last_payload())
+            assert [c for c in hv.calls if c[0] == "reboot_node"] == []
+
+            # Admin confirm executes reboot_node and edits message with reply
+            ix_prompt2 = _FakeInteraction(admin)
+            await reboot_cmd.callback(_as_interaction(ix_prompt2), "gpu-01")
+            view_ok = cast(ConfirmView, ix_prompt2.last_payload()["view"])
+            confirm_btn = next(
+                c
+                for c in view_ok.children
+                if isinstance(c, discord.ui.Button)
+                and c.custom_id == "confirm:reboot:gpu-01"
+            )
+            ix_confirm = _FakeInteraction(admin)
+            await confirm_btn.callback(_as_interaction(ix_confirm))
+            assert [c for c in hv.calls if c[0] == "reboot_node"] == [
+                ("reboot_node", "gpu-01", {})
+            ]
+            assert "gpu-01" in _payload_text(ix_confirm.last_payload())
         finally:
             await bot.close()
             runtime.close()

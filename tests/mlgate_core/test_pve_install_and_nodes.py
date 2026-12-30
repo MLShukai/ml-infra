@@ -27,6 +27,7 @@ from mlgate_core.usecases._common import load_node_template_vmids
 from mlgate_core.usecases.nodes import (
     maintenance_control,
     onboard_node,
+    reboot_node,
     rebuild_node_templates,
     retire_node,
     sync_machines_from_yaml,
@@ -1017,3 +1018,277 @@ class TestNodeLifecycleUseCases:
             and "/dev/nvme1n1" in n.message.content
             for n in notifier.sent
         )
+
+    @pytest.mark.parametrize(
+        "bad_state",
+        ["pending_install", "installing", "onboarding", "retired"],
+    )
+    async def test_reboot_node_rejects_non_rebootable_states(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+        bad_state: str,
+    ):
+        admin = Actor(
+            discord_id="99", has_user_role=True, has_admin_role=True, username="boss"
+        )
+        registry.upsert_node(make_node(name="gpu-01", state=bad_state))  # type: ignore[arg-type]
+
+        with pytest.raises(StateError, match="再起動できません"):
+            await reboot_node(
+                admin,
+                "gpu-01",
+                registry=registry,
+                hypervisor=hypervisor,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert [c for c in hypervisor.calls if c[0] == "reboot_node"] == []
+
+    async def test_reboot_node_permission_not_found_and_hypervisor_failure(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        registry.upsert_node(make_node(name="gpu-01", state="active"))
+
+        # Non-admin (ml-user only) and no-role actors are rejected
+        for actor in (
+            Actor(discord_id="10", has_user_role=True, has_admin_role=False),
+            Actor(discord_id="11", has_user_role=False, has_admin_role=False),
+        ):
+            with pytest.raises(PermissionDeniedError):
+                await reboot_node(
+                    actor,
+                    "gpu-01",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    notifier=notifier,
+                    clock=clock,
+                    config=core_config,
+                )
+
+        # Pending-deletion admin is also rejected
+        pending_admin = registry.create_user(
+            discord_id="98",
+            username="oldadmin",
+            uid=20098,
+            ts_email="oldadmin@example.com",
+            is_admin=True,
+            created_at=clock.now(),
+        )
+        registry.schedule_user_deletion(
+            pending_admin.id, clock.now() + timedelta(days=7)
+        )
+        with pytest.raises(PermissionDeniedError):
+            await reboot_node(
+                Actor(discord_id="98", has_user_role=True, has_admin_role=True),
+                "gpu-01",
+                registry=registry,
+                hypervisor=hypervisor,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        admin = Actor(
+            discord_id="99", has_user_role=True, has_admin_role=True, username="boss"
+        )
+
+        # Unknown node raises NotFoundError
+        with pytest.raises(NotFoundError):
+            await reboot_node(
+                admin,
+                "no-such-node",
+                registry=registry,
+                hypervisor=hypervisor,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Hypervisor failure propagates without recording event or notifications
+        hypervisor.fail_methods.add(("reboot_node", "gpu-01"))
+        with pytest.raises(RuntimeError, match="Simulated reboot_node failure"):
+            await reboot_node(
+                admin,
+                "gpu-01",
+                registry=registry,
+                hypervisor=hypervisor,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert notifier.sent == []
+        assert not any(
+            e.kind == "node_reboot_requested" for e in registry.list_events()
+        )
+
+    async def test_reboot_node_preserves_running_vms_notifies_owners_and_supports_maintenance_and_retiring(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        registry.upsert_node(make_node(name="gpu-01", state="active"))
+        registry.upsert_node(make_node(name="gpu-02", state="retiring"))
+        admin = Actor(
+            discord_id="99", has_user_role=True, has_admin_role=True, username="boss"
+        )
+        alice = registry.create_user(
+            discord_id="101",
+            username="alice",
+            uid=20001,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=clock.now(),
+        )
+        bob = registry.create_user(
+            discord_id="102",
+            username="bob",
+            uid=20002,
+            ts_email="bob@example.com",
+            is_admin=False,
+            created_at=clock.now(),
+        )
+        expires = clock.now() + timedelta(hours=6)
+        vm1 = registry.create_vm(
+            name="alice-1",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=101,
+            ip="192.168.251.1",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu0",),
+            requested_duration_s=21600,
+            queued_at=None,
+            started_at=clock.now(),
+            expires_at=expires,
+            created_at=clock.now(),
+        )
+        vm2 = registry.create_vm(
+            name="alice-2",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=102,
+            ip="192.168.251.2",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu1",),
+            requested_duration_s=21600,
+            queued_at=None,
+            started_at=clock.now(),
+            expires_at=expires,
+            created_at=clock.now(),
+        )
+        # Stopped VM owned by bob should NOT trigger DM or appear in running_vms
+        registry.create_vm(
+            name="bob-1",
+            user_id=bob.id,
+            node="gpu-01",
+            vmid=103,
+            ip="192.168.251.3",
+            flavor="4090-1",
+            image="default",
+            state="stopped",
+            assigned_gpus=None,
+            requested_duration_s=21600,
+            queued_at=None,
+            started_at=None,
+            expires_at=None,
+            created_at=clock.now(),
+        )
+
+        res = await reboot_node(
+            admin,
+            "gpu-01",
+            registry=registry,
+            hypervisor=hypervisor,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res.node.name == "gpu-01"
+        assert res.running_vms == ("alice-1", "alice-2")
+        assert res.notified_users == ("alice",)
+        assert [c for c in hypervisor.calls if c[0] == "reboot_node"] == [
+            ("reboot_node", "gpu-01", {})
+        ]
+
+        # Running VMs stay running with GPUs & expires_at intact for 1m auto-restart
+        after_vm1 = registry.get_vm_by_id(vm1.id)
+        after_vm2 = registry.get_vm_by_id(vm2.id)
+        assert after_vm1 is not None and after_vm1.state == "running"
+        assert after_vm1.assigned_gpus == ("gpu0",)
+        assert after_vm1.expires_at == expires
+        assert after_vm2 is not None and after_vm2.state == "running"
+
+        # Single deduplicated DM to alice listing both running VMs; no DM to bob
+        dms = [n for n in notifier.sent if n.kind == "node_rebooting"]
+        assert len(dms) == 1
+        assert dms[0].destination == "dm:101"
+        assert "alice-1" in dms[0].message.content
+        assert "alice-2" in dms[0].message.content
+        assert any(
+            n.destination == "channel:activity"
+            and n.kind == "node_reboot_requested"
+            and "gpu-01" in n.message.content
+            for n in notifier.sent
+        )
+        assert any(
+            n.destination == "channel:admin"
+            and n.kind == "node_reboot_requested"
+            and "gpu-01" in n.message.content
+            for n in notifier.sent
+        )
+        assert any(
+            e.kind == "node_reboot_requested"
+            and e.node == "gpu-01"
+            and e.payload
+            == {"running_vms": ["alice-1", "alice-2"], "maintenance": False}
+            for e in registry.list_events()
+        )
+
+        # Maintenance-mode node also allowed and mentions maintenance deferral in DM
+        registry.set_node_maintenance("gpu-01", True)
+        notifier.sent.clear()
+        res_mnt = await reboot_node(
+            admin,
+            "gpu-01",
+            registry=registry,
+            hypervisor=hypervisor,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_mnt.node.maintenance is True
+        mnt_dm = next(n for n in notifier.sent if n.kind == "node_rebooting")
+        assert "メンテナンス" in mnt_dm.message.content
+
+        # Retiring node with 0 running VMs succeeds without sending any DM
+        notifier.sent.clear()
+        res_ret = await reboot_node(
+            admin,
+            "gpu-02",
+            registry=registry,
+            hypervisor=hypervisor,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_ret.node.name == "gpu-02"
+        assert res_ret.running_vms == ()
+        assert res_ret.notified_users == ()
+        assert not any(n.kind == "node_rebooting" for n in notifier.sent)

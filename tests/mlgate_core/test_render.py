@@ -10,6 +10,7 @@ from mlgate_core.render import (
     VISUAL_STATUS_ICON,
     render_activity_maintenance,
     render_activity_node_published,
+    render_activity_node_reboot,
     render_activity_vm_auto_restarted,
     render_activity_vm_destroyed,
     render_activity_vm_expired,
@@ -21,6 +22,7 @@ from mlgate_core.render import (
     render_activity_vm_stopped,
     render_activity_vms_stopped_for_delete,
     render_admin_delete_scheduled,
+    render_admin_node_reboot,
     render_admin_user_registered,
     render_admin_vm_auto_restart_failed,
     render_admin_vm_restarted_by_admin,
@@ -36,8 +38,10 @@ from mlgate_core.render import (
     render_gpu_power_limit_reset_alert,
     render_list_keys_reply,
     render_node_reboot_restarted_dm,
+    render_node_rebooting_dm,
     render_queued_started_dm,
     render_readme_pages,
+    render_reboot_node_reply,
     render_rename_vm_reply,
     render_request_vm_reply,
     render_restart_vm_reply,
@@ -64,6 +68,7 @@ from mlgate_core.types import (
     NodeStorageMetric,
     QueueSummaryEntry,
     ReadmeSyncResult,
+    RebootNodeResult,
     RebuildNodeTemplatesResult,
     RenameVmResult,
     RequestVmResult,
@@ -1103,3 +1108,65 @@ class TestRenderAdminUserRegistered:
         assert "`alice@example.com`" in msg.content
         assert "Invite external users" in msg.content
         assert "招待リンク" not in msg.content
+
+
+class TestNodeRebootRender:
+    def test_reboot_reply_activity_admin_and_owner_dm(self):
+        node = make_node(name="pve-4060-dual", state="active")
+        res_with_vms = RebootNodeResult(
+            node=node,
+            running_vms=("alice-1", "bob-1"),
+            notified_users=("alice", "bob"),
+        )
+        reply = render_reboot_node_reply(res_with_vms, env_tag="[test]")
+        assert reply.ephemeral is True
+        assert "`pve-4060-dual`" in reply.content
+        assert "`alice-1`" in reply.content and "`bob-1`" in reply.content
+        assert "自動再起動" in reply.content
+        assert reply.content.endswith("[test]")
+
+        res_idle = RebootNodeResult(node=node)
+        reply_idle = render_reboot_node_reply(res_idle, env_tag="[test]")
+        assert reply_idle.ephemeral is True
+        assert "`pve-4060-dual`" in reply_idle.content
+        assert "稼働中 VM" not in reply_idle.content
+
+        mnt_node = make_node(name="pve-4060-dual", state="active", maintenance=True)
+        reply_mnt = render_reboot_node_reply(
+            RebootNodeResult(node=mnt_node, running_vms=("alice-1",)),
+            env_tag="[test]",
+        )
+        assert "メンテナンス" in reply_mnt.content
+
+        act = render_activity_node_reboot(
+            "pve-4060-dual", "boss", ("alice-1",), env_tag="[test]"
+        )
+        assert act.ephemeral is False
+        assert act.suppress_mentions is True
+        assert "pve-4060-dual" in act.content
+        assert "@boss" in act.content
+        assert "alice-1" in act.content
+        assert act.content.endswith("[test]")
+
+        adm = render_admin_node_reboot(
+            "pve-4060-dual", "boss", ("alice-1",), env_tag="[test]"
+        )
+        assert adm.ephemeral is False
+        assert "boss" in adm.content
+        assert "pve-4060-dual" in adm.content
+        assert "alice-1" in adm.content
+        assert adm.content.endswith("[test]")
+
+        dm = render_node_rebooting_dm(
+            "pve-4060-dual", ("alice-1",), maintenance=False, env_tag="[test]"
+        )
+        assert dm.ephemeral is False
+        assert "pve-4060-dual" in dm.content
+        assert "alice-1" in dm.content
+        assert "自動再起動" in dm.content
+        assert dm.content.endswith("[test]")
+
+        dm_mnt = render_node_rebooting_dm(
+            "pve-4060-dual", ("alice-1",), maintenance=True, env_tag="[test]"
+        )
+        assert "メンテナンス" in dm_mnt.content

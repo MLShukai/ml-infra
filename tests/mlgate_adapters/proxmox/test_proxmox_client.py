@@ -2251,3 +2251,46 @@ class TestHttpxProxmoxHypervisor:
         )
         with pytest.raises(ExternalServiceError):
             await hv.get_node_uptime(_sample_node())
+
+    async def test_reboot_node_posts_reboot_command_and_propagates_errors(
+        self,
+        tmp_path: Path,
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            calls.append((request.method, request.url.path, body))
+            assert request.headers["Authorization"].startswith("PVEAPIToken=")
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        await hv.reboot_node(_sample_node())
+        assert calls == [
+            ("POST", "/api2/json/nodes/pve-test-a/status", {"command": "reboot"})
+        ]
+
+        # HTTP 500 raises ExternalServiceError
+        hv_err = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(500, text="internal error")
+            ),
+            sleep_fn=_instant_sleep,
+        )
+        with pytest.raises(ExternalServiceError):
+            await hv_err.reboot_node(_sample_node())
+
+        # Missing token raises ExternalServiceError
+        empty_store = PveTokenStore(tmp_path / "empty-tokens.json")
+        hv_no_tok = HttpxProxmoxHypervisor(
+            empty_store,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        with pytest.raises(ExternalServiceError, match="token"):
+            await hv_no_tok.reboot_node(_sample_node())

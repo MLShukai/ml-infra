@@ -8,6 +8,7 @@ from mlgate_core.errors import NotFoundError, StateError
 from mlgate_core.machines import ExtraPoolName, MachinesConfig, NodeDef
 from mlgate_core.ports import (
     Clock,
+    Hypervisor,
     MetricsClient,
     NodeProvisioner,
     Notifier,
@@ -16,8 +17,11 @@ from mlgate_core.ports import (
 from mlgate_core.render import (
     render_activity_maintenance,
     render_activity_node_published,
+    render_activity_node_reboot,
     render_admin_extra_pool_wiped,
     render_admin_maintenance,
+    render_admin_node_reboot,
+    render_node_rebooting_dm,
     render_node_sync_admin,
     render_onboard_result,
     render_retire_completed,
@@ -30,8 +34,10 @@ from mlgate_core.types import (
     CoreConfig,
     MaintenanceResult,
     Node,
+    NodeState,
     Notification,
     OnboardNodeResult,
+    RebootNodeResult,
     RebuildNodeTemplatesResult,
     RetireNodeResult,
     SyncMachinesResult,
@@ -429,6 +435,96 @@ async def maintenance_control(
         )
     )
     return MaintenanceResult(node=updated, maintenance=enabled)
+
+
+REBOOTABLE_NODE_STATES: frozenset[NodeState] = frozenset({"active", "retiring"})
+
+
+async def reboot_node(
+    actor: Actor,
+    node_name: str,
+    *,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> RebootNodeResult:
+    """Request a physical Proxmox VE node reboot (admin only)."""
+    cfg = effective_config(config)
+    admin_user = require_admin_actor(actor, registry)
+    admin_name = actor_display_name(actor, admin_user)
+
+    node = registry.get_node(node_name.strip())
+    if node is None:
+        raise NotFoundError(f"ノード '{node_name}' が見つかりません")
+    if node.state not in REBOOTABLE_NODE_STATES:
+        raise StateError(
+            f"ノード '{node.name}' は現在 '{node.state}' のため再起動できません"
+            "（active / retiring のみ実行可能）"
+        )
+
+    running_vms = registry.list_vms(node=node.name, states=frozenset({"running"}))
+    running_vm_names = tuple(vm.name for vm in running_vms)
+
+    await hypervisor.reboot_node(node)
+
+    now = clock.now()
+    registry.record_event(
+        at=now,
+        kind="node_reboot_requested",
+        user_id=admin_user.id if admin_user is not None else None,
+        node=node.name,
+        payload={
+            "running_vms": list(running_vm_names),
+            "maintenance": node.maintenance,
+        },
+    )
+
+    vms_by_owner: dict[int, list[str]] = {}
+    for vm in running_vms:
+        vms_by_owner.setdefault(vm.user_id, []).append(vm.name)
+
+    notified_users: list[str] = []
+    for owner_id, owner_vm_names in vms_by_owner.items():
+        owner = registry.get_user_by_id(owner_id)
+        if owner is not None and not owner.deleted:
+            await send_background_dm(
+                notifier,
+                owner,
+                "node_rebooting",
+                render_node_rebooting_dm(
+                    node.name,
+                    owner_vm_names,
+                    maintenance=node.maintenance,
+                    env_tag=cfg.env_tag,
+                ),
+            )
+            notified_users.append(owner.username)
+
+    await notifier.send(
+        Notification(
+            destination="channel:activity",
+            kind="node_reboot_requested",
+            message=render_activity_node_reboot(
+                node.name, admin_name, running_vm_names, env_tag=cfg.env_tag
+            ),
+        )
+    )
+    await notifier.send(
+        Notification(
+            destination="channel:admin",
+            kind="node_reboot_requested",
+            message=render_admin_node_reboot(
+                node.name, admin_name, running_vm_names, env_tag=cfg.env_tag
+            ),
+        )
+    )
+    return RebootNodeResult(
+        node=node,
+        running_vms=running_vm_names,
+        notified_users=tuple(notified_users),
+    )
 
 
 def _node_def_for_node(node: Node, machines_cfg: MachinesConfig) -> NodeDef:

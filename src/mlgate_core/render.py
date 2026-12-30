@@ -33,6 +33,7 @@ from mlgate_core.types import (
     PveRescueReport,
     QueueSummaryEntry,
     ReadmeSyncResult,
+    RebootNodeResult,
     RebuildNodeTemplatesResult,
     RegisterResult,
     RemoveKeyResult,
@@ -1582,6 +1583,28 @@ def render_activity_maintenance(
     )
 
 
+def render_activity_node_reboot(
+    node_name: str,
+    actor_name: str,
+    running_vms: Sequence[str] = (),
+    *,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render ``#activity`` message when an admin requests a physical node reboot."""
+    vms_note = (
+        f"（稼働中 VM: {', '.join(f'`{name}`' for name in running_vms)}）"
+        if running_vms
+        else ""
+    )
+    content = (
+        f"🔄 `{node_name}`: @{actor_name} が物理ノードの再起動を実行しました{vms_note}"
+    )
+    return _apply_env_tag(
+        DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
+        env_tag,
+    )
+
+
 def render_activity_node_published(
     node_name: str, *, env_tag: str = ""
 ) -> DiscordMessage:
@@ -1881,6 +1904,66 @@ def render_admin_maintenance(
     """Render ``#admin`` audit message for ``/maintenance``."""
     state_label = "開始" if enabled else "終了"
     content = f"🔧 管理者 `{actor_name}` がノード `{node_name}` のメンテナンスを{state_label}しました。"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_reboot_node_reply(
+    result: RebootNodeResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ephemeral reply for ``/reboot``."""
+    lines = [f"🔄 物理ノード `{result.node.name}` の再起動を要求しました。"]
+    if result.running_vms:
+        vms_text = ", ".join(f"`{name}`" for name in result.running_vms)
+        lines.append(f"- 稼働中 VM: {vms_text}")
+        if result.node.maintenance:
+            lines.append(
+                "- 現在メンテナンス中のため、ノード復旧後の VM 自動再起動はメンテナンス解除まで保留されます。"
+            )
+        else:
+            lines.append(
+                "- ノード復旧後、稼働中だった VM は 1 分周期の定期処理で自動再起動されます。"
+            )
+    return _apply_env_tag(
+        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
+    )
+
+
+def render_admin_node_reboot(
+    node_name: str,
+    actor_name: str,
+    running_vms: Sequence[str] = (),
+    *,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render ``#admin`` audit message for ``/reboot``."""
+    vms_note = (
+        f"（稼働中 VM: {', '.join(f'`{name}`' for name in running_vms)}）"
+        if running_vms
+        else ""
+    )
+    content = f"🔄 管理者 `{actor_name}` が物理ノード `{node_name}` の再起動を要求しました{vms_note}。"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_node_rebooting_dm(
+    node_name: str,
+    vm_names: Sequence[str],
+    *,
+    maintenance: bool = False,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render owner DM notifying that their running VM's host node is rebooting."""
+    vms_text = ", ".join(f"`{name}`" for name in vm_names)
+    recovery_note = (
+        "ノードはメンテナンス中のため、メンテナンス解除後に自動再起動されます。"
+        if maintenance
+        else "ノード復旧後、GPU 割り当てと利用期限を保持したまま自動再起動されます。"
+    )
+    content = (
+        f"🔄 管理者により物理ノード `{node_name}` の再起動が開始されました。\n"
+        f"- 対象 VM: {vms_text}\n"
+        f"- 実行中だったプロセスは終了します。{recovery_note}"
+    )
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 

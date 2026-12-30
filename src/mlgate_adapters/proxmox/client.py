@@ -1066,6 +1066,16 @@ class HttpxProxmoxHypervisor:
             return raw_uptime
         return None
 
+    async def reboot_node(self, node: Node) -> None:
+        """Request a physical Proxmox VE node reboot via ``POST /nodes/{node}/status``."""
+        async with self._open_client(node) as client:
+            await self._request_data(
+                client,
+                "POST",
+                f"/nodes/{node.name}/status",
+                json_body={"command": "reboot"},
+            )
+
     async def sync_ssh_keys(
         self,
         node: Node,

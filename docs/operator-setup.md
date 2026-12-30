@@ -189,7 +189,7 @@ ______________________________________________________________________
    - [Developer Portal](https://discord.com/developers/applications) でアプリを作成し、**Bot** タブで **Token** を取得（*再表示不可のため安全に保管*）。
    - **Privileged Gateway Intents → Server Members Intent** を **ON** にして **Save Changes**（*ロール同期に必須*）。
    - **OAuth2 → URL Generator** で SCOPES に `bot`・`applications.commands`、BOT PERMISSIONS に `View Channels`・`Send Messages`・`Manage Messages`・`Embed Links`・`Read Message History` を選択して生成 URL からサーバーへ招待します。
-   - 招待後、**サーバー設定 → 連携サービス → Bot** で `/delete`・`/restore`・`/config`・`/maintenance` の利用を **`ml-admin` のみに制限**します。
+   - 招待後、**サーバー設定 → 連携サービス → Bot** で `/delete`・`/restore`・`/config`・`/maintenance`・`/reboot` の利用を **`ml-admin` のみに制限**します。
 
 5. **利用者案内リンクの取得（任意）**
 

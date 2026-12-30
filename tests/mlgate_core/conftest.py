@@ -244,6 +244,10 @@ class FakeHypervisor:
         self._maybe_fail("get_node_uptime", node.name)
         return self.node_uptimes.get(node.name)
 
+    async def reboot_node(self, node: Node) -> None:
+        self.calls.append(("reboot_node", node.name, {}))
+        self._maybe_fail("reboot_node", node.name)
+
     async def sync_ssh_keys(
         self,
         node: Node,

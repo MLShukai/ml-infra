@@ -579,6 +579,53 @@ class TestCliMutationLock:
         finally:
             harness.runtime.close()
 
+    def test_node_reboot_cli_contracts(self, tmp_path: Path):
+        harness = _make_harness(tmp_path)
+        hv = harness.runtime.hypervisor
+        assert isinstance(hv, FakeHypervisor)
+        try:
+            # Non-admin denied
+            code_denied, out_denied, _ = _run_cli(
+                ["--as", "1001", "--json", "node", "reboot", "gpu-01", "--yes"],
+                harness,
+            )
+            assert code_denied == 1
+            assert json.loads(out_denied)["error_type"] == "PermissionDeniedError"
+            assert [c for c in hv.calls if c[0] == "reboot_node"] == []
+
+            # --json requires --yes
+            code_no_yes, out_no_yes, _ = _run_cli(
+                ["--json", "node", "reboot", "gpu-01"], harness
+            )
+            assert code_no_yes == 1
+            assert "--yes" in str(json.loads(out_no_yes)["error"])
+            assert [c for c in hv.calls if c[0] == "reboot_node"] == []
+
+            # Interactive cancel does not reboot
+            code_cancel, _, err_cancel = _run_cli(
+                ["node", "reboot", "gpu-01"],
+                harness,
+                stdin_text="n\n",
+            )
+            assert code_cancel == 1
+            assert "キャンセル" in err_cancel
+            assert [c for c in hv.calls if c[0] == "reboot_node"] == []
+
+            # --yes executes reboot and outputs JSON result
+            code_ok, out_ok, _ = _run_cli(
+                ["--json", "node", "reboot", "gpu-01", "--yes"],
+                harness,
+            )
+            assert code_ok == 0
+            payload = json.loads(out_ok)
+            assert payload["ok"] is True
+            assert payload["result"]["node"]["name"] == "gpu-01"
+            assert [c for c in hv.calls if c[0] == "reboot_node"] == [
+                ("reboot_node", "gpu-01", {})
+            ]
+        finally:
+            harness.runtime.close()
+
     def test_rename_vm_cli_human_json_and_mutation_lock(self, tmp_path: Path):
         hv = _LockCheckingHypervisor()
         harness = _make_harness(tmp_path, hypervisor=hv)

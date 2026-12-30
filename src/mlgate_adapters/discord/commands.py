@@ -21,6 +21,7 @@ from mlgate_core.errors import (
     MlgateError,
     NotFoundError,
     PermissionDeniedError,
+    StateError,
     ValidationError,
 )
 from mlgate_core.render import (
@@ -37,6 +38,7 @@ from mlgate_core.render import (
     render_extend_vm_reply,
     render_list_keys_reply,
     render_maintenance_reply,
+    render_reboot_node_reply,
     render_remove_key_reply,
     render_rename_vm_reply,
     render_request_vm_reply,
@@ -56,7 +58,11 @@ from mlgate_core.usecases._common import (
 )
 from mlgate_core.usecases.config_ops import list_config, reset_config, set_config
 from mlgate_core.usecases.keys import add_keys, list_keys, remove_key
-from mlgate_core.usecases.nodes import maintenance_control
+from mlgate_core.usecases.nodes import (
+    REBOOTABLE_NODE_STATES,
+    maintenance_control,
+    reboot_node,
+)
 from mlgate_core.usecases.status import get_status_detail, get_status_list
 from mlgate_core.usecases.users import delete_user, restore_user
 from mlgate_core.usecases.vms import (
@@ -1081,6 +1087,111 @@ def register_commands(
         if not actor.has_admin_role:
             return []
         values = [n.name for n in runtime.registry.list_nodes() if n.state != "retired"]
+        return _match_choices(values, current)
+
+    # ------------------------------------------------------------------
+    # /reboot (Admin, 60s ConfirmView)
+    # ------------------------------------------------------------------
+
+    @tree.command(
+        name="reboot",
+        description="物理 Proxmox VE ノードを再起動します（管理者のみ・確認あり）",
+    )
+    @app_commands.describe(node="再起動する対象ノード名")
+    async def cmd_reboot(interaction: discord.Interaction, node: str) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        try:
+            require_admin_actor(actor, runtime.registry)
+            target_node = runtime.registry.get_node(node.strip())
+            if target_node is None:
+                raise NotFoundError(f"ノード '{node}' が見つかりません")
+            if target_node.state not in REBOOTABLE_NODE_STATES:
+                raise StateError(
+                    f"ノード '{target_node.name}' は現在 '{target_node.state}' のため再起動できません"
+                    "（active / retiring のみ実行可能）"
+                )
+        except MlgateError as exc:
+            await send_interaction_message(
+                interaction,
+                render_error(str(exc), env_tag=runtime.settings.env_tag),
+            )
+            await notify_user_command_error(
+                runtime,
+                interaction,
+                exc,
+                command="/reboot",
+                arguments={"node": node},
+            )
+            return
+
+        running_vms = runtime.registry.list_vms(
+            node=target_node.name, states=frozenset({"running"})
+        )
+
+        async def _confirm_reboot() -> DiscordMessage:
+            res = await reboot_node(
+                actor,
+                target_node.name,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
+            )
+            return render_reboot_node_reply(res, env_tag=runtime.settings.env_tag)
+
+        confirm_id = f"confirm:reboot:{target_node.name}"
+        cancel_id = f"cancel:reboot:{target_node.name}"
+        mnt_label = "メンテナンス中" if target_node.maintenance else "通常稼働"
+        if running_vms:
+            vm_list = ", ".join(f"`{vm.name}`" for vm in running_vms)
+            vm_note = (
+                f"稼働中 VM ({len(running_vms)} 台): {vm_list}\n"
+                "実行中プロセスは終了し、ノード復旧後に 1 分周期の定期処理で自動再起動されます"
+                "（メンテナンス中は解除後）。"
+            )
+        else:
+            vm_note = "稼働中 VM はありません。"
+        prompt_msg = render_confirm_prompt(
+            title=f"物理ノード `{target_node.name}` を再起動しますか？",
+            description=(
+                f"IP: `{target_node.ip}` / 状態: `{target_node.state}` ({mnt_label})\n"
+                f"{vm_note}\n"
+                "60 秒以内に選択してください。"
+            ),
+            confirm_custom_id=confirm_id,
+            cancel_custom_id=cancel_id,
+            env_tag=runtime.settings.env_tag,
+        )
+        view = ConfirmView(
+            author_id=interaction.user.id,
+            on_confirm=_confirm_reboot,
+            mutation_lock=runtime.mutation_lock,
+            env_tag=runtime.settings.env_tag,
+            timeout=60.0,
+            confirm_custom_id=confirm_id,
+            cancel_custom_id=cancel_id,
+            runtime=runtime,
+            command="/reboot",
+            arguments={"node": target_node.name},
+        )
+        await send_interaction_message(interaction, prompt_msg, view=view)
+        try:
+            orig = await interaction.original_response()
+            view.bind_message(orig)
+        except (discord.HTTPException, AttributeError, NotImplementedError):
+            pass
+
+    @cmd_reboot.autocomplete("node")
+    async def ac_reboot_node(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        actor = actor_from_interaction(interaction, runtime.settings)
+        if not actor.has_admin_role:
+            return []
+        values = [
+            n.name for n in runtime.registry.list_nodes(states=REBOOTABLE_NODE_STATES)
+        ]
         return _match_choices(values, current)
 
     # ------------------------------------------------------------------

@@ -5,6 +5,7 @@ from mlgate_core.usecases.keys import add_keys, list_keys, remove_key
 from mlgate_core.usecases.nodes import (
     maintenance_control,
     onboard_node,
+    reboot_node,
     rebuild_node_templates,
     retire_node,
     sync_machines_from_yaml,
@@ -70,6 +71,7 @@ __all__ = [
     "maintenance_control",
     "onboard_node",
     "process_due_deletions",
+    "reboot_node",
     "rebuild_node_templates",
     "register",
     "remove_key",
