@@ -66,9 +66,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
-- **Returned plain flavor names in Discord `/request` and `/start` flavor autocomplete (`src/mlgate_adapters/discord/commands.py`)**:
+- **Returned plain ID values in all Discord slash-command autocompletes (`src/mlgate_adapters/discord/commands.py`)**:
 
-  - Changed `_flavor_choices` to emit `app_commands.Choice(name=fname, value=fname)` without parenthesized VRAM/GPU/CPU/RAM descriptions so Tab completion in Discord inserts only the flavor name and passes it cleanly to `/request` and `/start` (total VRAM remains visible in `#status`, `/status`, and `/status <node>`).
+  - Simplified `_match_choices` to accept plain string values and emit `app_commands.Choice(name=value[:100], value=value[:100])` across all slash-command autocompletes (`flavor`, `vm`, `target`, `fingerprint_or_id`, `node`, `scope`, `key`, `user`), preventing parenthesized descriptions from being inserted into the Discord input field on Tab completion while keeping descriptive labels in status boards, command replies, and select menus.
 
 - **Preserved 1-hour backup schedule across daemon restarts and isolated 1-hour task failures (`src/mlgate_core/scheduler.py`, `src/mlgate_core/usecases/periodic.py`, `src/mlgate_adapters/daemon.py`, `src/mlgate_core/types.py`)**:
 

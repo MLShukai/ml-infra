@@ -45,3 +45,39 @@
 - `specs/04_status_spec.md`: `/request`・`/start` の `flavor` 補完候補は Flavor 名のみ返す仕様へ更新。
 - `docs/user-guide.md`: `/request` の `flavor` 引数説明を現状に同期（合計 VRAM は `#status` / `/status` で確認）。
 - `CHANGELOG.md`: `## [Unreleased]` の `Added` 記述の整合を取り、`Fixed` に今回の修正を追記。
+
+---
+
+## 追補（段階 1: 計画）— 全 Discord autocomplete の ID 値統一
+
+### 追加要件
+
+- ユーザー方針: 表示用の名前にはディスクリプションを含めてもよいが、補完（autocomplete）は表示とは分離し、ID 的な値をメイン（そのまま `Choice(name=value, value=value)`）で使うように統一する。
+
+### 設計判断
+
+- `src/mlgate_adapters/discord/commands.py` の `_match_choices(values: Sequence[str], current: str) -> list[app_commands.Choice[str]]` へシグネチャを変更し、全 autocomplete 候補が構造的に `Choice(name=val[:100], value=val[:100])`（ID 値のみ）になることを保証する。
+- 対象となる全 autocomplete ハンドラ:
+  - `_flavor_choices`（`/request`, `/start`）: `fname`
+  - `_vm_choices`（`/shutdown`, `/start`, `/extend`, `/clone`, `/rename`, `/destroy`, `/desktop`）: `vm.name`
+  - `_scope_choices`（`/config list|set|reset`）: `*`, `flavor:<fname>`, `node:<nname>`
+  - `ac_key_remove`（`/key remove`）: `k.fingerprint`
+  - `ac_status_target`（`/status`）: `mine`, `config`, `users`（管理者のみ）, `node.name`
+  - `ac_delete_user` / `ac_restore_user`（`/delete`, `/restore`）: `u.username`
+  - `ac_maintenance_node`（`/maintenance`）: `n.name`
+  - `ac_config_set_key` / `ac_config_reset_key`（`/config set|reset`）: 設定キー名 `k`
+- `#status` ボード・`/status`・`/status <node>`・`StatusBoardView` の SelectOption など表示専用 UI には引き続きディスクリプションを残す。
+
+### 追加テスト観点
+
+1. `/rename`（および代表 VM コマンド `/shutdown`・`/start`）の VM 補完が `Choice(name=vm.name, value=vm.name)` を返すこと。
+2. `/status target` 補完が `mine` / `config` / `users`（管理者） / ノード名を説明なしの ID 値のみで返すこと。
+3. `/key remove` 補完が鍵コメントではなく `fingerprint` のみを返すこと。
+4. `/maintenance node` 補完が状態カッコなしのノード名のみを返すこと。
+5. `/config list|set|reset` の `key` / `scope` 補完が既定値や `(全体)` 説明なしのキー名・スコープ文字列（`*`, `flavor:<name>`, `node:<name>`）のみを返すこと。
+6. `/delete` / `/restore` のユーザー補完が `username` のみを返すこと。
+
+## 追補（段階 4・5: 自己レビューとドキュメント更新）
+
+- `_match_choices(values: Sequence[str], current: str)` へ簡素化し、すべての autocomplete ハンドラで `(value, value)` の重複と説明付きラベル構築を削除。構造的に ID 値のみ返ることを保証した。
+- `specs/05_discord_spec.md` §1 に「補完候補は ID 的な値のみを返し、一覧・詳細表示の説明付き表記とは分離する」方針を追記し、`specs/04_status_spec.md`・`CHANGELOG.md` を同期した。

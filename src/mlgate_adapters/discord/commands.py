@@ -1,7 +1,7 @@
 """Slash command definitions and autocomplete handlers for ``ml-gate``."""
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
 
 import discord
@@ -125,14 +125,15 @@ async def _run_ephemeral(
 
 
 def _match_choices(
-    items: list[tuple[str, str]], current: str
+    values: Sequence[str], current: str
 ) -> list[app_commands.Choice[str]]:
     needle = current.strip().lower()
     choices: list[app_commands.Choice[str]] = []
-    for label, value in items:
-        if needle and needle not in label.lower() and needle not in value.lower():
+    for value in values:
+        if needle and needle not in value.lower():
             continue
-        choices.append(app_commands.Choice(name=label[:100], value=value[:100]))
+        truncated = value[:100]
+        choices.append(app_commands.Choice(name=truncated, value=truncated))
         if len(choices) >= _MAX_AUTOCOMPLETE:
             break
     return choices
@@ -146,7 +147,7 @@ def _flavor_choices(
 ) -> list[app_commands.Choice[str]]:
     machines_cfg = get_machines_config(runtime.registry)
     node = runtime.registry.get_node(node_name) if node_name else None
-    items: list[tuple[str, str]] = []
+    values: list[str] = []
     for fname in sorted(machines_cfg.flavors):
         if node is not None:
             if node.allow_flavors and fname not in node.allow_flavors:
@@ -158,8 +159,8 @@ def _flavor_choices(
                 host_reserved_ram_gb=runtime.core_config.host_reserved_ram_gb,
             ):
                 continue
-        items.append((fname, fname))
-    return _match_choices(items, current)
+        values.append(fname)
+    return _match_choices(values, current)
 
 
 def _vm_choices(
@@ -182,13 +183,8 @@ def _vm_choices(
             return []
         vms = runtime.registry.list_vms(user_id=user.id, states=states)
 
-    items: list[tuple[str, str]] = []
-    for vm in vms:
-        if desktop_only and vm.image != "desktop":
-            continue
-        loc = vm.node or "queued"
-        items.append((f"{vm.name} [{vm.state}] ({loc} / {vm.flavor})", vm.name))
-    return _match_choices(items, current)
+    values = [vm.name for vm in vms if not (desktop_only and vm.image != "desktop")]
+    return _match_choices(values, current)
 
 
 def _scope_choices(
@@ -200,20 +196,18 @@ def _scope_choices(
         if spec is not None
         else frozenset({"global", "flavor", "node"})
     )
-    items: list[tuple[str, str]] = []
+    values: list[str] = []
     if "global" in allowed:
-        items.append(("* (全体)", "*"))
+        values.append("*")
     machines_cfg = get_machines_config(runtime.registry)
     if "flavor" in allowed:
-        for fname in sorted(machines_cfg.flavors):
-            items.append((f"flavor:{fname}", f"flavor:{fname}"))
+        values.extend(f"flavor:{fname}" for fname in sorted(machines_cfg.flavors))
     if "node" in allowed:
         node_names = sorted(
             set(machines_cfg.nodes) | {n.name for n in runtime.registry.list_nodes()}
         )
-        for nname in node_names:
-            items.append((f"node:{nname}", f"node:{nname}"))
-    return _match_choices(items, current)
+        values.extend(f"node:{nname}" for nname in node_names)
+    return _match_choices(values, current)
 
 
 def register_commands(
@@ -336,11 +330,7 @@ def register_commands(
         if user is None or user.deleted:
             return []
         keys = runtime.registry.list_ssh_keys(user.id)
-        items = [
-            (f"{k.comment or k.fingerprint} ({k.fingerprint})", k.fingerprint)
-            for k in keys
-        ]
-        return _match_choices(items, current)
+        return _match_choices([k.fingerprint for k in keys], current)
 
     @key_group.command(name="list", description="登録済みの SSH 公開鍵を一覧表示します")
     async def cmd_key_list(interaction: discord.Interaction) -> None:
@@ -847,17 +837,16 @@ def register_commands(
         interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         actor = actor_from_interaction(interaction, runtime.settings)
-        items: list[tuple[str, str]] = [
-            ("mine (自分の VM・容量一覧)", "mine"),
-            ("config (現在のクラスタ設定)", "config"),
-        ]
+        values: list[str] = ["mine", "config"]
         if actor.has_admin_role:
-            items.append(("users (全ユーザー VM・容量一覧 [管理者])", "users"))
-        for node in runtime.registry.list_nodes(
-            states=frozenset({"active", "retiring"})
-        ):
-            items.append((node.name, node.name))
-        return _match_choices(items, current)
+            values.append("users")
+        values.extend(
+            node.name
+            for node in runtime.registry.list_nodes(
+                states=frozenset({"active", "retiring"})
+            )
+        )
+        return _match_choices(values, current)
 
     # ------------------------------------------------------------------
     # /delete (Admin, 60s ConfirmView)
@@ -956,12 +945,12 @@ def register_commands(
         actor = actor_from_interaction(interaction, runtime.settings)
         if not actor.has_admin_role:
             return []
-        items = [
-            (u.username, u.username)
+        values = [
+            u.username
             for u in runtime.registry.list_users(include_deleted=False)
             if u.delete_at is None
         ]
-        return _match_choices(items, current)
+        return _match_choices(values, current)
 
     # ------------------------------------------------------------------
     # /restore (Admin)
@@ -998,12 +987,12 @@ def register_commands(
         actor = actor_from_interaction(interaction, runtime.settings)
         if not actor.has_admin_role:
             return []
-        items = [
-            (u.username, u.username)
+        values = [
+            u.username
             for u in runtime.registry.list_users(include_deleted=False)
             if u.delete_at is not None
         ]
-        return _match_choices(items, current)
+        return _match_choices(values, current)
 
     # ------------------------------------------------------------------
     # /maintenance (Admin)
@@ -1046,12 +1035,8 @@ def register_commands(
         actor = actor_from_interaction(interaction, runtime.settings)
         if not actor.has_admin_role:
             return []
-        items = [
-            (f"{n.name} ({'maint' if n.maintenance else n.state})", n.name)
-            for n in runtime.registry.list_nodes()
-            if n.state != "retired"
-        ]
-        return _match_choices(items, current)
+        values = [n.name for n in runtime.registry.list_nodes() if n.state != "retired"]
+        return _match_choices(values, current)
 
     # ------------------------------------------------------------------
     # /config list | set | reset (Admin)
@@ -1123,10 +1108,7 @@ def register_commands(
         actor = actor_from_interaction(interaction, runtime.settings)
         if not actor.has_admin_role:
             return []
-        items = [
-            (f"{k} (既定: {spec.default_value})", k) for k, spec in CONFIG_SPECS.items()
-        ]
-        return _match_choices(items, current)
+        return _match_choices(list(CONFIG_SPECS), current)
 
     @cmd_config_set.autocomplete("scope")
     async def ac_config_set_scope(
@@ -1176,8 +1158,7 @@ def register_commands(
         actor = actor_from_interaction(interaction, runtime.settings)
         if not actor.has_admin_role:
             return []
-        items = [(k, k) for k in CONFIG_SPECS]
-        return _match_choices(items, current)
+        return _match_choices(list(CONFIG_SPECS), current)
 
     @cmd_config_reset.autocomplete("scope")
     async def ac_config_reset_scope(
