@@ -71,6 +71,11 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Prevented Proxmox host OOM kills on 64 GiB VFIO nodes (`machines.yaml`, `provision/node_onboard/vfio.py`)**:
+
+  - Lowered `4060-1`, `4060-2`, and `3070-8` flavor RAM in `machines.yaml` from `56 GiB` to `52 GiB` (and scaled `3070-1`/`3070-2`/`3070-4` to `6`/`12`/`24 GiB` so 8 concurrent slices stay within `48 GiB`) to leave safe headroom for Proxmox daemons, ZFS ARC, and kernel slabs on swapless 62 GiB-usable hosts.
+  - Disabled `ksmtuned` and stopped/unmerged KSM (`printf '2' > /sys/kernel/mm/ksm/run`) during `configure_vfio` onboarding because VFIO-pinned guest pages cannot be merged and KSM only consumed ~900 MiB of unreclaimable `ksm_rmap_item` slab and CPU.
+
 - **Configured Proxmox guest VMs and templates with `cpu: host` passthrough (`src/mlgate_adapters/proxmox/client.py`, `provision/node_onboard/templates.py`, `provision/node_onboard/onboard.py`, `e2e/`)**:
 
   - Set `"cpu": "host"` in `HttpxProxmoxHypervisor.create_vm` and `start_vm` (`PUT .../config`) and `--cpu host` in Debian 13 template creation (`qm create`), onboarding smoke test (`qm set`), and E2E templates instead of relying on Proxmox's `kvm64` CLI/API default. This exposes host CPU instruction sets (SSE4.2, AVX2, FMA, etc.) required by modern runtimes such as Claude Code CLI (Bun) and ML workloads, and automatically upgrades existing stopped VMs on their next `/start`.
