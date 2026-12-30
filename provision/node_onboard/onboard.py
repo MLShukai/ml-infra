@@ -549,7 +549,7 @@ class ProxmoxNodeProvisioner:
             error_context=f"Smoke test clone from template {source_vmid} failed",
         )
         try:
-            set_args: list[str] = ["--memory 2048", "--cores 2"]
+            set_args: list[str] = ["--memory 2048", "--cores 2", "--cpu host"]
             if "fast" in node_def.extra_pools:
                 set_args.append("--scsi1 fast:1,discard=on,iothread=1")
             if "hdd" in node_def.extra_pools:

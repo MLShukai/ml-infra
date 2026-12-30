@@ -66,6 +66,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Configured Proxmox guest VMs and templates with `cpu: host` passthrough (`src/mlgate_adapters/proxmox/client.py`, `provision/node_onboard/templates.py`, `provision/node_onboard/onboard.py`, `e2e/`)**:
+
+  - Set `"cpu": "host"` in `HttpxProxmoxHypervisor.create_vm` and `start_vm` (`PUT .../config`) and `--cpu host` in Debian 13 template creation (`qm create`), onboarding smoke test (`qm set`), and E2E templates instead of relying on Proxmox's `kvm64` CLI/API default. This exposes host CPU instruction sets (SSE4.2, AVX2, FMA, etc.) required by modern runtimes such as Claude Code CLI (Bun) and ML workloads, and automatically upgrades existing stopped VMs on their next `/start`.
+
 - **Returned plain ID values in all Discord slash-command autocompletes (`src/mlgate_adapters/discord/commands.py`)**:
 
   - Simplified `_match_choices` to accept plain string values and emit `app_commands.Choice(name=value[:100], value=value[:100])` across all slash-command autocompletes (`flavor`, `vm`, `target`, `fingerprint_or_id`, `node`, `scope`, `key`, `user`), preventing parenthesized descriptions from being inserted into the Discord input field on Tab completion while keeping descriptive labels in status boards, command replies, and select menus.

@@ -229,6 +229,7 @@ if ! qm status "${INFRA_TEMPLATE_VMID}" >/dev/null 2>&1; then
         --name e2e-infra-debian-13 \
         --memory 2048 \
         --cores 2 \
+        --cpu host \
         --machine q35 \
         --bios ovmf \
         --scsihw virtio-scsi-single \

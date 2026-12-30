@@ -758,6 +758,7 @@ class HttpxProxmoxHypervisor:
             await self._wait_if_upid(client, node.name, resize_res)
 
             cfg_body: dict[str, object] = {
+                "cpu": "host",
                 "cores": flavor.vcpus,
                 "memory": flavor.ram_gb * 1024,
                 "ciuser": username,
@@ -809,6 +810,7 @@ class HttpxProxmoxHypervisor:
                 and int(k.removeprefix("hostpci")) >= len(assigned_gpus)
             )
             cfg_body: dict[str, object] = {
+                "cpu": "host",
                 "cores": flavor.vcpus,
                 "memory": flavor.ram_gb * 1024,
             }

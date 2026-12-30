@@ -1,6 +1,6 @@
 # ゲスト VM テンプレート 仕様書（v2.2 叩き台）
 
-最終更新: 2026-12-24
+最終更新: 2026-12-30
 関連: `01_resources.md`（GPU 種別・3 階層ストレージ）／ `02_user_management_spec.md`（`/request`、`/clone`、ホーム直下マウント）／ `10_machine_onboarding.md`（ノード受け入れ）／ `11_remote_desktop.md`（`desktop` イメージ）
 
 ---
@@ -26,7 +26,7 @@
 
 ### 3.1 共通基盤（全テンプレート）
 
-- Debian 13（Trixie、x86_64）、マシンタイプ `q35`、ファームウェア `OVMF`（UEFI）、VirtIO SCSI + `discard=on`（TRIM 有効）
+- Debian 13（Trixie、x86_64）、CPU タイプ `host`（ホスト物理 CPU 命令セットのパススルー：SSE4.2 / AVX2 等を有効化）、マシンタイプ `q35`、ファームウェア `OVMF`（UEFI）、VirtIO SCSI + `discard=on`（TRIM 有効）
 - `cloud-init`、`qemu-guest-agent`、`openssh-server`（パスワード SSH ログイン無効・公開鍵認証のみ）
 
 ### 3.2 `default` に入れる最小限のもの
