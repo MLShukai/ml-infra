@@ -799,6 +799,17 @@ class HttpxProxmoxHypervisor:
     ) -> None:
         """Update compute/GPU config on a stopped VM, start it, and poll QGA."""
         async with self._open_client(node) as client:
+            if (
+                await self._get_vm_status_with_client(client, node.name, vmid)
+                == "running"
+            ):
+                # Recover cleanly if a prior failed start left the VM running on Proxmox.
+                await self._graceful_stop_vm(
+                    client,
+                    node.name,
+                    vmid,
+                    timeout_s=self._destroy_shutdown_timeout_s,
+                )
             mapping_ids = await self._ensure_pci_mappings(
                 client, node.name, assigned_gpus
             )

@@ -746,6 +746,8 @@ class TestHttpxProxmoxHypervisor:
                 return httpx.Response(200, json={"data": _sample_pci_hardware()})
             if request.method == "GET" and path == "/cluster/mapping/pci":
                 return httpx.Response(200, json={"data": []})
+            if path.endswith("/status/current"):
+                return httpx.Response(200, json={"data": {"status": "stopped"}})
             if request.method == "GET" and path.endswith("/105/config"):
                 return httpx.Response(
                     200,
@@ -792,6 +794,8 @@ class TestHttpxProxmoxHypervisor:
         def handler(request: httpx.Request) -> httpx.Response:
             path = request.url.path.removeprefix("/api2/json")
             calls.append((request.method, path, _json_body(request)))
+            if path.endswith("/status/current"):
+                return httpx.Response(200, json={"data": {"status": "stopped"}})
             if request.method == "GET" and path.endswith("/105/config"):
                 return httpx.Response(200, json={"data": {"cores": 4, "memory": 4096}})
             return httpx.Response(200, json={"data": None})
@@ -816,6 +820,58 @@ class TestHttpxProxmoxHypervisor:
             b for m, p, b in calls if m == "PUT" and p.endswith("/105/config")
         )
         assert put_body["cpu"] == "host"
+
+    async def test_start_vm_stops_stale_running_vm_before_reconfiguring_and_starting(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+        vm_running = True
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal vm_running
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": _sample_pci_hardware()})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(200, json={"data": []})
+            if path.endswith("/status/current"):
+                return httpx.Response(
+                    200,
+                    json={"data": {"status": "running" if vm_running else "stopped"}},
+                )
+            if request.method == "POST" and path.endswith("/status/shutdown"):
+                vm_running = False
+                return httpx.Response(200, json={"data": None})
+            if request.method == "GET" and path.endswith("/105/config"):
+                return httpx.Response(200, json={"data": {"cores": 4, "memory": 4096}})
+            if request.method == "POST" and path.endswith("/status/start"):
+                if vm_running:
+                    return httpx.Response(
+                        500, json={"data": None, "errors": "VM 105 already running"}
+                    )
+                vm_running = True
+                return httpx.Response(200, json={"data": None})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        await hv.start_vm(
+            _sample_node(),
+            vmid=105,
+            flavor=_sample_flavor(),
+            assigned_gpus=[_sample_gpu(0)],
+        )
+
+        ordered = [(m, p) for m, p, _ in calls]
+        shut_idx = ordered.index(("POST", "/nodes/pve-test-a/qemu/105/status/shutdown"))
+        cfg_idx = ordered.index(("PUT", "/nodes/pve-test-a/qemu/105/config"))
+        start_idx = ordered.index(("POST", "/nodes/pve-test-a/qemu/105/status/start"))
+        assert shut_idx < cfg_idx < start_idx
 
     async def test_shutdown_vm_graceful_and_forced_fallback_detach_gpus(
         self, tmp_path: Path
