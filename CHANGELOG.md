@@ -71,6 +71,11 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Prevented split-brain and `VM already running` deadlocks after QGA ping timeouts during VM start/restart (`src/mlgate_core/usecases/vms.py`, `src/mlgate_core/usecases/periodic.py`, `src/mlgate_adapters/proxmox/client.py`)**:
+
+  - Triggered rollback `hypervisor.shutdown_vm` whenever `hypervisor.start_vm` fails mid-flight (such as a QEMU Guest Agent ping timeout after `POST .../status/start` already booted the VM) across `restart_vm`, `start_vm`, `dispatch_queue`, and post-node-reboot auto-restart, preventing VMs from staying running with GPUs attached on Proxmox while recorded as `stopped` in SQLite.
+  - Updated `HttpxProxmoxHypervisor.start_vm` to check `GET .../status/current` first and gracefully stop (with forced-stop fallback) any stale `running` VM before reconfiguring and starting it, allowing previously stuck VMs to recover cleanly on the next `/start`.
+
 - **Prevented Proxmox host OOM kills on 64 GiB VFIO nodes (`machines.yaml`, `provision/node_onboard/vfio.py`)**:
 
   - Lowered `4060-1`, `4060-2`, and `3070-8` flavor RAM in `machines.yaml` from `56 GiB` to `52 GiB` (and scaled `3070-1`/`3070-2`/`3070-4` to `6`/`12`/`24 GiB` so 8 concurrent slices stay within `48 GiB`) to leave safe headroom for Proxmox daemons, ZFS ARC, and kernel slabs on swapless 62 GiB-usable hosts.

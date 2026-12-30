@@ -1332,6 +1332,78 @@ class TestPeriodic1mNodeRebootAutoRestart:
         assert any(node == "gpu-01" for node, _ in res.errors)
         assert registry.get_vm_by_id(vm.id).state == "running"  # type: ignore[union-attr]
 
+    async def test_auto_restart_start_vm_qga_timeout_rolls_back_vm_to_stopped(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now - timedelta(hours=2),
+        )
+        vm = registry.create_vm(
+            name="alice-qga-reboot",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=14400,
+            queued_at=None,
+            started_at=now - timedelta(minutes=30),
+            expires_at=now + timedelta(hours=3),
+            created_at=now - timedelta(minutes=30),
+        )
+        hypervisor.vm_statuses[("gpu-01", 100)] = "stopped"
+        hypervisor.node_uptimes["gpu-01"] = 60
+
+        orig_start_vm = hypervisor.start_vm
+
+        async def _boot_then_qga_timeout(node, *, vmid, flavor, assigned_gpus):
+            await orig_start_vm(
+                node, vmid=vmid, flavor=flavor, assigned_gpus=assigned_gpus
+            )
+            raise RuntimeError(
+                f"QEMU Guest Agent ping timed out for VM {vmid} on {node.name}"
+            )
+
+        hypervisor.start_vm = _boot_then_qga_timeout  # type: ignore[method-assign]
+
+        res = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res.node_reboot_restarted == 0
+        assert any("auto_restart:alice-qga-reboot" in err for _, err in res.errors)
+        # Rolled back cleanly on Proxmox while DB stays running for next-tick retry
+        assert hypervisor.vm_statuses[("gpu-01", 100)] == "stopped"
+        assert any(
+            c[0] == "shutdown_vm" and c[2]["vmid"] == 100 for c in hypervisor.calls
+        )
+        assert registry.get_vm_by_id(vm.id).state == "running"  # type: ignore[union-attr]
+
 
 class TestPeriodic5mAnd1hTasks:
     async def test_5m_runs_git_fetch_off_event_loop(

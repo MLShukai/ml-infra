@@ -295,19 +295,19 @@ async def dispatch_queue(
             record_vm_power_limit_target(registry, updated_vm.id, gpu_power_limits)
         else:
             assert vm.vmid is not None
-            started_on_hypervisor = False
+            start_attempted = False
             try:
                 smb_secret = await ensure_smb_secret(smb, owner)
                 gpu_power_limits = resolve_gpu_power_limits(
                     action.node, machines_cfg.gpu_types, flavor
                 )
+                start_attempted = True
                 await hypervisor.start_vm(
                     action.node,
                     vmid=vm.vmid,
                     flavor=flavor,
                     assigned_gpus=pci_plan.gpus,
                 )
-                started_on_hypervisor = True
                 await hypervisor.configure_guest(
                     action.node,
                     vmid=vm.vmid,
@@ -328,7 +328,7 @@ async def dispatch_queue(
                         reset_password=False,
                     )
             except Exception as exc:
-                if started_on_hypervisor:
+                if start_attempted:
                     try:
                         timeout_s = resolve_shutdown_timeout_s(
                             registry, action.node.name
@@ -929,7 +929,6 @@ async def restart_vm(
 
     await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
 
-    started_on_hypervisor = False
     desktop_creds: DesktopCredentials | None = None
     try:
         await hypervisor.start_vm(
@@ -938,7 +937,6 @@ async def restart_vm(
             flavor=flavor,
             assigned_gpus=pci_plan.gpus,
         )
-        started_on_hypervisor = True
         await hypervisor.configure_guest(
             node,
             vmid=vm.vmid,
@@ -966,11 +964,10 @@ async def restart_vm(
             else vm
         )
     except Exception:
-        if started_on_hypervisor:
-            try:
-                await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
-            except Exception:
-                pass
+        try:
+            await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
+        except Exception:
+            pass
         registry.update_vm(
             vm.id,
             state="stopped",
@@ -1161,20 +1158,20 @@ async def start_vm(
 
     if gpu_slice is not None:
         pci_plan = plan_vm_passthrough_gpus(node, gpu_slice, vm.image)
-        started_on_hypervisor = False
+        start_attempted = False
         desktop_creds: DesktopCredentials | None = None
         try:
             smb_secret = await ensure_smb_secret(smb, user)
             gpu_power_limits = resolve_gpu_power_limits(
                 node, machines_cfg.gpu_types, flavor
             )
+            start_attempted = True
             await hypervisor.start_vm(
                 node,
                 vmid=vm.vmid,
                 flavor=flavor,
                 assigned_gpus=pci_plan.gpus,
             )
-            started_on_hypervisor = True
             await hypervisor.configure_guest(
                 node,
                 vmid=vm.vmid,
@@ -1209,7 +1206,7 @@ async def start_vm(
                 needs_identity_regen=False,
             )
         except Exception:
-            if started_on_hypervisor:
+            if start_attempted:
                 try:
                     timeout_s = resolve_shutdown_timeout_s(registry, node.name)
                     await hypervisor.shutdown_vm(

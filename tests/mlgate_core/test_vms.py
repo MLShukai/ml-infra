@@ -2911,6 +2911,127 @@ class TestRestartVm:
         assert isinstance(last_user_ips, dict)
         assert req.vm.ip not in last_user_ips.get("alice@example.com", [])
 
+    async def test_restart_and_start_qga_timeout_in_start_vm_rolls_back_via_shutdown(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        req = await request_vm(
+            alice,
+            "4090-1",
+            "2h",
+            "default",
+            "qga-timeout",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req.vm.vmid is not None
+
+        # Simulate start_vm booting the VM on Proxmox and then timing out on QGA ping
+        orig_start_vm = hypervisor.start_vm
+
+        async def _boot_then_qga_timeout(node, *, vmid, flavor, assigned_gpus):
+            await orig_start_vm(
+                node, vmid=vmid, flavor=flavor, assigned_gpus=assigned_gpus
+            )
+            raise RuntimeError(
+                f"QEMU Guest Agent ping timed out for VM {vmid} on {node.name}"
+            )
+
+        hypervisor.start_vm = _boot_then_qga_timeout  # type: ignore[method-assign]
+        hypervisor.calls.clear()
+
+        # 1. /restart fails in start_vm (QGA timeout) -> MUST rollback via shutdown_vm
+        with pytest.raises(RuntimeError, match="QEMU Guest Agent ping timed out"):
+            await restart_vm(
+                alice,
+                req.vm.name,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        assert [op for op, _, _ in hypervisor.calls] == [
+            "shutdown_vm",
+            "start_vm",
+            "shutdown_vm",
+        ]
+        assert hypervisor.vm_statuses[("gpu-01", req.vm.vmid)] == "stopped"
+        vm_after_restart = registry.get_vm_by_id(req.vm.id)
+        assert vm_after_restart is not None and vm_after_restart.state == "stopped"
+
+        # 2. /start fails in start_vm (QGA timeout) -> MUST also rollback via shutdown_vm
+        hypervisor.calls.clear()
+        with pytest.raises(RuntimeError, match="QEMU Guest Agent ping timed out"):
+            await start_vm(
+                alice,
+                req.vm.name,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        assert [op for op, _, _ in hypervisor.calls] == ["start_vm", "shutdown_vm"]
+        assert hypervisor.vm_statuses[("gpu-01", req.vm.vmid)] == "stopped"
+
+        # 3. Queued start dispatch failing in start_vm -> MUST also rollback via shutdown_vm
+        registry.update_vm(
+            req.vm.id,
+            state="start_queued",
+            queued_at=clock.now(),
+        )
+        hypervisor.calls.clear()
+        dispatched = await dispatch_queue(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert dispatched == []
+        assert [op for op, _, _ in hypervisor.calls] == ["start_vm", "shutdown_vm"]
+        assert hypervisor.vm_statuses[("gpu-01", req.vm.vmid)] == "stopped"
+
     async def test_manual_restart_after_node_reboot_prevents_false_auto_restart_on_poweroff(
         self,
         registry: Registry,

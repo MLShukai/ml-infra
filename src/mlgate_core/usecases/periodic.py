@@ -224,16 +224,16 @@ async def _auto_restart_vm_after_node_reboot(
 
     pci_plan = plan_vm_passthrough_gpus(node, gpu_slice, vm.image)
     gpu_power_limits = resolve_gpu_power_limits(node, machines_cfg.gpu_types, flavor)
-    started_on_hypervisor = False
+    start_attempted = False
     try:
         smb_secret = await ensure_smb_secret(smb, owner)
+        start_attempted = True
         await hypervisor.start_vm(
             node,
             vmid=vm.vmid,
             flavor=flavor,
             assigned_gpus=pci_plan.gpus,
         )
-        started_on_hypervisor = True
         await hypervisor.configure_guest(
             node,
             vmid=vm.vmid,
@@ -254,7 +254,7 @@ async def _auto_restart_vm_after_node_reboot(
                 reset_password=False,
             )
     except Exception as exc:
-        if started_on_hypervisor:
+        if start_attempted:
             try:
                 timeout_s = resolve_shutdown_timeout_s(registry, node.name)
                 await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
