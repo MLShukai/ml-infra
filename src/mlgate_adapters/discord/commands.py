@@ -23,7 +23,6 @@ from mlgate_core.errors import (
     PermissionDeniedError,
     ValidationError,
 )
-from mlgate_core.machines import flavor_total_vram_gb
 from mlgate_core.render import (
     render_add_keys_reply,
     render_clone_vm_reply,
@@ -149,22 +148,17 @@ def _flavor_choices(
     node = runtime.registry.get_node(node_name) if node_name else None
     items: list[tuple[str, str]] = []
     for fname in sorted(machines_cfg.flavors):
-        fdef = machines_cfg.flavors[fname]
         if node is not None:
             if node.allow_flavors and fname not in node.allow_flavors:
                 continue
+            fdef = machines_cfg.flavors[fname]
             if not node_can_ever_host_flavor(
                 node,
                 fdef,
                 host_reserved_ram_gb=runtime.core_config.host_reserved_ram_gb,
             ):
                 continue
-        gpu_desc = "+".join(f"{gt}x{cnt}" for gt, cnt in sorted(fdef.gpus.items()))
-        total_vram = flavor_total_vram_gb(fdef, machines_cfg.gpu_types)
-        vram_part = f"VRAM {total_vram}GB, " if total_vram is not None else ""
-        items.append(
-            (f"{fname} ({vram_part}{gpu_desc}, {fdef.vcpus}c/{fdef.ram_gb}GB)", fname)
-        )
+        items.append((fname, fname))
     return _match_choices(items, current)
 
 

@@ -1505,7 +1505,7 @@ class TestTailscaleInviteGuardDiscord:
 
 
 class TestFlavorVramAndUserConfigViewDiscord:
-    async def test_request_and_start_flavor_autocomplete_show_total_vram(self):
+    async def test_request_and_start_flavor_autocomplete_return_flavor_name_only(self):
         runtime, clock, _ = _make_runtime()
         bot = MlgateDiscordBot(runtime)
         try:
@@ -1539,26 +1539,52 @@ class TestFlavorVramAndUserConfigViewDiscord:
             req_ac = request_cmd._params["flavor"].autocomplete
             assert req_ac is not None
             req_choices = await req_ac(_as_interaction(_FakeInteraction(alice)), "")
-            by_val = {c.value: c.name for c in req_choices}
-            assert by_val["4090-1"].startswith("4090-1 (VRAM 24GB,")
-            assert by_val["4090-2"].startswith("4090-2 (VRAM 48GB,")
-            assert by_val["radeon-set"].startswith("radeon-set (VRAM 80GB,")
+            assert [(c.name, c.value) for c in req_choices] == [
+                ("3090-1", "3090-1"),
+                ("4090-1", "4090-1"),
+                ("4090-2", "4090-2"),
+                ("radeon-set", "radeon-set"),
+            ]
 
-            # Filtering by VRAM size works
+            # Filtering matches flavor names only (not parenthesized descriptions)
+            name_filtered = await req_ac(
+                _as_interaction(_FakeInteraction(alice)), "4090"
+            )
+            assert [(c.name, c.value) for c in name_filtered] == [
+                ("4090-1", "4090-1"),
+                ("4090-2", "4090-2"),
+            ]
             vram_filtered = await req_ac(
                 _as_interaction(_FakeInteraction(alice)), "80GB"
             )
-            assert [c.value for c in vram_filtered] == ["radeon-set"]
+            assert vram_filtered == []
+
+            # Passing the autocompleted display name directly to /request succeeds
+            selected_name = next(c.name for c in req_choices if c.value == "4090-1")
+            ix_req = _FakeInteraction(
+                alice,
+                command=SimpleNamespace(qualified_name="request"),
+                namespace=SimpleNamespace(flavor=selected_name),
+            )
+            await request_cmd.callback(_as_interaction(ix_req), selected_name)
+            assert "❌" not in _payload_text(ix_req.last_payload())
+            created = [
+                vm
+                for vm in runtime.registry.list_vms(user_id=alice_user.id)
+                if vm.name != "alice-1"
+            ]
+            assert len(created) == 1
+            assert created[0].flavor == "4090-1"
 
             start_cmd = cast(Any, bot.tree.get_command("start"))
             start_ac = start_cmd._params["flavor"].autocomplete
             assert start_ac is not None
             ix_start = _FakeInteraction(alice, namespace=SimpleNamespace(vm="alice-1"))
             start_choices = await start_ac(_as_interaction(ix_start), "")
-            start_by_val = {c.value: c.name for c in start_choices}
-            assert start_by_val["4090-1"].startswith("4090-1 (VRAM 24GB,")
-            assert start_by_val["4090-2"].startswith("4090-2 (VRAM 48GB,")
-            assert "radeon-set" not in start_by_val
+            assert [(c.name, c.value) for c in start_choices] == [
+                ("4090-1", "4090-1"),
+                ("4090-2", "4090-2"),
+            ]
         finally:
             await bot.close()
             runtime.close()
