@@ -1296,24 +1296,39 @@ class TestHttpxProxmoxHypervisor:
             "--json-stdin",
         ]
         desk_stdin = cast(dict[str, object], json.loads(str(desk_exec["input-data"])))
-        assert desk_stdin["username"] == "alice"
-        assert "display_gpu_index" not in desk_stdin
-        assert (
-            isinstance(desk_stdin["password"], str)
-            and len(desk_stdin["password"]) >= 16
-        )
+        assert desk_stdin == {"username": "alice"}
         assert creds.username == "alice"
         assert creds.ip == "192.168.249.15"
-        assert creds.password == desk_stdin["password"]
+        assert creds.password == ""
 
         calls.clear()
-        await hv.setup_desktop(node, vmid=105, username="alice", display_gpu_index=1)
+        creds_reset = await hv.setup_desktop(
+            node, vmid=105, username="alice", reset_password=True
+        )
+        desk_exec_reset = next(b for m, p, b in calls if p.endswith("/agent/exec"))
+        desk_stdin_reset = cast(
+            dict[str, object], json.loads(str(desk_exec_reset["input-data"]))
+        )
+        assert desk_stdin_reset["username"] == "alice"
+        assert "display_gpu_index" not in desk_stdin_reset
+        assert (
+            isinstance(desk_stdin_reset["password"], str)
+            and len(desk_stdin_reset["password"]) >= 16
+        )
+        assert creds_reset.username == "alice"
+        assert creds_reset.ip == "192.168.249.15"
+        assert creds_reset.password == desk_stdin_reset["password"]
+
+        calls.clear()
+        creds_gpu = await hv.setup_desktop(
+            node, vmid=105, username="alice", display_gpu_index=1
+        )
         desk_exec_2 = next(b for m, p, b in calls if p.endswith("/agent/exec"))
         desk_stdin_2 = cast(
             dict[str, object], json.loads(str(desk_exec_2["input-data"]))
         )
-        assert desk_stdin_2["username"] == "alice"
-        assert desk_stdin_2["display_gpu_index"] == 1
+        assert desk_stdin_2 == {"username": "alice", "display_gpu_index": 1}
+        assert creds_gpu.password == ""
 
     async def test_enforce_gpu_power_limits_executes_qga_and_parses_result(
         self, tmp_path: Path

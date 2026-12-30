@@ -789,7 +789,7 @@ def register_commands(
 
     @tree.command(
         name="desktop",
-        description="desktop VM の RDP/Sunshine 一時パスワードを再発行します",
+        description="desktop VM の RDP/Sunshine パスワードを再発行します",
     )
     @app_commands.describe(vm="対象の稼働中 desktop VM 名")
     async def cmd_desktop(interaction: discord.Interaction, vm: str) -> None:

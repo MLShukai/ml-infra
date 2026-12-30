@@ -42,8 +42,9 @@ raw_display_idx = data.get("display_gpu_index")
 
 if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", username):
     raise SystemExit(f"Invalid username: {username!r}")
-if not isinstance(password, str) or len(password) < 8:
-    raise SystemExit("Temporary desktop password must be at least 8 characters")
+if password is not None:
+    if not isinstance(password, str) or len(password) < 8:
+        raise SystemExit("Desktop password must be at least 8 characters")
 display_idx_str = ""
 if raw_display_idx is not None:
     if (
@@ -59,7 +60,8 @@ if display_idx_arg:
     Path(display_idx_arg).write_text(display_idx_str, encoding="utf-8")
 fd = os.open(pass_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as fh:
-    fh.write(password)
+    if password is not None:
+        fh.write(password)
 PYEOF
 
 USERNAME="$(cat "$USER_FILE")"
@@ -530,13 +532,15 @@ if command -v gsettings >/dev/null 2>&1; then
 fi
 run_as_user grdctl rdp set-tls-cert "$TLS_CERT" >&2
 run_as_user grdctl rdp set-tls-key "$TLS_KEY" >&2
-run_as_user grdctl rdp set-credentials "$USERNAME" "$PASSWORD" >&2
+if [[ -n "$PASSWORD" ]]; then
+    run_as_user grdctl rdp set-credentials "$USERNAME" "$PASSWORD" >&2
+fi
 run_as_user grdctl rdp disable-view-only >&2
 run_as_user grdctl rdp enable >&2
 run_as_user systemctl --user enable "$GRD_USER_UNIT" >&2
 run_as_user systemctl --user restart "$GRD_USER_UNIT" >&2
 
-# 6. Configure Sunshine (KMS capture + LAN Web UI + CSRF origin + temporary creds)
+# 6. Configure Sunshine (KMS capture + LAN Web UI + CSRF origin + optional creds)
 VM_IP=""
 DEFAULT_IF="$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true)"
 if [[ -n "$DEFAULT_IF" && ! "$DEFAULT_IF" =~ ^(lo|docker0|br-.*|veth.*|virbr.*)$ ]]; then
@@ -640,7 +644,9 @@ PYEOF
 chown "${TARGET_UID}:${TARGET_GID}" "$SUNSHINE_CONF"
 chmod 0600 "$SUNSHINE_CONF"
 
-run_as_user sunshine --creds "$USERNAME" "$PASSWORD" >&2
+if [[ -n "$PASSWORD" ]]; then
+    run_as_user sunshine --creds "$USERNAME" "$PASSWORD" >&2
+fi
 run_as_user systemctl --user enable "$SUNSHINE_UNIT" >&2
 run_as_user systemctl --user restart "$SUNSHINE_UNIT" >&2
 

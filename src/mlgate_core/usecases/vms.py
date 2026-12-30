@@ -264,6 +264,7 @@ async def dispatch_queue(
                         vmid=vmid,
                         username=owner.username,
                         display_gpu_index=pci_plan.display_gpu_index,
+                        reset_password=True,
                     )
             except Exception as exc:
                 try:
@@ -335,6 +336,7 @@ async def dispatch_queue(
                         vmid=vm.vmid,
                         username=owner.username,
                         display_gpu_index=pci_plan.display_gpu_index,
+                        reset_password=False,
                     )
             except Exception as exc:
                 if started_on_hypervisor:
@@ -574,6 +576,7 @@ async def request_vm(
                     vmid=vmid,
                     username=user.username,
                     display_gpu_index=pci_plan.display_gpu_index,
+                    reset_password=True,
                 )
         except Exception:
             try:
@@ -971,6 +974,7 @@ async def restart_vm(
                 vmid=vm.vmid,
                 username=owner.username,
                 display_gpu_index=pci_plan.display_gpu_index,
+                reset_password=False,
             )
 
         resolved_gpu_ids = tuple(g.gpu_id for g in gpu_slice)
@@ -1012,16 +1016,17 @@ async def restart_vm(
     dm_blocked = False
     returned_creds: DesktopCredentials | None = None
     if desktop_creds is not None:
-        desk_ok = await send_interactive_dm(
-            notifier,
-            owner,
-            "desktop_credentials",
-            render_desktop_credentials_dm(
-                updated.name, desktop_creds, env_tag=cfg.env_tag
-            ),
-        )
-        if not desk_ok:
-            dm_blocked = True
+        if desktop_creds.password:
+            desk_ok = await send_interactive_dm(
+                notifier,
+                owner,
+                "desktop_credentials",
+                render_desktop_credentials_dm(
+                    updated.name, desktop_creds, env_tag=cfg.env_tag
+                ),
+            )
+            if not desk_ok:
+                dm_blocked = True
         if not is_admin_proxy:
             returned_creds = desktop_creds
 
@@ -1203,6 +1208,7 @@ async def start_vm(
                     vmid=vm.vmid,
                     username=user.username,
                     display_gpu_index=pci_plan.display_gpu_index,
+                    reset_password=False,
                 )
 
             expires_at = now + timedelta(seconds=duration_s)
@@ -1233,7 +1239,7 @@ async def start_vm(
         record_vm_power_limit_target(registry, updated.id, gpu_power_limits)
 
         dm_blocked = False
-        if desktop_creds is not None:
+        if desktop_creds is not None and desktop_creds.password:
             desk_ok = await send_interactive_dm(
                 notifier,
                 user,
@@ -1741,7 +1747,7 @@ async def desktop_control(
     tailscale: TailscaleClient | None = None,
     config: CoreConfig | None = None,
 ) -> DesktopInfoResult:
-    """Re-issue and DM temporary RDP/Sunshine credentials for a running ``desktop`` VM."""
+    """Re-issue and DM fresh RDP/Sunshine credentials for a running ``desktop`` VM."""
     cfg = effective_config(config)
     user = await require_actor_user(
         actor,
@@ -1786,6 +1792,7 @@ async def desktop_control(
         vmid=vm.vmid,
         username=user.username,
         display_gpu_index=display_gpu_index,
+        reset_password=True,
     )
     dm_ok = await send_interactive_dm(
         notifier,

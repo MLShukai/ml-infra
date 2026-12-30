@@ -192,7 +192,7 @@ CREATE TABLE events (
      - ノードを確定し、対応テンプレートから `local-zfs` 上にシステムディスク（`/`）を Linked Clone する
      - そのノードに `extra_pools.fast` や `extra_pools.hdd` が定義されていれば、指定クォータの Thin 仮想ディスク（`scsi1`、`scsi2`）を自動作成してアタッチする
      - Cloud-Init（ユーザー、SSH 鍵、固定 IP `/22`、ホーム直下の `~/fast`・`~/hdd`・`~/nas`・`~/datasets` マウント）と Proxmox Firewall を設定し、空き GPU（`hostpci`）をアタッチして起動する
-     - Tailscale ACL を更新して `ts_email → <ip>:*` を開放し、接続情報を返す（`desktop` の場合は一時パスワードも DM で送る）
+     - Tailscale ACL を更新して `ts_email → <ip>:*` を開放し、接続情報を返す（`desktop` の場合は初回パスワードも DM で送る）
   4. **空きノードがない場合（予約キュー）**:
      - `state = 'create_queued'` として登録し、待ち順番と固定 IP を返信する。枠が空き次第、自動作成・起動して DM で通知する
 
@@ -215,7 +215,7 @@ CREATE TABLE events (
 
 - `running` 中の自分の VM を、現在のノード・Flavor・割り当て GPU・固定 IP・利用期限（`expires_at`）を保持したまま Proxmox 側から原子的にコールド再起動する（管理者は他人の VM も可。代理実行時は `#admin` に監査ログを残す）
   1. 権限・VM 状態（`running`）・ノード稼働状態（`active` かつ非メンテナンス）・GPU 割り当てを停止前に検証する
-  2. Proxmox API でシャットダウン（タイムアウト時強制 stop）→ 同一 GPU を再アタッチして起動（最新の Proxmox 側 VM 設定・`cpu: host` 等も反映）→ QGA ゲスト再構成（`desktop` 時は一時パスワードを所有者へ DM 送信。管理者代理実行時に DM が届かない場合は管理者の返信へパスワードを露出せず案内のみ表示）を行う
+  2. Proxmox API でシャットダウン（タイムアウト時強制 stop）→ 同一 GPU を再アタッチして起動（最新の Proxmox 側 VM 設定・`cpu: host` 等も反映）→ QGA ゲスト再構成（`desktop` 時も既存の RDP/Sunshine パスワードを変更せず維持する）を行う
   3. 予約待ちキューへ GPU 枠を解放せず再起動するため、再起動中に他ユーザーへ枠を奪われない。万一停止後の起動・ゲスト構成に失敗した場合は、VM を `stopped`（GPU 解放）へロールバックして Tailscale ACL と監視ターゲットを同期する
 
 ### `/extend <vm> <duration>`
@@ -243,7 +243,7 @@ CREATE TABLE events (
 
 ### `/desktop <vm>` ／ `/status` ／ 管理コマンド
 
-- `/desktop <vm>`: `image = desktop` で `running` の VM の接続情報再表示・一時パスワード再発行（`11_remote_desktop.md`）
+- `/desktop <vm>`: `image = desktop` で `running` の VM の接続情報再表示・パスワード再発行（`11_remote_desktop.md`）
 - `/status [mine | <node>]`: 空き状況・自分の VM 一覧・ノード詳細（`04_status_spec.md`）
 - 管理コマンド（`ml-admin`）:
   - **`/delete <user> [日数]`**: 確認ボタン後、`delete_at`（既定 30 日後）を設定し、その利用者の全 `running` VM を即座に `shutdown`、全予約（`create_queued` / `start_queued`）を取り消し、Tailscale ACL から即時除外するとともに `ml-smb` の SMB アカウントを無効化（ロック）する。`delete_at` 経過後に定期処理が全未破棄 VM を `destroy` し、`ml-smb` アカウントと個人領域 `/srv/ml/users/<username>`、`ssh_keys` を削除して `deleted = 1` にする（`~/datasets` に置かれた共有データは削除しない）

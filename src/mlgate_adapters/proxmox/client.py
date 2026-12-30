@@ -1219,13 +1219,19 @@ class HttpxProxmoxHypervisor:
         vmid: int,
         username: str,
         display_gpu_index: int | None = None,
+        reset_password: bool = False,
     ) -> DesktopCredentials:
-        """Sync desktop init scripts and issue fresh temporary credentials via QGA."""
-        password = secrets.token_urlsafe(16)
+        """Sync desktop init scripts and configure desktop services via QGA.
+
+        Existing RDP/Sunshine credentials inside the VM are preserved unless
+        ``reset_password=True`` is explicitly requested.
+        """
+        password = secrets.token_urlsafe(16) if reset_password else ""
         payload_dict: dict[str, object] = {
             "username": username,
-            "password": password,
         }
+        if password:
+            payload_dict["password"] = password
         if display_gpu_index is not None:
             payload_dict["display_gpu_index"] = display_gpu_index
         payload = json.dumps(payload_dict)

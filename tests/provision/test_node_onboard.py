@@ -1161,6 +1161,95 @@ class TestExecutableGuestScripts:
         assert user_file.read_text(encoding="utf-8") == "alice"
         assert pass_file.read_text(encoding="utf-8") == "temp-password-1234"
 
+        # Omitted or null password is accepted to preserve existing VM credentials
+        for payload in ({"username": "alice"}, {"username": "alice", "password": None}):
+            proc_preserve = subprocess.run(
+                [bash_bin, str(desk_runner)],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc_preserve.returncode == 0, proc_preserve.stderr
+            assert user_file.read_text(encoding="utf-8") == "alice"
+            assert pass_file.read_text(encoding="utf-8") == ""
+
+        # Explicitly passed empty or short passwords are still rejected
+        for bad_pw in ("", "short77", 12345678):
+            proc_bad = subprocess.run(
+                [bash_bin, str(desk_runner)],
+                input=json.dumps({"username": "alice", "password": bad_pw}),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc_bad.returncode != 0
+
+        # Credential update blocks only update RDP/Sunshine credentials when PASSWORD is non-empty
+        grd_start = desk_content.index(
+            'run_as_user grdctl rdp set-tls-cert "$TLS_CERT"'
+        )
+        grd_end = desk_content.index(
+            'run_as_user systemctl --user restart "$GRD_USER_UNIT" >&2'
+        ) + len('run_as_user systemctl --user restart "$GRD_USER_UNIT" >&2')
+        grd_block = desk_content[grd_start:grd_end]
+
+        sun_end_marker = 'run_as_user systemctl --user restart "$SUNSHINE_UNIT" >&2'
+        sun_start = desk_content.index('chmod 0600 "$SUNSHINE_CONF"\n') + len(
+            'chmod 0600 "$SUNSHINE_CONF"\n'
+        )
+        sun_end = desk_content.index(sun_end_marker) + len(sun_end_marker)
+        sun_block = desk_content[sun_start:sun_end]
+
+        call_log = tmp_path / "creds_calls.log"
+        creds_runner = tmp_path / "run_desk_creds.sh"
+        creds_runner.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"CALL_LOG={shlex.quote(str(call_log))}\n"
+            'USERNAME="alice"\n'
+            'PASSWORD="${1:-}"\n'
+            'TLS_CERT="/tmp/rdp-tls.crt"\n'
+            'TLS_KEY="/tmp/rdp-tls.key"\n'
+            'GRD_USER_UNIT="gnome-remote-desktop.service"\n'
+            'SUNSHINE_UNIT="app-dev.lizardbyte.app.Sunshine.service"\n'
+            'run_as_user() { printf "%s\\n" "$*" >> "$CALL_LOG"; }\n'
+            f"{grd_block}\n"
+            f"{sun_block}\n",
+            encoding="utf-8",
+        )
+
+        # Preserve mode (empty PASSWORD): skips credential setters, still enables/restarts services
+        call_log.write_text("", encoding="utf-8")
+        proc_keep = subprocess.run(
+            [bash_bin, str(creds_runner), ""],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_keep.returncode == 0, proc_keep.stderr
+        keep_lines = call_log.read_text(encoding="utf-8").splitlines()
+        assert not any("set-credentials" in line for line in keep_lines)
+        assert not any("--creds" in line for line in keep_lines)
+        assert "grdctl rdp enable" in keep_lines
+        assert "systemctl --user restart gnome-remote-desktop.service" in keep_lines
+        assert (
+            "systemctl --user restart app-dev.lizardbyte.app.Sunshine.service"
+            in keep_lines
+        )
+
+        # Reset mode (non-empty PASSWORD): applies both RDP and Sunshine credentials
+        call_log.write_text("", encoding="utf-8")
+        proc_set = subprocess.run(
+            [bash_bin, str(creds_runner), "new-secret-1234"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_set.returncode == 0, proc_set.stderr
+        set_lines = call_log.read_text(encoding="utf-8").splitlines()
+        assert "grdctl rdp set-credentials alice new-secret-1234" in set_lines
+        assert "sunshine --creds alice new-secret-1234" in set_lines
+
     def test_gpu_power_limit_script_detects_drift_tamper_zero_gpus_and_heterogeneous_models(
         self, tmp_path: Path
     ):

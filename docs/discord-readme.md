@@ -22,6 +22,6 @@ Discord から専用 GPU VM を借りて、SSH・VSCode・リモートデスク�
 - **`/restart <vm>`** : 稼働中 VM を GPU・期限を保持したまま Proxmox 側から再起動
 - **`/extend <vm> <duration>`** : 期限延長 ／ **`/clone <元VM> [新VM]`** : 停止中 VM 複製 ／ **`/rename <vm> <新名>`** : 名称変更
 - **`/destroy <vm>`** : VM とローカルディスク破棄（*保有上限あり。現在の上限・期間設定は `/status config` で確認、`~/nas` は残ります*）
-- **`/desktop <vm>`** : GUI 一時パスワード再発行 ／ **`/key list|add|remove`** : SSH 公開鍵管理
+- **`/desktop <vm>`** : GUI パスワード再発行 ／ **`/key list|add|remove`** : SSH 公開鍵管理
 
 > *詳細ガイド（SSH 鍵作成・VSCode・RDP / Sunshine・フォルダ寿命・Docker 経由接続・トラブル対応）は [GitHub の user-guide.md](https://github.com/MLShukai/ml-infra/blob/main/docs/user-guide.md) をご覧ください。*

@@ -673,6 +673,46 @@ class TestRenderSafetyInvariants:
         assert "secretpw-xyz" not in fb.content
         assert vm.ip not in fb.content
 
+        # Preserved desktop password (password="") renders connection info without secrets
+        preserved_creds = DesktopCredentials("alice", vm.ip, 3389, 47989, 47990, "")
+        start_preserved = render_start_vm_reply(
+            StartVmResult(
+                vm=vm,
+                status="running",
+                desktop_credentials=preserved_creds,
+                dm_blocked=False,
+            )
+        )
+        assert start_preserved.ephemeral is True
+        assert f"{vm.ip}:3389" in start_preserved.content
+        assert f"https://{vm.ip}:47990" in start_preserved.content
+        assert "変更なし" in start_preserved.content
+        assert f"/desktop {vm.name}" in start_preserved.content
+        assert "DM を送信できませんでした" not in start_preserved.content
+
+        # Issued password on StartVmResult must still stay out of ephemeral reply when DM succeeded
+        start_with_secret_dm_ok = render_start_vm_reply(
+            StartVmResult(
+                vm=vm,
+                status="running",
+                desktop_credentials=creds,
+                dm_blocked=False,
+            )
+        )
+        assert "secretpw-xyz" not in start_with_secret_dm_ok.content
+
+        # Queued start DM with preserved password omits secret value and notes unchanged password
+        queued_preserved_dm = render_queued_started_dm(
+            vm, "alice", desktop_creds=preserved_creds
+        )
+        assert f"{vm.ip}:3389" in queued_preserved_dm.content
+        assert "変更なし" in queued_preserved_dm.content
+        assert "一時パスワード" not in queued_preserved_dm.content
+
+        # Queued create DM with issued password renders the password
+        queued_issued_dm = render_queued_started_dm(vm, "alice", desktop_creds=creds)
+        assert "secretpw-xyz" in queued_issued_dm.content
+
     def test_alerts_suppress_mentions_and_truncate_oversized_error_text(
         self, clock: FakeClock
     ):
@@ -873,6 +913,23 @@ class TestRenderRestartVm:
             assert msg.content.endswith(env_tag)
         else:
             assert "[test]" not in msg.content
+
+        # Preserved password on restart renders connection info without secrets
+        preserved_creds = DesktopCredentials(
+            username="alice",
+            ip=vm.ip,
+            password="",
+        )
+        msg_preserved = render_restart_vm_reply(
+            RestartVmResult(
+                vm=vm, desktop_credentials=preserved_creds, dm_blocked=False
+            ),
+            env_tag=env_tag,
+        )
+        assert f"{vm.ip}:3389" in msg_preserved.content
+        assert "変更なし" in msg_preserved.content
+        assert "/desktop alice-1" in msg_preserved.content
+        assert "DM を送信できませんでした" not in msg_preserved.content
 
         # Owner DM blocked with desktop credentials -> includes fallback credentials
         creds = DesktopCredentials(
