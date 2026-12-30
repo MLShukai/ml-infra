@@ -1085,6 +1085,7 @@ class Periodic1mResult:
     expiring_notified: int = 0
     expired_shutdown: int = 0
     poweroff_synced: int = 0
+    node_reboot_restarted: int = 0
     missing_synced: int = 0
     dispatched: int = 0
     storage_published: int = 0

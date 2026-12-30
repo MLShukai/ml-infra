@@ -3,20 +3,31 @@
 import json
 import logging
 from collections.abc import Mapping, Set as AbstractSet
+from datetime import datetime
 from typing import cast
 
 from mlgate_core.errors import PermissionDeniedError, TailscaleInvitePendingError
-from mlgate_core.machines import MachinesConfig
-from mlgate_core.ports import MetricsClient, Notifier, Registry, TailscaleClient
+from mlgate_core.machines import FlavorDef, MachinesConfig
+from mlgate_core.ports import (
+    MetricsClient,
+    Notifier,
+    Registry,
+    SmbGateway,
+    TailscaleClient,
+)
 from mlgate_core.render import render_tailscale_invite_pending_alert
+from mlgate_core.scheduler import select_gpu_slice
 from mlgate_core.types import (
     Actor,
     CoreConfig,
     DiscordMessage,
+    Node,
+    NodeGpuInfo,
     Notification,
     User,
+    Vm,
 )
-from mlgate_core.validation import resolve_setting
+from mlgate_core.validation import parse_setting_seconds, resolve_setting
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -310,6 +321,76 @@ def clear_vm_power_limit_state(registry: Registry, vm_id: int) -> None:
     """Clear per-VM GPU power-limit tracking keys when a VM stops or is destroyed."""
     registry.set_bot_state(power_limit_fail_state_key(vm_id), None)
     registry.set_bot_state(power_limit_target_state_key(vm_id), None)
+
+
+def vm_auto_restart_at_state_key(vm_id: int) -> str:
+    """Return ``bot_state`` key tracking the last restart/auto-restart timestamp."""
+    return f"vm_auto_restart_at:{vm_id}"
+
+
+def vm_auto_restart_fail_state_key(vm_id: int) -> str:
+    """Return ``bot_state`` key tracking alert dedup for post-reboot auto-restart failures."""
+    return f"vm_auto_restart_fail_alerted:{vm_id}"
+
+
+def record_vm_auto_restart_at(registry: Registry, vm_id: int, at: datetime) -> None:
+    """Record the latest restart timestamp for ``vm_id`` and clear failure dedup state."""
+    registry.set_bot_state(vm_auto_restart_at_state_key(vm_id), at.isoformat())
+    registry.set_bot_state(vm_auto_restart_fail_state_key(vm_id), None)
+
+
+def clear_vm_auto_restart_state(registry: Registry, vm_id: int) -> None:
+    """Clear per-VM auto-restart tracking keys when a VM stops, restarts fresh, or is destroyed."""
+    registry.set_bot_state(vm_auto_restart_at_state_key(vm_id), None)
+    registry.set_bot_state(vm_auto_restart_fail_state_key(vm_id), None)
+
+
+def resolve_shutdown_timeout_s(registry: Registry, node_name: str) -> int:
+    """Resolve effective ``shutdown.timeout`` in seconds for ``node_name``."""
+    timeout_raw, _ = resolve_setting(
+        "shutdown.timeout", registry.list_settings(), node=node_name
+    )
+    return parse_setting_seconds("shutdown.timeout", timeout_raw)
+
+
+async def ensure_smb_secret(smb: SmbGateway, user: User) -> str:
+    """Return existing SMB secret for ``user``, provisioning credentials if missing."""
+    secret = await smb.get_user_secret(user.username)
+    if secret is None:
+        creds = await smb.ensure_user(user.username, user.uid)
+        return creds.secret
+    return secret
+
+
+def resolve_vm_gpu_slice(
+    node: Node,
+    vm: Vm,
+    flavor: FlavorDef,
+    *,
+    registry: Registry,
+    flavors: Mapping[str, FlavorDef],
+    host_reserved_ram_gb: int,
+) -> tuple[NodeGpuInfo, ...] | None:
+    """Resolve the GPU slice to attach for an in-place restart or post-reboot recovery."""
+    required_count = sum(flavor.gpus.values())
+    if node.inventory is not None and vm.assigned_gpus:
+        gpu_by_id = {g.gpu_id: g for g in node.inventory.gpus}
+        assigned = tuple(gpu_by_id[gid] for gid in vm.assigned_gpus if gid in gpu_by_id)
+        if len(assigned) == len(vm.assigned_gpus) and len(assigned) == required_count:
+            return assigned
+
+    other_running = [
+        v for v in registry.list_vms(states=frozenset({"running"})) if v.id != vm.id
+    ]
+    selected = select_gpu_slice(
+        node,
+        flavor,
+        other_running,
+        flavors,
+        host_reserved_ram_gb=host_reserved_ram_gb,
+        image=vm.image,
+    )
+    return tuple(selected) if selected is not None else None
 
 
 def node_template_vmids_state_key(node_name: str) -> str:

@@ -14,6 +14,7 @@ from mlgate_core.errors import (
 from mlgate_core.machines import parse_machines_data
 from mlgate_core.ports import Registry
 from mlgate_core.types import Actor, CoreConfig, NodeGpuInfo
+from mlgate_core.usecases.periodic import run_1m_tasks
 from mlgate_core.usecases.users import register
 from mlgate_core.usecases.vms import (
     clone_vm,
@@ -2909,3 +2910,82 @@ class TestRestartVm:
         last_user_ips = tailscale.acl_syncs[-1]["user_vm_ips"]
         assert isinstance(last_user_ips, dict)
         assert req.vm.ip not in last_user_ips.get("alice@example.com", [])
+
+    async def test_manual_restart_after_node_reboot_prevents_false_auto_restart_on_poweroff(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        req = await request_vm(
+            alice,
+            "4090-1",
+            "4h",
+            "default",
+            "manual-reboot",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req.vm.vmid is not None
+
+        # 30m later the node reboots (uptime=60s), then user manually runs /restart
+        clock.advance(timedelta(minutes=30))
+        await restart_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        # 5m later on the same node boot (uptime=360s), user runs `sudo poweroff`
+        clock.advance(timedelta(minutes=5))
+        hypervisor.vm_statuses[("gpu-01", req.vm.vmid)] = "stopped"
+        hypervisor.node_uptimes["gpu-01"] = 360
+
+        res = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res.node_reboot_restarted == 0
+        assert res.poweroff_synced == 1
+        vm_after = registry.get_vm_by_id(req.vm.id)
+        assert vm_after is not None
+        assert vm_after.state == "stopped"

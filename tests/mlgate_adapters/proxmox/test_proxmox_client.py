@@ -2141,3 +2141,57 @@ class TestHttpxProxmoxHypervisor:
             {"name": "alice-sync"},
         )
         assert task_polls == 1
+
+    @pytest.mark.parametrize(
+        ("status_code", "payload", "expected"),
+        [
+            (200, {"data": {"uptime": 3600}}, 3600),
+            (200, {"data": {"uptime": 0}}, 0),
+            (200, {"data": {}}, None),
+            (200, {"data": {"uptime": -1}}, None),
+            (200, {"data": {"uptime": True}}, None),
+            (200, {"data": {"uptime": "3600"}}, None),
+        ],
+    )
+    async def test_get_node_uptime_parses_int_or_none(
+        self,
+        tmp_path: Path,
+        status_code: int,
+        payload: dict[str, object],
+        expected: int | None,
+    ):
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.method == "GET"
+            assert request.url.path == "/api2/json/nodes/pve-test-a/status"
+            return httpx.Response(status_code, json=payload)
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        assert await hv.get_node_uptime(_sample_node()) == expected
+
+    @pytest.mark.parametrize(
+        ("status_code", "payload"),
+        [
+            (500, {"data": None}),
+            (200, {"data": ["not-a-mapping"]}),
+        ],
+    )
+    async def test_get_node_uptime_raises_external_error_on_failure(
+        self,
+        tmp_path: Path,
+        status_code: int,
+        payload: dict[str, object],
+    ):
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status_code, json=payload)
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        with pytest.raises(ExternalServiceError):
+            await hv.get_node_uptime(_sample_node())

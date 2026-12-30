@@ -1427,6 +1427,17 @@ def render_poweroff_dm(vm: Vm, *, env_tag: str = "") -> DiscordMessage:
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
+def render_node_reboot_restarted_dm(vm: Vm, *, env_tag: str = "") -> DiscordMessage:
+    """Render DM notifying owner after automatic VM restart following host reboot."""
+    content = (
+        f"🔄 物理ノード `{vm.node or '-'}` の電源断・再起動を検知したため、"
+        f"稼働中だった VM `{vm.name}` を自動で再起動しました。\n"
+        f"- 固定 IP: `{vm.ip}` / 期限（維持）: {_format_dt(vm.expires_at)}\n"
+        "※ 電源断前に実行していたプロセスは終了しています。"
+    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
 def render_retire_notice_dm(node_name: str, *, env_tag: str = "") -> DiscordMessage:
     """Render DM notifying VM owner that host node is retiring."""
     content = (
@@ -1545,6 +1556,20 @@ def render_activity_vm_poweroff(
     )
 
 
+def render_activity_vm_auto_restarted(
+    vm: Vm, username: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#activity`` message for automatic VM restart after node reboot."""
+    content = (
+        f"🔄 `{vm.node or '-'}`: ノード再起動後に @{username} の "
+        f"`{vm.name}` (`{vm.flavor}`) を自動再起動しました"
+    )
+    return _apply_env_tag(
+        DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
+        env_tag,
+    )
+
+
 def render_activity_maintenance(
     node_name: str, enabled: bool, actor_name: str, *, env_tag: str = ""
 ) -> DiscordMessage:
@@ -1616,6 +1641,27 @@ def render_admin_vm_missing(vm: Vm, *, env_tag: str = "") -> DiscordMessage:
         "状態を `stopped` に戻し、Tailscale ACL を閉じました。"
     )
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_admin_vm_auto_restart_failed(
+    vm: Vm, owner_username: str, error: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#alerts`` warning when automatic post-reboot VM restart fails."""
+    safe_err = _sanitize_guest_text(error, max_len=300)
+    content = (
+        f"⚠️ ノード `{vm.node or '-'}` 再起動後の VM `{vm.name}` "
+        f"(owner: `@{owner_username}`) の自動再起動に失敗しました。\n"
+        f"- 理由: {safe_err}\n"
+        "- 次回の定期処理で再試行します。"
+    )
+    return _apply_env_tag(
+        DiscordMessage(
+            content=_truncate_alert(content),
+            ephemeral=False,
+            suppress_mentions=True,
+        ),
+        env_tag,
+    )
 
 
 def render_admin_queue_dispatch_failed(

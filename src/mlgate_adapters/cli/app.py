@@ -1213,6 +1213,7 @@ async def _dispatch_async(
                     f"tick 1m: expiring={res_1m.expiring_notified}, "
                     f"expired={res_1m.expired_shutdown}, "
                     f"poweroff={res_1m.poweroff_synced}, "
+                    f"restarted={res_1m.node_reboot_restarted}, "
                     f"missing={res_1m.missing_synced}, "
                     f"dispatched={res_1m.dispatched}, "
                     f"storage={res_1m.storage_published}, "

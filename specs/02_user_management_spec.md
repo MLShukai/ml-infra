@@ -260,8 +260,10 @@ CREATE TABLE events (
   - `/extend` の競合判定も同じ基準を用い、自分の VM が稼働しているノードの GPU 種を予約ブロックしている待機リクエストが 1 件でもあれば延長を拒否する
 - **1 分ごとの定期処理**:
   1. 期限 `notify.expiring_before`（既定 `1h`）前の DM 通知
-  2. 期限（`expires_at`）到来時の **自動 `shutdown`** と予約引き当て
-  3. ゲスト内で利用者が `sudo poweroff` を実行して停止した VM の検知・GPU デタッチ・Tailscale ACL 更新・`stopped` への状態同期（および空いた枠での予約引き当て）
+  2. 期限（`expires_at`）到来時の **自動 `shutdown`** と予約引き当て（ノード電源断中に期限切れとなった VM も再起動せず停止・解放する）
+  3. 稼働中（`running`）VM の Proxmox 側実状態チェック：
+     - **物理ノード電源断・再起動後の自動再起動**: `stopped` を検知したノードの `uptime`（`GET /nodes/{node}/status`）からノード起動時刻を算出し、その VM の直近起動・再起動時刻より後にノードが再起動していると判定できた場合は、GPU 割り当て・固定 IP・利用期限（`expires_at`）を保持したまま `start_vm` → `configure_guest` →（`desktop` 時はパスワードを維持した）`setup_desktop` で自動的に再起動し、所有者 DM と `#activity` に通知する（メンテナンス中ノードでは保留し、解除後に自動再起動する。一時的な復旧失敗時は `running` を維持して次回再試行し、`#alerts` に重複排除付きで警告する）
+     - **ゲスト内 `sudo poweroff` 同期**: ノード再起動を伴わない停止であれば、従来どおり GPU を解放して `stopped` に同期し、Tailscale ACL 更新・所有者 DM・`#activity` 通知・予約引き当てを行う
   - ※ `stopped` 状態の VM は個人のカスタムベース環境（`/clone` 元）として長期保持する使い方を前提とするため、**経過日数による自動削除は行わない**（容量は 1 人あたり保持上限 `vm.max_per_user` と物理ノードの `NodeStorageHigh` アラートで管理する）
 
 ## 8. Tailscale ACL 連携

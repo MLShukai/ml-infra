@@ -5,11 +5,11 @@ import json
 import logging
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager, nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import cast
 
 from mlgate_core.errors import NotFoundError, StateError
-from mlgate_core.machines import resolve_gpu_power_limits
+from mlgate_core.machines import MachinesConfig, resolve_gpu_power_limits
 from mlgate_core.ports import (
     BackupRunner,
     Clock,
@@ -24,8 +24,10 @@ from mlgate_core.ports import (
     TailscaleClient,
 )
 from mlgate_core.render import (
+    render_activity_vm_auto_restarted,
     render_activity_vm_expired,
     render_activity_vm_poweroff,
+    render_admin_vm_auto_restart_failed,
     render_admin_vm_missing,
     render_backup_failed_alert,
     render_expired_dm,
@@ -34,6 +36,7 @@ from mlgate_core.render import (
     render_gpu_power_limit_check_failed_alert,
     render_gpu_power_limit_reset_alert,
     render_gpu_power_limit_reset_dm,
+    render_node_reboot_restarted_dm,
     render_node_sync_admin,
     render_poweroff_dm,
     render_self_update_failed,
@@ -44,6 +47,7 @@ from mlgate_core.scheduler import (
     compute_blocked_gpu_pairs,
     is_template_rebuild_due,
     parse_iso_utc,
+    plan_vm_passthrough_gpus,
 )
 from mlgate_core.types import (
     BackupResult,
@@ -62,6 +66,7 @@ from mlgate_core.types import (
     StatusBoardSyncResult,
     SyncMachinesResult,
     UpdateResult,
+    User,
     Vm,
 )
 from mlgate_core.usecases._common import (
@@ -69,17 +74,24 @@ from mlgate_core.usecases._common import (
     LAST_FAILED_COMMIT_KEY,
     LAST_GIT_SHA_KEY,
     LAST_UPDATED_COMMIT_KEY,
+    clear_vm_auto_restart_state,
     clear_vm_power_limit_state,
     effective_config,
     encode_power_limits,
+    ensure_smb_secret,
     get_machines_config,
     node_template_rebuild_failed_at_key,
     power_limit_fail_state_key,
     power_limit_target_state_key,
     rebuild_tailscale_acl,
+    record_vm_auto_restart_at,
     record_vm_power_limit_target,
+    resolve_shutdown_timeout_s,
+    resolve_vm_gpu_slice,
     send_background_dm,
     sync_prometheus_targets,
+    vm_auto_restart_at_state_key,
+    vm_auto_restart_fail_state_key,
 )
 from mlgate_core.usecases.nodes import (
     rebuild_node_templates,
@@ -92,6 +104,211 @@ from mlgate_core.usecases.vms import dispatch_queue
 from mlgate_core.validation import parse_setting_seconds, resolve_setting
 
 _LOGGER = logging.getLogger(__name__)
+_NODE_REBOOT_CLOCK_TOLERANCE_S = 5
+
+
+def _was_stopped_after_node_reboot(
+    vm: Vm,
+    *,
+    node_boot_at: datetime,
+    registry: Registry,
+) -> bool:
+    """Return True if ``node_boot_at`` is strictly after ``vm``'s latest boot/recovery."""
+    recovered_at = parse_iso_utc(
+        registry.get_bot_state(vm_auto_restart_at_state_key(vm.id))
+    )
+    if vm.started_at is not None and recovered_at is not None:
+        active_since = max(vm.started_at, recovered_at)
+    else:
+        active_since = vm.started_at or recovered_at
+    if active_since is None:
+        return False
+    return node_boot_at > active_since + timedelta(
+        seconds=_NODE_REBOOT_CLOCK_TOLERANCE_S
+    )
+
+
+async def _emit_auto_restart_failure(
+    *,
+    node: Node,
+    vm: Vm,
+    owner_name: str,
+    error_text: str,
+    node_uptime_s: int,
+    registry: Registry,
+    notifier: Notifier,
+    now: datetime,
+    cfg: CoreConfig,
+    errors: list[tuple[str, str]],
+) -> None:
+    errors.append((node.name, f"auto_restart:{vm.name}: {error_text}"))
+    fail_key = vm_auto_restart_fail_state_key(vm.id)
+    if registry.get_bot_state(fail_key) == "failed":
+        return
+    msg_id = await notifier.send(
+        Notification(
+            destination="channel:alerts",
+            kind="vm_auto_restart_failed",
+            message=render_admin_vm_auto_restart_failed(
+                vm, owner_name, error_text, env_tag=cfg.env_tag
+            ),
+        )
+    )
+    if msg_id is not None:
+        registry.set_bot_state(fail_key, "failed")
+    registry.record_event(
+        at=now,
+        kind="vm_auto_restart_failed",
+        user_id=vm.user_id,
+        vm_id=vm.id,
+        node=node.name,
+        payload={"error": error_text, "node_uptime_s": node_uptime_s},
+    )
+
+
+async def _auto_restart_vm_after_node_reboot(
+    *,
+    node: Node,
+    vm: Vm,
+    owner: User,
+    node_uptime_s: int,
+    machines_cfg: MachinesConfig,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    smb: SmbGateway,
+    notifier: Notifier,
+    now: datetime,
+    cfg: CoreConfig,
+    errors: list[tuple[str, str]],
+) -> bool:
+    """Restart a VM that was ``running`` before a physical node reboot."""
+    assert vm.vmid is not None
+    flavor = machines_cfg.flavors.get(vm.flavor)
+    if flavor is None:
+        await _emit_auto_restart_failure(
+            node=node,
+            vm=vm,
+            owner_name=owner.username,
+            error_text=f"不明な Flavor です: '{vm.flavor}'",
+            node_uptime_s=node_uptime_s,
+            registry=registry,
+            notifier=notifier,
+            now=now,
+            cfg=cfg,
+            errors=errors,
+        )
+        return False
+
+    gpu_slice = resolve_vm_gpu_slice(
+        node,
+        vm,
+        flavor,
+        registry=registry,
+        flavors=machines_cfg.flavors,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+    )
+    if gpu_slice is None:
+        await _emit_auto_restart_failure(
+            node=node,
+            vm=vm,
+            owner_name=owner.username,
+            error_text=f"ノード '{node.name}' で GPU 割り当てを解決できませんでした",
+            node_uptime_s=node_uptime_s,
+            registry=registry,
+            notifier=notifier,
+            now=now,
+            cfg=cfg,
+            errors=errors,
+        )
+        return False
+
+    pci_plan = plan_vm_passthrough_gpus(node, gpu_slice, vm.image)
+    gpu_power_limits = resolve_gpu_power_limits(node, machines_cfg.gpu_types, flavor)
+    started_on_hypervisor = False
+    try:
+        smb_secret = await ensure_smb_secret(smb, owner)
+        await hypervisor.start_vm(
+            node,
+            vmid=vm.vmid,
+            flavor=flavor,
+            assigned_gpus=pci_plan.gpus,
+        )
+        started_on_hypervisor = True
+        await hypervisor.configure_guest(
+            node,
+            vmid=vm.vmid,
+            username=owner.username,
+            uid=owner.uid,
+            image=vm.image,
+            smb_ip=cfg.smb_ip,
+            smb_secret=smb_secret,
+            regenerate_identity=vm.needs_identity_regen,
+            gpu_power_limits=gpu_power_limits or None,
+        )
+        if vm.image == "desktop":
+            await hypervisor.setup_desktop(
+                node,
+                vmid=vm.vmid,
+                username=owner.username,
+                display_gpu_index=pci_plan.display_gpu_index,
+                reset_password=False,
+            )
+    except Exception as exc:
+        if started_on_hypervisor:
+            try:
+                timeout_s = resolve_shutdown_timeout_s(registry, node.name)
+                await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
+            except Exception:
+                pass
+        await _emit_auto_restart_failure(
+            node=node,
+            vm=vm,
+            owner_name=owner.username,
+            error_text=str(exc),
+            node_uptime_s=node_uptime_s,
+            registry=registry,
+            notifier=notifier,
+            now=now,
+            cfg=cfg,
+            errors=errors,
+        )
+        return False
+
+    resolved_gpu_ids = tuple(g.gpu_id for g in gpu_slice)
+    updated = vm
+    if vm.assigned_gpus != resolved_gpu_ids or vm.needs_identity_regen:
+        updated = registry.update_vm(
+            vm.id,
+            assigned_gpus=resolved_gpu_ids,
+            needs_identity_regen=False,
+        )
+    record_vm_power_limit_target(registry, updated.id, gpu_power_limits)
+    record_vm_auto_restart_at(registry, updated.id, now)
+
+    await send_background_dm(
+        notifier,
+        owner,
+        "node_reboot_restarted",
+        render_node_reboot_restarted_dm(updated, env_tag=cfg.env_tag),
+    )
+    await notifier.send(
+        Notification(
+            destination="channel:activity",
+            kind="node_reboot_restarted",
+            message=render_activity_vm_auto_restarted(
+                updated, owner.username, env_tag=cfg.env_tag
+            ),
+        )
+    )
+    registry.record_event(
+        at=now,
+        kind="vm_auto_restarted",
+        user_id=owner.id,
+        vm_id=updated.id,
+        node=node.name,
+        payload={"flavor": updated.flavor, "node_uptime_s": node_uptime_s},
+    )
+    return True
 
 
 def _decode_saved_limits(raw_json: str | None) -> dict[str, int] | None:
@@ -355,6 +572,7 @@ async def run_1m_tasks(
     expiring_notified = 0
     expired_shutdown = 0
     poweroff_synced = 0
+    node_reboot_restarted = 0
     missing_synced = 0
     power_limits_checked = 0
     power_limits_reset = 0
@@ -435,6 +653,7 @@ async def run_1m_tasks(
             expired_ids.add(vm.id)
             expired_shutdown += 1
             clear_vm_power_limit_state(registry, vm.id)
+            clear_vm_auto_restart_state(registry, vm.id)
 
             owner = registry.get_user_by_id(vm.user_id)
             owner_name = owner.username if owner else str(vm.user_id)
@@ -476,6 +695,8 @@ async def run_1m_tasks(
         node = registry.get_node(node_name)
         if node is None:
             continue
+        uptime_probed = False
+        node_uptime_s: int | None = None
         for vm in node_vms:
             assert vm.vmid is not None
             try:
@@ -485,7 +706,47 @@ async def run_1m_tasks(
                 break
 
             if status == "stopped":
+                if not uptime_probed:
+                    try:
+                        node_uptime_s = await hypervisor.get_node_uptime(node)
+                    except Exception as exc:
+                        errors.append((node.name, str(exc)))
+                        break
+                    uptime_probed = True
+
+                if node_uptime_s is not None and _was_stopped_after_node_reboot(
+                    vm,
+                    node_boot_at=now - timedelta(seconds=node_uptime_s),
+                    registry=registry,
+                ):
+                    if node.maintenance:
+                        continue
+                    owner = registry.get_user_by_id(vm.user_id)
+                    if (
+                        owner is not None
+                        and not owner.deleted
+                        and owner.delete_at is None
+                    ):
+                        restarted = await _auto_restart_vm_after_node_reboot(
+                            node=node,
+                            vm=vm,
+                            owner=owner,
+                            node_uptime_s=node_uptime_s,
+                            machines_cfg=machines_cfg,
+                            registry=registry,
+                            hypervisor=hypervisor,
+                            smb=smb,
+                            notifier=notifier,
+                            now=now,
+                            cfg=cfg,
+                            errors=errors,
+                        )
+                        if restarted:
+                            node_reboot_restarted += 1
+                        continue
+
                 clear_vm_power_limit_state(registry, vm.id)
+                clear_vm_auto_restart_state(registry, vm.id)
                 updated = registry.update_vm(
                     vm.id,
                     state="stopped",
@@ -523,6 +784,7 @@ async def run_1m_tasks(
                 )
             elif status == "missing":
                 clear_vm_power_limit_state(registry, vm.id)
+                clear_vm_auto_restart_state(registry, vm.id)
                 updated = registry.update_vm(
                     vm.id,
                     state="stopped",
@@ -624,6 +886,7 @@ async def run_1m_tasks(
         expiring_notified=expiring_notified,
         expired_shutdown=expired_shutdown,
         poweroff_synced=poweroff_synced,
+        node_reboot_restarted=node_reboot_restarted,
         missing_synced=missing_synced,
         dispatched=len(dispatched_vms),
         storage_published=storage_published,
