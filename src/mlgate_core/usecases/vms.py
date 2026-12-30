@@ -25,10 +25,12 @@ from mlgate_core.render import (
     render_activity_vm_destroyed,
     render_activity_vm_extended,
     render_activity_vm_queued,
+    render_activity_vm_restarted,
     render_activity_vm_started,
     render_activity_vm_stopped,
     render_admin_queue_dispatch_failed,
     render_admin_vm_destroyed_by_admin,
+    render_admin_vm_restarted_by_admin,
     render_admin_vm_stopped_by_admin,
     render_desktop_credentials_dm,
     render_queued_started_dm,
@@ -55,9 +57,11 @@ from mlgate_core.types import (
     DestroyVmResult,
     ExtendVmResult,
     Node,
+    NodeGpuInfo,
     Notification,
     RenameVmResult,
     RequestVmResult,
+    RestartVmResult,
     ShutdownVmResult,
     StartVmResult,
     User,
@@ -824,6 +828,238 @@ async def shutdown_vm(
         vm=updated,
         previous_state="running",
         dispatched=tuple(dispatched),
+    )
+
+
+def _resolve_restart_gpu_slice(
+    node: Node,
+    vm: Vm,
+    flavor: FlavorDef,
+    *,
+    registry: Registry,
+    flavors: dict[str, FlavorDef],
+    host_reserved_ram_gb: int,
+) -> tuple[NodeGpuInfo, ...]:
+    """Resolve the GPU slice to re-attach during an atomic VM restart."""
+    required_count = sum(flavor.gpus.values())
+    if node.inventory is not None and vm.assigned_gpus:
+        gpu_by_id = {g.gpu_id: g for g in node.inventory.gpus}
+        assigned = tuple(gpu_by_id[gid] for gid in vm.assigned_gpus if gid in gpu_by_id)
+        if len(assigned) == len(vm.assigned_gpus) and len(assigned) == required_count:
+            return assigned
+
+    other_running = [
+        v for v in registry.list_vms(states=frozenset({"running"})) if v.id != vm.id
+    ]
+    selected = select_gpu_slice(
+        node,
+        flavor,
+        other_running,
+        flavors,
+        host_reserved_ram_gb=host_reserved_ram_gb,
+        image=vm.image,
+    )
+    if selected is None:
+        raise StateError(
+            f"ノード '{node.name}' で VM '{vm.name}' の GPU 割り当てを解決できないため再起動できません"
+        )
+    return tuple(selected)
+
+
+async def restart_vm(
+    actor: Actor,
+    vm_name: str,
+    *,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    smb: SmbGateway,
+    tailscale: TailscaleClient,
+    metrics: MetricsClient,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> RestartVmResult:
+    """Cold-restart a running VM in place while keeping its node, GPUs, IP, and lease."""
+    cfg = effective_config(config)
+    if actor.has_admin_role:
+        actor_user = require_admin_actor(actor, registry)
+    else:
+        actor_user = await require_actor_user(
+            actor,
+            registry,
+            tailscale=tailscale,
+            notifier=notifier,
+            command="/restart",
+            config=cfg,
+        )
+
+    vm = registry.get_vm_by_name(vm_name.strip())
+    if vm is None or vm.state == "destroyed":
+        raise NotFoundError(f"VM '{vm_name}' が見つかりません")
+
+    if not actor.has_admin_role and (actor_user is None or actor_user.id != vm.user_id):
+        raise PermissionDeniedError("他の利用者の VM は再起動できません")
+
+    if vm.state == "stopped":
+        raise StateError(
+            f"VM '{vm.name}' は停止中（stopped）です。起動するには `/start {vm.name}` を実行してください"
+        )
+    if vm.state != "running":
+        raise StateError(f"VM '{vm.name}' は稼働中ではありません（state={vm.state}）")
+    if vm.node is None or vm.vmid is None:
+        raise StateError(f"VM '{vm.name}' の配置ノードが未設定です")
+
+    node = registry.get_node(vm.node)
+    if node is None:
+        raise StateError(f"ノード '{vm.node}' が見つかりません")
+    if node.state != "active":
+        raise StateError(
+            f"ノード '{node.name}' は現在利用できない状態です（state={node.state}）"
+        )
+    if node.maintenance:
+        raise StateError(f"ノード '{node.name}' はメンテナンス中のため再起動できません")
+
+    owner = registry.get_user_by_id(vm.user_id)
+    if owner is None:
+        raise StateError(f"VM '{vm.name}' の所有者が見つかりません")
+
+    machines_cfg = get_machines_config(registry)
+    flavor = machines_cfg.flavors.get(vm.flavor)
+    if flavor is None:
+        raise ValidationError(f"不明な Flavor です: '{vm.flavor}'")
+
+    gpu_slice = _resolve_restart_gpu_slice(
+        node,
+        vm,
+        flavor,
+        registry=registry,
+        flavors=machines_cfg.flavors,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+    )
+    pci_plan = plan_vm_passthrough_gpus(node, gpu_slice, vm.image)
+    gpu_power_limits = resolve_gpu_power_limits(node, machines_cfg.gpu_types, flavor)
+    smb_secret = await _ensure_smb_secret(smb, owner)
+    timeout_s = _resolve_shutdown_timeout_s(registry, node.name)
+    now = clock.now()
+
+    await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
+
+    started_on_hypervisor = False
+    desktop_creds: DesktopCredentials | None = None
+    try:
+        await hypervisor.start_vm(
+            node,
+            vmid=vm.vmid,
+            flavor=flavor,
+            assigned_gpus=pci_plan.gpus,
+        )
+        started_on_hypervisor = True
+        await hypervisor.configure_guest(
+            node,
+            vmid=vm.vmid,
+            username=owner.username,
+            uid=owner.uid,
+            image=vm.image,
+            smb_ip=cfg.smb_ip,
+            smb_secret=smb_secret,
+            regenerate_identity=False,
+            gpu_power_limits=gpu_power_limits or None,
+        )
+        if vm.image == "desktop":
+            desktop_creds = await hypervisor.setup_desktop(
+                node,
+                vmid=vm.vmid,
+                username=owner.username,
+                display_gpu_index=pci_plan.display_gpu_index,
+            )
+
+        resolved_gpu_ids = tuple(g.gpu_id for g in gpu_slice)
+        updated = (
+            registry.update_vm(vm.id, assigned_gpus=resolved_gpu_ids)
+            if vm.assigned_gpus != resolved_gpu_ids
+            else vm
+        )
+    except Exception:
+        if started_on_hypervisor:
+            try:
+                await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
+            except Exception:
+                pass
+        registry.update_vm(
+            vm.id,
+            state="stopped",
+            assigned_gpus=None,
+            started_at=None,
+            expires_at=None,
+            expiring_notified=False,
+        )
+        clear_vm_power_limit_state(registry, vm.id)
+        try:
+            await rebuild_tailscale_acl(registry, tailscale, cfg)
+        except Exception:
+            pass
+        try:
+            await sync_prometheus_targets(registry, metrics)
+        except Exception:
+            pass
+        raise
+
+    record_vm_power_limit_target(registry, updated.id, gpu_power_limits)
+
+    is_admin_proxy = actor.has_admin_role and (
+        actor_user is None or actor_user.id != owner.id
+    )
+    dm_blocked = False
+    returned_creds: DesktopCredentials | None = None
+    if desktop_creds is not None:
+        desk_ok = await send_interactive_dm(
+            notifier,
+            owner,
+            "desktop_credentials",
+            render_desktop_credentials_dm(
+                updated.name, desktop_creds, env_tag=cfg.env_tag
+            ),
+        )
+        if not desk_ok:
+            dm_blocked = True
+        if not is_admin_proxy:
+            returned_creds = desktop_creds
+
+    await notifier.send(
+        Notification(
+            destination="channel:activity",
+            kind="vm_restarted",
+            message=render_activity_vm_restarted(
+                updated, owner.username, env_tag=cfg.env_tag
+            ),
+        )
+    )
+    if is_admin_proxy:
+        await notifier.send(
+            Notification(
+                destination="channel:admin",
+                kind="admin_vm_restarted",
+                message=render_admin_vm_restarted_by_admin(
+                    updated.name,
+                    owner.username,
+                    actor_display_name(actor, actor_user),
+                    env_tag=cfg.env_tag,
+                ),
+            )
+        )
+
+    registry.record_event(
+        at=now,
+        kind="vm_restarted",
+        user_id=actor_user.id if actor_user else None,
+        vm_id=updated.id,
+        node=node.name,
+        payload={"flavor": flavor.name},
+    )
+    return RestartVmResult(
+        vm=updated,
+        desktop_credentials=returned_creds,
+        dm_blocked=dm_blocked,
     )
 
 

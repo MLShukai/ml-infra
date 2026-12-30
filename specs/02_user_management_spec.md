@@ -161,7 +161,7 @@ CREATE TABLE events (
 
 コマンドの返信はすべて本人にだけ見える（ephemeral）。非同期の通知は DM で送る（`05_discord_spec.md`）。
 
-- **Tailscale 招待完了前ガード**: `/register` 完了後、登録済みメールアドレスが ML 専用 Tailnet の有効メンバー（`status` が `active` または `idle`）として確認されるまでは、**`/register` 以外のコマンド・UI 操作（`/key`・`/request`・`/shutdown`・`/start`・`/extend`・`/clone`・`/rename`・`/destroy`・`/desktop`・`/status` および `#status` のボタン／セレクト操作）を実行不可**とする。実行を試みた場合は本人に Tailscale 招待の完了（およびメールアドレス修正用の `/register`）を案内するエラーを返し、同時に `#alerts` へ通知する。Tailnet への参加確認が取れ次第自動で解除され、`bot_state` に確認済みメールアドレスを記録する（`/register` でメールアドレスを変更した場合は再確認する）
+- **Tailscale 招待完了前ガード**: `/register` 完了後、登録済みメールアドレスが ML 専用 Tailnet の有効メンバー（`status` が `active` または `idle`）として確認されるまでは、**`/register` 以外のコマンド・UI 操作（`/key`・`/request`・`/shutdown`・`/start`・`/restart`・`/extend`・`/clone`・`/rename`・`/destroy`・`/desktop`・`/status` および `#status` のボタン／セレクト操作）を実行不可**とする。実行を試みた場合は本人に Tailscale 招待の完了（およびメールアドレス修正用の `/register`）を案内するエラーを返し、同時に `#alerts` へ通知する。Tailnet への参加確認が取れ次第自動で解除され、`bot_state` に確認済みメールアドレスを記録する（`/register` でメールアドレスを変更した場合は再確認する）
 
 ### `/register`
 
@@ -210,6 +210,13 @@ CREATE TABLE events (
 - `stopped` 状態の自分の VM を再び起動する
   - `flavor` を指定する場合は、その VM が置かれている物理ノードで許可されており（`allow_flavors`）、かつそのノードの搭載 GPU で賄える Flavor に変更して起動できる（例: `pve-4090-a` 上で `4090-1` ⇄ `4090-4` を切り替える）。**変更されるのは計算リソース（GPU 枚数・vCPU・RAM）と `vms.flavor` のみとし、作成済みのシステムディスク容量（`scsi0`）は縮小・変更しない**
 - その物理ノードに要求分の空きがあれば GPU をアタッチして起動・ACL 開放し、空きがなければ `start_queued` に入って順番を待つ
+
+### `/restart <vm>`
+
+- `running` 中の自分の VM を、現在のノード・Flavor・割り当て GPU・固定 IP・利用期限（`expires_at`）を保持したまま Proxmox 側から原子的にコールド再起動する（管理者は他人の VM も可。代理実行時は `#admin` に監査ログを残す）
+  1. 権限・VM 状態（`running`）・ノード稼働状態（`active` かつ非メンテナンス）・GPU 割り当てを停止前に検証する
+  2. Proxmox API でシャットダウン（タイムアウト時強制 stop）→ 同一 GPU を再アタッチして起動（最新の Proxmox 側 VM 設定・`cpu: host` 等も反映）→ QGA ゲスト再構成（`desktop` 時は一時パスワードを所有者へ DM 送信。管理者代理実行時に DM が届かない場合は管理者の返信へパスワードを露出せず案内のみ表示）を行う
+  3. 予約待ちキューへ GPU 枠を解放せず再起動するため、再起動中に他ユーザーへ枠を奪われない。万一停止後の起動・ゲスト構成に失敗した場合は、VM を `stopped`（GPU 解放）へロールバックして Tailscale ACL と監視ターゲットを同期する
 
 ### `/extend <vm> <duration>`
 

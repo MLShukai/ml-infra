@@ -15,11 +15,13 @@ from mlgate_core.render import (
     render_activity_vm_extended,
     render_activity_vm_poweroff,
     render_activity_vm_queued,
+    render_activity_vm_restarted,
     render_activity_vm_started,
     render_activity_vm_stopped,
     render_activity_vms_stopped_for_delete,
     render_admin_delete_scheduled,
     render_admin_user_registered,
+    render_admin_vm_restarted_by_admin,
     render_confirm_prompt,
     render_delete_user_reply,
     render_desktop_reply,
@@ -35,6 +37,7 @@ from mlgate_core.render import (
     render_readme_pages,
     render_rename_vm_reply,
     render_request_vm_reply,
+    render_restart_vm_reply,
     render_start_vm_reply,
     render_status_board_page,
     render_status_detail,
@@ -62,6 +65,7 @@ from mlgate_core.types import (
     RenameVmResult,
     RequestVmResult,
     ResolvedSetting,
+    RestartVmResult,
     SelectMenuSpec,
     SettingRecord,
     SshKey,
@@ -852,6 +856,54 @@ class TestRenderRenameVm:
             assert msg.content.endswith(env_tag)
         else:
             assert "[test]" not in msg.content
+
+
+class TestRenderRestartVm:
+    @pytest.mark.parametrize("env_tag", ["", "[test]"])
+    def test_renders_ephemeral_restart_reply_and_dm_fallbacks(
+        self, clock: FakeClock, env_tag: str
+    ):
+        vm = _sample_vm(clock, name="alice-1", state="running")
+        msg = render_restart_vm_reply(RestartVmResult(vm=vm), env_tag=env_tag)
+        assert msg.ephemeral is True
+        assert "`alice-1`" in msg.content
+        assert vm.ip in msg.content
+        assert "JST" in msg.content
+        if env_tag:
+            assert msg.content.endswith(env_tag)
+        else:
+            assert "[test]" not in msg.content
+
+        # Owner DM blocked with desktop credentials -> includes fallback credentials
+        creds = DesktopCredentials(
+            username="alice",
+            ip=vm.ip,
+            password="tmp-password-123",
+        )
+        msg_owner_blocked = render_restart_vm_reply(
+            RestartVmResult(vm=vm, desktop_credentials=creds, dm_blocked=True),
+            env_tag=env_tag,
+        )
+        assert "tmp-password-123" in msg_owner_blocked.content
+
+        # Admin proxy DM blocked (credentials omitted) -> warns without leaking password
+        msg_proxy_blocked = render_restart_vm_reply(
+            RestartVmResult(vm=vm, desktop_credentials=None, dm_blocked=True),
+            env_tag=env_tag,
+        )
+        assert "/desktop" in msg_proxy_blocked.content
+
+        act = render_activity_vm_restarted(vm, "alice", env_tag="[test]")
+        assert act.ephemeral is False
+        assert act.suppress_mentions is True
+        assert "`alice-1`" in act.content
+        assert "@alice" in act.content
+
+        adm = render_admin_vm_restarted_by_admin(
+            "alice-1", "alice", "ops", env_tag="[test]"
+        )
+        assert adm.ephemeral is False
+        assert "`ops`" in adm.content and "`alice-1`" in adm.content
 
 
 class TestRenderUserCommandErrorAlert:

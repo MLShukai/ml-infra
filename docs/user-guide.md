@@ -170,6 +170,8 @@ stateDiagram-v2
   `/shutdown vm:alice-1` — ディスクと固定 IP を保ったまま停止します（期限切れ時も自動停止／1 時間前に DM 予告）。*`start_queued` 中に実行すると起動予約を取り消します。VM 内の `sudo poweroff` も 1 分以内に検知して解放されます。*
 - **続きから再開する（`/start`）**:
   `/start vm:alice-1 duration:2d` — 停止中の VM を同じ固定 IP・ディスクで再開します（*マルチ GPU 機は `flavor:4090-4` のように枚数変更可。満杯時は起動予約*）。
+- **GPU と期限を保ったまま再起動する（`/restart`）**:
+  `/restart vm:alice-1` — 稼働中の VM を Proxmox 側からクリーンに再起動します（*予約待ちに GPU 枠を奪われず、期限も維持されます。SSH 不能時やホスト側 VM 設定の反映にも利用できます*）。
 - **期限を延ばす（`/extend`）**:
   `/extend vm:alice-1 duration:1d` — 予約待ちと競合しない範囲で最大期限（`/status config` で確認）まで延長できます。
 - **ベース環境を複製する（`/clone`）**:
@@ -346,6 +348,7 @@ ______________________________________________________________________
 | `/request <flavor> [duration] [image] [name]`     | GPU VM の作成・起動（満杯時は予約）                                |
 | `/shutdown <vm>`                                  | VM 停止・GPU 解放（起動予約中なら予約取消）                        |
 | `/start <vm> [duration] [flavor]`                 | 停止中 VM の再開（満杯時は起動予約）                               |
+| `/restart <vm>`                                   | 稼働中 VM を GPU・期限を保持したまま Proxmox 側から再起動          |
 | `/extend <vm> <duration>`                         | 稼働中 VM の利用期限を延長                                         |
 | `/clone <source_vm> [new_name]`                   | 停止中 VM の `/` を複製して新 VM を作成                            |
 | `/rename <vm> <new_name>`                         | 自分の VM の名称を変更（固定 IP 不変）                             |

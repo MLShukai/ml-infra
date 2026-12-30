@@ -40,6 +40,7 @@ from mlgate_core.render import (
     render_remove_key_reply,
     render_rename_vm_reply,
     render_request_vm_reply,
+    render_restart_vm_reply,
     render_restore_user_reply,
     render_shutdown_vm_reply,
     render_start_vm_reply,
@@ -65,6 +66,7 @@ from mlgate_core.usecases.vms import (
     extend_vm,
     rename_vm,
     request_vm,
+    restart_vm,
     shutdown_vm,
     start_vm,
 )
@@ -505,6 +507,49 @@ def register_commands(
             if vm_rec is not None:
                 node_name = vm_rec.node
         return _flavor_choices(runtime, current, node_name=node_name)
+
+    # ------------------------------------------------------------------
+    # /restart
+    # ------------------------------------------------------------------
+
+    @tree.command(
+        name="restart",
+        description="稼働中 VM を GPU・期限を保持したまま Proxmox 側から再起動します",
+    )
+    @app_commands.describe(vm="再起動する VM 名")
+    async def cmd_restart(interaction: discord.Interaction, vm: str) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
+            res = await restart_vm(
+                actor,
+                vm,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                smb=runtime.smb,
+                tailscale=runtime.tailscale,
+                metrics=runtime.metrics,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
+            )
+            return render_restart_vm_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/restart", locked=True
+        )
+
+    @cmd_restart.autocomplete("vm")
+    async def ac_restart_vm(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return _vm_choices(
+            runtime,
+            interaction,
+            current,
+            states=frozenset({"running"}),
+            allow_admin_all=True,
+        )
 
     # ------------------------------------------------------------------
     # /extend

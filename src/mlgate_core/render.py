@@ -38,6 +38,7 @@ from mlgate_core.types import (
     RemoveKeyResult,
     RenameVmResult,
     RequestVmResult,
+    RestartVmResult,
     RestoreUserResult,
     RetireNodeResult,
     SelectMenuSpec,
@@ -1216,6 +1217,36 @@ def render_start_vm_reply(
     )
 
 
+def render_restart_vm_reply(
+    result: RestartVmResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ephemeral reply for ``/restart``."""
+    vm = result.vm
+    lines = [
+        f"🔄 `{vm.name}` を再起動しました。",
+        f"- ノード / Flavor: `{vm.node}` / `{vm.flavor}`",
+        f"- 固定 IP: `{vm.ip}`",
+        f"- 期限（維持）: {_format_dt(vm.expires_at)}",
+    ]
+
+    if result.dm_blocked:
+        if result.desktop_credentials is not None:
+            lines.append(
+                "🖥️ リモートデスクトップ接続情報（DM 送信不可のためこちらに表示）:"
+            )
+            lines.append(_format_desktop_creds_block(result.desktop_credentials))
+            lines.append(_DM_BLOCKED_WARNING.strip())
+        else:
+            lines.append(
+                "⚠️ 所有者へのデスクトップ一時パスワード DM 送信に失敗しました。"
+                f"所有者から `/desktop {vm.name}` を実行するよう案内してください。"
+            )
+
+    return _apply_env_tag(
+        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
+    )
+
+
 def render_extend_vm_reply(
     result: ExtendVmResult, *, env_tag: str = ""
 ) -> DiscordMessage:
@@ -1426,6 +1457,17 @@ def render_activity_vm_stopped(
     )
 
 
+def render_activity_vm_restarted(
+    vm: Vm, username: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#activity`` message for VM restart."""
+    content = f"🔄 @{username} が `{vm.name}` (`{vm.node}`) を再起動しました"
+    return _apply_env_tag(
+        DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
+        env_tag,
+    )
+
+
 def render_activity_vm_extended(
     vm_name: str, username: str, expires_at: datetime, *, env_tag: str = ""
 ) -> DiscordMessage:
@@ -1515,6 +1557,14 @@ def render_admin_vm_stopped_by_admin(
 ) -> DiscordMessage:
     """Render ``#admin`` audit message when admin stops another user's VM."""
     content = f"🛡️ 管理者 `{admin_name}` が `{owner_username}` の VM `{vm_name}` を停止しました。"
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
+def render_admin_vm_restarted_by_admin(
+    vm_name: str, owner_username: str, admin_name: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ``#admin`` audit message when admin restarts another user's VM."""
+    content = f"🛡️ 管理者 `{admin_name}` が `{owner_username}` の VM `{vm_name}` を再起動しました。"
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 

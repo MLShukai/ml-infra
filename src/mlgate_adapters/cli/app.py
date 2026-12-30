@@ -45,6 +45,7 @@ from mlgate_core.render import (
     render_remove_key_reply,
     render_rename_vm_reply,
     render_request_vm_reply,
+    render_restart_vm_reply,
     render_restore_user_reply,
     render_retire_completed,
     render_shutdown_vm_reply,
@@ -73,6 +74,7 @@ from mlgate_core.usecases import (
     rename_vm,
     request_vm,
     reset_config,
+    restart_vm,
     restore_user,
     retire_node,
     run_1h_tasks,
@@ -382,6 +384,13 @@ def _build_parser() -> argparse.ArgumentParser:
     start_p.add_argument("vm")
     start_p.add_argument("--duration", default=None)
     start_p.add_argument("--flavor", default=None)
+
+    restart_p = subparsers.add_parser(
+        "restart",
+        parents=[gp],
+        help="Cold-restart a running VM while preserving GPUs and lease.",
+    )
+    restart_p.add_argument("vm")
 
     ext_p = subparsers.add_parser("extend", parents=[gp], help="Extend VM lease.")
     ext_p.add_argument("vm")
@@ -770,6 +779,24 @@ async def _dispatch_async(
             )
         return start_res, _format_discord_message(
             render_start_vm_reply(start_res, env_tag=cfg.env_tag)
+        )
+
+    if cmd == "restart":
+        async with container.mutation_lock:
+            restart_res = await restart_vm(
+                actor,
+                cast(str, args.vm),
+                registry=container.registry,
+                hypervisor=container.hypervisor,
+                smb=container.smb,
+                tailscale=container.tailscale,
+                metrics=container.metrics,
+                notifier=container.notifier,
+                clock=container.clock,
+                config=cfg,
+            )
+        return restart_res, _format_discord_message(
+            render_restart_vm_reply(restart_res, env_tag=cfg.env_tag)
         )
 
     if cmd == "extend":
