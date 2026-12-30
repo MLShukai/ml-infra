@@ -719,6 +719,15 @@ class StartVmResult:
 
 
 @dataclass(frozen=True, slots=True)
+class RestartVmResult:
+    """Outcome of ``restart_vm``."""
+
+    vm: Vm
+    desktop_credentials: DesktopCredentials | None = None
+    dm_blocked: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class ExtendVmResult:
     """Outcome of ``extend_vm``."""
 

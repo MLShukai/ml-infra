@@ -30,6 +30,7 @@ from mlgate_core.usecases.vms import (
     extend_vm,
     rename_vm,
     request_vm,
+    restart_vm,
     shutdown_vm,
     start_vm,
 )
@@ -600,6 +601,21 @@ class TestTailscaleInviteGuard:
             (
                 "/shutdown",
                 lambda: shutdown_vm(
+                    alice,
+                    "alice-1",
+                    registry=registry,
+                    hypervisor=hypervisor,
+                    smb=smb,
+                    tailscale=tailscale,
+                    metrics=metrics,
+                    notifier=notifier,
+                    clock=clock,
+                    config=core_config,
+                ),
+            ),
+            (
+                "/restart",
+                lambda: restart_vm(
                     alice,
                     "alice-1",
                     registry=registry,

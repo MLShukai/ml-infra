@@ -23,6 +23,7 @@ from mlgate_core.usecases.vms import (
     extend_vm,
     rename_vm,
     request_vm,
+    restart_vm,
     shutdown_vm,
     start_vm,
 )
@@ -2474,3 +2475,429 @@ class TestUnderscoreUsernameVmLifecycle:
         assert extended.new_expires_at == req_slug_underscore.vm.expires_at + timedelta(
             minutes=30
         )
+
+
+class TestRestartVm:
+    async def test_restart_preserves_lease_gpus_and_does_not_yield_to_queue(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        bob = await _register_user(
+            "d-bob",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        req_a = await request_vm(
+            alice,
+            "4090-1",
+            "2h",
+            "default",
+            "main",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        # Bob queues for the same GPU while Alice is running
+        req_b = await request_vm(
+            bob,
+            "4090-1",
+            "1h",
+            "default",
+            "wait",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req_b.status == "create_queued"
+
+        clock.advance(timedelta(minutes=15))
+        hypervisor.calls.clear()
+        notifier.sent.clear()
+
+        res = await restart_vm(
+            alice,
+            req_a.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        assert res.vm.state == "running"
+        assert res.vm.node == req_a.vm.node
+        assert res.vm.ip == req_a.vm.ip
+        assert res.vm.flavor == req_a.vm.flavor
+        assert res.vm.assigned_gpus == req_a.vm.assigned_gpus
+        assert res.vm.expires_at == req_a.vm.expires_at
+        assert res.desktop_credentials is None
+        assert res.dm_blocked is False
+
+        # Cold restart order: shutdown -> start -> configure_guest
+        op_names = [op for op, _, _ in hypervisor.calls]
+        assert op_names == ["shutdown_vm", "start_vm", "configure_guest"]
+        start_call = hypervisor.calls[1][2]
+        assert start_call["assigned_gpus"] == ["gpu-0"]
+        assert start_call["assigned_pci"] == ["0000:01:00.0"]
+        cfg_call = hypervisor.calls[2][2]
+        assert cfg_call["regenerate_identity"] is False
+
+        # Queued Bob must NOT have stolen Alice's GPU
+        bob_vm = registry.get_vm_by_id(req_b.vm.id)
+        assert bob_vm is not None and bob_vm.state == "create_queued"
+
+        assert any(
+            n.destination == "channel:activity" and n.kind == "vm_restarted"
+            for n in notifier.sent
+        )
+        assert not any(n.destination == "channel:admin" for n in notifier.sent)
+        events = registry.list_events(limit=5)
+        assert any(e.kind == "vm_restarted" and e.vm_id == res.vm.id for e in events)
+
+    async def test_restart_desktop_dm_fallback_and_admin_proxy_hides_credentials(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        admin = await _register_user(
+            "d-admin",
+            "ops",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+            is_admin=True,
+        )
+
+        req = await request_vm(
+            alice,
+            "4090-1",
+            "1h",
+            "desktop",
+            "gui",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        # Owner restarts with DM blocked -> credentials returned for ephemeral fallback
+        notifier.dm_allowed["d-alice"] = False
+        notifier.sent.clear()
+        res_owner = await restart_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_owner.dm_blocked is True
+        assert res_owner.desktop_credentials is not None
+
+        # Admin restarts owner's desktop VM while owner DM is blocked ->
+        # #admin audited, and owner's password is NOT exposed in admin's result
+        notifier.sent.clear()
+        res_admin = await restart_vm(
+            admin,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_admin.dm_blocked is True
+        assert res_admin.desktop_credentials is None
+        assert any(
+            n.destination == "channel:admin" and n.kind == "admin_vm_restarted"
+            for n in notifier.sent
+        )
+
+    async def test_restart_rejects_unauthorized_non_running_and_maintenance_without_stopping(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        node = make_node("gpu-01", gpus={"rtx4090": 2})
+        registry.upsert_node(node)
+
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        bob = await _register_user(
+            "d-bob",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        req = await request_vm(
+            alice,
+            "4090-1",
+            "1h",
+            "default",
+            "run",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        hypervisor.calls.clear()
+        with pytest.raises(PermissionDeniedError):
+            await restart_vm(
+                bob,
+                req.vm.name,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert hypervisor.calls == []
+
+        with pytest.raises(NotFoundError):
+            await restart_vm(
+                alice,
+                "alice-missing",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Maintenance node blocks restart without calling shutdown_vm
+        registry.set_node_maintenance("gpu-01", True)
+        with pytest.raises(StateError, match="メンテナンス"):
+            await restart_vm(
+                alice,
+                req.vm.name,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert hypervisor.calls == []
+        registry.set_node_maintenance("gpu-01", False)
+
+        # Stopped VM is rejected with StateError suggesting /start
+        await shutdown_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        hypervisor.calls.clear()
+        with pytest.raises(StateError, match="/start"):
+            await restart_vm(
+                alice,
+                req.vm.name,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert hypervisor.calls == []
+
+    async def test_restart_failure_after_shutdown_rolls_back_to_stopped_and_syncs_acl(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        req = await request_vm(
+            alice,
+            "4090-1",
+            "1h",
+            "default",
+            "fragile",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        # Fail configure_guest after shutdown + start succeeds
+        hypervisor.fail_methods.add(("configure_guest", "gpu-01"))
+        hypervisor.calls.clear()
+
+        with pytest.raises(RuntimeError, match="Simulated configure_guest failure"):
+            await restart_vm(
+                alice,
+                req.vm.name,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Hypervisor shut down VM again on rollback, and registry reflects stopped state
+        op_names = [op for op, _, _ in hypervisor.calls]
+        assert op_names == [
+            "shutdown_vm",
+            "start_vm",
+            "configure_guest",
+            "shutdown_vm",
+        ]
+        vm_after = registry.get_vm_by_id(req.vm.id)
+        assert vm_after is not None
+        assert vm_after.state == "stopped"
+        assert vm_after.assigned_gpus is None
+        assert vm_after.expires_at is None
+        # Tailscale ACL no longer allows the stopped VM IP
+        assert tailscale.acl_syncs
+        last_user_ips = tailscale.acl_syncs[-1]["user_vm_ips"]
+        assert isinstance(last_user_ips, dict)
+        assert req.vm.ip not in last_user_ips.get("alice@example.com", [])
