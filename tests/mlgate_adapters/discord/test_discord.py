@@ -1505,7 +1505,7 @@ class TestTailscaleInviteGuardDiscord:
 
 
 class TestFlavorVramAndUserConfigViewDiscord:
-    async def test_request_and_start_flavor_autocomplete_show_total_vram(self):
+    async def test_request_and_start_flavor_autocomplete_return_flavor_name_only(self):
         runtime, clock, _ = _make_runtime()
         bot = MlgateDiscordBot(runtime)
         try:
@@ -1539,26 +1539,52 @@ class TestFlavorVramAndUserConfigViewDiscord:
             req_ac = request_cmd._params["flavor"].autocomplete
             assert req_ac is not None
             req_choices = await req_ac(_as_interaction(_FakeInteraction(alice)), "")
-            by_val = {c.value: c.name for c in req_choices}
-            assert by_val["4090-1"].startswith("4090-1 (VRAM 24GB,")
-            assert by_val["4090-2"].startswith("4090-2 (VRAM 48GB,")
-            assert by_val["radeon-set"].startswith("radeon-set (VRAM 80GB,")
+            assert [(c.name, c.value) for c in req_choices] == [
+                ("3090-1", "3090-1"),
+                ("4090-1", "4090-1"),
+                ("4090-2", "4090-2"),
+                ("radeon-set", "radeon-set"),
+            ]
 
-            # Filtering by VRAM size works
+            # Filtering matches flavor names only (not parenthesized descriptions)
+            name_filtered = await req_ac(
+                _as_interaction(_FakeInteraction(alice)), "4090"
+            )
+            assert [(c.name, c.value) for c in name_filtered] == [
+                ("4090-1", "4090-1"),
+                ("4090-2", "4090-2"),
+            ]
             vram_filtered = await req_ac(
                 _as_interaction(_FakeInteraction(alice)), "80GB"
             )
-            assert [c.value for c in vram_filtered] == ["radeon-set"]
+            assert vram_filtered == []
+
+            # Passing the autocompleted display name directly to /request succeeds
+            selected_name = next(c.name for c in req_choices if c.value == "4090-1")
+            ix_req = _FakeInteraction(
+                alice,
+                command=SimpleNamespace(qualified_name="request"),
+                namespace=SimpleNamespace(flavor=selected_name),
+            )
+            await request_cmd.callback(_as_interaction(ix_req), selected_name)
+            assert "❌" not in _payload_text(ix_req.last_payload())
+            created = [
+                vm
+                for vm in runtime.registry.list_vms(user_id=alice_user.id)
+                if vm.name != "alice-1"
+            ]
+            assert len(created) == 1
+            assert created[0].flavor == "4090-1"
 
             start_cmd = cast(Any, bot.tree.get_command("start"))
             start_ac = start_cmd._params["flavor"].autocomplete
             assert start_ac is not None
             ix_start = _FakeInteraction(alice, namespace=SimpleNamespace(vm="alice-1"))
             start_choices = await start_ac(_as_interaction(ix_start), "")
-            start_by_val = {c.value: c.name for c in start_choices}
-            assert start_by_val["4090-1"].startswith("4090-1 (VRAM 24GB,")
-            assert start_by_val["4090-2"].startswith("4090-2 (VRAM 48GB,")
-            assert "radeon-set" not in start_by_val
+            assert [(c.name, c.value) for c in start_choices] == [
+                ("4090-1", "4090-1"),
+                ("4090-2", "4090-2"),
+            ]
         finally:
             await bot.close()
             runtime.close()
@@ -1627,6 +1653,178 @@ class TestFlavorVramAndUserConfigViewDiscord:
             await cfg_btn.callback(_as_interaction(stranger))
             assert stranger.last_payload()["ephemeral"] is True
             assert "❌" in _payload_text(stranger.last_payload())
+        finally:
+            await bot.close()
+            runtime.close()
+
+
+class TestAutocompletePlainIdValues:
+    async def test_all_slash_command_autocompletes_return_plain_id_values(self):
+        runtime, clock, _ = _make_runtime()
+        bot = MlgateDiscordBot(runtime)
+        try:
+            now = clock.now()
+            alice_user = runtime.registry.create_user(
+                discord_id="11",
+                username="alice",
+                uid=20000,
+                ts_email="alice@example.com",
+                is_admin=False,
+                created_at=now,
+            )
+            pending_user = runtime.registry.create_user(
+                discord_id="13",
+                username="charlie",
+                uid=20002,
+                ts_email="charlie@example.com",
+                is_admin=False,
+                created_at=now,
+            )
+            runtime.registry.schedule_user_deletion(pending_user.id, now)
+            runtime.registry.add_ssh_key(
+                user_id=alice_user.id,
+                key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest alice@laptop",
+                comment="alice@laptop",
+                fingerprint="SHA256:abc123fingerprint",
+                added_at=now,
+            )
+            runtime.registry.create_vm(
+                name="alice-run",
+                user_id=alice_user.id,
+                node="gpu-01",
+                vmid=101,
+                ip="192.168.249.10",
+                flavor="4090-1",
+                image="default",
+                state="running",
+                assigned_gpus=("gpu-0",),
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=now,
+                expires_at=now,
+                created_at=now,
+            )
+            runtime.registry.create_vm(
+                name="alice-stop",
+                user_id=alice_user.id,
+                node="gpu-01",
+                vmid=102,
+                ip="192.168.249.11",
+                flavor="4090-1",
+                image="default",
+                state="stopped",
+                assigned_gpus=None,
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=None,
+                expires_at=None,
+                created_at=now,
+            )
+
+            alice = _member(11, "alice", user_role=True, admin_role=False)
+            admin = _member(12, "admin", user_role=True, admin_role=True)
+
+            # VM autocomplete (/shutdown, /start, /rename)
+            shutdown_ac = (
+                cast(Any, bot.tree.get_command("shutdown"))._params["vm"].autocomplete
+            )
+            shutdown_choices = await shutdown_ac(
+                _as_interaction(_FakeInteraction(alice)), ""
+            )
+            assert [(c.name, c.value) for c in shutdown_choices] == [
+                ("alice-run", "alice-run")
+            ]
+
+            start_vm_ac = (
+                cast(Any, bot.tree.get_command("start"))._params["vm"].autocomplete
+            )
+            start_vm_choices = await start_vm_ac(
+                _as_interaction(_FakeInteraction(alice)), ""
+            )
+            assert [(c.name, c.value) for c in start_vm_choices] == [
+                ("alice-stop", "alice-stop")
+            ]
+
+            # /status target autocomplete
+            status_ac = (
+                cast(Any, bot.tree.get_command("status"))._params["target"].autocomplete
+            )
+            user_status_choices = await status_ac(
+                _as_interaction(_FakeInteraction(alice)), ""
+            )
+            assert [(c.name, c.value) for c in user_status_choices] == [
+                ("mine", "mine"),
+                ("config", "config"),
+                ("gpu-01", "gpu-01"),
+            ]
+            admin_status_choices = await status_ac(
+                _as_interaction(_FakeInteraction(admin)), ""
+            )
+            assert [(c.name, c.value) for c in admin_status_choices] == [
+                ("mine", "mine"),
+                ("config", "config"),
+                ("users", "users"),
+                ("gpu-01", "gpu-01"),
+            ]
+
+            # /key remove autocomplete
+            key_group = cast(Any, bot.tree.get_command("key"))
+            key_rm_ac = (
+                key_group.get_command("remove")
+                ._params["fingerprint_or_id"]
+                .autocomplete
+            )
+            key_choices = await key_rm_ac(_as_interaction(_FakeInteraction(alice)), "")
+            assert [(c.name, c.value) for c in key_choices] == [
+                ("SHA256:abc123fingerprint", "SHA256:abc123fingerprint")
+            ]
+
+            # /maintenance node autocomplete
+            maint_ac = (
+                cast(Any, bot.tree.get_command("maintenance"))
+                ._params["node"]
+                .autocomplete
+            )
+            maint_choices = await maint_ac(_as_interaction(_FakeInteraction(admin)), "")
+            assert [(c.name, c.value) for c in maint_choices] == [("gpu-01", "gpu-01")]
+
+            # /config list|set|reset key and scope autocompletes
+            cfg_group = cast(Any, bot.tree.get_command("config"))
+            cfg_set_key_ac = cfg_group.get_command("set")._params["key"].autocomplete
+            cfg_set_keys = await cfg_set_key_ac(
+                _as_interaction(_FakeInteraction(admin)), "vm.max_per_user"
+            )
+            assert [(c.name, c.value) for c in cfg_set_keys] == [
+                ("vm.max_per_user", "vm.max_per_user")
+            ]
+
+            cfg_list_scope_ac = (
+                cfg_group.get_command("list")._params["scope"].autocomplete
+            )
+            cfg_scopes = await cfg_list_scope_ac(
+                _as_interaction(_FakeInteraction(admin)), ""
+            )
+            assert cfg_scopes[0].name == "*" and cfg_scopes[0].value == "*"
+            assert all(c.name == c.value for c in cfg_scopes)
+
+            # /delete and /restore user autocompletes
+            delete_ac = (
+                cast(Any, bot.tree.get_command("delete"))._params["user"].autocomplete
+            )
+            delete_choices = await delete_ac(
+                _as_interaction(_FakeInteraction(admin)), ""
+            )
+            assert [(c.name, c.value) for c in delete_choices] == [("alice", "alice")]
+
+            restore_ac = (
+                cast(Any, bot.tree.get_command("restore"))._params["user"].autocomplete
+            )
+            restore_choices = await restore_ac(
+                _as_interaction(_FakeInteraction(admin)), ""
+            )
+            assert [(c.name, c.value) for c in restore_choices] == [
+                ("charlie", "charlie")
+            ]
         finally:
             await bot.close()
             runtime.close()

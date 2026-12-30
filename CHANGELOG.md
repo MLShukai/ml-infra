@@ -31,7 +31,7 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
   - `HttpxTailscaleClient` (OAuth2 + invites + ETag `If-Match` ACL updates with `412` retry and pending-deletion admin exclusion), `HttpxMetricsClient` (separated `pve_node` and `ml_vm` `file_sd_configs`, `down_since_seconds`, `mlgate_node_storage_*` textfile metrics), and `alerts/mlgate.rules.yml` (`NodeDown`, `NodeStorageHigh`, `GpuTemperatureHigh`, `BackupStale`).
   - `mlgatectl` CLI (`register`, `key`, `request`, `shutdown`, `start`, `extend`, `clone`, `destroy`, `desktop`, `status`, `delete`, `restore`, `maintenance`, `config`, `node sync|onboard|unlock-install|retire`, `tick`, `backup`, `check-config`, `check-tailscale`), Discord slash commands & persistent `#ml-status` board, and `ml-gate` daemon sharing `RuntimeContainer.mutation_lock`.
   - Per-VM thin-provisioned disk usage reporting via Proxmox VE storage content API (`get_node_vm_disks`) shown in `/status mine` (per-VM breakdown and user total) and admin-only `/status users` / `mlgatectl status users` (all-user VM count & disk usage list, cluster totals, and node storage pools), plus explicit `pvesm set local-zfs --sparse 1` enforcement during node onboarding.
-  - Total flavor VRAM display (`flavor_total_vram_gb`) next to flavor names across `/status` and `#status` available flavors, `/request` and `/start` flavor autocomplete choices, and `/status <node>` allowed flavors.
+  - Total flavor VRAM display (`flavor_total_vram_gb`) next to flavor names across `/status` and `#status` available flavors and `/status <node>` allowed flavors.
   - All-user read-only cluster settings view via `/status config`, CLI `mlgatectl status config`, and a persistent `[現在の設定]` (`board:config`) button on `#status` (showing effective global settings such as `vm.max_per_user`, request duration limits, and scoped flavor/node overrides without requiring Prometheus), and replaced hardcoded VM limit `5` references in `docs/user-guide.md`, `docs/discord-readme.md`, and `specs/12_user_guide.md` with pointers to `/status config`.
   - One-command Discord profile switching (`just gate-discord dev|prod|status` / `./install.sh discord`) overlaying `/etc/ml-gate/discord.{dev,prod}.env` via `/etc/ml-gate/discord.env`, clearing `status_messages` cache, updating Alertmanager webhook routing, and restarting `ml-gate.service`.
   - `#ml-admin` git `main` tracking notifications (`render_git_sync_admin`) showing `old_sha -> new_sha`, commit subject, actual diff summary (`machines.yaml`, `alerts/`, `#ml-readme`), and CI status without spurious alert-rule re-syncs, plus one-shot `ml-gate` startup notifications (`render_admin_startup`) on Discord ready.
@@ -65,6 +65,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 - Renamed Discord channel references across docs, specs, guest `~/README.txt`, renderer messages, and logs to `#readme`, `#status`, `#activity`, `#general`, `#admin`, and `#alerts` (keeping `MLGATE_DISCORD__CHANNEL_*` config/env keys unchanged).
 
 ### Fixed
+
+- **Returned plain ID values in all Discord slash-command autocompletes (`src/mlgate_adapters/discord/commands.py`)**:
+
+  - Simplified `_match_choices` to accept plain string values and emit `app_commands.Choice(name=value[:100], value=value[:100])` across all slash-command autocompletes (`flavor`, `vm`, `target`, `fingerprint_or_id`, `node`, `scope`, `key`, `user`), preventing parenthesized descriptions from being inserted into the Discord input field on Tab completion while keeping descriptive labels in status boards, command replies, and select menus.
 
 - **Preserved 1-hour backup schedule across daemon restarts and isolated 1-hour task failures (`src/mlgate_core/scheduler.py`, `src/mlgate_core/usecases/periodic.py`, `src/mlgate_adapters/daemon.py`, `src/mlgate_core/types.py`)**:
 
