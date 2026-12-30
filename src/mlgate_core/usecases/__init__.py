@@ -45,6 +45,7 @@ from mlgate_core.usecases.vms import (
     extend_vm,
     rename_vm,
     request_vm,
+    restart_vm,
     shutdown_vm,
     start_vm,
 )
@@ -76,6 +77,7 @@ __all__ = [
     "render_pve_answer_toml",
     "request_vm",
     "reset_config",
+    "restart_vm",
     "restore_user",
     "retire_node",
     "run_1h_tasks",

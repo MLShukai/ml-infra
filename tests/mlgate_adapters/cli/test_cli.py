@@ -424,6 +424,27 @@ class _LockCheckingHypervisor(FakeHypervisor):
             self.lock_states.append(self.lock_ref.locked())
         await super().rename_vm(node, vmid=vmid, new_name=new_name)
 
+    @override
+    async def shutdown_vm(self, node: Node, *, vmid: int, timeout_s: int) -> None:
+        if self.lock_ref is not None:
+            self.lock_states.append(self.lock_ref.locked())
+        await super().shutdown_vm(node, vmid=vmid, timeout_s=timeout_s)
+
+    @override
+    async def start_vm(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        flavor: FlavorDef,
+        assigned_gpus: Sequence[NodeGpuInfo],
+    ) -> None:
+        if self.lock_ref is not None:
+            self.lock_states.append(self.lock_ref.locked())
+        await super().start_vm(
+            node, vmid=vmid, flavor=flavor, assigned_gpus=assigned_gpus
+        )
+
 
 class TestCliMutationLock:
     def test_mutating_commands_acquire_runtime_mutation_lock(self, tmp_path: Path):
@@ -605,6 +626,58 @@ class TestCliMutationLock:
             assert code_h == 0 and err_h == ""
             assert hv.lock_states == [True, True]
             assert "alice-new1" in out_h and "alice-new2" in out_h
+        finally:
+            harness.runtime.close()
+
+    def test_restart_vm_cli_human_json_and_mutation_lock(self, tmp_path: Path):
+        hv = _LockCheckingHypervisor()
+        harness = _make_harness(tmp_path, hypervisor=hv)
+        hv.lock_ref = harness.runtime.mutation_lock
+        try:
+            code_reg, _, _ = _run_cli(
+                [
+                    "--as",
+                    "1001",
+                    "register",
+                    "--username",
+                    "alice",
+                    "--email",
+                    "alice@example.com",
+                    "--key",
+                    _KEY_1,
+                ],
+                harness,
+            )
+            assert code_reg == 0
+            code_req, _, _ = _run_cli(
+                ["--as", "1001", "request", "4090-1", "--name", "box"],
+                harness,
+            )
+            assert code_req == 0
+            hv.lock_states.clear()
+
+            code_j, out_j, err_j = _run_cli(
+                ["--as", "1001", "--json", "restart", "alice-box"],
+                harness,
+            )
+            assert code_j == 0 and err_j == ""
+            assert hv.lock_states == [True, True]
+            assert not harness.runtime.mutation_lock.locked()
+            payload = cast(dict[str, object], json.loads(out_j))
+            assert payload["ok"] is True
+            res = cast(dict[str, object], payload["result"])
+            vm_obj = cast(dict[str, object], res["vm"])
+            assert vm_obj["name"] == "alice-box"
+            assert vm_obj["state"] == "running"
+
+            hv.lock_states.clear()
+            code_h, out_h, err_h = _run_cli(
+                ["--as", "1001", "restart", "alice-box"],
+                harness,
+            )
+            assert code_h == 0 and err_h == ""
+            assert hv.lock_states == [True, True]
+            assert "alice-box" in out_h and "再起動" in out_h
         finally:
             harness.runtime.close()
 
