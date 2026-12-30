@@ -31,6 +31,7 @@ from provision.node_onboard import (
     check_wipeable_extra_disk,
     compute_lvmthin_layout,
     detect_cpu_vendor,
+    ensure_templates,
     find_template_vmids_with_clones,
     format_template_revision_tag,
     is_managed_template_config,
@@ -706,10 +707,12 @@ class TestVfioAndGpuUnlockLogic:
             def __init__(self) -> None:
                 self.rebooted = False
                 self.written_files: dict[str, str] = {}
+                self.commands: list[str] = []
 
             async def run(
                 self, command: str, *, input_data: str | None = None
             ) -> SshResult:
+                self.commands.append(command)
                 if input_data is not None and 'mv -f "$tmp" ' in command:
                     dest = command.rsplit('mv -f "$tmp" ', 1)[1].strip().strip("'")
                     self.written_files[dest] = input_data
@@ -842,6 +845,12 @@ class TestVfioAndGpuUnlockLogic:
         assert "IN ACCEPT -source 192.168.250.2 -p icmp" in host_fw
         assert "IN ACCEPT -source 192.168.251.0/24 -p icmp" in host_fw
         assert "192.168.250.0/22" not in host_fw
+
+        smoke_set_cmds = [
+            c for c in runner.commands if c.startswith("qm set ") and "--memory " in c
+        ]
+        assert len(smoke_set_cmds) == 1
+        assert "--cpu host" in smoke_set_cmds[0]
 
 
 class TestInventoryValidationAndTemplates:
@@ -1011,6 +1020,30 @@ class TestInventoryValidationAndTemplates:
             == "b" * 128
         )
         assert parse_sha512sums_entry(sums_text, "missing.qcow2") is None
+
+    async def test_ensure_templates_creates_templates_with_host_cpu(self):
+        commands: list[str] = []
+
+        class _RecordingRunner:
+            async def run(
+                self, command: str, *, input_data: str | None = None
+            ) -> SshResult:
+                _ = input_data
+                commands.append(command)
+                if command.startswith("qm config "):
+                    return SshResult(exit_status=1, stdout="", stderr="not found")
+                return SshResult(exit_status=0, stdout="", stderr="")
+
+        specs = await ensure_templates(
+            _RecordingRunner(),
+            _sample_node_def(gpus={"rtx-4090": 1}),
+            _gpu_types(),
+        )
+        assert tuple(s.vmid for s in specs) == (9001, 9002)
+
+        qm_create_cmds = [c for c in commands if c.startswith("qm create ")]
+        assert len(qm_create_cmds) == 2
+        assert all("--cpu host" in cmd for cmd in qm_create_cmds)
 
 
 class TestExecutableGuestScripts:

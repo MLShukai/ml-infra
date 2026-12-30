@@ -488,7 +488,7 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
             runner,
             (
                 f"qm create {vmid} --name {shlex.quote(spec.name)} "
-                "--memory 4096 --cores 2 --machine q35 --bios ovmf "
+                "--memory 4096 --cores 2 --cpu host --machine q35 --bios ovmf "
                 "--scsihw virtio-scsi-single "
                 "--net0 virtio,bridge=vmbr0,firewall=1 "
                 "--serial0 socket --vga serial0 --agent enabled=1"

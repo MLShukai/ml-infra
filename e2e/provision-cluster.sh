@@ -353,7 +353,7 @@ CUSTOM_TAIL
 
     virt-customize "${vc_args[@]}"
     /usr/sbin/qm create "${vmid}" --name "${name}" \
-        --memory 2048 --cores 2 --machine q35 --bios ovmf \
+        --memory 2048 --cores 2 --cpu host --machine q35 --bios ovmf \
         --scsihw virtio-scsi-single \
         --net0 virtio,bridge=vmbr1,firewall=1 \
         --serial0 socket --vga serial0 --agent enabled=1

@@ -249,6 +249,7 @@ class TestHttpxProxmoxHypervisor:
         assert resize_body == {"disk": "scsi0", "size": "150G"}
 
         cfg_body = next(b for m, p, b in calls if p.endswith("/105/config"))
+        assert cfg_body["cpu"] == "host"
         assert cfg_body["cores"] == 8
         assert cfg_body["memory"] == 64 * 1024
         assert cfg_body["ciuser"] == "alice"
@@ -775,6 +776,7 @@ class TestHttpxProxmoxHypervisor:
         put_body = next(
             b for m, p, b in calls if m == "PUT" and p.endswith("/105/config")
         )
+        assert put_body["cpu"] == "host"
         assert put_body["cores"] == 8
         assert put_body["memory"] == 64 * 1024
         assert put_body["hostpci0"] == "mapping=mlgate-gpu-0000-01-00-0,pcie=1"
@@ -810,6 +812,10 @@ class TestHttpxProxmoxHypervisor:
             p.endswith("/hardware/pci") or p.startswith("/cluster/mapping/pci")
             for _, p, _ in calls
         )
+        put_body = next(
+            b for m, p, b in calls if m == "PUT" and p.endswith("/105/config")
+        )
+        assert put_body["cpu"] == "host"
 
     async def test_shutdown_vm_graceful_and_forced_fallback_detach_gpus(
         self, tmp_path: Path
