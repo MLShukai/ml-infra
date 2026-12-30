@@ -2651,7 +2651,8 @@ class TestRestartVm:
             config=core_config,
         )
 
-        # Owner restarts with DM blocked -> credentials returned for ephemeral fallback
+        # Owner restarts desktop VM -> password preserved (reset_password=False),
+        # no password DM sent even if DM is blocked, connection info returned without password
         notifier.dm_allowed["d-alice"] = False
         notifier.sent.clear()
         res_owner = await restart_vm(
@@ -2666,11 +2667,15 @@ class TestRestartVm:
             clock=clock,
             config=core_config,
         )
-        assert res_owner.dm_blocked is True
+        owner_setup = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert owner_setup[2]["reset_password"] is False
+        assert res_owner.dm_blocked is False
         assert res_owner.desktop_credentials is not None
+        assert res_owner.desktop_credentials.password == ""
+        assert not any(n.kind == "desktop_credentials" for n in notifier.sent)
 
-        # Admin restarts owner's desktop VM while owner DM is blocked ->
-        # #admin audited, and owner's password is NOT exposed in admin's result
+        # Admin restarts owner's desktop VM -> password preserved, #admin audited,
+        # no desktop credentials returned to admin and no password DM sent
         notifier.sent.clear()
         res_admin = await restart_vm(
             admin,
@@ -2684,8 +2689,11 @@ class TestRestartVm:
             clock=clock,
             config=core_config,
         )
-        assert res_admin.dm_blocked is True
+        admin_setup = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert admin_setup[2]["reset_password"] is False
+        assert res_admin.dm_blocked is False
         assert res_admin.desktop_credentials is None
+        assert not any(n.kind == "desktop_credentials" for n in notifier.sent)
         assert any(
             n.destination == "channel:admin" and n.kind == "admin_vm_restarted"
             for n in notifier.sent

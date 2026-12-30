@@ -215,7 +215,7 @@ CREATE TABLE events (
 
 - `running` 中の自分の VM を、現在のノード・Flavor・割り当て GPU・固定 IP・利用期限（`expires_at`）を保持したまま Proxmox 側から原子的にコールド再起動する（管理者は他人の VM も可。代理実行時は `#admin` に監査ログを残す）
   1. 権限・VM 状態（`running`）・ノード稼働状態（`active` かつ非メンテナンス）・GPU 割り当てを停止前に検証する
-  2. Proxmox API でシャットダウン（タイムアウト時強制 stop）→ 同一 GPU を再アタッチして起動（最新の Proxmox 側 VM 設定・`cpu: host` 等も反映）→ QGA ゲスト再構成（`desktop` 時は一時パスワードを所有者へ DM 送信。管理者代理実行時に DM が届かない場合は管理者の返信へパスワードを露出せず案内のみ表示）を行う
+  2. Proxmox API でシャットダウン（タイムアウト時強制 stop）→ 同一 GPU を再アタッチして起動（最新の Proxmox 側 VM 設定・`cpu: host` 等も反映）→ QGA ゲスト再構成（`desktop` 時も既存の RDP/Sunshine パスワードを変更せず維持する）を行う
   3. 予約待ちキューへ GPU 枠を解放せず再起動するため、再起動中に他ユーザーへ枠を奪われない。万一停止後の起動・ゲスト構成に失敗した場合は、VM を `stopped`（GPU 解放）へロールバックして Tailscale ACL と監視ターゲットを同期する
 
 ### `/extend <vm> <duration>`

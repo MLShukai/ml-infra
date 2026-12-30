@@ -66,5 +66,4 @@
 
 ## 段階 5: ドキュメント同期
 - `specs/02_user_management_spec.md`、`specs/05_discord_spec.md`、`specs/11_remote_desktop.md`、`docs/user-guide.md`、`docs/discord-readme.md`、`CHANGELOG.md` を更新し、初回作成時のみパスワード発行・再起動時は維持・明示的再発行は `/desktop <vm>` の仕様へ統一した。
-
-
+- `origin/main` に先行マージされた `/restart`（PR #76）をマージで取り込み、`restart_vm` / `render_restart_vm_reply` および関連テスト・仕様書も同じパスワード保持仕様へ統合した。

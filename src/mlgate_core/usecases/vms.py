@@ -974,6 +974,7 @@ async def restart_vm(
                 vmid=vm.vmid,
                 username=owner.username,
                 display_gpu_index=pci_plan.display_gpu_index,
+                reset_password=False,
             )
 
         resolved_gpu_ids = tuple(g.gpu_id for g in gpu_slice)
@@ -1015,16 +1016,17 @@ async def restart_vm(
     dm_blocked = False
     returned_creds: DesktopCredentials | None = None
     if desktop_creds is not None:
-        desk_ok = await send_interactive_dm(
-            notifier,
-            owner,
-            "desktop_credentials",
-            render_desktop_credentials_dm(
-                updated.name, desktop_creds, env_tag=cfg.env_tag
-            ),
-        )
-        if not desk_ok:
-            dm_blocked = True
+        if desktop_creds.password:
+            desk_ok = await send_interactive_dm(
+                notifier,
+                owner,
+                "desktop_credentials",
+                render_desktop_credentials_dm(
+                    updated.name, desktop_creds, env_tag=cfg.env_tag
+                ),
+            )
+            if not desk_ok:
+                dm_blocked = True
         if not is_admin_proxy:
             returned_creds = desktop_creds
 

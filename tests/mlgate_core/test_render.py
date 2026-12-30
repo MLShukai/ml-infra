@@ -914,6 +914,23 @@ class TestRenderRestartVm:
         else:
             assert "[test]" not in msg.content
 
+        # Preserved password on restart renders connection info without secrets
+        preserved_creds = DesktopCredentials(
+            username="alice",
+            ip=vm.ip,
+            password="",
+        )
+        msg_preserved = render_restart_vm_reply(
+            RestartVmResult(
+                vm=vm, desktop_credentials=preserved_creds, dm_blocked=False
+            ),
+            env_tag=env_tag,
+        )
+        assert f"{vm.ip}:3389" in msg_preserved.content
+        assert "変更なし" in msg_preserved.content
+        assert "/desktop alice-1" in msg_preserved.content
+        assert "DM を送信できませんでした" not in msg_preserved.content
+
         # Owner DM blocked with desktop credentials -> includes fallback credentials
         creds = DesktopCredentials(
             username="alice",
