@@ -296,10 +296,18 @@ def _format_node_status_line(entry: NodeStatusEntry, now: datetime) -> str:
     return f"{icon} **{entry.node.name}** {bracket}  {detail}"
 
 
-def _format_desktop_creds_block(creds: DesktopCredentials) -> str:
+def _format_desktop_creds_block(
+    creds: DesktopCredentials, *, vm_name: str | None = None
+) -> str:
+    reissue_cmd = f"/desktop {vm_name}" if vm_name else "/desktop <vm>"
+    password_line = (
+        f"- パスワード: `{creds.password}`"
+        if creds.password
+        else f"- パスワード: 変更なし（再発行は `{reissue_cmd}`）"
+    )
     return (
         f"- ユーザー名: `{creds.username}`\n"
-        f"- 一時パスワード: `{creds.password}`\n"
+        f"{password_line}\n"
         f"- RDP: `{creds.ip}:{creds.rdp_port}`\n"
         f"- Sunshine Web UI: `https://{creds.ip}:{creds.sunshine_web_port}`"
     )
@@ -1158,7 +1166,9 @@ def render_request_vm_reply(
             lines.append(
                 "🖥️ リモートデスクトップ接続情報（DM 送信不可のためこちらに表示）:"
             )
-            lines.append(_format_desktop_creds_block(result.desktop_credentials))
+            lines.append(
+                _format_desktop_creds_block(result.desktop_credentials, vm_name=vm.name)
+            )
         lines.append(_DM_BLOCKED_WARNING.strip())
 
     return _apply_env_tag(
@@ -1206,10 +1216,23 @@ def render_start_vm_reply(
     if result.desktop_error:
         lines.append(f"⚠️ デスクトップ準備エラー: {result.desktop_error}")
 
-    if result.dm_blocked and result.desktop_credentials is not None:
-        lines.append("🖥️ リモートデスクトップ接続情報（DM 送信不可のためこちらに表示）:")
-        lines.append(_format_desktop_creds_block(result.desktop_credentials))
-        lines.append(_DM_BLOCKED_WARNING.strip())
+    if result.desktop_credentials is not None:
+        if result.desktop_credentials.password:
+            if result.dm_blocked:
+                lines.append(
+                    "🖥️ リモートデスクトップ接続情報（DM 送信不可のためこちらに表示）:"
+                )
+                lines.append(
+                    _format_desktop_creds_block(
+                        result.desktop_credentials, vm_name=vm.name
+                    )
+                )
+                lines.append(_DM_BLOCKED_WARNING.strip())
+        elif result.status == "running":
+            lines.append("🖥️ リモートデスクトップ接続情報:")
+            lines.append(
+                _format_desktop_creds_block(result.desktop_credentials, vm_name=vm.name)
+            )
 
     return _apply_env_tag(
         DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
@@ -1271,7 +1294,7 @@ def render_desktop_reply(
     if result.dm_blocked:
         content = (
             f"🖥️ `{result.vm.name}` のリモートデスクトップ接続情報を再発行しました:\n"
-            f"{_format_desktop_creds_block(result.credentials)}"
+            f"{_format_desktop_creds_block(result.credentials, vm_name=result.vm.name)}"
             f"{_DM_BLOCKED_WARNING}"
         )
     else:
@@ -1305,7 +1328,7 @@ def render_desktop_credentials_dm(
     """Render DM with RDP and Sunshine connection credentials."""
     content = (
         f"🖥️ `{vm_name}` のリモートデスクトップ接続情報:\n"
-        f"{_format_desktop_creds_block(creds)}"
+        f"{_format_desktop_creds_block(creds, vm_name=vm_name)}"
     )
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
@@ -1327,7 +1350,7 @@ def render_queued_started_dm(
     ]
     if desktop_creds is not None:
         lines.append("🖥️ リモートデスクトップ接続情報:")
-        lines.append(_format_desktop_creds_block(desktop_creds))
+        lines.append(_format_desktop_creds_block(desktop_creds, vm_name=vm.name))
     return _apply_env_tag(
         DiscordMessage(content="\n".join(lines), ephemeral=False), env_tag
     )

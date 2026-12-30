@@ -342,6 +342,7 @@ class FakeHypervisor:
         vmid: int,
         username: str,
         display_gpu_index: int | None = None,
+        reset_password: bool = False,
     ) -> DesktopCredentials:
         self.calls.append(
             (
@@ -351,6 +352,7 @@ class FakeHypervisor:
                     "vmid": vmid,
                     "username": username,
                     "display_gpu_index": display_gpu_index,
+                    "reset_password": reset_password,
                 },
             )
         )
@@ -365,7 +367,7 @@ class FakeHypervisor:
             rdp_port=3389,
             sunshine_port=47989,
             sunshine_web_port=47990,
-            password=f"pw-{username}-{vmid}",
+            password=f"pw-{username}-{vmid}" if reset_password else "",
         )
 
     async def get_node_storage(self, node: Node) -> tuple[NodeStorageMetric, ...]:

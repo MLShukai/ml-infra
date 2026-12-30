@@ -1461,6 +1461,205 @@ class TestDesktopDisplayGpuUseCases:
         reissue_call = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
         assert reissue_call[2]["display_gpu_index"] == 1
 
+    async def test_desktop_password_issued_only_on_create_and_desktop_control_preserved_on_start(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # 1. Initial creation via request_vm issues an initial password and DMs it
+        notifier.sent.clear()
+        req = await request_vm(
+            alice,
+            "4090-1",
+            image="desktop",
+            name="desk",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert req.desktop_credentials is not None
+        assert req.desktop_credentials.password
+        create_setup = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert create_setup[2]["reset_password"] is True
+        assert any(n.kind == "desktop_credentials" for n in notifier.sent)
+
+        # 2. Shutdown -> immediate start_vm preserves existing password and sends no password DM
+        await shutdown_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        notifier.sent.clear()
+        notifier.dm_allowed["d-alice"] = False
+        started = await start_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert started.status == "running"
+        assert started.dm_blocked is False
+        assert started.desktop_credentials is not None
+        assert started.desktop_credentials.password == ""
+        start_setup = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert start_setup[2]["reset_password"] is False
+        assert not any(n.kind == "desktop_credentials" for n in notifier.sent)
+
+        # 3. Queued start (start_queued -> dispatch_queue) preserves existing password
+        notifier.dm_allowed["d-alice"] = True
+        await shutdown_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        blocker = (
+            await request_vm(
+                alice,
+                "4090-1",
+                image="default",
+                name="blocker",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        queued_start = await start_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert queued_start.status == "start_queued"
+
+        notifier.sent.clear()
+        await shutdown_vm(
+            alice,
+            blocker.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        q_start_setup = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert q_start_setup[2]["reset_password"] is False
+        q_start_dm = next(n for n in notifier.sent if n.kind == "queued_started")
+        assert "変更なし" in q_start_dm.message.content
+        assert f"pw-alice-{req.vm.vmid}" not in q_start_dm.message.content
+
+        # 4. Queued creation (create_queued -> dispatch_queue) issues initial password
+        queued_create = await request_vm(
+            alice,
+            "4090-1",
+            image="desktop",
+            name="desk-new",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert queued_create.status == "create_queued"
+
+        notifier.sent.clear()
+        sd_desk = await shutdown_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert [v.name for v in sd_desk.dispatched] == [queued_create.vm.name]
+        q_create_setup = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert q_create_setup[2]["reset_password"] is True
+        q_create_dm = next(n for n in notifier.sent if n.kind == "queued_started")
+        new_vm = registry.get_vm_by_name(queued_create.vm.name)
+        assert new_vm is not None and new_vm.vmid is not None
+        assert f"pw-alice-{new_vm.vmid}" in q_create_dm.message.content
+
+        # 5. Explicit /desktop re-issues password and DMs it
+        notifier.sent.clear()
+        reissued = await desktop_control(
+            alice,
+            queued_create.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert reissued.credentials.password == f"pw-alice-{new_vm.vmid}"
+        reissue_setup = [c for c in hypervisor.calls if c[0] == "setup_desktop"][-1]
+        assert reissue_setup[2]["reset_password"] is True
+        assert any(n.kind == "desktop_credentials" for n in notifier.sent)
+
 
 class TestRenameVm:
     async def test_rename_running_stopped_start_queued_and_create_queued_vms(

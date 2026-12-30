@@ -351,6 +351,7 @@ class Hypervisor(Protocol):
         vmid: int,
         username: str,
         display_gpu_index: int | None = None,
+        reset_password: bool = False,
     ) -> DesktopCredentials: ...
 
     async def get_node_storage(self, node: Node) -> tuple[NodeStorageMetric, ...]: ...
