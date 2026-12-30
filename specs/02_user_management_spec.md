@@ -51,7 +51,7 @@
 | ロール | できること |
 |---|---|
 | `ml-user` | `/register` `/key` `/request` `/shutdown`（自分の VM）`/start` `/extend` `/clone` `/rename`（自分の VM）`/destroy`（自分の VM）`/desktop`（自分の VM）`/status` |
-| `ml-admin` | 上記すべて。加えて `/delete` `/restore` `/config` `/maintenance`、他人の VM の `/shutdown` と `/destroy` |
+| `ml-admin` | 上記すべて。加えて `/delete` `/restore` `/config` `/maintenance` `/reboot`、他人の VM の `/shutdown`・`/restart`・`/destroy` |
 | ロールなし | Bot のコマンドを一切使えない。レジストリに登録が残っていれば管理者が `/delete` の対象にできる |
 
 ### ゲスト VM 内のアカウントと管理者の境界
@@ -249,6 +249,7 @@ CREATE TABLE events (
   - **`/delete <user> [日数]`**: 確認ボタン後、`delete_at`（既定 30 日後）を設定し、その利用者の全 `running` VM を即座に `shutdown`、全予約（`create_queued` / `start_queued`）を取り消し、Tailscale ACL から即時除外するとともに `ml-smb` の SMB アカウントを無効化（ロック）する。`delete_at` 経過後に定期処理が全未破棄 VM を `destroy` し、`ml-smb` アカウントと個人領域 `/srv/ml/users/<username>`、`ssh_keys` を削除して `deleted = 1` にする（`~/datasets` に置かれた共有データは削除しない）
   - **`/restore <user>`**: 削除予定（`deleted = 0`）の利用者の `delete_at` を NULL に戻し、`ml-smb` アカウントを再有効化する（`stopped` で残っていた VM は `/start` で再開可能）
   - **`/maintenance <node> on|off`**: ノードの新規割り当て・`/start` 受付の停止／再開
+  - **`/reboot <node>`**: 確認ボタン（60 秒有効）の後に、`active` または `retiring` 状態の物理 Proxmox VE ノードへ Proxmox API（`POST /nodes/{node}/status` `command=reboot`）で再起動を要求する（CLI は `mlgatectl node reboot <node> [-y|--yes]`）。レジストリ上の `running` VM 状態（GPU 割り当て・固定 IP・`expires_at`）は維持し、稼働中 VM の所有者へ DM、`#activity`・`#admin` へ通知して監査イベント `node_reboot_requested` を記録する。ノード復旧後、稼働中だった VM は 1 分周期の定期処理で自動再起動される（メンテナンス中は解除後）
   - **`/config list|set|reset`**: §10 の設定値管理
 
 ## 7. スケジューリングと期限切れ

@@ -314,6 +314,8 @@ class Hypervisor(Protocol):
 
     async def get_node_uptime(self, node: Node) -> int | None: ...
 
+    async def reboot_node(self, node: Node) -> None: ...
+
     async def sync_ssh_keys(
         self,
         node: Node,

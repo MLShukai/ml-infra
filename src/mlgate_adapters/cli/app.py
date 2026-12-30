@@ -41,6 +41,7 @@ from mlgate_core.render import (
     render_maintenance_reply,
     render_node_sync_admin,
     render_onboard_result,
+    render_reboot_node_reply,
     render_register_reply,
     render_remove_key_reply,
     render_rename_vm_reply,
@@ -68,6 +69,7 @@ from mlgate_core.usecases import (
     list_keys,
     maintenance_control,
     onboard_node,
+    reboot_node,
     rebuild_node_templates,
     register,
     remove_key,
@@ -498,6 +500,13 @@ def _build_parser() -> argparse.ArgumentParser:
     node_wipe_p.add_argument("node")
     node_wipe_p.add_argument("pool", choices=("fast", "hdd"))
     node_wipe_p.add_argument("-y", "--yes", action="store_true", default=False)
+    node_reboot_p = node_sub.add_parser(
+        "reboot",
+        parents=[gp],
+        help="Request a physical Proxmox VE node reboot (admin).",
+    )
+    node_reboot_p.add_argument("node")
+    node_reboot_p.add_argument("-y", "--yes", action="store_true", default=False)
 
     tick_p = subparsers.add_parser(
         "tick", parents=[gp], help="Run periodic tasks once (admin)."
@@ -1148,6 +1157,28 @@ async def _dispatch_async(
                 )
             return wipe_res, _format_discord_message(
                 render_admin_extra_pool_wiped(wipe_res, env_tag=cfg.env_tag)
+            )
+        if sub == "reboot":
+            target_node_name = cast(str, args.node)
+            _confirm_destructive(
+                f"物理ノード '{target_node_name}' を再起動しますか？",
+                yes=bool(args.yes),
+                json_mode=json_mode,
+                out=out,
+                inp=inp,
+            )
+            async with container.mutation_lock:
+                reboot_res = await reboot_node(
+                    actor,
+                    target_node_name,
+                    registry=container.registry,
+                    hypervisor=container.hypervisor,
+                    notifier=container.notifier,
+                    clock=container.clock,
+                    config=cfg,
+                )
+            return reboot_res, _format_discord_message(
+                render_reboot_node_reply(reboot_res, env_tag=cfg.env_tag)
             )
         async with container.mutation_lock:
             ret_res = await retire_node(

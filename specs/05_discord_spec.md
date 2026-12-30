@@ -21,9 +21,9 @@
 |---|---|---|---|---|
 | `#readme` | `ml-user`、`ml-admin` | Bot だけ | 最小限の利用案内（`docs/discord-readme.md` を自動投稿し、詳細は GitHub の `docs/user-guide.md` へ誘導） | Bot 起動時と 5 分周期の git 同期でチャンネル上の実投稿を直接確認し、未投稿・削除済みなら投稿、内容変化があれば編集、余剰ページは自動削除 |
 | `#status` | `ml-user`、`ml-admin` | Bot・`ml-user`・`ml-admin`（コマンド用。人間の通常テキスト投稿は Bot が自動削除） | 全ノードの空き GPU・稼働状況を示す常設メッセージ（［自分の VM］・［現在の設定］ボタン・ノード詳細メニュー付き）、スラッシュコマンド実行 | 常設メッセージ 1 つ（台数超過時はページ分割）を最短 1 分ごとに書き換え続ける |
-| `#activity` | `ml-user`、`ml-admin` | Bot だけ | VM の作成・起動・予約・`shutdown`・破棄、ノードのメンテナンス切替 | 投稿を積み重ねて残す（`allowed_mentions` は空） |
+| `#activity` | `ml-user`、`ml-admin` | Bot だけ | VM の作成・起動・予約・`shutdown`・破棄、ノードのメンテナンス切替・物理再起動 | 投稿を積み重ねて残す（`allowed_mentions` は空） |
 | `#general` | `ml-user`、`ml-admin` | 全員 | 連絡・相談・雑談、利用者案内（`12_user_guide.md` ピン留め）、コマンド実行、非同期 DM 不可時のフォールバック案内 | 普通のチャンネル |
-| `#admin` | `ml-admin` | Bot と管理者 | 新規利用者登録の記録、管理者の操作（`/delete` `/restore` `/config` `/maintenance`、他人の VM 操作）の監査ログ、git 同期・ノード受け入れの進捗と結果 | 投稿を積み重ねて残す |
+| `#admin` | `ml-admin` | Bot と管理者 | 新規利用者登録の記録、管理者の操作（`/delete` `/restore` `/config` `/maintenance` `/reboot`、他人の VM 操作）の監査ログ、git 同期・ノード受け入れの進捗と結果 | 投稿を積み重ねて残す |
 | `#alerts` | `ml-admin` | Bot（Alertmanager Webhook 含む） | 物理ノード応答なし（`@ml-admin` メンション）・ZFS 容量逼迫・GPU 高温・バックアップ異常と解消、Tailscale 招待未完了ユーザーのコマンド実行通知、一般ユーザーのコマンド実行失敗通知 | 投稿を積み重ねて残す |
 | DM | 本人 | Bot | Tailnet 招待案内、予約からの自動起動完了、デスクトップ接続情報、期限間近・自動 `shutdown` 通知 | 残る |
 
@@ -46,6 +46,7 @@
 | `/config`（管理者） | 設定値一覧、変更結果 | — | — | 変更の記録 |
 | `/delete` `/restore`（管理者） | 確認ボタン → 結果 | —（本人には通知しない） | 稼働中 VM が止まった場合は枠の解放のみ | 操作の記録、削除予定日時 |
 | `/maintenance`（管理者） | 結果 | — | メンテナンスの開始・終了 | 操作の記録 |
+| `/reboot`（管理者） | 確認ボタン（60 秒有効）→ 結果 | 稼働中 VM の所有者へ再起動開始と自動復旧案内 | 物理ノード再起動の実行 | 操作の記録 |
 
 ## 4. バックグラウンドで自動送信される知らせ
 

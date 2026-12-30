@@ -909,6 +909,15 @@ class MaintenanceResult:
 
 
 @dataclass(frozen=True, slots=True)
+class RebootNodeResult:
+    """Outcome of ``reboot_node``."""
+
+    node: Node
+    running_vms: tuple[str, ...] = ()
+    notified_users: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class DeleteUserResult:
     """Outcome of ``delete_user``."""
 
