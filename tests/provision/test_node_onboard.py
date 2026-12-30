@@ -30,6 +30,7 @@ from provision.node_onboard import (
     check_safe_extra_disk,
     check_wipeable_extra_disk,
     compute_lvmthin_layout,
+    configure_vfio,
     detect_cpu_vendor,
     ensure_templates,
     find_template_vmids_with_clones,
@@ -851,6 +852,73 @@ class TestVfioAndGpuUnlockLogic:
         ]
         assert len(smoke_set_cmds) == 1
         assert "--cpu host" in smoke_set_cmds[0]
+
+    async def test_configure_vfio_disables_ksmtuned_and_stops_ksm_without_reboot(self):
+        existing_cmdline = "root=ZFS=rpool/ROOT/pve-1 boot=zfs amd_iommu=on iommu=pt\n"
+        existing_modules = "vfio\nvfio_iommu_type1\nvfio_pci\n"
+        existing_blacklist = render_blacklist_conf(include_intel=False)
+        existing_vfio = render_vfio_conf(("10de:2882", "10de:22be"))
+
+        class _AlreadyConfiguredRunner:
+            def __init__(self) -> None:
+                self.commands: list[str] = []
+
+            async def run(
+                self, command: str, *, input_data: str | None = None
+            ) -> SshResult:
+                _ = input_data
+                self.commands.append(command)
+                if command == "cat /proc/cpuinfo":
+                    return SshResult(
+                        exit_status=0, stdout="vendor_id : AuthenticAMD\n", stderr=""
+                    )
+                if command == "lspci -Dnn":
+                    return SshResult(
+                        exit_status=0,
+                        stdout=(
+                            "0000:01:00.0 VGA compatible controller [0300]: "
+                            "NVIDIA Corporation AD107 [GeForce RTX 4060] [10de:2882]\n"
+                            "0000:01:00.1 Audio device [0403]: "
+                            "NVIDIA Corporation High Definition Audio [10de:22be]\n"
+                        ),
+                        stderr="",
+                    )
+                if "cat /etc/kernel/cmdline" in command:
+                    return SshResult(exit_status=0, stdout=existing_cmdline, stderr="")
+                if "cat /etc/modules" in command:
+                    return SshResult(exit_status=0, stdout=existing_modules, stderr="")
+                if "cat /etc/modprobe.d/mlgate-blacklist.conf" in command:
+                    return SshResult(
+                        exit_status=0, stdout=existing_blacklist, stderr=""
+                    )
+                if "cat /etc/modprobe.d/mlgate-vfio.conf" in command:
+                    return SshResult(exit_status=0, stdout=existing_vfio, stderr="")
+                if "cat /etc/udev/rules.d/99-mlgate-igpu-d3cold.rules" in command:
+                    return SshResult(exit_status=1, stdout="", stderr="")
+                return SshResult(exit_status=0, stdout="", stderr="")
+
+        reboot_called = False
+
+        async def _unexpected_recovery(_prev: str | None) -> None:
+            nonlocal reboot_called
+            reboot_called = True
+
+        runner = _AlreadyConfiguredRunner()
+        node_def = _sample_node_def(gpus={"rtx-4060": 1}, extra_pools={})
+        changed = await configure_vfio(
+            runner,
+            node_def,
+            wait_for_recovery=_unexpected_recovery,
+        )
+
+        assert changed is False
+        assert reboot_called is False
+        assert not any("update-initramfs" in c for c in runner.commands)
+        assert not any("systemctl reboot" in c for c in runner.commands)
+        assert any("systemctl disable --now ksmtuned" in c for c in runner.commands)
+        assert any(
+            "/sys/kernel/mm/ksm/run" in c and "printf '2'" in c for c in runner.commands
+        )
 
 
 class TestInventoryValidationAndTemplates:

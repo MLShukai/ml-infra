@@ -294,7 +294,7 @@ async def configure_vfio(
     wait_for_recovery: Callable[[str | None], Awaitable[None]],
     gpu_types: Mapping[str, GpuTypeDef] | None = None,
 ) -> bool:
-    """Configure IOMMU, VFIO modules, blacklists, ``vfio-pci``, and optional host ``gpu_unlock``.
+    """Configure IOMMU, VFIO modules, blacklists, ``vfio-pci``, KSM disable, and optional host ``gpu_unlock``.
 
     Returns ``True`` if configuration changed and the host was rebooted.
     """
@@ -398,6 +398,13 @@ async def configure_vfio(
         await write_remote_file(
             runner, "/etc/modprobe.d/mlgate-vfio.conf", vfio_content
         )
+
+    # VFIO pins guest RAM in host memory so KSM cannot merge pages and only
+    # wastes slab memory (ksm_rmap_item) and CPU on GPU passthrough nodes.
+    await runner.run("systemctl disable --now ksmtuned >/dev/null 2>&1 || true")
+    await runner.run(
+        "test -w /sys/kernel/mm/ksm/run && printf '2' > /sys/kernel/mm/ksm/run || true"
+    )
 
     any_changed = (
         changed_cmdline
