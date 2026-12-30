@@ -39,6 +39,7 @@ from mlgate_core.types import (
 )
 from mlgate_core.usecases._common import (
     clear_ts_member_confirmed,
+    clear_vm_auto_restart_state,
     clear_vm_power_limit_state,
     effective_config,
     rebuild_tailscale_acl,
@@ -338,6 +339,7 @@ async def delete_user(
                 expiring_notified=False,
             )
             clear_vm_power_limit_state(registry, vm.id)
+            clear_vm_auto_restart_state(registry, vm.id)
             stopped_vms.append(vm.name)
 
     smb_disabled = True
@@ -498,6 +500,7 @@ async def process_due_deletions(
                     expires_at=None,
                 )
                 clear_vm_power_limit_state(registry, vm.id)
+                clear_vm_auto_restart_state(registry, vm.id)
                 destroyed_vms.append(vm.name)
             except Exception as exc:
                 failed_vms.append((vm.name, str(exc)))

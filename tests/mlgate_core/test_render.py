@@ -10,6 +10,7 @@ from mlgate_core.render import (
     VISUAL_STATUS_ICON,
     render_activity_maintenance,
     render_activity_node_published,
+    render_activity_vm_auto_restarted,
     render_activity_vm_destroyed,
     render_activity_vm_expired,
     render_activity_vm_extended,
@@ -21,6 +22,7 @@ from mlgate_core.render import (
     render_activity_vms_stopped_for_delete,
     render_admin_delete_scheduled,
     render_admin_user_registered,
+    render_admin_vm_auto_restart_failed,
     render_admin_vm_restarted_by_admin,
     render_confirm_prompt,
     render_delete_user_reply,
@@ -33,6 +35,7 @@ from mlgate_core.render import (
     render_gpu_power_limit_check_failed_alert,
     render_gpu_power_limit_reset_alert,
     render_list_keys_reply,
+    render_node_reboot_restarted_dm,
     render_queued_started_dm,
     render_readme_pages,
     render_rename_vm_reply,
@@ -611,6 +614,7 @@ class TestRenderSafetyInvariants:
             render_activity_vm_destroyed("alice-1", "alice", env_tag="[dev]"),
             render_activity_vm_expired("alice-1", "alice", env_tag="[dev]"),
             render_activity_vm_poweroff("alice-1", "alice", env_tag="[dev]"),
+            render_activity_vm_auto_restarted(vm, "alice", env_tag="[dev]"),
             render_activity_maintenance("gpu-01", True, "gop", env_tag="[dev]"),
             render_activity_node_published("gpu-01", env_tag="[dev]"),
             render_activity_vms_stopped_for_delete(
@@ -744,6 +748,23 @@ class TestRenderSafetyInvariants:
         )
         assert pl_fail.suppress_mentions is True
         assert len(pl_fail.content) < 2000
+
+        reboot_dm = render_node_reboot_restarted_dm(vm, env_tag="[test]")
+        assert reboot_dm.ephemeral is False
+        assert vm.name in reboot_dm.content
+        assert str(vm.node) in reboot_dm.content
+        assert vm.ip in reboot_dm.content
+        assert reboot_dm.content.endswith("[test]")
+
+        reboot_fail = render_admin_vm_auto_restart_failed(
+            vm, "alice", "@everyone " + ("e" * 2500), env_tag="[test]"
+        )
+        assert reboot_fail.ephemeral is False
+        assert reboot_fail.suppress_mentions is True
+        assert vm.name in reboot_fail.content
+        assert "alice" in reboot_fail.content
+        assert len(reboot_fail.content) < 2000
+        assert reboot_fail.content.endswith("[test]")
 
         conf = render_confirm_prompt("確認", "続行？", "ok", "cancel", env_tag="[dev]")
         assert conf.ephemeral is True and (conf.embeds[0].footer or "") == "[dev]"

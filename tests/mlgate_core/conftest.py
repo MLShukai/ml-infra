@@ -73,6 +73,7 @@ class FakeHypervisor:
         self.vm_statuses: dict[
             tuple[str, int], Literal["running", "stopped", "missing"]
         ] = {}
+        self.node_uptimes: dict[str, int | None] = {}
         self.node_storage: dict[str, tuple[NodeStorageMetric, ...]] = {}
         self.vm_disks: dict[tuple[str, int], VmDiskUsage] = {}
         self.probed_inventories: dict[str, NodeInventory] = {}
@@ -237,6 +238,11 @@ class FakeHypervisor:
     ) -> Literal["running", "stopped", "missing"]:
         self._maybe_fail("get_vm_status", node.name, vmid)
         return self.vm_statuses.get((node.name, vmid), "missing")
+
+    async def get_node_uptime(self, node: Node) -> int | None:
+        self.calls.append(("get_node_uptime", node.name, {}))
+        self._maybe_fail("get_node_uptime", node.name)
+        return self.node_uptimes.get(node.name)
 
     async def sync_ssh_keys(
         self,

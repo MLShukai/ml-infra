@@ -1036,6 +1036,25 @@ class HttpxProxmoxHypervisor:
         async with self._open_client(node) as client:
             return await self._get_vm_status_with_client(client, node.name, vmid)
 
+    async def get_node_uptime(self, node: Node) -> int | None:
+        """Return current Proxmox node uptime in seconds, or ``None`` if unavailable."""
+        async with self._open_client(node) as client:
+            status_data = await self._request_data(
+                client, "GET", f"/nodes/{node.name}/status"
+            )
+        if not isinstance(status_data, Mapping):
+            raise ExternalServiceError(
+                f"Proxmox /nodes/{node.name}/status returned unexpected payload"
+            )
+        raw_uptime = cast(Mapping[str, object], status_data).get("uptime")
+        if (
+            isinstance(raw_uptime, int)
+            and not isinstance(raw_uptime, bool)
+            and raw_uptime >= 0
+        ):
+            return raw_uptime
+        return None
+
     async def sync_ssh_keys(
         self,
         node: Node,

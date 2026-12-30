@@ -667,6 +667,672 @@ class TestPeriodic1mTasks:
         _ = vm
 
 
+class TestPeriodic1mNodeRebootAutoRestart:
+    async def test_node_reboot_restarts_running_default_and_desktop_vms_only(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+
+        # gpu-01 has 2x rtx4090 plus an auxiliary display GPU on desktop_display_pci
+        node = make_node("gpu-01", gpus={"rtx4090": 2})
+        registry.upsert_node(node)
+
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now - timedelta(hours=2),
+        )
+        bob = registry.create_user(
+            discord_id="d-bob",
+            username="bob",
+            uid=20001,
+            ts_email="bob@example.com",
+            is_admin=False,
+            created_at=now - timedelta(hours=2),
+        )
+        notifier.dm_allowed["d-bob"] = False
+
+        orig_exp_alice = now + timedelta(hours=5)
+        orig_exp_bob = now + timedelta(hours=3)
+        started_before_outage = now - timedelta(minutes=30)
+
+        # Running default VM (alice) -> must auto-restart keeping lease/GPUs/IP
+        vm_default = registry.create_vm(
+            name="alice-train",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=21600,
+            queued_at=None,
+            started_at=started_before_outage,
+            expires_at=orig_exp_alice,
+            created_at=started_before_outage,
+        )
+        # Running desktop VM (bob) -> must auto-restart with reset_password=False
+        vm_desktop = registry.create_vm(
+            name="bob-gui",
+            user_id=bob.id,
+            node="gpu-01",
+            vmid=101,
+            ip="192.168.249.11",
+            flavor="4090-1",
+            image="desktop",
+            state="running",
+            assigned_gpus=("gpu-1",),
+            requested_duration_s=14400,
+            queued_at=None,
+            started_at=started_before_outage,
+            expires_at=orig_exp_bob,
+            created_at=started_before_outage,
+        )
+        # Intentionally stopped VM on same node -> must NOT be started
+        vm_stopped = registry.create_vm(
+            name="alice-stopped",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=102,
+            ip="192.168.249.12",
+            flavor="4090-1",
+            image="default",
+            state="stopped",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=None,
+            expires_at=None,
+            created_at=started_before_outage,
+        )
+        # start_queued VM on same node -> must NOT be started
+        vm_queued = registry.create_vm(
+            name="bob-queued",
+            user_id=bob.id,
+            node="gpu-01",
+            vmid=103,
+            ip="192.168.249.13",
+            flavor="4090-1",
+            image="default",
+            state="start_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=now - timedelta(minutes=10),
+            started_at=None,
+            expires_at=None,
+            created_at=started_before_outage,
+        )
+
+        # Simulate power outage & reboot 60 seconds ago (node_boot_at = now - 60s > started_at)
+        hypervisor.vm_statuses[("gpu-01", 100)] = "stopped"
+        hypervisor.vm_statuses[("gpu-01", 101)] = "stopped"
+        hypervisor.vm_statuses[("gpu-01", 102)] = "stopped"
+        hypervisor.vm_statuses[("gpu-01", 103)] = "stopped"
+        hypervisor.node_uptimes["gpu-01"] = 60
+
+        res = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        assert res.node_reboot_restarted == 2
+        assert res.poweroff_synced == 0
+        assert res.errors == ()
+
+        # get_node_uptime is cached per node (called once for 2 stopped VMs)
+        uptime_calls = [c for c in hypervisor.calls if c[0] == "get_node_uptime"]
+        assert len(uptime_calls) == 1
+
+        # Both running VMs were started with their original GPUs; stopped/queued untouched
+        start_calls = [c for c in hypervisor.calls if c[0] == "start_vm"]
+        assert [(c[2]["vmid"], c[2]["assigned_gpus"]) for c in start_calls] == [
+            (100, ["gpu-0"]),
+            (101, ["gpu-1"]),
+        ]
+        # Desktop VM restored without resetting existing password
+        desktop_calls = [c for c in hypervisor.calls if c[0] == "setup_desktop"]
+        assert len(desktop_calls) == 1
+        assert desktop_calls[0][2]["vmid"] == 101
+        assert desktop_calls[0][2]["reset_password"] is False
+
+        # Registry preserves state, expires_at, assigned_gpus, and IP
+        refreshed_default = registry.get_vm_by_id(vm_default.id)
+        refreshed_desktop = registry.get_vm_by_id(vm_desktop.id)
+        assert refreshed_default is not None
+        assert refreshed_default.state == "running"
+        assert refreshed_default.expires_at == orig_exp_alice
+        assert refreshed_default.assigned_gpus == ("gpu-0",)
+        assert refreshed_default.started_at == started_before_outage
+        assert refreshed_desktop is not None
+        assert refreshed_desktop.state == "running"
+        assert refreshed_desktop.expires_at == orig_exp_bob
+        assert refreshed_desktop.assigned_gpus == ("gpu-1",)
+        assert registry.get_vm_by_id(vm_stopped.id).state == "stopped"  # type: ignore[union-attr]
+        assert registry.get_vm_by_id(vm_queued.id).state == "start_queued"  # type: ignore[union-attr]
+
+        # Notifications: DM to alice, DM-block fallback to bob, #activity for both
+        assert any(
+            n.destination == "dm:d-alice" and n.kind == "node_reboot_restarted"
+            for n in notifier.sent
+        )
+        assert any(
+            n.destination == "dm:d-bob"
+            and n.kind == "node_reboot_restarted"
+            and n.fallback_on_dm_block is True
+            for n in notifier.blocked_dms
+        )
+        activity_restarts = [
+            n
+            for n in notifier.sent
+            if n.destination == "channel:activity" and n.kind == "node_reboot_restarted"
+        ]
+        assert len(activity_restarts) == 2
+
+        events = registry.list_events()
+        assert {e.vm_id for e in events if e.kind == "vm_auto_restarted"} == {
+            vm_default.id,
+            vm_desktop.id,
+        }
+
+        # Steady-state next tick (both VMs running) must NOT call get_node_uptime
+        hypervisor.calls.clear()
+        clock.advance(timedelta(minutes=1))
+        res_steady = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_steady.node_reboot_restarted == 0
+        assert not any(c[0] == "get_node_uptime" for c in hypervisor.calls)
+
+    async def test_guest_poweroff_after_auto_restart_does_not_loop_and_second_reboot_recovers(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now - timedelta(hours=2),
+        )
+        vm = registry.create_vm(
+            name="alice-loop",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=14400,
+            queued_at=None,
+            started_at=now - timedelta(minutes=30),
+            expires_at=now + timedelta(hours=3),
+            created_at=now - timedelta(minutes=30),
+        )
+
+        # 1st outage: node rebooted 60s ago -> auto-restarts
+        hypervisor.vm_statuses[("gpu-01", 100)] = "stopped"
+        hypervisor.node_uptimes["gpu-01"] = 60
+        r1 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r1.node_reboot_restarted == 1
+        assert hypervisor.vm_statuses[("gpu-01", 100)] == "running"
+
+        # 2nd outage 10m later: node rebooted 30s ago -> auto-restarts again!
+        clock.advance(timedelta(minutes=10))
+        hypervisor.vm_statuses[("gpu-01", 100)] = "stopped"
+        hypervisor.node_uptimes["gpu-01"] = 30
+        r2 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r2.node_reboot_restarted == 1
+        assert hypervisor.vm_statuses[("gpu-01", 100)] == "running"
+
+        # 5m later on SAME node boot (uptime = 330s): user runs `sudo poweroff`
+        # -> MUST NOT auto-restart; must sync to stopped as guest_poweroff!
+        clock.advance(timedelta(minutes=5))
+        hypervisor.vm_statuses[("gpu-01", 100)] = "stopped"
+        hypervisor.node_uptimes["gpu-01"] = 330
+        r3 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r3.node_reboot_restarted == 0
+        assert r3.poweroff_synced == 1
+        assert registry.get_vm_by_id(vm.id).state == "stopped"  # type: ignore[union-attr]
+
+    async def test_no_node_reboot_and_clock_tolerance_treated_as_guest_poweroff(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now - timedelta(hours=2),
+        )
+        # VM started 10s ago; node uptime reported as 7s -> node_boot_at is only +3s
+        # after started_at (within 5s tolerance) -> treated as guest poweroff, not reboot.
+        vm = registry.create_vm(
+            name="alice-quick-off",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now - timedelta(seconds=10),
+            expires_at=now + timedelta(hours=1),
+            created_at=now - timedelta(seconds=10),
+        )
+        hypervisor.vm_statuses[("gpu-01", 100)] = "stopped"
+        hypervisor.node_uptimes["gpu-01"] = 7
+
+        res = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res.node_reboot_restarted == 0
+        assert res.poweroff_synced == 1
+        assert registry.get_vm_by_id(vm.id).state == "stopped"  # type: ignore[union-attr]
+
+    async def test_expired_vm_during_outage_shuts_down_instead_of_restarting(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now - timedelta(hours=3),
+        )
+        vm_expired = registry.create_vm(
+            name="alice-exp-outage",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now - timedelta(hours=2),
+            expires_at=now - timedelta(minutes=5),
+            created_at=now - timedelta(hours=2),
+        )
+        hypervisor.vm_statuses[("gpu-01", 100)] = "stopped"
+        hypervisor.node_uptimes["gpu-01"] = 60
+
+        res = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res.expired_shutdown == 1
+        assert res.node_reboot_restarted == 0
+        assert not any(c[0] == "start_vm" for c in hypervisor.calls)
+        assert registry.get_vm_by_id(vm_expired.id).state == "stopped"  # type: ignore[union-attr]
+
+    async def test_maintenance_node_defers_auto_restart_until_cleared(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}, maintenance=True))
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now - timedelta(hours=2),
+        )
+        vm = registry.create_vm(
+            name="alice-maint",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=14400,
+            queued_at=None,
+            started_at=now - timedelta(minutes=30),
+            expires_at=now + timedelta(hours=3),
+            created_at=now - timedelta(minutes=30),
+        )
+        hypervisor.vm_statuses[("gpu-01", 100)] = "stopped"
+        hypervisor.node_uptimes["gpu-01"] = 60
+
+        # While maintenance=True: deferred (neither restarted nor marked stopped)
+        r1 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r1.node_reboot_restarted == 0
+        assert r1.poweroff_synced == 0
+        assert registry.get_vm_by_id(vm.id).state == "running"  # type: ignore[union-attr]
+        assert not any(c[0] == "start_vm" for c in hypervisor.calls)
+
+        # Once maintenance is cleared: auto-restarts on next tick
+        registry.set_node_maintenance("gpu-01", False)
+        clock.advance(timedelta(minutes=1))
+        hypervisor.node_uptimes["gpu-01"] = 120
+        r2 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r2.node_reboot_restarted == 1
+        assert hypervisor.vm_statuses[("gpu-01", 100)] == "running"
+
+    async def test_auto_restart_failure_rolls_back_dedups_alert_isolates_siblings_and_retries(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now - timedelta(hours=2),
+        )
+        vm_flaky = registry.create_vm(
+            name="alice-flaky",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=14400,
+            queued_at=None,
+            started_at=now - timedelta(minutes=30),
+            expires_at=now + timedelta(hours=3),
+            created_at=now - timedelta(minutes=30),
+        )
+        vm_ok = registry.create_vm(
+            name="alice-ok",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=101,
+            ip="192.168.249.11",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-1",),
+            requested_duration_s=14400,
+            queued_at=None,
+            started_at=now - timedelta(minutes=30),
+            expires_at=now + timedelta(hours=3),
+            created_at=now - timedelta(minutes=30),
+        )
+
+        hypervisor.vm_statuses[("gpu-01", 100)] = "stopped"
+        hypervisor.vm_statuses[("gpu-01", 101)] = "stopped"
+        hypervisor.node_uptimes["gpu-01"] = 60
+        # Fail configure_guest on vmid 100 only -> must rollback vmid 100 via shutdown_vm,
+        # keep DB state running for retry, alert once, and still restart sibling vmid 101!
+        hypervisor.fail_vmids.add(("configure_guest", "gpu-01", 100))
+
+        r1 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r1.node_reboot_restarted == 1
+        assert any("auto_restart:alice-flaky" in err for _, err in r1.errors)
+        assert hypervisor.vm_statuses[("gpu-01", 101)] == "running"
+        # Rolled back cleanly to stopped on hypervisor so next retry re-runs start_vm
+        assert hypervisor.vm_statuses[("gpu-01", 100)] == "stopped"
+        assert any(
+            c[0] == "shutdown_vm" and c[2]["vmid"] == 100 for c in hypervisor.calls
+        )
+        assert registry.get_vm_by_id(vm_flaky.id).state == "running"  # type: ignore[union-attr]
+        assert registry.get_vm_by_id(vm_ok.id).state == "running"  # type: ignore[union-attr]
+        alerts_r1 = [
+            n
+            for n in notifier.sent
+            if n.destination == "channel:alerts" and n.kind == "vm_auto_restart_failed"
+        ]
+        assert len(alerts_r1) == 1
+
+        # Second tick still failing -> deduped (no duplicate alert)
+        notifier.sent.clear()
+        clock.advance(timedelta(minutes=1))
+        hypervisor.node_uptimes["gpu-01"] = 120
+        r2 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r2.node_reboot_restarted == 0
+        assert not any(n.kind == "vm_auto_restart_failed" for n in notifier.sent)
+
+        # Third tick: transient error clears -> vm_flaky recovers!
+        notifier.sent.clear()
+        hypervisor.fail_vmids.discard(("configure_guest", "gpu-01", 100))
+        clock.advance(timedelta(minutes=1))
+        hypervisor.node_uptimes["gpu-01"] = 180
+        r3 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r3.node_reboot_restarted == 1
+        assert hypervisor.vm_statuses[("gpu-01", 100)] == "running"
+        assert any(
+            n.destination == "dm:d-alice" and n.kind == "node_reboot_restarted"
+            for n in notifier.sent
+        )
+
+    async def test_uptime_probe_error_keeps_vm_running_without_false_poweroff(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        now = clock.now()
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        alice = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now - timedelta(hours=2),
+        )
+        vm = registry.create_vm(
+            name="alice-uptime-err",
+            user_id=alice.id,
+            node="gpu-01",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=14400,
+            queued_at=None,
+            started_at=now - timedelta(minutes=30),
+            expires_at=now + timedelta(hours=3),
+            created_at=now - timedelta(minutes=30),
+        )
+        hypervisor.vm_statuses[("gpu-01", 100)] = "stopped"
+        hypervisor.fail_methods.add(("get_node_uptime", "gpu-01"))
+
+        res = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res.poweroff_synced == 0
+        assert res.node_reboot_restarted == 0
+        assert any(node == "gpu-01" for node, _ in res.errors)
+        assert registry.get_vm_by_id(vm.id).state == "running"  # type: ignore[union-attr]
+
+
 class TestPeriodic5mAnd1hTasks:
     async def test_5m_runs_git_fetch_off_event_loop(
         self,

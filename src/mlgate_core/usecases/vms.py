@@ -64,21 +64,25 @@ from mlgate_core.types import (
     RestartVmResult,
     ShutdownVmResult,
     StartVmResult,
-    User,
     Vm,
     VmImage,
 )
 from mlgate_core.usecases._common import (
     actor_display_name,
+    clear_vm_auto_restart_state,
     clear_vm_power_limit_state,
     effective_config,
+    ensure_smb_secret,
     get_machines_config,
     load_node_template_vmids,
     max_vms_per_user,
     rebuild_tailscale_acl,
+    record_vm_auto_restart_at,
     record_vm_power_limit_target,
     require_actor_user,
     require_admin_actor,
+    resolve_shutdown_timeout_s,
+    resolve_vm_gpu_slice,
     send_background_dm,
     send_interactive_dm,
     sync_prometheus_targets,
@@ -90,13 +94,6 @@ from mlgate_core.validation import (
     parse_setting_seconds,
     resolve_setting,
 )
-
-
-def _resolve_shutdown_timeout_s(registry: Registry, node_name: str) -> int:
-    timeout_raw, _ = resolve_setting(
-        "shutdown.timeout", registry.list_settings(), node=node_name
-    )
-    return parse_setting_seconds("shutdown.timeout", timeout_raw)
 
 
 def _ip_prefix_len(vm_subnet_cidr: str) -> int:
@@ -143,14 +140,6 @@ def _node_supports_flavor_in_principle(
         counts = Counter(g.gpu_type for g in node.inventory.gpus)
         return all(counts.get(gt, 0) >= cnt for gt, cnt in flavor.gpus.items())
     return all(node.gpus.get(gt, 0) >= cnt for gt, cnt in flavor.gpus.items())
-
-
-async def _ensure_smb_secret(smb: SmbGateway, user: User) -> str:
-    secret = await smb.get_user_secret(user.username)
-    if secret is None:
-        creds = await smb.ensure_user(user.username, user.uid)
-        return creds.secret
-    return secret
 
 
 def _queue_position(registry: Registry, vm_id: int) -> int:
@@ -228,7 +217,7 @@ async def dispatch_queue(
             ssh_keys = [k.key for k in registry.list_ssh_keys(owner.id)]
             ip_cidr = f"{vm.ip}/{prefix_len}"
             try:
-                smb_secret = await _ensure_smb_secret(smb, owner)
+                smb_secret = await ensure_smb_secret(smb, owner)
                 gpu_power_limits = resolve_gpu_power_limits(
                     action.node, machines_cfg.gpu_types, flavor
                 )
@@ -308,7 +297,7 @@ async def dispatch_queue(
             assert vm.vmid is not None
             started_on_hypervisor = False
             try:
-                smb_secret = await _ensure_smb_secret(smb, owner)
+                smb_secret = await ensure_smb_secret(smb, owner)
                 gpu_power_limits = resolve_gpu_power_limits(
                     action.node, machines_cfg.gpu_types, flavor
                 )
@@ -341,7 +330,7 @@ async def dispatch_queue(
             except Exception as exc:
                 if started_on_hypervisor:
                     try:
-                        timeout_s = _resolve_shutdown_timeout_s(
+                        timeout_s = resolve_shutdown_timeout_s(
                             registry, action.node.name
                         )
                         await hypervisor.shutdown_vm(
@@ -355,6 +344,7 @@ async def dispatch_queue(
                     assigned_gpus=None,
                     queued_at=None,
                 )
+                clear_vm_auto_restart_state(registry, vm.id)
                 failed_nodes.add(action.node.name)
                 await notifier.send(
                     Notification(
@@ -379,6 +369,7 @@ async def dispatch_queue(
                 needs_identity_regen=False,
             )
             record_vm_power_limit_target(registry, updated_vm.id, gpu_power_limits)
+            clear_vm_auto_restart_state(registry, updated_vm.id)
 
         dispatched.append(updated_vm)
         registry.record_event(
@@ -540,7 +531,7 @@ async def request_vm(
 
         desktop_creds: DesktopCredentials | None = None
         try:
-            smb_secret = await _ensure_smb_secret(smb, user)
+            smb_secret = await ensure_smb_secret(smb, user)
             gpu_power_limits = resolve_gpu_power_limits(
                 node, machines_cfg.gpu_types, flavor
             )
@@ -785,6 +776,7 @@ async def shutdown_vm(
         expiring_notified=False,
     )
     clear_vm_power_limit_state(registry, updated.id)
+    clear_vm_auto_restart_state(registry, updated.id)
 
     await notifier.send(
         Notification(
@@ -844,29 +836,19 @@ def _resolve_restart_gpu_slice(
     host_reserved_ram_gb: int,
 ) -> tuple[NodeGpuInfo, ...]:
     """Resolve the GPU slice to re-attach during an atomic VM restart."""
-    required_count = sum(flavor.gpus.values())
-    if node.inventory is not None and vm.assigned_gpus:
-        gpu_by_id = {g.gpu_id: g for g in node.inventory.gpus}
-        assigned = tuple(gpu_by_id[gid] for gid in vm.assigned_gpus if gid in gpu_by_id)
-        if len(assigned) == len(vm.assigned_gpus) and len(assigned) == required_count:
-            return assigned
-
-    other_running = [
-        v for v in registry.list_vms(states=frozenset({"running"})) if v.id != vm.id
-    ]
-    selected = select_gpu_slice(
+    selected = resolve_vm_gpu_slice(
         node,
+        vm,
         flavor,
-        other_running,
-        flavors,
+        registry=registry,
+        flavors=flavors,
         host_reserved_ram_gb=host_reserved_ram_gb,
-        image=vm.image,
     )
     if selected is None:
         raise StateError(
             f"ノード '{node.name}' で VM '{vm.name}' の GPU 割り当てを解決できないため再起動できません"
         )
-    return tuple(selected)
+    return selected
 
 
 async def restart_vm(
@@ -941,8 +923,8 @@ async def restart_vm(
     )
     pci_plan = plan_vm_passthrough_gpus(node, gpu_slice, vm.image)
     gpu_power_limits = resolve_gpu_power_limits(node, machines_cfg.gpu_types, flavor)
-    smb_secret = await _ensure_smb_secret(smb, owner)
-    timeout_s = _resolve_shutdown_timeout_s(registry, node.name)
+    smb_secret = await ensure_smb_secret(smb, owner)
+    timeout_s = resolve_shutdown_timeout_s(registry, node.name)
     now = clock.now()
 
     await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
@@ -998,6 +980,7 @@ async def restart_vm(
             expiring_notified=False,
         )
         clear_vm_power_limit_state(registry, vm.id)
+        clear_vm_auto_restart_state(registry, vm.id)
         try:
             await rebuild_tailscale_acl(registry, tailscale, cfg)
         except Exception:
@@ -1009,6 +992,7 @@ async def restart_vm(
         raise
 
     record_vm_power_limit_target(registry, updated.id, gpu_power_limits)
+    record_vm_auto_restart_at(registry, updated.id, now)
 
     is_admin_proxy = actor.has_admin_role and (
         actor_user is None or actor_user.id != owner.id
@@ -1180,7 +1164,7 @@ async def start_vm(
         started_on_hypervisor = False
         desktop_creds: DesktopCredentials | None = None
         try:
-            smb_secret = await _ensure_smb_secret(smb, user)
+            smb_secret = await ensure_smb_secret(smb, user)
             gpu_power_limits = resolve_gpu_power_limits(
                 node, machines_cfg.gpu_types, flavor
             )
@@ -1227,7 +1211,7 @@ async def start_vm(
         except Exception:
             if started_on_hypervisor:
                 try:
-                    timeout_s = _resolve_shutdown_timeout_s(registry, node.name)
+                    timeout_s = resolve_shutdown_timeout_s(registry, node.name)
                     await hypervisor.shutdown_vm(
                         node, vmid=vm.vmid, timeout_s=timeout_s
                     )
@@ -1237,6 +1221,7 @@ async def start_vm(
         await rebuild_tailscale_acl(registry, tailscale, cfg)
         await sync_prometheus_targets(registry, metrics)
         record_vm_power_limit_target(registry, updated.id, gpu_power_limits)
+        clear_vm_auto_restart_state(registry, updated.id)
 
         dm_blocked = False
         if desktop_creds is not None and desktop_creds.password:
@@ -1684,6 +1669,7 @@ async def destroy_vm(
         expires_at=None,
     )
     clear_vm_power_limit_state(registry, updated.id)
+    clear_vm_auto_restart_state(registry, updated.id)
 
     dispatched: list[Vm] = []
     if prev_state == "running":
