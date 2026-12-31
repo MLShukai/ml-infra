@@ -78,6 +78,9 @@ DBUS_ADDR="unix:path=${RUNTIME_DIR}/bus"
 SUNSHINE_UNIT="app-dev.lizardbyte.app.Sunshine.service"
 GRD_USER_UNIT="gnome-remote-desktop.service"
 GRD_HEADLESS_UNIT="gnome-remote-desktop-headless.service"
+USER_PASS_FILE="${TMP_DIR}/user-password"
+chmod 0711 "$TMP_DIR"
+install -m 0400 -o "$TARGET_UID" -g "$TARGET_GID" "$PASS_FILE" "$USER_PASS_FILE"
 
 run_as_user() {
     runuser -u "$USERNAME" -- env \
@@ -294,11 +297,19 @@ configure_display_gpu_policy
 modprobe uinput >/dev/null 2>&1 || true
 modprobe uhid >/dev/null 2>&1 || true
 
+USER_GROUPS=" $(id -Gn "$USERNAME" 2>/dev/null || true) "
+MISSING_GROUPS=()
 for grp in input video render; do
-    if getent group "$grp" >/dev/null 2>&1; then
-        usermod -aG "$grp" "$USERNAME" >&2 || true
+    if getent group "$grp" >/dev/null 2>&1 && [[ "$USER_GROUPS" != *" $grp "* ]]; then
+        MISSING_GROUPS+=("$grp")
     fi
 done
+if [[ "${#MISSING_GROUPS[@]}" -gt 0 ]]; then
+    OLD_IFS="$IFS"
+    IFS=,
+    usermod -aG "${MISSING_GROUPS[*]}" "$USERNAME" >&2 || true
+    IFS="$OLD_IFS"
+fi
 
 SUNSHINE_BIN="$(readlink -f "$(command -v sunshine)")"
 if command -v setcap >/dev/null 2>&1; then
@@ -371,6 +382,7 @@ fi
 #    screen lock / idle blanking (passwordless SSH-only users cannot unlock GDM)
 mkdir -p /etc/gdm3
 GDM_CONF="/etc/gdm3/daemon.conf"
+GDM_READY_MARKER="/etc/gdm3/mlgate-configured"
 DESIRED_GDM_CONF="$(cat <<EOF
 [daemon]
 WaylandEnable=true
@@ -387,16 +399,34 @@ if [[ "$CURRENT_GDM_CONF" != "$DESIRED_GDM_CONF" ]]; then
     chmod 0644 "$GDM_CONF"
     NEED_GDM_RESTART=1
 fi
+if [[ ! -f "$GDM_READY_MARKER" ]]; then
+    printf 'configured\n' > "$GDM_READY_MARKER"
+    chmod 0644 "$GDM_READY_MARKER"
+    NEED_GDM_RESTART=1
+fi
 rm -f /etc/gdm3/custom.conf
 
-mkdir -p /etc/dconf/profile /etc/dconf/db/local.d
-if [[ ! -f /etc/dconf/profile/user ]]; then
-    cat > /etc/dconf/profile/user <<'EOF'
+ensure_desktop_dconf() {
+    local dconf_root="${MLGATE_DCONF_ROOT:-/etc/dconf}"
+    local profile_file="${dconf_root}/profile/user"
+    local local_db_file="${dconf_root}/db/local.d/00-mlgate-desktop"
+    local changed=0
+
+    mkdir -p "${dconf_root}/profile" "${dconf_root}/db/local.d"
+    local desired_profile
+    desired_profile="$(cat <<'EOF'
 user-db:user
 system-db:local
 EOF
-fi
-cat > /etc/dconf/db/local.d/00-mlgate-desktop <<'EOF'
+)"
+    if [[ ! -f "$profile_file" ]] || [[ "$(cat "$profile_file" 2>/dev/null || true)" != "$desired_profile" ]]; then
+        printf '%s\n' "$desired_profile" > "$profile_file"
+        chmod 0644 "$profile_file"
+        changed=1
+    fi
+
+    local desired_db
+    desired_db="$(cat <<'EOF'
 [org/gnome/desktop/session]
 idle-delay=uint32 0
 
@@ -411,9 +441,19 @@ sleep-inactive-battery-type='nothing'
 [org/gnome/desktop/remote-desktop/rdp]
 screen-share-mode='mirror-primary'
 EOF
-if command -v dconf >/dev/null 2>&1; then
-    dconf update >&2 || true
-fi
+)"
+    if [[ ! -f "$local_db_file" ]] || [[ "$(cat "$local_db_file" 2>/dev/null || true)" != "$desired_db" ]]; then
+        printf '%s\n' "$desired_db" > "$local_db_file"
+        chmod 0644 "$local_db_file"
+        changed=1
+    fi
+
+    if [[ "$changed" == "1" ]] && command -v dconf >/dev/null 2>&1; then
+        dconf update >&2 || true
+    fi
+}
+
+ensure_desktop_dconf
 
 # 3. Ensure user XDG directories exist with correct user ownership (never root)
 for rel_dir in ".config" ".config/sunshine" ".local" ".local/share" ".local/share/gnome-remote-desktop" ".local/share/keyrings"; do
@@ -423,14 +463,18 @@ done
 chmod 0700 "${HOME_DIR}/.config/sunshine" "${HOME_DIR}/.local/share/gnome-remote-desktop" "${HOME_DIR}/.local/share/keyrings"
 
 # 4. Ensure user linger, user systemd bus, and active GNOME Wayland session
-loginctl enable-linger "$USERNAME" >&2
-systemctl start "user@${TARGET_UID}.service" >&2
+if [[ ! -f "/var/lib/systemd/linger/${USERNAME}" ]]; then
+    loginctl enable-linger "$USERNAME" >&2
+fi
+if ! systemctl is-active --quiet "user@${TARGET_UID}.service"; then
+    systemctl start "user@${TARGET_UID}.service" >&2
+fi
 
-for _ in $(seq 1 30); do
+for _ in $(seq 1 75); do
     if [[ -S "${RUNTIME_DIR}/bus" ]]; then
         break
     fi
-    sleep 0.5
+    sleep 0.2
 done
 if [[ ! -S "${RUNTIME_DIR}/bus" ]]; then
     echo "Timed out waiting for user D-Bus socket at ${RUNTIME_DIR}/bus" >&2
@@ -438,34 +482,43 @@ if [[ ! -S "${RUNTIME_DIR}/bus" ]]; then
 fi
 
 # Synchronize display-GPU GLX/EGL environment into already-running user systemd manager
-# so newly started GNOME Wayland sessions and apps inherit the updated Mesa policy.
-if [[ -n "$TARGET_DISPLAY_VENDOR" && "$TARGET_DISPLAY_VENDOR" != "0x10de" ]]; then
-    if [[ -n "$TARGET_MESA_EGL_JSON" ]]; then
-        run_as_user systemctl --user set-environment \
+# and check GNOME Shell state in a single user session invocation.
+if ! run_as_user bash -s "$TARGET_DISPLAY_VENDOR" "$TARGET_MESA_EGL_JSON" <<'USEREOF'
+set -euo pipefail
+display_vendor="$1"
+mesa_egl_json="$2"
+if [[ -n "$display_vendor" && "$display_vendor" != "0x10de" ]]; then
+    if [[ -n "$mesa_egl_json" ]]; then
+        systemctl --user set-environment \
             "__GLX_VENDOR_LIBRARY_NAME=mesa" \
-            "__EGL_VENDOR_LIBRARY_FILENAMES=${TARGET_MESA_EGL_JSON}" >&2 || true
+            "__EGL_VENDOR_LIBRARY_FILENAMES=${mesa_egl_json}" >&2 || true
     else
-        run_as_user systemctl --user set-environment \
+        systemctl --user set-environment \
             "__GLX_VENDOR_LIBRARY_NAME=mesa" >&2 || true
-        run_as_user systemctl --user unset-environment \
+        systemctl --user unset-environment \
             "__EGL_VENDOR_LIBRARY_FILENAMES" >&2 || true
     fi
 else
-    run_as_user systemctl --user unset-environment \
+    systemctl --user unset-environment \
         "__GLX_VENDOR_LIBRARY_NAME" "__EGL_VENDOR_LIBRARY_FILENAMES" >&2 || true
 fi
+systemctl --user is-active --quiet org.gnome.Shell@wayland.service
+USEREOF
+then
+    NEED_GDM_RESTART=1
+fi
 
-if [[ ! -S "${RUNTIME_DIR}/wayland-0" ]] || ! run_as_user systemctl --user is-active --quiet org.gnome.Shell@wayland.service; then
+if [[ ! -S "${RUNTIME_DIR}/wayland-0" ]]; then
     NEED_GDM_RESTART=1
 fi
 
 if [[ "$NEED_GDM_RESTART" == "1" ]]; then
     systemctl restart gdm3 >&2
-    for _ in $(seq 1 50); do
+    for _ in $(seq 1 125); do
         if [[ -S "${RUNTIME_DIR}/wayland-0" ]] && run_as_user systemctl --user is-active --quiet org.gnome.Shell@wayland.service; then
             break
         fi
-        sleep 0.5
+        sleep 0.2
     done
     if [[ ! -S "${RUNTIME_DIR}/wayland-0" ]]; then
         echo "Timed out waiting for GNOME Wayland session (${RUNTIME_DIR}/wayland-0)" >&2
@@ -475,19 +528,13 @@ if [[ "$NEED_GDM_RESTART" == "1" ]]; then
     sleep 2
 fi
 
-if command -v gsettings >/dev/null 2>&1; then
-    run_as_user gsettings set org.gnome.desktop.session idle-delay 0 >&2 || true
-    run_as_user gsettings set org.gnome.desktop.screensaver lock-enabled false >&2 || true
-    run_as_user gsettings set org.gnome.desktop.screensaver idle-activation-enabled false >&2 || true
-    run_as_user gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing' >&2 || true
-fi
-
 # 5. Configure GNOME Remote Desktop (user Desktop Sharing mirroring primary DP-1 on :3389)
 #    Disable both the system Remote Login daemon and user --headless daemon so RDP
 #    mirrors the primary Wayland desktop (with top bar / Activities / dock) shared
 #    with Sunshine instead of spawning a bare secondary virtual monitor.
-systemctl disable --now gnome-remote-desktop.service >/dev/null 2>&1 || true
-run_as_user systemctl --user disable --now "$GRD_HEADLESS_UNIT" >/dev/null 2>&1 || true
+if systemctl is-enabled --quiet gnome-remote-desktop.service 2>/dev/null || systemctl is-active --quiet gnome-remote-desktop.service 2>/dev/null; then
+    systemctl disable --now gnome-remote-desktop.service >/dev/null 2>&1 || true
+fi
 
 if ! command -v gnome-keyring-daemon >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2
@@ -497,6 +544,7 @@ fi
 # Provision a passwordless unlocked default keyring for autologin user sessions
 # when no keyring exists yet, so libsecret-backed grdctl credentials work unattended.
 KEYRING_DIR="${HOME_DIR}/.local/share/keyrings"
+KEYRING_CREATED=0
 if [[ ! -f "${KEYRING_DIR}/default" && ! -f "${KEYRING_DIR}/login.keyring" ]]; then
     cat > "${KEYRING_DIR}/login.keyring" <<'EOF'
 [keyring]
@@ -509,14 +557,13 @@ EOF
     printf 'login' > "${KEYRING_DIR}/default"
     chown "${TARGET_UID}:${TARGET_GID}" "${KEYRING_DIR}/login.keyring" "${KEYRING_DIR}/default"
     chmod 0600 "${KEYRING_DIR}/login.keyring" "${KEYRING_DIR}/default"
+    KEYRING_CREATED=1
 fi
-
-run_as_user systemctl --user enable gnome-keyring-daemon.socket gnome-keyring-daemon.service >/dev/null 2>&1 || true
-run_as_user systemctl --user restart gnome-keyring-daemon.service >&2 || true
 
 USER_TLS_DIR="${HOME_DIR}/.local/share/gnome-remote-desktop"
 TLS_CERT="${USER_TLS_DIR}/rdp-tls.crt"
 TLS_KEY="${USER_TLS_DIR}/rdp-tls.key"
+TLS_CREATED=0
 if [[ ! -f "$TLS_CERT" || ! -f "$TLS_KEY" ]]; then
     openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509 \
         -subj "/CN=mlgate-desktop" \
@@ -525,20 +572,66 @@ if [[ ! -f "$TLS_CERT" || ! -f "$TLS_KEY" ]]; then
     chown "${TARGET_UID}:${TARGET_GID}" "$TLS_CERT" "$TLS_KEY"
     chmod 0600 "$TLS_KEY"
     chmod 0644 "$TLS_CERT"
+    TLS_CREATED=1
 fi
 
+port_listening() {
+    local port="$1"
+    ss -H -ltn "sport = :${port}" 2>/dev/null | grep -q .
+}
+
+configure_rdp_service() {
+    local rdp_need_restart=0
+    if [[ "$NEED_GDM_RESTART" == "1" || "$KEYRING_CREATED" == "1" || "$TLS_CREATED" == "1" || -n "$PASSWORD" ]] \
+        || ! port_listening 3389; then
+        rdp_need_restart=1
+    fi
+
+    run_as_user env \
+        MLGATE_PASS_FILE="$USER_PASS_FILE" \
+        bash -s "$USERNAME" "$TLS_CERT" "$TLS_KEY" "$GRD_USER_UNIT" "$GRD_HEADLESS_UNIT" "$KEYRING_CREATED" "$rdp_need_restart" <<'USEREOF'
+set -euo pipefail
+username="$1"
+tls_cert="$2"
+tls_key="$3"
+grd_user_unit="$4"
+grd_headless_unit="$5"
+keyring_created="$6"
+rdp_need_restart="$7"
+password="$(cat "$MLGATE_PASS_FILE")"
+
 if command -v gsettings >/dev/null 2>&1; then
-    run_as_user gsettings set org.gnome.desktop.remote-desktop.rdp screen-share-mode 'mirror-primary' >&2
+    gsettings set org.gnome.desktop.session idle-delay 0 >&2 || true
+    gsettings set org.gnome.desktop.screensaver lock-enabled false >&2 || true
+    gsettings set org.gnome.desktop.screensaver idle-activation-enabled false >&2 || true
+    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing' >&2 || true
+    gsettings set org.gnome.desktop.remote-desktop.rdp screen-share-mode 'mirror-primary' >&2
 fi
-run_as_user grdctl rdp set-tls-cert "$TLS_CERT" >&2
-run_as_user grdctl rdp set-tls-key "$TLS_KEY" >&2
-if [[ -n "$PASSWORD" ]]; then
-    run_as_user grdctl rdp set-credentials "$USERNAME" "$PASSWORD" >&2
+
+if systemctl --user is-enabled --quiet "$grd_headless_unit" 2>/dev/null || systemctl --user is-active --quiet "$grd_headless_unit" 2>/dev/null; then
+    systemctl --user disable --now "$grd_headless_unit" >/dev/null 2>&1 || true
 fi
-run_as_user grdctl rdp disable-view-only >&2
-run_as_user grdctl rdp enable >&2
-run_as_user systemctl --user enable "$GRD_USER_UNIT" >&2
-run_as_user systemctl --user restart "$GRD_USER_UNIT" >&2
+
+systemctl --user enable gnome-keyring-daemon.socket gnome-keyring-daemon.service >/dev/null 2>&1 || true
+if [[ "$keyring_created" == "1" ]] || ! systemctl --user is-active --quiet gnome-keyring-daemon.service; then
+    systemctl --user restart gnome-keyring-daemon.service >&2 || true
+fi
+
+if [[ "$rdp_need_restart" == "1" ]] || ! systemctl --user is-active --quiet "$grd_user_unit"; then
+    grdctl rdp set-tls-cert "$tls_cert" >&2
+    grdctl rdp set-tls-key "$tls_key" >&2
+    if [[ -n "$password" ]]; then
+        grdctl rdp set-credentials "$username" "$password" >&2
+    fi
+    grdctl rdp disable-view-only >&2
+    grdctl rdp enable >&2
+    systemctl --user enable "$grd_user_unit" >&2
+    systemctl --user restart "$grd_user_unit" >&2
+fi
+USEREOF
+}
+
+configure_rdp_service
 
 # 6. Configure Sunshine (KMS capture + LAN Web UI + CSRF origin + optional creds)
 VM_IP=""
@@ -550,6 +643,10 @@ if [[ -z "$VM_IP" ]]; then
     VM_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(lo|docker0|br-|veth|virbr)/ {print $4; exit}' | cut -d/ -f1 || true)"
 fi
 
+SUNSHINE_CONF_BEFORE=""
+if [[ -f "${HOME_DIR}/.config/sunshine/sunshine.conf" ]]; then
+    SUNSHINE_CONF_BEFORE="$(sha256sum "${HOME_DIR}/.config/sunshine/sunshine.conf" 2>/dev/null | awk '{print $1}' || true)"
+fi
 SUNSHINE_CONF="${HOME_DIR}/.config/sunshine/sunshine.conf"
 python3 - "$SUNSHINE_CONF" "$VM_IP" "$TARGET_DISPLAY_VENDOR" "$TARGET_DISPLAY_RENDER_NODE" <<'PYEOF'
 import os
@@ -643,29 +740,46 @@ if changed or not conf_path.exists():
 PYEOF
 chown "${TARGET_UID}:${TARGET_GID}" "$SUNSHINE_CONF"
 chmod 0600 "$SUNSHINE_CONF"
+SUNSHINE_CONF_AFTER="$(sha256sum "$SUNSHINE_CONF" 2>/dev/null | awk '{print $1}' || true)"
 
-if [[ -n "$PASSWORD" ]]; then
-    run_as_user sunshine --creds "$USERNAME" "$PASSWORD" >&2
+configure_sunshine_service() {
+    local sunshine_need_restart=0
+    if [[ "$NEED_GDM_RESTART" == "1" || "$SUNSHINE_CONF_BEFORE" != "$SUNSHINE_CONF_AFTER" || -n "$PASSWORD" ]] \
+        || ! port_listening 47990; then
+        sunshine_need_restart=1
+    fi
+
+    run_as_user env \
+        MLGATE_PASS_FILE="$USER_PASS_FILE" \
+        bash -s "$USERNAME" "$SUNSHINE_UNIT" "$sunshine_need_restart" <<'USEREOF'
+set -euo pipefail
+username="$1"
+sunshine_unit="$2"
+sunshine_need_restart="$3"
+password="$(cat "$MLGATE_PASS_FILE")"
+
+if [[ -n "$password" ]]; then
+    sunshine --creds "$username" "$password" >&2
 fi
-run_as_user systemctl --user enable "$SUNSHINE_UNIT" >&2
-run_as_user systemctl --user restart "$SUNSHINE_UNIT" >&2
-
-# 7. Verify both RDP (:3389) and Sunshine Web UI (:47990) are listening
-port_listening() {
-    local port="$1"
-    ss -H -ltn "sport = :${port}" 2>/dev/null | grep -q .
+systemctl --user enable "$sunshine_unit" >&2
+if [[ "$sunshine_need_restart" == "1" ]] || ! systemctl --user is-active --quiet "$sunshine_unit"; then
+    systemctl --user restart "$sunshine_unit" >&2
+fi
+USEREOF
 }
 
+configure_sunshine_service
+
+# 7. Verify both RDP (:3389) and Sunshine Web UI (:47990) are listening
 READY=0
-for _ in $(seq 1 50); do
-    if run_as_user systemctl --user is-active --quiet "$GRD_USER_UNIT" \
-        && run_as_user systemctl --user is-active --quiet "$SUNSHINE_UNIT" \
-        && port_listening 3389 \
-        && port_listening 47990; then
+for _ in $(seq 1 125); do
+    if port_listening 3389 \
+        && port_listening 47990 \
+        && run_as_user systemctl --user is-active --quiet "$GRD_USER_UNIT" "$SUNSHINE_UNIT"; then
         READY=1
         break
     fi
-    sleep 0.5
+    sleep 0.2
 done
 
 if [[ "$READY" != "1" ]]; then

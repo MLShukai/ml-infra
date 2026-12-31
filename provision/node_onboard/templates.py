@@ -23,6 +23,9 @@ from provision.node_onboard.scripts import (
     load_virtual_display_script,
     render_amdgpu_unbind_service,
     render_cloud_init_disable_default_user,
+    render_desktop_dconf_defaults,
+    render_desktop_dconf_profile,
+    render_gdm_wait_config_dropin,
     render_gpu_metrics_service,
     render_gpu_metrics_timer,
     render_gpu_power_limit_service,
@@ -306,6 +309,8 @@ def _render_customize_script(spec: TemplateSpec) -> str:
                 '&& [ -n "$SUNSHINE_URL" ] '
                 '&& curl -fsSL -o /tmp/sunshine.deb "$SUNSHINE_URL" '
                 "&& apt-get install -y /tmp/sunshine.deb && rm -f /tmp/sunshine.deb",
+                'setcap cap_sys_admin,cap_sys_nice+p "$(readlink -f "$(command -v sunshine)")"',
+                "dconf update || true",
                 "systemctl enable mlgate-virtual-display.service mlgate-amdgpu-unbind.service",
             ]
         )
@@ -395,6 +400,24 @@ async def _stage_host_assets(runner: SshRunner) -> None:
         render_nvidia_modprobe_conf(),
         mode="0644",
     )
+    await write_remote_file(
+        runner,
+        f"{_STAGE_DIR}/10-mlgate-wait-config.conf",
+        render_gdm_wait_config_dropin(),
+        mode="0644",
+    )
+    await write_remote_file(
+        runner,
+        f"{_STAGE_DIR}/dconf-profile/user",
+        render_desktop_dconf_profile(),
+        mode="0644",
+    )
+    await write_remote_file(
+        runner,
+        f"{_STAGE_DIR}/00-mlgate-desktop",
+        render_desktop_dconf_defaults(),
+        mode="0644",
+    )
 
 
 async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
@@ -466,6 +489,18 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
                 f"{_STAGE_DIR}/mlgate-virtual-display.service:/etc/systemd/system",
                 "--copy-in",
                 f"{_STAGE_DIR}/mlgate-amdgpu-unbind.service:/etc/systemd/system",
+                "--mkdir",
+                "/etc/systemd/system/gdm3.service.d",
+                "--copy-in",
+                f"{_STAGE_DIR}/10-mlgate-wait-config.conf:/etc/systemd/system/gdm3.service.d",
+                "--mkdir",
+                "/etc/dconf/profile",
+                "--copy-in",
+                f"{_STAGE_DIR}/dconf-profile/user:/etc/dconf/profile",
+                "--mkdir",
+                "/etc/dconf/db/local.d",
+                "--copy-in",
+                f"{_STAGE_DIR}/00-mlgate-desktop:/etc/dconf/db/local.d",
             ]
         )
     virt_cmd.extend(["--run", shlex.quote(customize_script)])

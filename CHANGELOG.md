@@ -48,6 +48,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Changed
 
+- **Accelerated `desktop` VM startup and GNOME/RDP/Sunshine initialization (`provision/node_onboard/mlgate-desktop-init.sh`, `provision/node_onboard/scripts.py`, `provision/node_onboard/templates.py`)**:
+  - Deferred unconfigured first-boot GDM3 startup via `/etc/systemd/system/gdm3.service.d/10-mlgate-wait-config.conf` (`ConditionPathExists=/etc/gdm3/mlgate-configured`) and pre-applied `dconf` defaults and Sunshine `setcap` during `desktop` template builds, eliminating redundant double GDM3 starts on `/request`.
+  - Batched user-session `gsettings`/`grdctl`/`systemctl --user` commands into consolidated `runuser` invocations, skipped unchanged `dconf update`, `loginctl enable-linger`, and steady-state `gnome-remote-desktop`/`Sunshine` restarts on `/start`/`/restart`, and reduced readiness poll intervals from `0.5s` to `0.2s`.
 - **Accelerated guest VM initialization and GPU power-limit enforcement (`provision/node_onboard/mlgate-guest-init.sh`, `provision/node_onboard/mlgate-gpu-power-limit.sh`)**:
   - Updated `mlgate-guest-init.sh` to skip recursive `find "$HOME_DIR"` ownership scans on restarts when UID/GID and home ownership already match, skip unchanged `/etc/sudoers.d/90-mlgate-user` writes and `visudo` checks, batch missing supplementary group additions into a single `usermod`, and skip unchanged `/etc/fstab` rewrites and `systemctl daemon-reload`.
   - Updated `mlgate-gpu-power-limit.sh` to skip per-GPU power-limit writes during `--apply` when a GPU is already within tolerance, and to apply power limits across multiple GPUs in parallel via `ThreadPoolExecutor`.
