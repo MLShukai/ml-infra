@@ -54,7 +54,7 @@ _DEBIAN_13_IMG_URL = f"{_DEBIAN_13_BASE_URL}/{_DEBIAN_13_IMG_FILENAME}"
 _DEBIAN_13_SHA512SUMS_URL = f"{_DEBIAN_13_BASE_URL}/SHA512SUMS"
 _BASE_IMG_PATH = f"/var/lib/vz/template/iso/{_DEBIAN_13_IMG_FILENAME}"
 _STAGE_DIR = "/var/lib/mlgate-templates"
-_MAX_VIRT_CUSTOMIZE_SMP = 8
+_MAX_VIRT_CUSTOMIZE_SMP = 4
 _DEFAULT_VIRT_CUSTOMIZE_SMP = 2
 
 _ZFS_BASE_ORIGIN_RE = re.compile(r"(?:^|/)base-(\d+)-disk-\d+(?:@|$)")
@@ -283,25 +283,34 @@ def _render_customize_script(
         "sed -i -E 's/(trixie(-updates|-security)?[[:space:]]+)main.*$/\\1main contrib non-free non-free-firmware/' "
         "/etc/apt/sources.list; fi",
         "apt-get update",
+        'apt-get -y -o Dpkg::Options::="--force-confdef" '
+        '-o Dpkg::Options::="--force-confold" dist-upgrade',
+        "apt-get install -y qemu-guest-agent openssh-server cloud-init",
+        "systemctl enable qemu-guest-agent",
+        "systemctl enable ssh || systemctl enable sshd || true",
         "apt-get install -y --no-install-recommends "
-        "qemu-guest-agent openssh-server cloud-init "
         "ca-certificates curl wget git git-lfs gnupg lsb-release "
         "tmux vim htop nvtop jq rsync unzip build-essential "
         "cifs-utils prometheus-node-exporter python3",
-        "systemctl enable qemu-guest-agent",
-        "systemctl enable ssh || systemctl enable sshd || true",
         "install -d -m 0755 /var/lib/prometheus/node-exporter",
-        "curl -fsSL -o /tmp/uv-install.sh https://astral.sh/uv/install.sh "
-        "&& env UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh "
-        "&& rm -f /tmp/uv-install.sh",
-        "install -d -m 0755 /etc/apt/keyrings",
-        "curl -fsSL -o /tmp/docker.asc https://download.docker.com/linux/debian/gpg "
-        "&& gpg --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc "
-        "&& rm -f /tmp/docker.asc",
-        'echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] '
-        'https://download.docker.com/linux/debian trixie stable" '
-        "> /etc/apt/sources.list.d/docker.list",
     ]
+    if spec.vendor == "nvidia":
+        lines.append("apt-get install -y linux-headers-amd64 dkms")
+
+    lines.extend(
+        [
+            "curl -fsSL -o /tmp/uv-install.sh https://astral.sh/uv/install.sh "
+            "&& env UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh "
+            "&& rm -f /tmp/uv-install.sh",
+            "install -d -m 0755 /etc/apt/keyrings /usr/share/keyrings",
+            "curl -fsSL -o /tmp/docker.asc https://download.docker.com/linux/debian/gpg "
+            "&& gpg --batch --yes --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.asc "
+            "&& rm -f /tmp/docker.asc",
+            'echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] '
+            'https://download.docker.com/linux/debian trixie stable" '
+            "> /etc/apt/sources.list.d/docker.list",
+        ]
+    )
     if spec.vendor == "nvidia":
         lines.extend(
             [
@@ -309,7 +318,7 @@ def _render_customize_script(
                 "https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb "
                 "&& dpkg -i /tmp/cuda-keyring.deb && rm -f /tmp/cuda-keyring.deb",
                 "curl -fsSL -o /tmp/nvctk.asc https://nvidia.github.io/libnvidia-container/gpgkey "
-                "&& gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg /tmp/nvctk.asc "
+                "&& gpg --batch --yes --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg /tmp/nvctk.asc "
                 "&& rm -f /tmp/nvctk.asc",
                 "curl -fsSL -o /tmp/nvctk.list https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list "
                 "&& sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' /tmp/nvctk.list "
@@ -323,8 +332,6 @@ def _render_customize_script(
     lines.extend(
         [
             "apt-get update",
-            'apt-get -y -o Dpkg::Options::="--force-confdef" '
-            '-o Dpkg::Options::="--force-confold" dist-upgrade',
             "apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin",
             "systemctl enable docker prometheus-node-exporter mlgate-gpu-metrics.timer mlgate-gpu-power-limit.service",
         ]
@@ -332,9 +339,10 @@ def _render_customize_script(
     if spec.vendor == "nvidia":
         lines.extend(
             [
-                "apt-get install -y linux-headers-amd64 dkms nvidia-open nvidia-container-toolkit",
+                "apt-get install -y nvidia-open",
                 'for kver in /lib/modules/*; do [ -d "$kver/build" ] && dkms autoinstall -k "$(basename "$kver")" || true; done',
                 "systemctl enable nvidia-persistenced || true",
+                "apt-get install -y nvidia-container-toolkit",
                 "nvidia-ctk runtime configure --runtime=docker",
             ]
         )
@@ -485,6 +493,7 @@ async def _build_single_template(
 
     work_img = f"{_STAGE_DIR}/work-{vmid}.img"
     customize_script = f"{_STAGE_DIR}/customize-{vmid}.sh"
+    virt_log = f"{_STAGE_DIR}/virt-customize-{vmid}.log"
     use_delta = base_work_img is not None and spec.image == "desktop"
     await write_remote_file(
         runner,
@@ -511,6 +520,7 @@ async def _build_single_template(
 
     virt_cmd = [
         "virt-customize",
+        "-v",
         "--smp",
         str(max(1, smp)),
         "--memsize",
@@ -581,10 +591,14 @@ async def _build_single_template(
             smp,
             ", incremental" if use_delta else "",
         )
+        virt_shell_cmd = (
+            f"{' '.join(virt_cmd)} > {shlex.quote(virt_log)} 2>&1 "
+            f"|| (tail -n 60 {shlex.quote(virt_log)} >&2; exit 1)"
+        )
         await run_with_heartbeat(
             run_checked(
                 runner,
-                " ".join(virt_cmd),
+                virt_shell_cmd,
                 error_context=f"virt-customize failed for template {spec.name} ({vmid})",
             ),
             label=f"Template {vmid} ({spec.name}) virt-customize",
@@ -633,7 +647,7 @@ async def _build_single_template(
         keep_work_img = preserve_work_img
         return work_img if keep_work_img else None
     finally:
-        cleanup_paths = [shlex.quote(customize_script)]
+        cleanup_paths = [shlex.quote(customize_script), shlex.quote(virt_log)]
         if not keep_work_img:
             cleanup_paths.append(shlex.quote(work_img))
         await runner.run(f"rm -f {' '.join(cleanup_paths)}")

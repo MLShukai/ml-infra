@@ -2619,8 +2619,10 @@ class TestExecutableGuestScripts:
         )
         virt_cmds = [cmd for cmd, _ in commands if cmd.startswith("virt-customize ")]
         assert len(virt_cmds) == 2
-        assert all("--smp 8" in cmd for cmd in virt_cmds)
+        assert all("--smp 4" in cmd for cmd in virt_cmds)
+        assert all("-v" in cmd.split() for cmd in virt_cmds)
         assert all("99-mlgate-boot.cfg" in cmd for cmd in virt_cmds)
+        assert all("tail -n 60" in cmd for cmd in virt_cmds)
 
         resize_cmds = [cmd for cmd, _ in commands if "virt-resize " in cmd]
         assert len(resize_cmds) == 1
@@ -2641,6 +2643,14 @@ class TestExecutableGuestScripts:
         assert default_script.count("apt-get update") <= 2
         assert "update-grub" in default_script
         assert "nvidia-open" in default_script
+        # Base dist-upgrade and kernel headers/DKMS must complete before adding external repos
+        assert default_script.index("dist-upgrade") < default_script.index(
+            "docker.list"
+        )
+        assert default_script.index(
+            "apt-get install -y linux-headers-amd64 dkms"
+        ) < default_script.index("cuda-keyring.deb")
+        assert "apt-get install -y nvidia-open" in default_script
         assert "nvidia-open" not in desktop_delta_script
         assert "docker-ce" not in desktop_delta_script
         assert "gdm3" in desktop_delta_script
