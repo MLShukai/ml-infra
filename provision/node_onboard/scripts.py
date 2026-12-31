@@ -128,12 +128,27 @@ def render_sshd_dropin() -> str:
 
 
 def render_cloud_init_disable_default_user() -> str:
-    """Return cloud-init drop-in disabling the default OS cloud user (e.g. ``debian``)."""
+    """Return cloud-init drop-in configuring Proxmox NoCloud-only fast boot."""
     return (
         "#cloud-config\n"
         "# Managed by ml-gate: cloud-init uses ciuser from Proxmox API instead\n"
         "users: []\n"
         "disable_root: true\n"
+        "# Restrict datasources to Proxmox CD-ROM drives so boot never probes cloud metadata URLs\n"
+        "datasource_list: [ NoCloud, ConfigDrive, None ]\n"
+        "apt_preserve_sources_list: true\n"
+        "package_update: false\n"
+        "package_upgrade: false\n"
+    )
+
+
+def render_guest_grub_boot_cfg() -> str:
+    """Return GRUB drop-in eliminating menu wait timeout for faster guest boots."""
+    return (
+        "# Managed by ml-gate: skip GRUB menu delay for faster VM startup\n"
+        "GRUB_TIMEOUT=0\n"
+        "GRUB_RECORDFAIL_TIMEOUT=0\n"
+        "GRUB_TIMEOUT_STYLE=hidden\n"
     )
 
 
