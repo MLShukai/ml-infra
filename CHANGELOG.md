@@ -48,6 +48,10 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Changed
 
+- **Accelerated VM provisioning and startup control-plane orchestration (`src/mlgate_adapters/proxmox/client.py`, `src/mlgate_adapters/smb/client.py`, `src/mlgate_core/usecases/vms.py`)**:
+  - Switched `HttpxProxmoxHypervisor` task, QGA, and graceful-shutdown polling to adaptive backoff (`0.2s` initial interval doubling up to the configured cap), pooled per-node `httpx.AsyncClient` connections with `aclose()` cleanup and token-rotation refresh, and cached verified Proxmox PCI resource mappings per `(node, pci_address)` with automatic invalidate-and-retry self-healing on `PUT /config` errors.
+  - Batched `AsyncSshSmbGateway` POSIX/Samba account operations (`ensure_user`, `disable_user`, `enable_user`, `delete_user`) into single SSH round-trips while keeping Samba secrets strictly on `stdin`.
+  - Overlapped `ensure_smb_secret` with `hypervisor.create_vm` / `start_vm` and overlapped `rebuild_tailscale_acl` with `sync_prometheus_targets` in `request_vm`, `start_vm`, `shutdown_vm`, and `dispatch_queue` with settled rollback guarantees.
 - **Preserved `desktop` VM RDP/Sunshine passwords across VM restarts (`src/mlgate_core/ports.py`, `src/mlgate_core/usecases/vms.py`, `src/mlgate_core/render.py`, `src/mlgate_adapters/proxmox/client.py`, `provision/node_onboard/mlgate-desktop-init.sh`)**:
   - Added `reset_password: bool = False` to `Hypervisor.setup_desktop` / `HttpxProxmoxHypervisor.setup_desktop` and made `password` optional in `mlgate-desktop-init --json-stdin` so existing GNOME Remote Desktop (`grdctl`) and Sunshine credentials inside a VM are no longer overwritten on `/start`, `/restart`, or queued `start` dispatches.
   - Issued desktop passwords only on initial VM creation (`request_vm` and `create_queued` dispatch) and explicit `/desktop <vm>` re-issue; `/start` and `/restart` no longer send a password DM and render the unchanged connection details in their ephemeral replies.

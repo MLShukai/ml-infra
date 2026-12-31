@@ -146,3 +146,26 @@ class TestAsyncSshSmbGateway:
         with pytest.raises(ExternalServiceError, match="simulated remote failure"):
             await gateway.ensure_user("alice", 20001)
         assert not users_file.exists()
+
+    async def test_batches_ssh_commands_to_minimize_round_trips(self, tmp_path: Path):
+        runner = _FakeSshRunner()
+        users_file = tmp_path / "smb-users.json"
+        gateway = AsyncSshSmbGateway("192.168.250.3", users_file, runner=runner)
+
+        creds = await gateway.ensure_user("alice", 20001)
+        # 1 batched account/samba/dir command + 1 remote users.json sync
+        assert len(runner.calls) == 2
+        assert all(creds.secret not in cmd for cmd, _ in runner.calls)
+        assert runner.calls[0][1] == f"{creds.secret}\n{creds.secret}\n"
+
+        runner.calls.clear()
+        await gateway.disable_user("alice")
+        assert len(runner.calls) == 2
+
+        runner.calls.clear()
+        await gateway.enable_user("alice")
+        assert len(runner.calls) == 2
+
+        runner.calls.clear()
+        await gateway.delete_user("alice")
+        assert len(runner.calls) == 2

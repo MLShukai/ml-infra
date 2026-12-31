@@ -1,5 +1,6 @@
 """Tests for ``mlgate_core.usecases.vms``."""
 
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -3110,3 +3111,121 @@ class TestRestartVm:
         vm_after = registry.get_vm_by_id(req.vm.id)
         assert vm_after is not None
         assert vm_after.state == "stopped"
+
+
+class TestVmProvisioningConcurrency:
+    async def test_request_and_start_overlap_smb_with_hypervisor_and_post_sync(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # Verify ensure_smb_secret and create_vm overlap concurrently during request_vm
+        smb_entered = asyncio.Event()
+        create_entered = asyncio.Event()
+        orig_get_secret = smb.get_user_secret
+        orig_create_vm = hypervisor.create_vm
+
+        async def synced_get_secret(username: str) -> str | None:
+            smb_entered.set()
+            await asyncio.wait_for(create_entered.wait(), timeout=1.0)
+            return await orig_get_secret(username)
+
+        async def synced_create_vm(*args: object, **kwargs: object) -> None:
+            create_entered.set()
+            await asyncio.wait_for(smb_entered.wait(), timeout=1.0)
+            await orig_create_vm(*args, **kwargs)  # type: ignore[arg-type]
+
+        # Verify rebuild_tailscale_acl and sync_prometheus_targets overlap concurrently
+        acl_entered = asyncio.Event()
+        metrics_entered = asyncio.Event()
+        orig_sync_acl = tailscale.sync_acl
+        orig_sync_targets = metrics.sync_targets
+
+        async def synced_acl(*args: object, **kwargs: object) -> None:
+            acl_entered.set()
+            await asyncio.wait_for(metrics_entered.wait(), timeout=1.0)
+            await orig_sync_acl(*args, **kwargs)  # type: ignore[arg-type]
+
+        async def synced_targets(*args: object, **kwargs: object) -> None:
+            metrics_entered.set()
+            await asyncio.wait_for(acl_entered.wait(), timeout=1.0)
+            await orig_sync_targets(*args, **kwargs)  # type: ignore[arg-type]
+
+        smb.get_user_secret = synced_get_secret  # type: ignore[method-assign]
+        hypervisor.create_vm = synced_create_vm  # type: ignore[method-assign]
+        tailscale.sync_acl = synced_acl  # type: ignore[method-assign]
+        metrics.sync_targets = synced_targets  # type: ignore[method-assign]
+
+        res = await request_vm(
+            alice,
+            "4090-1",
+            name="parallel-req",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res.status == "running"
+        assert smb_entered.is_set() and create_entered.is_set()
+        assert acl_entered.is_set() and metrics_entered.is_set()
+
+        # Verify rollback waits for in-flight create_vm when ensure_smb_secret fails
+        create_finished = asyncio.Event()
+
+        async def failing_get_secret(_username: str) -> str | None:
+            raise RuntimeError("smb outage")
+
+        async def slow_create_vm(*args: object, **kwargs: object) -> None:
+            await asyncio.sleep(0.02)
+            await orig_create_vm(*args, **kwargs)  # type: ignore[arg-type]
+            create_finished.set()
+
+        smb.get_user_secret = failing_get_secret  # type: ignore[method-assign]
+        hypervisor.create_vm = slow_create_vm  # type: ignore[method-assign]
+        tailscale.sync_acl = orig_sync_acl  # type: ignore[method-assign]
+        metrics.sync_targets = orig_sync_targets  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError, match="smb outage"):
+            await request_vm(
+                alice,
+                "4090-1",
+                name="parallel-fail",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert create_finished.is_set()
+        assert any(
+            c[0] == "destroy_vm" and c[2]["vmid"] != res.vm.vmid
+            for c in hypervisor.calls
+        )

@@ -1,8 +1,11 @@
 """Tenant GPU VM lifecycle, scheduling, and FIFO queue dispatch use cases."""
 
+import asyncio
 import ipaddress
 from collections import Counter
+from collections.abc import Awaitable
 from datetime import timedelta
+from typing import TypeVar
 
 from mlgate_core.errors import (
     ConflictError,
@@ -94,6 +97,19 @@ from mlgate_core.validation import (
     parse_setting_seconds,
     resolve_setting,
 )
+
+_A = TypeVar("_A")
+_B = TypeVar("_B")
+
+
+async def _gather_pair(first: Awaitable[_A], second: Awaitable[_B]) -> tuple[_A, _B]:
+    """Run two coroutines concurrently, waiting for both to settle before raising."""
+    res_a, res_b = await asyncio.gather(first, second, return_exceptions=True)
+    if isinstance(res_a, BaseException):
+        raise res_a
+    if isinstance(res_b, BaseException):
+        raise res_b
+    return res_a, res_b
 
 
 def _ip_prefix_len(vm_subnet_cidr: str) -> int:
@@ -217,24 +233,26 @@ async def dispatch_queue(
             ssh_keys = [k.key for k in registry.list_ssh_keys(owner.id)]
             ip_cidr = f"{vm.ip}/{prefix_len}"
             try:
-                smb_secret = await ensure_smb_secret(smb, owner)
                 gpu_power_limits = resolve_gpu_power_limits(
                     action.node, machines_cfg.gpu_types, flavor
                 )
-                await hypervisor.create_vm(
-                    action.node,
-                    vmid=vmid,
-                    name=vm.name,
-                    template_vmid=template_vmid,
-                    flavor=flavor,
-                    image=vm.image,
-                    ip_cidr=ip_cidr,
-                    gateway=cfg.gateway_ip,
-                    username=owner.username,
-                    ssh_keys=ssh_keys,
-                    assigned_gpus=pci_plan.gpus,
-                    extra_pools=action.node.extra_pools,
-                    firewall_rules=firewall_rules,
+                smb_secret, _ = await _gather_pair(
+                    ensure_smb_secret(smb, owner),
+                    hypervisor.create_vm(
+                        action.node,
+                        vmid=vmid,
+                        name=vm.name,
+                        template_vmid=template_vmid,
+                        flavor=flavor,
+                        image=vm.image,
+                        ip_cidr=ip_cidr,
+                        gateway=cfg.gateway_ip,
+                        username=owner.username,
+                        ssh_keys=ssh_keys,
+                        assigned_gpus=pci_plan.gpus,
+                        extra_pools=action.node.extra_pools,
+                        firewall_rules=firewall_rules,
+                    ),
                 )
                 await hypervisor.configure_guest(
                     action.node,
@@ -297,16 +315,18 @@ async def dispatch_queue(
             assert vm.vmid is not None
             start_attempted = False
             try:
-                smb_secret = await ensure_smb_secret(smb, owner)
                 gpu_power_limits = resolve_gpu_power_limits(
                     action.node, machines_cfg.gpu_types, flavor
                 )
                 start_attempted = True
-                await hypervisor.start_vm(
-                    action.node,
-                    vmid=vm.vmid,
-                    flavor=flavor,
-                    assigned_gpus=pci_plan.gpus,
+                smb_secret, _ = await _gather_pair(
+                    ensure_smb_secret(smb, owner),
+                    hypervisor.start_vm(
+                        action.node,
+                        vmid=vm.vmid,
+                        flavor=flavor,
+                        assigned_gpus=pci_plan.gpus,
+                    ),
                 )
                 await hypervisor.configure_guest(
                     action.node,
@@ -402,8 +422,10 @@ async def dispatch_queue(
         )
 
     if dispatched:
-        await rebuild_tailscale_acl(registry, tailscale, cfg)
-        await sync_prometheus_targets(registry, metrics)
+        await _gather_pair(
+            rebuild_tailscale_acl(registry, tailscale, cfg),
+            sync_prometheus_targets(registry, metrics),
+        )
 
     return dispatched
 
@@ -531,24 +553,26 @@ async def request_vm(
 
         desktop_creds: DesktopCredentials | None = None
         try:
-            smb_secret = await ensure_smb_secret(smb, user)
             gpu_power_limits = resolve_gpu_power_limits(
                 node, machines_cfg.gpu_types, flavor
             )
-            await hypervisor.create_vm(
-                node,
-                vmid=vmid,
-                name=vm.name,
-                template_vmid=template_vmid,
-                flavor=flavor,
-                image=image,
-                ip_cidr=ip_cidr,
-                gateway=cfg.gateway_ip,
-                username=user.username,
-                ssh_keys=ssh_keys,
-                assigned_gpus=pci_plan.gpus,
-                extra_pools=node.extra_pools,
-                firewall_rules=firewall_rules,
+            smb_secret, _ = await _gather_pair(
+                ensure_smb_secret(smb, user),
+                hypervisor.create_vm(
+                    node,
+                    vmid=vmid,
+                    name=vm.name,
+                    template_vmid=template_vmid,
+                    flavor=flavor,
+                    image=image,
+                    ip_cidr=ip_cidr,
+                    gateway=cfg.gateway_ip,
+                    username=user.username,
+                    ssh_keys=ssh_keys,
+                    assigned_gpus=pci_plan.gpus,
+                    extra_pools=node.extra_pools,
+                    firewall_rules=firewall_rules,
+                ),
             )
             await hypervisor.configure_guest(
                 node,
@@ -577,8 +601,10 @@ async def request_vm(
             registry.delete_vm_record(vm.id)
             raise
 
-        await rebuild_tailscale_acl(registry, tailscale, cfg)
-        await sync_prometheus_targets(registry, metrics)
+        await _gather_pair(
+            rebuild_tailscale_acl(registry, tailscale, cfg),
+            sync_prometheus_targets(registry, metrics),
+        )
         record_vm_power_limit_target(registry, vm.id, gpu_power_limits)
 
         dm_blocked = False
@@ -756,10 +782,12 @@ async def shutdown_vm(
     if node is None:
         raise StateError(f"ノード '{vm.node}' が見つかりません")
 
-    await rebuild_tailscale_acl(
-        registry, tailscale, cfg, exclude_vm_ids=frozenset({vm.id})
+    await _gather_pair(
+        rebuild_tailscale_acl(
+            registry, tailscale, cfg, exclude_vm_ids=frozenset({vm.id})
+        ),
+        sync_prometheus_targets(registry, metrics, exclude_vm_ids=frozenset({vm.id})),
     )
-    await sync_prometheus_targets(registry, metrics, exclude_vm_ids=frozenset({vm.id}))
 
     timeout_raw, _ = resolve_setting(
         "shutdown.timeout", registry.list_settings(), node=node.name
@@ -1161,16 +1189,18 @@ async def start_vm(
         start_attempted = False
         desktop_creds: DesktopCredentials | None = None
         try:
-            smb_secret = await ensure_smb_secret(smb, user)
             gpu_power_limits = resolve_gpu_power_limits(
                 node, machines_cfg.gpu_types, flavor
             )
             start_attempted = True
-            await hypervisor.start_vm(
-                node,
-                vmid=vm.vmid,
-                flavor=flavor,
-                assigned_gpus=pci_plan.gpus,
+            smb_secret, _ = await _gather_pair(
+                ensure_smb_secret(smb, user),
+                hypervisor.start_vm(
+                    node,
+                    vmid=vm.vmid,
+                    flavor=flavor,
+                    assigned_gpus=pci_plan.gpus,
+                ),
             )
             await hypervisor.configure_guest(
                 node,
@@ -1215,8 +1245,10 @@ async def start_vm(
                 except Exception:
                     pass
             raise
-        await rebuild_tailscale_acl(registry, tailscale, cfg)
-        await sync_prometheus_targets(registry, metrics)
+        await _gather_pair(
+            rebuild_tailscale_acl(registry, tailscale, cfg),
+            sync_prometheus_targets(registry, metrics),
+        )
         record_vm_power_limit_target(registry, updated.id, gpu_power_limits)
         clear_vm_auto_restart_state(registry, updated.id)
 
