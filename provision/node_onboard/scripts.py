@@ -143,3 +143,36 @@ def render_nvidia_modprobe_conf() -> str:
         "# Managed by ml-gate: allow non-admin GPU profiling inside tenant VMs\n"
         "options nvidia NVreg_RestrictProfilingToAdminUsers=0\n"
     )
+
+
+def render_gdm_wait_config_dropin() -> str:
+    """Return systemd drop-in deferring first-boot GDM start until desktop-init runs."""
+    return (
+        "# Managed by ml-gate: skip unconfigured first-boot GDM start before desktop-init\n"
+        "[Unit]\n"
+        "ConditionPathExists=/etc/gdm3/mlgate-configured\n"
+    )
+
+
+def render_desktop_dconf_profile() -> str:
+    """Return system-wide dconf user profile referencing local overrides."""
+    return "user-db:user\nsystem-db:local\n"
+
+
+def render_desktop_dconf_defaults() -> str:
+    """Return dconf defaults disabling screen lock/blanking and mirroring primary RDP."""
+    return (
+        "[org/gnome/desktop/session]\n"
+        "idle-delay=uint32 0\n"
+        "\n"
+        "[org/gnome/desktop/screensaver]\n"
+        "lock-enabled=false\n"
+        "idle-activation-enabled=false\n"
+        "\n"
+        "[org/gnome/settings-daemon/plugins/power]\n"
+        "sleep-inactive-ac-type='nothing'\n"
+        "sleep-inactive-battery-type='nothing'\n"
+        "\n"
+        "[org/gnome/desktop/remote-desktop/rdp]\n"
+        "screen-share-mode='mirror-primary'\n"
+    )

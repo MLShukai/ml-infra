@@ -1253,43 +1253,66 @@ class TestExecutableGuestScripts:
             )
             assert proc_bad.returncode != 0
 
-        # Credential update blocks only update RDP/Sunshine credentials when PASSWORD is non-empty
-        grd_start = desk_content.index(
-            'run_as_user grdctl rdp set-tls-cert "$TLS_CERT"'
-        )
-        grd_end = desk_content.index(
-            'run_as_user systemctl --user restart "$GRD_USER_UNIT" >&2'
-        ) + len('run_as_user systemctl --user restart "$GRD_USER_UNIT" >&2')
-        grd_block = desk_content[grd_start:grd_end]
+        # Credential update helpers only update RDP/Sunshine credentials when PASSWORD is non-empty
+        grd_start = desk_content.index("configure_rdp_service() {")
+        grd_end = desk_content.index("\n}\n", grd_start) + len("\n}\n")
+        grd_fn = desk_content[grd_start:grd_end]
 
-        sun_end_marker = 'run_as_user systemctl --user restart "$SUNSHINE_UNIT" >&2'
-        sun_start = desk_content.index('chmod 0600 "$SUNSHINE_CONF"\n') + len(
-            'chmod 0600 "$SUNSHINE_CONF"\n'
-        )
-        sun_end = desk_content.index(sun_end_marker) + len(sun_end_marker)
-        sun_block = desk_content[sun_start:sun_end]
+        sun_start = desk_content.index("configure_sunshine_service() {")
+        sun_end = desk_content.index("\n}\n", sun_start) + len("\n}\n")
+        sun_fn = desk_content[sun_start:sun_end]
 
+        fake_user_bin = tmp_path / "fake_user_bin"
+        fake_user_bin.mkdir()
         call_log = tmp_path / "creds_calls.log"
+        for tool in ("grdctl", "sunshine", "systemctl", "gsettings"):
+            stub = fake_user_bin / tool
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                f'printf "%s %s\\n" {shlex.quote(tool)} "$*" >> "$CALL_LOG"\n'
+                'if [[ "$1" == "--user" && "$2" == "is-active" ]]; then\n'
+                '    [[ "${FAKE_ACTIVE:-0}" == "1" ]]\n'
+                "    exit $?\n"
+                "fi\n"
+                'if [[ "$1" == "--user" && "$2" == "is-enabled" ]]; then exit 1; fi\n',
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+
+        user_pass_file = tmp_path / "user-pass"
         creds_runner = tmp_path / "run_desk_creds.sh"
         creds_runner.write_text(
             "#!/usr/bin/env bash\nset -euo pipefail\n"
-            f"CALL_LOG={shlex.quote(str(call_log))}\n"
+            f"export CALL_LOG={shlex.quote(str(call_log))}\n"
+            f'export PATH="{fake_user_bin}:$PATH"\n'
             'USERNAME="alice"\n'
             'PASSWORD="${1:-}"\n'
+            'export FAKE_ACTIVE="${2:-0}"\n'
+            f"USER_PASS_FILE={shlex.quote(str(user_pass_file))}\n"
+            'printf "%s" "$PASSWORD" > "$USER_PASS_FILE"\n'
             'TLS_CERT="/tmp/rdp-tls.crt"\n'
             'TLS_KEY="/tmp/rdp-tls.key"\n'
             'GRD_USER_UNIT="gnome-remote-desktop.service"\n'
+            'GRD_HEADLESS_UNIT="gnome-remote-desktop-headless.service"\n'
             'SUNSHINE_UNIT="app-dev.lizardbyte.app.Sunshine.service"\n'
-            'run_as_user() { printf "%s\\n" "$*" >> "$CALL_LOG"; }\n'
-            f"{grd_block}\n"
-            f"{sun_block}\n",
+            "NEED_GDM_RESTART=0\n"
+            "KEYRING_CREATED=0\n"
+            "TLS_CREATED=0\n"
+            'SUNSHINE_CONF_BEFORE="same"\n'
+            'SUNSHINE_CONF_AFTER="same"\n'
+            'port_listening() { [[ "${FAKE_ACTIVE:-0}" == "1" ]]; }\n'
+            'run_as_user() { "$@"; }\n'
+            f"{grd_fn}\n"
+            f"{sun_fn}\n"
+            "configure_rdp_service\n"
+            "configure_sunshine_service\n",
             encoding="utf-8",
         )
 
-        # Preserve mode (empty PASSWORD): skips credential setters, still enables/restarts services
+        # Preserve mode (empty PASSWORD) when services are stopped: skips creds, enables & restarts
         call_log.write_text("", encoding="utf-8")
         proc_keep = subprocess.run(
-            [bash_bin, str(creds_runner), ""],
+            [bash_bin, str(creds_runner), "", "0"],
             capture_output=True,
             text=True,
             check=False,
@@ -1305,10 +1328,28 @@ class TestExecutableGuestScripts:
             in keep_lines
         )
 
-        # Reset mode (non-empty PASSWORD): applies both RDP and Sunshine credentials
+        # Preserve mode when already running and unchanged: skips redundant restarts
+        call_log.write_text("", encoding="utf-8")
+        proc_steady = subprocess.run(
+            [bash_bin, str(creds_runner), "", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_steady.returncode == 0, proc_steady.stderr
+        steady_lines = call_log.read_text(encoding="utf-8").splitlines()
+        assert not any(
+            "restart gnome-remote-desktop.service" in line for line in steady_lines
+        )
+        assert not any(
+            "restart app-dev.lizardbyte.app.Sunshine.service" in line
+            for line in steady_lines
+        )
+
+        # Reset mode (non-empty PASSWORD): applies both RDP and Sunshine credentials and restarts
         call_log.write_text("", encoding="utf-8")
         proc_set = subprocess.run(
-            [bash_bin, str(creds_runner), "new-secret-1234"],
+            [bash_bin, str(creds_runner), "new-secret-1234", "1"],
             capture_output=True,
             text=True,
             check=False,
@@ -1317,6 +1358,11 @@ class TestExecutableGuestScripts:
         set_lines = call_log.read_text(encoding="utf-8").splitlines()
         assert "grdctl rdp set-credentials alice new-secret-1234" in set_lines
         assert "sunshine --creds alice new-secret-1234" in set_lines
+        assert "systemctl --user restart gnome-remote-desktop.service" in set_lines
+        assert (
+            "systemctl --user restart app-dev.lizardbyte.app.Sunshine.service"
+            in set_lines
+        )
 
     def test_gpu_power_limit_script_detects_drift_tamper_zero_gpus_and_heterogeneous_models(
         self, tmp_path: Path
@@ -2434,6 +2480,95 @@ class TestExecutableGuestScripts:
         applied = sorted(line for line in pl_log.read_text().splitlines() if line)
         # GPUs 0 (180.0W) and 2 (180.5W within 1W tolerance) are skipped; only 1 and 3 are set
         assert applied == ["1:180", "3:180"]
+
+    def test_desktop_init_ensure_dconf_skips_update_when_unchanged(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+
+        desk_content = load_desktop_init_script()
+        fn_start = desk_content.index("ensure_desktop_dconf() {")
+        fn_end = desk_content.index("\n}\n", fn_start) + len("\n}\n")
+        dconf_fn = desk_content[fn_start:fn_end]
+
+        dconf_root = tmp_path / "dconf"
+        dconf_log = tmp_path / "dconf.log"
+        dconf_log.write_text("", encoding="utf-8")
+
+        runner = tmp_path / "run_dconf.sh"
+        runner.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"MLGATE_DCONF_ROOT={shlex.quote(str(dconf_root))}\n"
+            f'dconf() {{ printf "%s\\n" "$*" >> {shlex.quote(str(dconf_log))}; }}\n'
+            f"{dconf_fn}"
+            "ensure_desktop_dconf\n",
+            encoding="utf-8",
+        )
+
+        # First call writes profile & local DB and invokes `dconf update` once
+        p1 = subprocess.run(
+            [bash_bin, str(runner)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p1.returncode == 0, p1.stderr
+        assert (dconf_root / "profile" / "user").is_file()
+        assert (dconf_root / "db" / "local.d" / "00-mlgate-desktop").is_file()
+        assert dconf_log.read_text(encoding="utf-8").splitlines() == ["update"]
+
+        # Second call sees identical files and skips `dconf update`
+        p2 = subprocess.run(
+            [bash_bin, str(runner)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p2.returncode == 0, p2.stderr
+        assert dconf_log.read_text(encoding="utf-8").splitlines() == ["update"]
+
+    async def test_desktop_template_preconfigures_gdm_wait_dropin_dconf_and_setcap(
+        self,
+    ):
+        from provision.node_onboard.scripts import render_gdm_wait_config_dropin
+
+        dropin = render_gdm_wait_config_dropin()
+        assert "ConditionPathExists=/etc/gdm3/mlgate-configured" in dropin
+
+        commands: list[tuple[str, str | None]] = []
+
+        class _RecordingRunner:
+            async def run(
+                self, command: str, *, input_data: str | None = None
+            ) -> SshResult:
+                commands.append((command, input_data))
+                if command.startswith("qm config "):
+                    return SshResult(exit_status=1, stdout="", stderr="not found")
+                return SshResult(exit_status=0, stdout="", stderr="")
+
+        await ensure_templates(
+            _RecordingRunner(),
+            _sample_node_def(gpus={"rtx-4090": 1}),
+            _gpu_types(),
+        )
+        desktop_virt_cmds = [
+            cmd
+            for cmd, _ in commands
+            if cmd.startswith("virt-customize ") and "customize-9002.sh" in cmd
+        ]
+        assert len(desktop_virt_cmds) == 1
+        assert "10-mlgate-wait-config.conf" in desktop_virt_cmds[0]
+        assert "00-mlgate-desktop" in desktop_virt_cmds[0]
+
+        desktop_scripts = [
+            data
+            for cmd, data in commands
+            if "customize-9002.sh" in cmd and data is not None
+        ]
+        assert len(desktop_scripts) == 1
+        assert "dconf update" in desktop_scripts[0]
+        assert "setcap cap_sys_admin,cap_sys_nice+p" in desktop_scripts[0]
 
 
 class TestLvmThinLayout:
