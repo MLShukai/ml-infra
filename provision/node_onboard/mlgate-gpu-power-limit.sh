@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 mode = sys.argv[1]
@@ -352,6 +353,24 @@ def apply_limit(backend: str, gpu_idx: int, watts: int) -> str | None:
     return f"Unsupported backend: {backend}"
 
 
+def apply_limits_parallel(
+    backend: str, targets: list[tuple[int, int]]
+) -> dict[int, str | None]:
+    """Apply power limits across GPUs in parallel when multiple GPUs need updates."""
+    if not targets:
+        return {}
+    if len(targets) == 1:
+        gpu_idx, watts = targets[0]
+        return {gpu_idx: apply_limit(backend, gpu_idx, watts)}
+    max_workers = min(len(targets), 8)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            (gpu_idx, pool.submit(apply_limit, backend, gpu_idx, watts))
+            for gpu_idx, watts in targets
+        ]
+        return {gpu_idx: fut.result() for gpu_idx, fut in futures}
+
+
 if mode == "--apply":
     if not config_path.is_file():
         sys.exit(0)
@@ -365,10 +384,18 @@ if mode == "--apply":
         sys.exit(1)
     if backend == "nvidia":
         enable_nvidia_persistence()
-    errors: list[str] = []
-    for idx, name, _cur in gpus:
+    to_apply: list[tuple[int, str, int]] = []
+    for idx, name, current_w in gpus:
         target = resolve_target_watts(name, saved_limits)
-        err = apply_limit(backend, idx, target)
+        if current_w is not None and abs(current_w - float(target)) <= TOLERANCE_W:
+            continue
+        to_apply.append((idx, name, target))
+    apply_errors = apply_limits_parallel(
+        backend, [(idx, target) for idx, _name, target in to_apply]
+    )
+    errors: list[str] = []
+    for idx, name, _target in to_apply:
+        err = apply_errors.get(idx)
         if err is not None:
             errors.append(f"GPU {idx} ({name}): {err}")
     if errors:
@@ -400,19 +427,25 @@ if not gpus:
 if backend == "nvidia":
     enable_nvidia_persistence()
 
-pending: list[tuple[int, str, int, float | None, bool, str | None]] = []
-any_applied = False
+planned: list[tuple[int, str, int, float | None, bool]] = []
+to_reset: list[tuple[int, int]] = []
 for idx, name, current_w in gpus:
     target_w = resolve_target_watts(name, target_limits)
     matches_target = (
         current_w is not None and abs(current_w - float(target_w)) <= TOLERANCE_W
     )
     changed = not matches_target
-    err_msg: str | None = None
     if changed:
-        err_msg = apply_limit(backend, idx, target_w)
-        if err_msg is None:
-            any_applied = True
+        to_reset.append((idx, target_w))
+    planned.append((idx, name, target_w, current_w, changed))
+
+reset_errors = apply_limits_parallel(backend, to_reset)
+pending: list[tuple[int, str, int, float | None, bool, str | None]] = []
+any_applied = False
+for idx, name, target_w, current_w, changed in planned:
+    err_msg = reset_errors.get(idx) if changed else None
+    if changed and err_msg is None:
+        any_applied = True
     pending.append((idx, name, target_w, current_w, changed, err_msg))
 
 verified_limits: dict[int, float | None] = {}

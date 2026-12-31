@@ -129,45 +129,83 @@ source "$TMP_ENV"
 rm -f "$TMP_ENV"
 
 # 1. Align user/group UID & GID (20000..59999)
+IDENTITY_CHANGED=0
 if ! getent group "$USERNAME" >/dev/null 2>&1; then
     groupadd -g "$TARGET_UID" "$USERNAME"
+    IDENTITY_CHANGED=1
 else
     cur_gid="$(getent group "$USERNAME" | cut -d: -f3)"
     if [[ "$cur_gid" != "$TARGET_UID" ]]; then
         groupmod -o -g "$TARGET_UID" "$USERNAME"
+        IDENTITY_CHANGED=1
     fi
 fi
 
 if ! id -u "$USERNAME" >/dev/null 2>&1; then
     useradd -m -u "$TARGET_UID" -g "$TARGET_UID" -s /bin/bash "$USERNAME"
+    IDENTITY_CHANGED=1
 else
     cur_uid="$(id -u "$USERNAME")"
     cur_ugid="$(id -g "$USERNAME")"
     if [[ "$cur_uid" != "$TARGET_UID" || "$cur_ugid" != "$TARGET_UID" ]]; then
         usermod -o -u "$TARGET_UID" -g "$TARGET_UID" "$USERNAME"
+        IDENTITY_CHANGED=1
     fi
 fi
 
 HOME_DIR="/home/${USERNAME}"
-mkdir -p "$HOME_DIR"
-chown "${TARGET_UID}:${TARGET_UID}" "$HOME_DIR"
-find "$HOME_DIR" -xdev -not -uid "$TARGET_UID" -exec chown -h "${TARGET_UID}:${TARGET_UID}" {} + 2>/dev/null || true
+TARGET_GID="$TARGET_UID"
+
+sync_home_ownership() {
+    local target_gid="${TARGET_GID:-$TARGET_UID}"
+    local need_chown="$IDENTITY_CHANGED"
+    if [[ ! -d "$HOME_DIR" ]]; then
+        mkdir -p "$HOME_DIR"
+        need_chown=1
+    else
+        local cur_owner
+        cur_owner="$(stat -c '%u:%g' "$HOME_DIR" 2>/dev/null || true)"
+        if [[ "$cur_owner" != "${TARGET_UID}:${target_gid}" ]]; then
+            need_chown=1
+        fi
+    fi
+    if [[ "$need_chown" == "1" ]]; then
+        chown "${TARGET_UID}:${target_gid}" "$HOME_DIR"
+        find "$HOME_DIR" -xdev -not -uid "$TARGET_UID" -exec chown -h "${TARGET_UID}:${target_gid}" {} + 2>/dev/null || true
+    fi
+}
+
+sync_home_ownership
 
 # 2. Configure passwordless sudo
-SUDOERS_TMP="$(mktemp /etc/sudoers.d/.90-mlgate-user.XXXXXX)"
-printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$USERNAME" > "$SUDOERS_TMP"
-chmod 0440 "$SUDOERS_TMP"
-if command -v visudo >/dev/null 2>&1; then
-    visudo -cf "$SUDOERS_TMP" >/dev/null
+SUDOERS_PATH="/etc/sudoers.d/90-mlgate-user"
+DESIRED_SUDOERS="${USERNAME} ALL=(ALL) NOPASSWD: ALL"
+if [[ ! -f "$SUDOERS_PATH" ]] \
+    || [[ "$(cat "$SUDOERS_PATH" 2>/dev/null || true)" != "$DESIRED_SUDOERS" ]] \
+    || [[ "$(stat -c '%a' "$SUDOERS_PATH" 2>/dev/null || true)" != "440" ]]; then
+    SUDOERS_TMP="$(mktemp /etc/sudoers.d/.90-mlgate-user.XXXXXX)"
+    printf '%s\n' "$DESIRED_SUDOERS" > "$SUDOERS_TMP"
+    chmod 0440 "$SUDOERS_TMP"
+    if command -v visudo >/dev/null 2>&1; then
+        visudo -cf "$SUDOERS_TMP" >/dev/null
+    fi
+    mv -f "$SUDOERS_TMP" "$SUDOERS_PATH"
 fi
-mv -f "$SUDOERS_TMP" /etc/sudoers.d/90-mlgate-user
 
 # 3. Supplementary groups for GPU/Docker workloads
+USER_GROUPS=" $(id -Gn "$USERNAME" 2>/dev/null || true) "
+MISSING_GROUPS=()
 for grp in docker render video; do
-    if getent group "$grp" >/dev/null 2>&1; then
-        usermod -aG "$grp" "$USERNAME"
+    if getent group "$grp" >/dev/null 2>&1 && [[ "$USER_GROUPS" != *" $grp "* ]]; then
+        MISSING_GROUPS+=("$grp")
     fi
 done
+if [[ "${#MISSING_GROUPS[@]}" -gt 0 ]]; then
+    OLD_IFS="$IFS"
+    IFS=,
+    usermod -aG "${MISSING_GROUPS[*]}" "$USERNAME"
+    IFS="$OLD_IFS"
+fi
 
 # 4. Regenerate machine-id and SSH host keys after /clone -> first /start
 if [[ "$REGENERATE_IDENTITY" == "1" ]]; then
@@ -190,17 +228,25 @@ if [[ "$HAS_GPU_POWER_LIMITS" == "1" ]]; then
     /usr/local/sbin/mlgate-gpu-power-limit --apply
 fi
 
+FSTAB_CHANGED=0
 upsert_fstab() {
     local mountpoint="$1"
     local entry="$2"
+    local fstab_path="${MLGATE_FSTAB_PATH:-/etc/fstab}"
+    if [[ -f "$fstab_path" ]] && grep -Fxq "$entry" "$fstab_path"; then
+        return 0
+    fi
+    local fstab_dir
+    fstab_dir="$(dirname "$fstab_path")"
     local tmp_fstab
-    tmp_fstab="$(mktemp /etc/.fstab.XXXXXX)"
-    python3 - "$mountpoint" "$entry" /etc/fstab "$tmp_fstab" <<'PYEOF'
+    tmp_fstab="$(mktemp "${fstab_dir}/.fstab.XXXXXX")"
+    python3 - "$mountpoint" "$entry" "$fstab_path" "$tmp_fstab" <<'PYEOF'
 import sys
 from pathlib import Path
 
 mountpoint, entry, src_path, dst_path = sys.argv[1:5]
-lines = Path(src_path).read_text(encoding="utf-8").splitlines()
+src = Path(src_path)
+lines = src.read_text(encoding="utf-8").splitlines() if src.is_file() else []
 kept = []
 for line in lines:
     stripped = line.strip()
@@ -213,7 +259,8 @@ kept.append(entry)
 Path(dst_path).write_text("\n".join(kept) + "\n", encoding="utf-8")
 PYEOF
     chmod 0644 "$tmp_fstab"
-    mv -f "$tmp_fstab" /etc/fstab
+    mv -f "$tmp_fstab" "$fstab_path"
+    FSTAB_CHANGED=1
 }
 
 find_scsi_disk() {
@@ -280,7 +327,9 @@ if [[ "$HAS_SMB_SECRET" == "1" && -n "$SMB_IP" ]]; then
         fi
         upsert_fstab "$mnt" "//${SMB_IP}/${share} ${mnt} cifs credentials=/root/.nas-credentials,uid=${TARGET_UID},gid=${TARGET_UID}${cifs_nls},_netdev,nofail,x-systemd.automount 0 0"
     done
-    systemctl daemon-reload || true
+    if [[ "$FSTAB_CHANGED" == "1" ]]; then
+        systemctl daemon-reload || true
+    fi
     for share in nas datasets; do
         mnt="${HOME_DIR}/${share}"
         for _ in 1 2 3; do

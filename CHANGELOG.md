@@ -48,6 +48,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Changed
 
+- **Accelerated guest VM initialization and GPU power-limit enforcement (`provision/node_onboard/mlgate-guest-init.sh`, `provision/node_onboard/mlgate-gpu-power-limit.sh`)**:
+  - Updated `mlgate-guest-init.sh` to skip recursive `find "$HOME_DIR"` ownership scans on restarts when UID/GID and home ownership already match, skip unchanged `/etc/sudoers.d/90-mlgate-user` writes and `visudo` checks, batch missing supplementary group additions into a single `usermod`, and skip unchanged `/etc/fstab` rewrites and `systemctl daemon-reload`.
+  - Updated `mlgate-gpu-power-limit.sh` to skip per-GPU power-limit writes during `--apply` when a GPU is already within tolerance, and to apply power limits across multiple GPUs in parallel via `ThreadPoolExecutor`.
 - **Accelerated VM provisioning and startup control-plane orchestration (`src/mlgate_adapters/proxmox/client.py`, `src/mlgate_adapters/smb/client.py`, `src/mlgate_core/usecases/vms.py`)**:
   - Switched `HttpxProxmoxHypervisor` task, QGA, and graceful-shutdown polling to adaptive backoff (`0.2s` initial interval doubling up to the configured cap), pooled per-node `httpx.AsyncClient` connections with `aclose()` cleanup and token-rotation refresh, and cached verified Proxmox PCI resource mappings per `(node, pci_address)` with automatic invalidate-and-retry self-healing on `PUT /config` errors.
   - Batched `AsyncSshSmbGateway` POSIX/Samba account operations (`ensure_user`, `disable_user`, `enable_user`, `delete_user`) into single SSH round-trips while keeping Samba secrets strictly on `stdin`.
