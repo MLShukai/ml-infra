@@ -29,6 +29,7 @@ from provision.node_onboard.scripts import (
     render_gpu_metrics_service,
     render_gpu_metrics_timer,
     render_gpu_power_limit_service,
+    render_guest_grub_boot_cfg,
     render_nvidia_modprobe_conf,
     render_sshd_dropin,
     render_virtual_display_service,
@@ -53,6 +54,8 @@ _DEBIAN_13_IMG_URL = f"{_DEBIAN_13_BASE_URL}/{_DEBIAN_13_IMG_FILENAME}"
 _DEBIAN_13_SHA512SUMS_URL = f"{_DEBIAN_13_BASE_URL}/SHA512SUMS"
 _BASE_IMG_PATH = f"/var/lib/vz/template/iso/{_DEBIAN_13_IMG_FILENAME}"
 _STAGE_DIR = "/var/lib/mlgate-templates"
+_MAX_VIRT_CUSTOMIZE_SMP = 8
+_DEFAULT_VIRT_CUSTOMIZE_SMP = 2
 
 _ZFS_BASE_ORIGIN_RE = re.compile(r"(?:^|/)base-(\d+)-disk-\d+(?:@|$)")
 _SHA512_HEX_RE = re.compile(r"^[0-9a-fA-F]{128}$")
@@ -225,16 +228,54 @@ def _is_matching_template(qm_config_stdout: str, spec: TemplateSpec) -> bool:
     return has_template and has_name
 
 
-def _render_customize_script(spec: TemplateSpec) -> str:
+def _render_desktop_layer_lines() -> list[str]:
+    """Return shell commands adding desktop GUI, RDP, and Sunshine layers."""
+    return [
+        "dpkg --add-architecture i386",
+        "apt-get update",
+        "apt-get install -y --no-install-recommends "
+        "gdm3 gnome-session gnome-shell nautilus gnome-terminal "
+        "gnome-remote-desktop gnome-keyring firefox-esr openssl "
+        "libcap2-bin dconf-cli libgl1:i386 "
+        "firmware-amd-graphics mesa-va-drivers mesa-vulkan-drivers",
+        'SUNSHINE_URL="$(curl -fsSL https://api.github.com/repos/LizardByte/Sunshine/releases/latest '
+        "| jq -r '.assets[] | select(.name | test(\"debian[-]?trixie[_-]amd64\\\\.deb$\")) | .browser_download_url' "
+        '| head -n 1)" '
+        '&& [ -n "$SUNSHINE_URL" ] '
+        '&& curl -fsSL -o /tmp/sunshine.deb "$SUNSHINE_URL" '
+        "&& apt-get install -y /tmp/sunshine.deb && rm -f /tmp/sunshine.deb",
+        'setcap cap_sys_admin,cap_sys_nice+p "$(readlink -f "$(command -v sunshine)")"',
+        "dconf update || true",
+        "systemctl enable mlgate-virtual-display.service mlgate-amdgpu-unbind.service",
+    ]
+
+
+def _render_customize_script(
+    spec: TemplateSpec, *, base_already_customized: bool = False
+) -> str:
     """Build inside-image customization shell script run via ``virt-customize``."""
+    cleanup_lines = [
+        "apt-get autoremove -y --purge",
+        "apt-get clean",
+        "cloud-init clean --logs || true",
+        "truncate -s 0 /etc/machine-id",
+        "rm -f /etc/ssh/ssh_host_*",
+    ]
+
+    if base_already_customized and spec.image == "desktop":
+        lines = [
+            "#!/bin/sh",
+            "set -eu",
+            "export DEBIAN_FRONTEND=noninteractive",
+            *_render_desktop_layer_lines(),
+            *cleanup_lines,
+        ]
+        return "\n".join(lines) + "\n"
+
     lines = [
         "#!/bin/sh",
         "set -eu",
         "export DEBIAN_FRONTEND=noninteractive",
-        "apt-get update",
-        "apt-get install -y qemu-guest-agent openssh-server cloud-init",
-        "systemctl enable qemu-guest-agent",
-        "systemctl enable ssh || systemctl enable sshd || true",
         "if [ -f /etc/apt/sources.list.d/debian.sources ]; then "
         "sed -i -E 's/^Components:.*$/Components: main contrib non-free non-free-firmware/' "
         "/etc/apt/sources.list.d/debian.sources; "
@@ -242,12 +283,13 @@ def _render_customize_script(spec: TemplateSpec) -> str:
         "sed -i -E 's/(trixie(-updates|-security)?[[:space:]]+)main.*$/\\1main contrib non-free non-free-firmware/' "
         "/etc/apt/sources.list; fi",
         "apt-get update",
-        'apt-get -y -o Dpkg::Options::="--force-confdef" '
-        '-o Dpkg::Options::="--force-confold" dist-upgrade',
         "apt-get install -y --no-install-recommends "
+        "qemu-guest-agent openssh-server cloud-init "
         "ca-certificates curl wget git git-lfs gnupg lsb-release "
         "tmux vim htop nvtop jq rsync unzip build-essential "
         "cifs-utils prometheus-node-exporter python3",
+        "systemctl enable qemu-guest-agent",
+        "systemctl enable ssh || systemctl enable sshd || true",
         "install -d -m 0755 /var/lib/prometheus/node-exporter",
         "curl -fsSL -o /tmp/uv-install.sh https://astral.sh/uv/install.sh "
         "&& env UV_INSTALL_DIR=/usr/local/bin sh /tmp/uv-install.sh "
@@ -259,21 +301,13 @@ def _render_customize_script(spec: TemplateSpec) -> str:
         'echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] '
         'https://download.docker.com/linux/debian trixie stable" '
         "> /etc/apt/sources.list.d/docker.list",
-        "apt-get update",
-        "apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin",
-        "systemctl enable docker prometheus-node-exporter mlgate-gpu-metrics.timer mlgate-gpu-power-limit.service",
     ]
     if spec.vendor == "nvidia":
         lines.extend(
             [
-                "apt-get install -y linux-headers-amd64 dkms",
                 "curl -fsSL -o /tmp/cuda-keyring.deb "
                 "https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb "
                 "&& dpkg -i /tmp/cuda-keyring.deb && rm -f /tmp/cuda-keyring.deb",
-                "apt-get update",
-                "apt-get install -y nvidia-open",
-                'for kver in /lib/modules/*; do [ -d "$kver/build" ] && dkms autoinstall -k "$(basename "$kver")" || true; done',
-                "systemctl enable nvidia-persistenced || true",
                 "curl -fsSL -o /tmp/nvctk.asc https://nvidia.github.io/libnvidia-container/gpgkey "
                 "&& gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg /tmp/nvctk.asc "
                 "&& rm -f /tmp/nvctk.asc",
@@ -281,8 +315,26 @@ def _render_customize_script(spec: TemplateSpec) -> str:
                 "&& sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' /tmp/nvctk.list "
                 "> /etc/apt/sources.list.d/nvidia-container-toolkit.list "
                 "&& rm -f /tmp/nvctk.list",
-                "apt-get update",
-                "apt-get install -y nvidia-container-toolkit",
+            ]
+        )
+    if spec.image == "desktop":
+        lines.append("dpkg --add-architecture i386")
+
+    lines.extend(
+        [
+            "apt-get update",
+            'apt-get -y -o Dpkg::Options::="--force-confdef" '
+            '-o Dpkg::Options::="--force-confold" dist-upgrade',
+            "apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin",
+            "systemctl enable docker prometheus-node-exporter mlgate-gpu-metrics.timer mlgate-gpu-power-limit.service",
+        ]
+    )
+    if spec.vendor == "nvidia":
+        lines.extend(
+            [
+                "apt-get install -y linux-headers-amd64 dkms nvidia-open nvidia-container-toolkit",
+                'for kver in /lib/modules/*; do [ -d "$kver/build" ] && dkms autoinstall -k "$(basename "$kver")" || true; done',
+                "systemctl enable nvidia-persistenced || true",
                 "nvidia-ctk runtime configure --runtime=docker",
             ]
         )
@@ -294,36 +346,11 @@ def _render_customize_script(spec: TemplateSpec) -> str:
             ]
         )
     if spec.image == "desktop":
-        lines.extend(
-            [
-                "dpkg --add-architecture i386",
-                "apt-get update",
-                "apt-get install -y --no-install-recommends "
-                "gdm3 gnome-session gnome-shell nautilus gnome-terminal "
-                "gnome-remote-desktop gnome-keyring firefox-esr openssl "
-                "libcap2-bin dconf-cli libgl1:i386 "
-                "firmware-amd-graphics mesa-va-drivers mesa-vulkan-drivers",
-                'SUNSHINE_URL="$(curl -fsSL https://api.github.com/repos/LizardByte/Sunshine/releases/latest '
-                "| jq -r '.assets[] | select(.name | test(\"debian[-]?trixie[_-]amd64\\\\.deb$\")) | .browser_download_url' "
-                '| head -n 1)" '
-                '&& [ -n "$SUNSHINE_URL" ] '
-                '&& curl -fsSL -o /tmp/sunshine.deb "$SUNSHINE_URL" '
-                "&& apt-get install -y /tmp/sunshine.deb && rm -f /tmp/sunshine.deb",
-                'setcap cap_sys_admin,cap_sys_nice+p "$(readlink -f "$(command -v sunshine)")"',
-                "dconf update || true",
-                "systemctl enable mlgate-virtual-display.service mlgate-amdgpu-unbind.service",
-            ]
-        )
+        # i386 architecture and apt-get update were already applied above.
+        lines.extend(_render_desktop_layer_lines()[2:])
 
-    lines.extend(
-        [
-            "apt-get autoremove -y --purge",
-            "apt-get clean",
-            "cloud-init clean --logs || true",
-            "truncate -s 0 /etc/machine-id",
-            "rm -f /etc/ssh/ssh_host_*",
-        ]
-    )
+    lines.append("update-grub || true")
+    lines.extend(cleanup_lines)
     return "\n".join(lines) + "\n"
 
 
@@ -418,14 +445,37 @@ async def _stage_host_assets(runner: SshRunner) -> None:
         render_desktop_dconf_defaults(),
         mode="0644",
     )
+    await write_remote_file(
+        runner,
+        f"{_STAGE_DIR}/99-mlgate-boot.cfg",
+        render_guest_grub_boot_cfg(),
+        mode="0644",
+    )
 
 
-async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
+async def _detect_virt_customize_smp(runner: SshRunner) -> int:
+    """Detect host CPU count to speed up DKMS/dpkg inside ``virt-customize``."""
+    res = await runner.run("nproc")
+    if res.exit_status == 0:
+        raw = res.stdout.strip()
+        if raw.isdigit():
+            return max(1, min(int(raw), _MAX_VIRT_CUSTOMIZE_SMP))
+    return _DEFAULT_VIRT_CUSTOMIZE_SMP
+
+
+async def _build_single_template(
+    runner: SshRunner,
+    spec: TemplateSpec,
+    *,
+    smp: int = _DEFAULT_VIRT_CUSTOMIZE_SMP,
+    base_work_img: str | None = None,
+    preserve_work_img: bool = False,
+) -> str | None:
     vmid = spec.vmid
     cfg_res = await runner.run(f"qm config {vmid}")
     if cfg_res.exit_status == 0:
         if _is_matching_template(cfg_res.stdout, spec):
-            return
+            return None
         await runner.run(f"qm stop {vmid} || true")
         await run_checked(
             runner,
@@ -435,21 +485,34 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
 
     work_img = f"{_STAGE_DIR}/work-{vmid}.img"
     customize_script = f"{_STAGE_DIR}/customize-{vmid}.sh"
+    use_delta = base_work_img is not None and spec.image == "desktop"
     await write_remote_file(
-        runner, customize_script, _render_customize_script(spec), mode="0755"
-    )
-    await run_checked(
         runner,
-        (
-            f"qemu-img create -f qcow2 {shlex.quote(work_img)} 20G && "
-            f"virt-resize --expand /dev/sda1 {shlex.quote(_BASE_IMG_PATH)} "
-            f"{shlex.quote(work_img)}"
-        ),
-        error_context=f"Failed to resize base Debian 13 cloud image for {spec.name}",
+        customize_script,
+        _render_customize_script(spec, base_already_customized=use_delta),
+        mode="0755",
     )
+    if use_delta and base_work_img is not None:
+        await run_checked(
+            runner,
+            f"mv -f {shlex.quote(base_work_img)} {shlex.quote(work_img)}",
+            error_context=f"Failed to reuse default work image for {spec.name}",
+        )
+    else:
+        await run_checked(
+            runner,
+            (
+                f"qemu-img create -f qcow2 {shlex.quote(work_img)} 20G && "
+                f"virt-resize --expand /dev/sda1 {shlex.quote(_BASE_IMG_PATH)} "
+                f"{shlex.quote(work_img)}"
+            ),
+            error_context=f"Failed to resize base Debian 13 cloud image for {spec.name}",
+        )
 
     virt_cmd = [
         "virt-customize",
+        "--smp",
+        str(max(1, smp)),
         "--memsize",
         "4096",
         "-a",
@@ -470,6 +533,10 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
         f"{_STAGE_DIR}/99-mlgate-cloud.cfg:/etc/cloud/cloud.cfg.d",
         "--copy-in",
         f"{_STAGE_DIR}/99-mlgate-sshd.conf:/etc/ssh/sshd_config.d",
+        "--mkdir",
+        "/etc/default/grub.d",
+        "--copy-in",
+        f"{_STAGE_DIR}/99-mlgate-boot.cfg:/etc/default/grub.d",
     ]
     if spec.vendor == "nvidia":
         virt_cmd.extend(
@@ -505,8 +572,15 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
         )
     virt_cmd.extend(["--run", shlex.quote(customize_script)])
 
+    keep_work_img = False
     try:
-        _LOGGER.info("Template %d (%s): running virt-customize...", vmid, spec.name)
+        _LOGGER.info(
+            "Template %d (%s): running virt-customize (smp=%d%s)...",
+            vmid,
+            spec.name,
+            smp,
+            ", incremental" if use_delta else "",
+        )
         await run_with_heartbeat(
             run_checked(
                 runner,
@@ -556,10 +630,13 @@ async def _build_single_template(runner: SshRunner, spec: TemplateSpec) -> None:
             error_context=f"qm template failed for {spec.name} ({vmid})",
         )
         _LOGGER.info("Template %d (%s): ready.", vmid, spec.name)
+        keep_work_img = preserve_work_img
+        return work_img if keep_work_img else None
     finally:
-        await runner.run(
-            f"rm -f {shlex.quote(work_img)} {shlex.quote(customize_script)}"
-        )
+        cleanup_paths = [shlex.quote(customize_script)]
+        if not keep_work_img:
+            cleanup_paths.append(shlex.quote(work_img))
+        await runner.run(f"rm -f {' '.join(cleanup_paths)}")
 
 
 async def _ensure_libguestfs(runner: SshRunner) -> None:
@@ -679,16 +756,38 @@ async def ensure_templates(
     await _ensure_base_image(runner, refresh=False)
     _LOGGER.info("Staging guest-init assets on Proxmox host...")
     await _stage_host_assets(runner)
+    smp = await _detect_virt_customize_smp(runner)
 
-    for idx, spec in enumerate(missing_specs, start=1):
-        _LOGGER.info(
-            "Building template %d/%d: %d (%s)...",
-            idx,
-            len(missing_specs),
-            spec.vmid,
-            spec.name,
-        )
-        await _build_single_template(runner, spec)
+    desktop_vendors = {s.vendor for s in missing_specs if s.image == "desktop"}
+    preserved_bases: dict[GpuVendor, str] = {}
+    try:
+        for idx, spec in enumerate(missing_specs, start=1):
+            _LOGGER.info(
+                "Building template %d/%d: %d (%s)...",
+                idx,
+                len(missing_specs),
+                spec.vmid,
+                spec.name,
+            )
+            base_img = (
+                preserved_bases.pop(spec.vendor, None)
+                if spec.image == "desktop"
+                else None
+            )
+            preserved = await _build_single_template(
+                runner,
+                spec,
+                smp=smp,
+                base_work_img=base_img,
+                preserve_work_img=(
+                    spec.image == "default" and spec.vendor in desktop_vendors
+                ),
+            )
+            if preserved is not None:
+                preserved_bases[spec.vendor] = preserved
+    finally:
+        for leftover in preserved_bases.values():
+            await runner.run(f"rm -f {shlex.quote(leftover)}")
 
     return specs
 
@@ -796,10 +895,13 @@ async def rebuild_templates(
     await _ensure_base_image(runner, refresh=True)
     _LOGGER.info("Staging guest-init assets on Proxmox host...")
     await _stage_host_assets(runner)
+    smp = await _detect_virt_customize_smp(runner)
 
     created_vmids: list[int] = []
     built_infos: list[BuiltTemplateInfo] = []
     new_active: dict[str, int] = {}
+    desktop_vendors = {s.vendor for s in planned if s.image == "desktop"}
+    preserved_bases: dict[GpuVendor, str] = {}
     try:
         for idx, build_spec in enumerate(planned, start=1):
             _LOGGER.info(
@@ -810,7 +912,23 @@ async def rebuild_templates(
                 build_spec.name,
             )
             created_vmids.append(build_spec.vmid)
-            await _build_single_template(runner, build_spec)
+            base_img = (
+                preserved_bases.pop(build_spec.vendor, None)
+                if build_spec.image == "desktop"
+                else None
+            )
+            preserved = await _build_single_template(
+                runner,
+                build_spec,
+                smp=smp,
+                base_work_img=base_img,
+                preserve_work_img=(
+                    build_spec.image == "default"
+                    and build_spec.vendor in desktop_vendors
+                ),
+            )
+            if preserved is not None:
+                preserved_bases[build_spec.vendor] = preserved
             new_active[template_slot_key(build_spec)] = build_spec.vmid
             built_infos.append(
                 BuiltTemplateInfo(
@@ -827,6 +945,9 @@ async def rebuild_templates(
                 f"qm destroy {stale_vmid} --purge 1 --destroy-unreferenced-disks 1 >/dev/null 2>&1 || true"
             )
         raise
+    finally:
+        for leftover in preserved_bases.values():
+            await runner.run(f"rm -f {shlex.quote(leftover)}")
 
     return TemplateRebuildOutcome(
         revision=revision,

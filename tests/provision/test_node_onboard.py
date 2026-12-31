@@ -2570,6 +2570,113 @@ class TestExecutableGuestScripts:
         assert "dconf update" in desktop_scripts[0]
         assert "setcap cap_sys_admin,cap_sys_nice+p" in desktop_scripts[0]
 
+    async def test_template_build_uses_smp_reuses_default_image_for_desktop_and_tunes_guest_boot(
+        self, tmp_path: Path
+    ):
+        from provision.node_onboard.scripts import (
+            render_cloud_init_disable_default_user,
+            render_guest_grub_boot_cfg,
+        )
+
+        cloud_cfg = render_cloud_init_disable_default_user()
+        assert "NoCloud" in cloud_cfg
+        assert "ConfigDrive" in cloud_cfg
+
+        grub_cfg = render_guest_grub_boot_cfg()
+        assert "GRUB_TIMEOUT=0" in grub_cfg
+        assert "GRUB_RECORDFAIL_TIMEOUT=0" in grub_cfg
+
+        sh_bin = shutil.which("sh")
+        assert sh_bin is not None
+
+        commands: list[tuple[str, str | None]] = []
+
+        class _RecordingRunner:
+            def __init__(self, *, existing_default: bool = False) -> None:
+                self._existing_default = existing_default
+
+            async def run(
+                self, command: str, *, input_data: str | None = None
+            ) -> SshResult:
+                commands.append((command, input_data))
+                if command == "nproc":
+                    return SshResult(exit_status=0, stdout="32\n", stderr="")
+                if command == "qm config 9001" and self._existing_default:
+                    return SshResult(
+                        exit_status=0,
+                        stdout="name: tpl-debian-default-nvidia\ntemplate: 1\n",
+                        stderr="",
+                    )
+                if command.startswith("qm config "):
+                    return SshResult(exit_status=1, stdout="", stderr="not found")
+                return SshResult(exit_status=0, stdout="", stderr="")
+
+        # 1. Both default (9001) and desktop (9002) missing -> 1 virt-resize, incremental desktop build
+        await ensure_templates(
+            _RecordingRunner(existing_default=False),
+            _sample_node_def(gpus={"rtx-4090": 1}),
+            _gpu_types(),
+        )
+        virt_cmds = [cmd for cmd, _ in commands if cmd.startswith("virt-customize ")]
+        assert len(virt_cmds) == 2
+        assert all("--smp 8" in cmd for cmd in virt_cmds)
+        assert all("99-mlgate-boot.cfg" in cmd for cmd in virt_cmds)
+
+        resize_cmds = [cmd for cmd, _ in commands if "virt-resize " in cmd]
+        assert len(resize_cmds) == 1
+        assert any(
+            "work-9001.img" in cmd and "work-9002.img" in cmd for cmd, _ in commands
+        )
+
+        default_script = next(
+            data
+            for cmd, data in commands
+            if "customize-9001.sh" in cmd and data is not None
+        )
+        desktop_delta_script = next(
+            data
+            for cmd, data in commands
+            if "customize-9002.sh" in cmd and data is not None
+        )
+        assert default_script.count("apt-get update") <= 2
+        assert "update-grub" in default_script
+        assert "nvidia-open" in default_script
+        assert "nvidia-open" not in desktop_delta_script
+        assert "docker-ce" not in desktop_delta_script
+        assert "gdm3" in desktop_delta_script
+        assert desktop_delta_script.count("apt-get update") == 1
+
+        for name, content in (
+            ("default.sh", default_script),
+            ("desktop-delta.sh", desktop_delta_script),
+        ):
+            p = tmp_path / name
+            p.write_text(content, encoding="utf-8")
+            syntax = subprocess.run(
+                [sh_bin, "-n", str(p)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert syntax.returncode == 0, f"{name}: {syntax.stderr}"
+
+        # 2. Only desktop (9002) missing -> falls back to full build with virt-resize
+        commands.clear()
+        await ensure_templates(
+            _RecordingRunner(existing_default=True),
+            _sample_node_def(gpus={"rtx-4090": 1}),
+            _gpu_types(),
+        )
+        assert sum(1 for cmd, _ in commands if "virt-resize " in cmd) == 1
+        desktop_full_script = next(
+            data
+            for cmd, data in commands
+            if "customize-9002.sh" in cmd and data is not None
+        )
+        assert "nvidia-open" in desktop_full_script
+        assert "gdm3" in desktop_full_script
+        assert desktop_full_script.count("apt-get update") <= 2
+
 
 class TestLvmThinLayout:
     @pytest.mark.parametrize(

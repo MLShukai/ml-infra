@@ -48,6 +48,9 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Changed
 
+- **Accelerated VM template builds and guest OS boot times (`provision/node_onboard/templates.py`, `provision/node_onboard/scripts.py`, `specs/03_vm_templates.md`)**:
+  - Configured guest templates with `GRUB_TIMEOUT=0` / `GRUB_RECORDFAIL_TIMEOUT=0` (`/etc/default/grub.d/99-mlgate-boot.cfg`) and restricted `cloud-init` to Proxmox datasources (`datasource_list: [ NoCloud, ConfigDrive, None ]`, disabling cloud metadata URL probes) to shorten every VM boot.
+  - Enabled host-adaptive multi-core `virt-customize --smp` (up to 8 vCPUs), reused the customized `default` work image as the base for same-vendor `desktop` template builds (avoiding duplicate `dist-upgrade`, Docker, and NVIDIA DKMS builds), and consolidated `apt-get update` passes from up to 6 down to 2.
 - **Accelerated `desktop` VM startup and GNOME/RDP/Sunshine initialization (`provision/node_onboard/mlgate-desktop-init.sh`, `provision/node_onboard/scripts.py`, `provision/node_onboard/templates.py`)**:
   - Deferred unconfigured first-boot GDM3 startup via `/etc/systemd/system/gdm3.service.d/10-mlgate-wait-config.conf` (`ConditionPathExists=/etc/gdm3/mlgate-configured`) and pre-applied `dconf` defaults and Sunshine `setcap` during `desktop` template builds, eliminating redundant double GDM3 starts on `/request`.
   - Batched user-session `gsettings`/`grdctl`/`systemctl --user` commands into consolidated `runuser` invocations, skipped unchanged `dconf update`, `loginctl enable-linger`, and steady-state `gnome-remote-desktop`/`Sunshine` restarts on `/start`/`/restart`, and reduced readiness poll intervals from `0.5s` to `0.2s`.

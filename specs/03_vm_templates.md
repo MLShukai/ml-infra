@@ -27,7 +27,8 @@
 ### 3.1 共通基盤（全テンプレート）
 
 - Debian 13（Trixie、x86_64）、CPU タイプ `host`（ホスト物理 CPU 命令セットのパススルー：SSE4.2 / AVX2 等を有効化）、マシンタイプ `q35`、ファームウェア `OVMF`（UEFI）、VirtIO SCSI + `discard=on`（TRIM 有効）
-- `cloud-init`、`qemu-guest-agent`、`openssh-server`（パスワード SSH ログイン無効・公開鍵認証のみ）
+- `cloud-init`（`datasource_list: [ NoCloud, ConfigDrive, None ]` に限定し不要なクラウドメタデータ探索を省略）、GRUB 待機 0 秒（`GRUB_TIMEOUT=0`）、`qemu-guest-agent`、`openssh-server`（パスワード SSH ログイン無効・公開鍵認証のみ）
+- ビルド効率化: `virt-customize --smp`（ホスト CPU 数に応じて最大 8 vCPU）と `default` 作業イメージからの `desktop` 差分ビルドを行い、外部リポジトリの `apt-get update` を統合する
 
 ### 3.2 `default` に入れる最小限のもの
 
