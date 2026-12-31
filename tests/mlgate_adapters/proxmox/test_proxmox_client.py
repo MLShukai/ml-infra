@@ -5,7 +5,7 @@ import json
 import stat
 import urllib.parse
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 
 import httpx
 import pytest
@@ -2294,3 +2294,182 @@ class TestHttpxProxmoxHypervisor:
         )
         with pytest.raises(ExternalServiceError, match="token"):
             await hv_no_tok.reboot_node(_sample_node())
+
+    async def test_adaptive_polling_starts_short_and_backs_off_to_cap(
+        self, tmp_path: Path
+    ):
+        sleeps: list[float] = []
+
+        async def record_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        task_polls = 0
+        qga_pings = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal task_polls, qga_pings
+            path = request.url.path.removeprefix("/api2/json")
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": _sample_pci_hardware()})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(200, json={"data": []})
+            if path.endswith("/clone"):
+                return httpx.Response(200, json={"data": "UPID:pve-test-a:clone"})
+            if "/tasks/" in path:
+                task_polls += 1
+                if task_polls < 5:
+                    return httpx.Response(200, json={"data": {"status": "running"}})
+                return httpx.Response(
+                    200, json={"data": {"status": "stopped", "exitstatus": "OK"}}
+                )
+            if path.endswith("/agent/ping"):
+                qga_pings += 1
+                if qga_pings < 5:
+                    return httpx.Response(500, json={"data": None})
+                return httpx.Response(200, json={"data": {}})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=record_sleep,
+            task_poll_interval_s=1.0,
+            qga_poll_interval_s=1.0,
+        )
+        try:
+            await hv.create_vm(
+                _sample_node(),
+                vmid=105,
+                name="alice-1",
+                template_vmid=9001,
+                flavor=_sample_flavor(),
+                image="default",
+                ip_cidr="192.168.249.10/22",
+                gateway="192.168.250.1",
+                username="alice",
+                ssh_keys=["ssh-ed25519 AAAA"],
+                assigned_gpus=[_sample_gpu(0)],
+                extra_pools={},
+                firewall_rules=[],
+            )
+        finally:
+            await hv.aclose()
+
+        # 4 sleeps for task polling + 4 sleeps for QGA polling: each backs off 0.2 -> 0.4 -> 0.8 -> 1.0
+        assert sleeps == [0.2, 0.4, 0.8, 1.0, 0.2, 0.4, 0.8, 1.0]
+
+    async def test_pci_mapping_cache_skips_redundant_probes_and_self_heals_on_config_error(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str]] = []
+        fail_next_config_put = False
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal fail_next_config_put
+            path = request.url.path.removeprefix("/api2/json")
+            calls.append((request.method, path))
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": _sample_pci_hardware()})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(200, json={"data": []})
+            if path.endswith("/status/current"):
+                return httpx.Response(200, json={"data": {"status": "stopped"}})
+            if request.method == "GET" and path.endswith("/config"):
+                return httpx.Response(200, json={"data": {}})
+            if request.method == "PUT" and path.endswith("/config"):
+                if fail_next_config_put:
+                    fail_next_config_put = False
+                    return httpx.Response(
+                        400,
+                        text="parameter verification failed: hostpci0 mapping does not exist",
+                    )
+                return httpx.Response(200, json={"data": None})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        node = _sample_node()
+        try:
+            # First call populates PCI mapping cache
+            await hv.start_vm(
+                node,
+                vmid=105,
+                flavor=_sample_flavor(),
+                assigned_gpus=[_sample_gpu(0)],
+            )
+            assert ("GET", "/nodes/pve-test-a/hardware/pci") in calls
+            assert ("GET", "/cluster/mapping/pci") in calls
+
+            # Second call hits cache and skips hardware/pci & cluster/mapping/pci
+            calls.clear()
+            await hv.start_vm(
+                node,
+                vmid=105,
+                flavor=_sample_flavor(),
+                assigned_gpus=[_sample_gpu(0)],
+            )
+            assert ("GET", "/nodes/pve-test-a/hardware/pci") not in calls
+            assert ("GET", "/cluster/mapping/pci") not in calls
+
+            # If Proxmox rejects cached mapping on PUT /config, invalidate cache, resync, and retry once
+            calls.clear()
+            fail_next_config_put = True
+            await hv.start_vm(
+                node,
+                vmid=105,
+                flavor=_sample_flavor(),
+                assigned_gpus=[_sample_gpu(0)],
+            )
+            assert ("GET", "/nodes/pve-test-a/hardware/pci") in calls
+            assert ("GET", "/cluster/mapping/pci") in calls
+            assert sum(1 for m, p in calls if m == "PUT" and p.endswith("/config")) == 2
+        finally:
+            await hv.aclose()
+
+    async def test_reuses_http_client_per_node_refreshes_on_token_change_and_closes_on_aclose(
+        self, tmp_path: Path
+    ):
+        auth_headers: list[str] = []
+        close_count = 0
+
+        class _CountingTransport(httpx.MockTransport):
+            @override
+            async def aclose(self) -> None:
+                nonlocal close_count
+                close_count += 1
+                await super().aclose()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            auth_headers.append(request.headers.get("Authorization", ""))
+            return httpx.Response(200, json={"data": {"status": "stopped"}})
+
+        store = _token_store(tmp_path)
+        hv = HttpxProxmoxHypervisor(
+            store,
+            transport=_CountingTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        node = _sample_node()
+
+        await hv.get_vm_status(node, vmid=105)
+        await hv.get_vm_status(node, vmid=105)
+        assert close_count == 0
+        assert auth_headers == [
+            "PVEAPIToken=mlgate@pve!api=test-secret-token",
+            "PVEAPIToken=mlgate@pve!api=test-secret-token",
+        ]
+
+        # Rotating the node token replaces and closes the stale client
+        store.set(
+            node.name,
+            PveNodeToken(token_id="mlgate@pve!api", secret="rotated-secret"),
+        )
+        await hv.get_vm_status(node, vmid=105)
+        assert close_count == 1
+        assert auth_headers[-1] == "PVEAPIToken=mlgate@pve!api=rotated-secret"
+
+        await hv.aclose()
+        assert close_count == 2

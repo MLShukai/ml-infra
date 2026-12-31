@@ -170,27 +170,26 @@ class AsyncSshSmbGateway:
             q_user = shlex.quote(validated_user)
             q_dir = shlex.quote(_user_home_dir(validated_user))
 
-            await self._run_checked(
-                f"getent group {q_user} >/dev/null 2>&1 "
-                f"|| groupadd -g {validated_uid} {q_user}"
-            )
-            await self._run_checked(
-                f"if id -u {q_user} >/dev/null 2>&1; then "
+            # Batch POSIX/Samba account setup into a single SSH round-trip while
+            # delivering the Samba password strictly over stdin to smbpasswd.
+            provision_cmd = (
+                f"(getent group {q_user} >/dev/null 2>&1 "
+                f"|| groupadd -g {validated_uid} {q_user}) </dev/null"
+                f" && (if id -u {q_user} >/dev/null 2>&1; then "
                 f"usermod -aG mlusers {q_user}; "
                 f"else "
                 f"useradd -M -u {validated_uid} -g {validated_uid} "
                 f"-G mlusers -s /usr/sbin/nologin {q_user}; "
-                f"fi"
-            )
-            await self._run_checked(
-                f"smbpasswd -s -a {q_user}",
-                input_data=f"{secret}\n{secret}\n",
-            )
-            await self._run_checked(f"smbpasswd -e {q_user}")
-            await self._run_checked(
-                f"mkdir -p {q_dir} "
+                f"fi) </dev/null"
+                f" && smbpasswd -s -a {q_user}"
+                f" && smbpasswd -e {q_user} </dev/null"
+                f" && (mkdir -p {q_dir} "
                 f"&& chown {validated_uid}:{validated_uid} {q_dir} "
-                f"&& chmod 0700 {q_dir}"
+                f"&& chmod 0700 {q_dir}) </dev/null"
+            )
+            await self._run_checked(
+                provision_cmd,
+                input_data=f"{secret}\n{secret}\n",
             )
 
             users[validated_user] = {
@@ -219,8 +218,7 @@ class AsyncSshSmbGateway:
         validated_user = _validate_username(username)
         q_user = shlex.quote(validated_user)
         async with self._lock:
-            await self._run_checked(f"smbpasswd -d {q_user}")
-            await self._run_checked(f"usermod -L {q_user}")
+            await self._run_checked(f"smbpasswd -d {q_user} && usermod -L {q_user}")
             users = self._load_users()
             if validated_user in users:
                 users[validated_user]["enabled"] = False
@@ -232,8 +230,7 @@ class AsyncSshSmbGateway:
         validated_user = _validate_username(username)
         q_user = shlex.quote(validated_user)
         async with self._lock:
-            await self._run_checked(f"usermod -U {q_user}")
-            await self._run_checked(f"smbpasswd -e {q_user}")
+            await self._run_checked(f"usermod -U {q_user} && smbpasswd -e {q_user}")
             users = self._load_users()
             if validated_user in users:
                 users[validated_user]["enabled"] = True
@@ -247,12 +244,10 @@ class AsyncSshSmbGateway:
         q_dir = shlex.quote(_user_home_dir(validated_user))
         async with self._lock:
             await self._run_checked(
-                f"! pdbedit -u {q_user} >/dev/null 2>&1 || smbpasswd -x {q_user}"
+                f"(! pdbedit -u {q_user} >/dev/null 2>&1 || smbpasswd -x {q_user})"
+                f" && (! id -u {q_user} >/dev/null 2>&1 || userdel {q_user})"
+                f" && rm -rf {q_dir}"
             )
-            await self._run_checked(
-                f"! id -u {q_user} >/dev/null 2>&1 || userdel {q_user}"
-            )
-            await self._run_checked(f"rm -rf {q_dir}")
             users = self._load_users()
             if users.pop(validated_user, None) is not None:
                 await self._sync_remote_users(users)

@@ -37,6 +37,7 @@ type ClientFactory = Callable[[Node, PveNodeToken], httpx.AsyncClient]
 type SleepFn = Callable[[float], Awaitable[None]]
 
 _HOSTPCI_KEY_RE = re.compile(r"^hostpci\d+$")
+_INITIAL_POLL_INTERVAL_S = 0.2
 _PCI_MAPPING_ID_UNSAFE_RE = re.compile(r"[^a-z0-9]+")
 _TRACKED_STORAGE_POOLS: frozenset[str] = frozenset({"local-zfs", "fast", "hdd"})
 _PCI_BRIDGE_CLASS_PREFIX = "0x0604"
@@ -280,6 +281,15 @@ class HttpxProxmoxHypervisor:
         self._transport = transport
         self._client_factory = client_factory
         self._sleep = sleep_fn
+        self._clients: dict[str, tuple[tuple[str, str, str], httpx.AsyncClient]] = {}
+        self._pci_mapping_cache: dict[tuple[str, str], str] = {}
+
+    async def aclose(self) -> None:
+        """Close all pooled per-node ``httpx.AsyncClient`` instances."""
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for _, client in clients:
+            await client.aclose()
 
     @asynccontextmanager
     async def _open_client(self, node: Node):
@@ -291,26 +301,42 @@ class HttpxProxmoxHypervisor:
 
         if self._client_factory is not None:
             client = self._client_factory(node, token)
-        else:
-            headers = {"Authorization": f"PVEAPIToken={token.token_id}={token.secret}"}
-            base_url = f"https://{node.ip}:8006/api2/json"
-            if self._transport is not None:
-                client = httpx.AsyncClient(
-                    base_url=base_url,
-                    headers=headers,
-                    timeout=self._timeout_s,
-                    transport=self._transport,
-                )
-            else:
-                client = httpx.AsyncClient(
-                    base_url=base_url,
-                    headers=headers,
-                    verify=self._verify_ssl,
-                    timeout=self._timeout_s,
-                )
+            async with client:
+                yield client
+            return
 
-        async with client:
-            yield client
+        base_url = f"https://{node.ip}:8006/api2/json"
+        cache_key = (base_url, token.token_id, token.secret)
+        existing = self._clients.get(node.name)
+        if (
+            existing is not None
+            and existing[0] == cache_key
+            and not existing[1].is_closed
+        ):
+            yield existing[1]
+            return
+
+        if existing is not None:
+            self._clients.pop(node.name, None)
+            await existing[1].aclose()
+
+        headers = {"Authorization": f"PVEAPIToken={token.token_id}={token.secret}"}
+        if self._transport is not None:
+            client = httpx.AsyncClient(
+                base_url=base_url,
+                headers=headers,
+                timeout=self._timeout_s,
+                transport=self._transport,
+            )
+        else:
+            client = httpx.AsyncClient(
+                base_url=base_url,
+                headers=headers,
+                verify=self._verify_ssl,
+                timeout=self._timeout_s,
+            )
+        self._clients[node.name] = (cache_key, client)
+        yield client
 
     async def _request_raw(
         self,
@@ -379,6 +405,7 @@ class HttpxProxmoxHypervisor:
         loop = asyncio.get_running_loop()
         start = loop.time()
         slept = 0.0
+        delay = min(_INITIAL_POLL_INTERVAL_S, self._task_poll_interval_s)
 
         while True:
             data = await self._request_data(client, "GET", path)
@@ -400,8 +427,9 @@ class HttpxProxmoxHypervisor:
                 raise ExternalServiceError(
                     f"Proxmox task {upid} timed out after {self._task_timeout_s}s"
                 )
-            await self._sleep(self._task_poll_interval_s)
-            slept += self._task_poll_interval_s
+            await self._sleep(delay)
+            slept += delay
+            delay = min(delay * 2.0, self._task_poll_interval_s)
 
     async def _wait_if_upid(
         self, client: httpx.AsyncClient, node_name: str, data: object
@@ -416,6 +444,7 @@ class HttpxProxmoxHypervisor:
         loop = asyncio.get_running_loop()
         start = loop.time()
         slept = 0.0
+        delay = min(_INITIAL_POLL_INTERVAL_S, self._qga_poll_interval_s)
 
         while True:
             try:
@@ -438,8 +467,9 @@ class HttpxProxmoxHypervisor:
                     f"QEMU Guest Agent ping timed out for VM {vmid} on {node_name}: "
                     f"{last_err}"
                 )
-            await self._sleep(self._qga_poll_interval_s)
-            slept += self._qga_poll_interval_s
+            await self._sleep(delay)
+            slept += delay
+            delay = min(delay * 2.0, self._qga_poll_interval_s)
 
     async def _qga_write_file(
         self,
@@ -497,6 +527,7 @@ class HttpxProxmoxHypervisor:
         loop = asyncio.get_running_loop()
         start = loop.time()
         slept = 0.0
+        delay = min(_INITIAL_POLL_INTERVAL_S, self._qga_poll_interval_s)
         status_path = f"/nodes/{node_name}/qemu/{vmid}/agent/exec-status"
 
         while True:
@@ -528,8 +559,9 @@ class HttpxProxmoxHypervisor:
                 raise ExternalServiceError(
                     f"QGA command '{command}' timed out on VM {vmid}"
                 )
-            await self._sleep(self._qga_poll_interval_s)
-            slept += self._qga_poll_interval_s
+            await self._sleep(delay)
+            slept += delay
+            delay = min(delay * 2.0, self._qga_poll_interval_s)
 
     async def _get_vm_config(
         self, client: httpx.AsyncClient, node_name: str, vmid: int
@@ -624,15 +656,25 @@ class HttpxProxmoxHypervisor:
         client: httpx.AsyncClient,
         node_name: str,
         assigned_gpus: Sequence[NodeGpuInfo],
-    ) -> dict[str, str]:
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[dict[str, str], bool]:
         """Ensure Proxmox PCI resource mappings exist for all ``assigned_gpus``.
 
         Proxmox VE 8+ restricts non-mapped ``hostpci*`` entries to interactive
         ``root@pam`` sessions; API tokens must reference ``/cluster/mapping/pci``
-        entries via ``mapping=<id>``.
+        entries via ``mapping=<id>``. Returns ``(mapping_ids, used_cache)``.
         """
         if not assigned_gpus:
-            return {}
+            return {}, False
+
+        norm_addrs = [_normalize_pci_addr(gpu.pci_address) for gpu in assigned_gpus]
+        if not force_refresh and all(
+            (node_name, addr) in self._pci_mapping_cache for addr in norm_addrs
+        ):
+            return {
+                addr: self._pci_mapping_cache[(node_name, addr)] for addr in norm_addrs
+            }, True
 
         pci_data = await self._request_data(
             client, "GET", f"/nodes/{node_name}/hardware/pci"
@@ -714,8 +756,49 @@ class HttpxProxmoxHypervisor:
                 )
                 existing_by_id[mapping_id] = [expected_fields]
             mapping_ids[norm_addr] = mapping_id
+            self._pci_mapping_cache[(node_name, norm_addr)] = mapping_id
 
-        return mapping_ids
+        return mapping_ids, False
+
+    async def _put_vm_config_with_pci_retry(
+        self,
+        client: httpx.AsyncClient,
+        node_name: str,
+        vmid: int,
+        cfg_body: dict[str, object],
+        assigned_gpus: Sequence[NodeGpuInfo],
+        *,
+        used_pci_cache: bool,
+    ) -> None:
+        try:
+            cfg_res = await self._request_data(
+                client,
+                "PUT",
+                f"/nodes/{node_name}/qemu/{vmid}/config",
+                json_body=cfg_body,
+            )
+            await self._wait_if_upid(client, node_name, cfg_res)
+        except ExternalServiceError:
+            if not used_pci_cache or not assigned_gpus:
+                raise
+            for gpu in assigned_gpus:
+                self._pci_mapping_cache.pop(
+                    (node_name, _normalize_pci_addr(gpu.pci_address)), None
+                )
+            refreshed_ids, _ = await self._ensure_pci_mappings(
+                client, node_name, assigned_gpus, force_refresh=True
+            )
+            retry_body = dict(cfg_body)
+            for idx, gpu in enumerate(assigned_gpus):
+                mapping_id = refreshed_ids[_normalize_pci_addr(gpu.pci_address)]
+                retry_body[f"hostpci{idx}"] = f"mapping={mapping_id},pcie=1"
+            cfg_res = await self._request_data(
+                client,
+                "PUT",
+                f"/nodes/{node_name}/qemu/{vmid}/config",
+                json_body=retry_body,
+            )
+            await self._wait_if_upid(client, node_name, cfg_res)
 
     async def create_vm(
         self,
@@ -737,7 +820,7 @@ class HttpxProxmoxHypervisor:
         """Create a Linked Clone VM, resize ``scsi0``, attach disks/GPUs/FW, and boot."""
         _ = image
         async with self._open_client(node) as client:
-            mapping_ids = await self._ensure_pci_mappings(
+            mapping_ids, used_pci_cache = await self._ensure_pci_mappings(
                 client, node.name, assigned_gpus
             )
 
@@ -771,13 +854,14 @@ class HttpxProxmoxHypervisor:
                 mapping_id = mapping_ids[_normalize_pci_addr(gpu.pci_address)]
                 cfg_body[f"hostpci{idx}"] = f"mapping={mapping_id},pcie=1"
 
-            cfg_res = await self._request_data(
+            await self._put_vm_config_with_pci_retry(
                 client,
-                "PUT",
-                f"/nodes/{node.name}/qemu/{vmid}/config",
-                json_body=cfg_body,
+                node.name,
+                vmid,
+                cfg_body,
+                assigned_gpus,
+                used_pci_cache=used_pci_cache,
             )
-            await self._wait_if_upid(client, node.name, cfg_res)
 
             await self._apply_firewall(client, node.name, vmid, firewall_rules)
 
@@ -810,7 +894,7 @@ class HttpxProxmoxHypervisor:
                     vmid,
                     timeout_s=self._destroy_shutdown_timeout_s,
                 )
-            mapping_ids = await self._ensure_pci_mappings(
+            mapping_ids, used_pci_cache = await self._ensure_pci_mappings(
                 client, node.name, assigned_gpus
             )
             current_cfg = await self._get_vm_config(client, node.name, vmid)
@@ -831,13 +915,14 @@ class HttpxProxmoxHypervisor:
             if stale_hostpci:
                 cfg_body["delete"] = ",".join(stale_hostpci)
 
-            cfg_res = await self._request_data(
+            await self._put_vm_config_with_pci_retry(
                 client,
-                "PUT",
-                f"/nodes/{node.name}/qemu/{vmid}/config",
-                json_body=cfg_body,
+                node.name,
+                vmid,
+                cfg_body,
+                assigned_gpus,
+                used_pci_cache=used_pci_cache,
             )
-            await self._wait_if_upid(client, node.name, cfg_res)
 
             start_res = await self._request_data(
                 client,
@@ -873,6 +958,7 @@ class HttpxProxmoxHypervisor:
             forced_needed = True
 
         if not forced_needed:
+            delay = min(_INITIAL_POLL_INTERVAL_S, self._task_poll_interval_s)
             while True:
                 cur = await self._get_vm_status_with_client(client, node_name, vmid)
                 if cur != "running":
@@ -881,8 +967,9 @@ class HttpxProxmoxHypervisor:
                 if elapsed >= timeout_s:
                     forced_needed = True
                     break
-                await self._sleep(self._task_poll_interval_s)
-                slept += self._task_poll_interval_s
+                await self._sleep(delay)
+                slept += delay
+                delay = min(delay * 2.0, self._task_poll_interval_s)
 
         if forced_needed:
             stop_res = await self._request_data(
