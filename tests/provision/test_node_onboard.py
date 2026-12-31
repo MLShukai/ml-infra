@@ -2222,6 +2222,213 @@ class TestExecutableGuestScripts:
         assert "未設定" in nas_line_3
         assert "未設定" in ds_line_3
 
+    def test_guest_init_upsert_fstab_skips_unchanged_and_tracks_changes(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+
+        guest_content = load_guest_init_script()
+        fn_start = guest_content.index("upsert_fstab() {")
+        fn_end = guest_content.index("\n}\n", fn_start) + len("\n}\n")
+        upsert_fn = guest_content[fn_start:fn_end]
+
+        fstab = tmp_path / "fstab"
+        fstab.write_text("# header\nUUID=root / ext4 defaults 0 1\n", encoding="utf-8")
+
+        runner = tmp_path / "run_fstab.sh"
+        runner.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            f"MLGATE_FSTAB_PATH={shlex.quote(str(fstab))}\n"
+            "FSTAB_CHANGED=0\n"
+            f"{upsert_fn}"
+            'upsert_fstab "$1" "$2"\n'
+            'printf "changed=%s\\n" "$FSTAB_CHANGED"\n',
+            encoding="utf-8",
+        )
+
+        # 1. Adding a new mount entry marks FSTAB_CHANGED=1
+        entry_v1 = "UUID=fast-1 /home/alice/fast ext4 defaults,nofail,discard 0 2"
+        p1 = subprocess.run(
+            [bash_bin, str(runner), "/home/alice/fast", entry_v1],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p1.returncode == 0, p1.stderr
+        assert p1.stdout.strip() == "changed=1"
+        assert entry_v1 in fstab.read_text(encoding="utf-8")
+        inode_after_first = fstab.stat().st_ino
+
+        # 2. Re-applying the identical entry skips rewrite (same inode, changed=0)
+        p2 = subprocess.run(
+            [bash_bin, str(runner), "/home/alice/fast", entry_v1],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p2.returncode == 0, p2.stderr
+        assert p2.stdout.strip() == "changed=0"
+        assert fstab.stat().st_ino == inode_after_first
+
+        # 3. Updating the same mountpoint with a new entry rewrites and marks changed=1
+        entry_v2 = "UUID=fast-2 /home/alice/fast ext4 defaults,nofail,discard 0 2"
+        p3 = subprocess.run(
+            [bash_bin, str(runner), "/home/alice/fast", entry_v2],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p3.returncode == 0, p3.stderr
+        assert p3.stdout.strip() == "changed=1"
+        final_text = fstab.read_text(encoding="utf-8")
+        assert entry_v1 not in final_text
+        assert entry_v2 in final_text
+
+    def test_guest_init_home_ownership_skips_find_when_already_aligned(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+
+        guest_content = load_guest_init_script()
+        fn_start = guest_content.index("sync_home_ownership() {")
+        fn_end = guest_content.index("\n}\n", fn_start) + len("\n}\n")
+        sync_fn = guest_content[fn_start:fn_end]
+
+        home_dir = tmp_path / "home" / "alice"
+        home_dir.mkdir(parents=True)
+        my_uid = os.getuid()
+        my_gid = os.getgid()
+        find_log = tmp_path / "find.log"
+
+        def _run_sync(
+            *, identity_changed: int, target_uid: int, target_gid: int
+        ) -> str:
+            find_log.write_text("", encoding="utf-8")
+            runner = tmp_path / "run_sync.sh"
+            runner.write_text(
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                f"HOME_DIR={shlex.quote(str(home_dir))}\n"
+                f"TARGET_UID={target_uid}\n"
+                f"TARGET_GID={target_gid}\n"
+                f"IDENTITY_CHANGED={identity_changed}\n"
+                "chown() { :; }\n"
+                f'find() {{ printf "%s\\n" "$*" >> {shlex.quote(str(find_log))}; }}\n'
+                f"{sync_fn}"
+                "sync_home_ownership\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [bash_bin, str(runner)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            return find_log.read_text(encoding="utf-8")
+
+        # Already aligned (no UID/GID change and home owner matches) -> skips find
+        assert _run_sync(identity_changed=0, target_uid=my_uid, target_gid=my_gid) == ""
+        # UID/GID changed on first boot -> runs find
+        assert (
+            _run_sync(identity_changed=1, target_uid=my_uid, target_gid=my_gid).strip()
+            != ""
+        )
+        # Home dir owner mismatch even when identity_changed=0 -> runs find
+        assert (
+            _run_sync(
+                identity_changed=0, target_uid=my_uid + 1, target_gid=my_gid
+            ).strip()
+            != ""
+        )
+
+    def test_gpu_power_limit_apply_skips_already_matching_gpus(self, tmp_path: Path):
+        bash_bin = shutil.which("bash")
+        python3_bin = shutil.which("python3")
+        assert bash_bin is not None and python3_bin is not None
+
+        script_path = tmp_path / "mlgate-gpu-power-limit"
+        script_path.write_text(load_gpu_power_limit_script(), encoding="utf-8")
+        script_path.chmod(0o755)
+
+        nv_bin = tmp_path / "nv_bin"
+        nv_bin.mkdir()
+        pl_log = tmp_path / "pl.log"
+        nv_state = tmp_path / "fake-nv.json"
+        nv_state.write_text(
+            json.dumps(
+                {
+                    "gpus": [
+                        {
+                            "index": 0,
+                            "name": "NVIDIA GeForce RTX 3070",
+                            "power_limit_w": 180.0,
+                        },
+                        {
+                            "index": 1,
+                            "name": "NVIDIA GeForce RTX 3070",
+                            "power_limit_w": 220.0,
+                        },
+                        {
+                            "index": 2,
+                            "name": "NVIDIA GeForce RTX 3070",
+                            "power_limit_w": 180.5,
+                        },
+                        {
+                            "index": 3,
+                            "name": "NVIDIA GeForce RTX 3070",
+                            "power_limit_w": 240.0,
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_nv = nv_bin / "nvidia-smi"
+        fake_nv.write_text(
+            f"#!{python3_bin}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "p = Path(os.environ['FAKE_NV_STATE'])\n"
+            "log = Path(os.environ['FAKE_PL_LOG'])\n"
+            "args = sys.argv[1:]\n"
+            "if '-pm' in args: sys.exit(0)\n"
+            "if '-pl' in args:\n"
+            "    idx = int(args[args.index('-i') + 1])\n"
+            "    pl = float(args[args.index('-pl') + 1])\n"
+            "    with log.open('a') as fh:\n"
+            "        fh.write(f'{idx}:{int(pl)}\\n')\n"
+            "    sys.exit(0)\n"
+            "data = json.loads(p.read_text())\n"
+            "for g in data['gpus']:\n"
+            "    print(f\"{g['index']}, {g['name']}, {g['power_limit_w']:.2f}\")\n",
+            encoding="utf-8",
+        )
+        fake_nv.chmod(0o755)
+
+        cfg_file = tmp_path / "power-limit.json"
+        cfg_file.write_text(json.dumps({"limits": {"rtx-3070": 180}}), encoding="utf-8")
+        pl_log.write_text("", encoding="utf-8")
+
+        proc = subprocess.run(
+            [bash_bin, str(script_path), "--apply"],
+            env={
+                **os.environ,
+                "PATH": f"{nv_bin}:/usr/bin:/bin",
+                "FAKE_NV_STATE": str(nv_state),
+                "FAKE_PL_LOG": str(pl_log),
+                "MLGATE_POWER_LIMIT_CONFIG": str(cfg_file),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        applied = sorted(line for line in pl_log.read_text().splitlines() if line)
+        # GPUs 0 (180.0W) and 2 (180.5W within 1W tolerance) are skipped; only 1 and 3 are set
+        assert applied == ["1:180", "3:180"]
+
 
 class TestLvmThinLayout:
     @pytest.mark.parametrize(
