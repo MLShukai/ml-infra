@@ -218,6 +218,12 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
   - Pass `--no-block` to `systemctl restart ml-gate.service` and accept `SIGTERM` exit codes (`-15` / `143`) so systemd terminating the cgroup during self-restart no longer triggers a rollback to the previous commit and marks the new commit in `last_failed_commit`.
   - Pass `--no-dev` to `uv sync --frozen` during self-update and rollback to match `install.sh`.
 
+- **Fixed `run_5m_tasks` deadlocking self-update when `machines.yaml` introduces a newer schema (`src/mlgate_core/usecases/periodic.py`, `src/mlgate_core/usecases/_common.py`, `src/mlgate_adapters/git/source.py`)**:
+
+  - Populate `branch`, `commit_subject`, and GitHub `ci_passed` in `LocalGitSource.fetch_and_check()` even when `machines.yaml` / `alerts/` parsing fails on the pulled commit.
+  - Allow `run_5m_tasks` to invoke `self_updater.check_and_update()` on a non-empty, CI-verified (`ci_passed=True`) commit even when the running older process cannot parse the new `machines.yaml`, suppressing spurious `git_sync_failed` alerts while restarting into the upgraded code (and still alerting if self-update is skipped, rolls back, or CI is unverified/failed).
+  - Decoupled the `git_sync_failed` notification deduplication key (`last_git_sync_failed_commit`) from `GitSelfUpdater`'s rollback skip key (`last_failed_commit`) so an earlier CI-pending `git_sync_failed` no longer prevents `GitSelfUpdater` from updating once CI passes.
+
 - **Use Proxmox PCI resource mappings for API-token GPU passthrough (`src/mlgate_adapters/proxmox/client.py`, `e2e/provision-cluster.sh`)**:
 
   - Automatically ensure per-GPU entries under `/cluster/mapping/pci` (`mlgate-gpu-<pci-addr>`) before `create_vm` and `start_vm` and attach GPUs via `hostpci<N>: mapping=<id>,pcie=1` instead of raw PCI addresses, fixing Proxmox VE 8/9 `500 only root can set 'hostpci0' config for non-mapped devices` errors under API token authentication without requiring node re-onboarding.

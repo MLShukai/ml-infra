@@ -74,8 +74,8 @@ from mlgate_core.types import (
 )
 from mlgate_core.usecases._common import (
     LAST_ALERTS_HASH_KEY,
-    LAST_FAILED_COMMIT_KEY,
     LAST_GIT_SHA_KEY,
+    LAST_GIT_SYNC_FAILED_COMMIT_KEY,
     LAST_UPDATED_COMMIT_KEY,
     clear_vm_auto_restart_state,
     clear_vm_firewall_state,
@@ -937,6 +937,68 @@ async def run_1m_tasks(
     )
 
 
+async def _maybe_run_self_update(
+    *,
+    commit_sha: str,
+    ci_passed: bool | None,
+    require_ci_passed: bool,
+    registry: Registry,
+    notifier: Notifier,
+    self_updater: SelfUpdater | None,
+    cfg: CoreConfig,
+) -> UpdateResult | None:
+    if self_updater is None or not commit_sha:
+        return None
+    if require_ci_passed:
+        if ci_passed is not True:
+            return None
+    elif ci_passed is False:
+        return None
+
+    last_updated = registry.get_bot_state(LAST_UPDATED_COMMIT_KEY)
+    if last_updated == commit_sha:
+        return None
+
+    active_nodes = registry.list_nodes(states=frozenset({"active"}))
+    update_res = await self_updater.check_and_update(
+        commit_sha=commit_sha,
+        active_nodes=active_nodes,
+    )
+    if not update_res.skipped:
+        registry.set_bot_state(LAST_UPDATED_COMMIT_KEY, commit_sha)
+        if not update_res.notified:
+            if update_res.rolled_back or update_res.error:
+                msg = render_self_update_failed(update_res.error, env_tag=cfg.env_tag)
+                await notifier.send(
+                    Notification(
+                        destination="channel:admin",
+                        kind="self_update_failed",
+                        message=msg,
+                    )
+                )
+                await notifier.send(
+                    Notification(
+                        destination="channel:alerts",
+                        kind="self_update_failed",
+                        message=msg,
+                    )
+                )
+            elif update_res.updated:
+                msg = render_self_updated(
+                    update_res.new_sha,
+                    old_sha=update_res.old_sha,
+                    env_tag=cfg.env_tag,
+                )
+                await notifier.send(
+                    Notification(
+                        destination="channel:admin",
+                        kind="self_updated",
+                        message=msg,
+                    )
+                )
+    return update_res
+
+
 async def run_5m_tasks(
     *,
     git_source: GitSource,
@@ -952,9 +1014,29 @@ async def run_5m_tasks(
     git_state = await asyncio.to_thread(git_source.fetch_and_check)
 
     if git_state.error:
-        last_failed = registry.get_bot_state(LAST_FAILED_COMMIT_KEY)
+        # When an older running process fails to parse a newer machines.yaml
+        # schema on a CI-verified commit, allow self-update to upgrade first.
+        update_res = await _maybe_run_self_update(
+            commit_sha=git_state.commit_sha,
+            ci_passed=git_state.ci_passed,
+            require_ci_passed=True,
+            registry=registry,
+            notifier=notifier,
+            self_updater=self_updater,
+            cfg=cfg,
+        )
+        if update_res is not None and update_res.updated:
+            return Periodic5mResult(
+                git_synced=False,
+                error=None,
+                self_update=update_res,
+            )
+
+        last_failed = registry.get_bot_state(LAST_GIT_SYNC_FAILED_COMMIT_KEY)
         if last_failed != git_state.commit_sha:
-            registry.set_bot_state(LAST_FAILED_COMMIT_KEY, git_state.commit_sha)
+            registry.set_bot_state(
+                LAST_GIT_SYNC_FAILED_COMMIT_KEY, git_state.commit_sha
+            )
             err_msg = render_node_sync_admin(
                 SyncMachinesResult(error=git_state.error),
                 env_tag=cfg.env_tag,
@@ -973,7 +1055,11 @@ async def run_5m_tasks(
                     message=err_msg,
                 )
             )
-        return Periodic5mResult(git_synced=False, error=git_state.error)
+        return Periodic5mResult(
+            git_synced=False,
+            error=git_state.error,
+            self_update=update_res,
+        )
 
     prev_sha = registry.get_bot_state(LAST_GIT_SHA_KEY)
     prev_alerts_hash = registry.get_bot_state(LAST_ALERTS_HASH_KEY)
@@ -1029,52 +1115,15 @@ async def run_5m_tasks(
             )
         )
 
-    update_res: UpdateResult | None = None
-    last_updated = registry.get_bot_state(LAST_UPDATED_COMMIT_KEY)
-    if (
-        self_updater is not None
-        and last_updated != git_state.commit_sha
-        and git_state.ci_passed is not False
-    ):
-        active_nodes = registry.list_nodes(states=frozenset({"active"}))
-        update_res = await self_updater.check_and_update(
-            commit_sha=git_state.commit_sha,
-            active_nodes=active_nodes,
-        )
-        if not update_res.skipped:
-            registry.set_bot_state(LAST_UPDATED_COMMIT_KEY, git_state.commit_sha)
-            if not update_res.notified:
-                if update_res.rolled_back or update_res.error:
-                    msg = render_self_update_failed(
-                        update_res.error, env_tag=cfg.env_tag
-                    )
-                    await notifier.send(
-                        Notification(
-                            destination="channel:admin",
-                            kind="self_update_failed",
-                            message=msg,
-                        )
-                    )
-                    await notifier.send(
-                        Notification(
-                            destination="channel:alerts",
-                            kind="self_update_failed",
-                            message=msg,
-                        )
-                    )
-                elif update_res.updated:
-                    msg = render_self_updated(
-                        update_res.new_sha,
-                        old_sha=update_res.old_sha,
-                        env_tag=cfg.env_tag,
-                    )
-                    await notifier.send(
-                        Notification(
-                            destination="channel:admin",
-                            kind="self_updated",
-                            message=msg,
-                        )
-                    )
+    update_res = await _maybe_run_self_update(
+        commit_sha=git_state.commit_sha,
+        ci_passed=git_state.ci_passed,
+        require_ci_passed=False,
+        registry=registry,
+        notifier=notifier,
+        self_updater=self_updater,
+        cfg=cfg,
+    )
 
     return Periodic5mResult(
         git_synced=git_synced,
