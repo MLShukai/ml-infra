@@ -118,6 +118,9 @@ def validate_node_inventory(
             continue
         group_type_counts = Counter(g.gpu_type for g in group_gpus)
         for flavor in candidate_flavors:
+            # CPU-only flavors attach no GPUs and never split an IOMMU group.
+            if not flavor.gpus:
+                continue
             # A flavor slice cannot safely split GPUs that share the same IOMMU group.
             if any(
                 flavor.gpus.get(gt, 0) < count

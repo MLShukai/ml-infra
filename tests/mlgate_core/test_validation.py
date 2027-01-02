@@ -264,6 +264,51 @@ class TestDurationsAndConfigSpecs:
         with pytest.raises(ValidationError):
             validate_config_value("unknown.key", "1")
 
+    def test_vm_resource_limit_config_specs_and_scopes(self, clock: FakeClock):
+        assert validate_config_value("vm.max_vcpus", "0") == "0"
+        assert validate_config_value("vm.max_vcpus", " 32 ") == "32"
+        assert validate_config_value("vm.max_ram_gb", "0") == "0"
+        assert validate_config_value("vm.max_ram_gb", "64") == "64"
+        for bad in ("-1", "abc", "1.5", ""):
+            with pytest.raises(ValidationError):
+                validate_config_value("vm.max_vcpus", bad)
+            with pytest.raises(ValidationError):
+                validate_config_value("vm.max_ram_gb", bad)
+
+        flavors = frozenset({"cpu-4", "4090-1"})
+        nodes = frozenset({"gpu-01"})
+        assert (
+            normalize_config_scope(
+                "flavor:cpu-4",
+                flavor_names=flavors,
+                node_names=nodes,
+                key="vm.max_vcpus",
+            )
+            == "flavor:cpu-4"
+        )
+        assert (
+            normalize_config_scope(
+                "node:gpu-01",
+                flavor_names=flavors,
+                node_names=nodes,
+                key="vm.max_ram_gb",
+            )
+            == "node:gpu-01"
+        )
+        now = clock.now()
+        settings = [
+            SettingRecord("vm.max_vcpus", "*", "32", None, now),
+            SettingRecord("vm.max_vcpus", "flavor:cpu-4", "16", None, now),
+            SettingRecord("vm.max_vcpus", "node:gpu-01", "24", None, now),
+        ]
+        assert resolve_setting(
+            "vm.max_vcpus", settings, node="gpu-01", flavor="cpu-4"
+        ) == ("24", "node:gpu-01")
+        assert resolve_setting(
+            "vm.max_vcpus", settings, node="gpu-02", flavor="cpu-4"
+        ) == ("16", "flavor:cpu-4")
+        assert resolve_setting("vm.max_ram_gb", settings) == ("0", "default")
+
 
 class TestConfigScopeAndPrecedence:
     def test_scope_normalization_and_allowed_scopes(self):

@@ -29,6 +29,7 @@ from mlgate_core.render import (
     render_add_keys_reply,
     render_admin_extra_pool_wiped,
     render_backup_failed_alert,
+    render_change_vm_reply,
     render_clone_vm_reply,
     render_config_list_reply,
     render_config_reset_reply,
@@ -58,6 +59,7 @@ from mlgate_core.render import (
 from mlgate_core.types import Actor, ButtonSpec, DiscordMessage, VmImage
 from mlgate_core.usecases import (
     add_keys,
+    change_vm,
     clone_vm,
     delete_user,
     desktop_control,
@@ -378,6 +380,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default="default",
     )
     req_p.add_argument("--name", default=None)
+    req_p.add_argument("--vcpus", type=int, default=None)
+    req_p.add_argument("--ram-gb", dest="ram_gb", type=int, default=None)
 
     shut_p = subparsers.add_parser("shutdown", parents=[gp], help="Stop a running VM.")
     shut_p.add_argument("vm")
@@ -386,6 +390,18 @@ def _build_parser() -> argparse.ArgumentParser:
     start_p.add_argument("vm")
     start_p.add_argument("--duration", default=None)
     start_p.add_argument("--flavor", default=None)
+    start_p.add_argument("--vcpus", type=int, default=None)
+    start_p.add_argument("--ram-gb", dest="ram_gb", type=int, default=None)
+
+    chg_p = subparsers.add_parser(
+        "change",
+        parents=[gp],
+        help="Change a VM's flavor and/or custom vCPU/RAM allocation.",
+    )
+    chg_p.add_argument("vm")
+    chg_p.add_argument("--flavor", default=None)
+    chg_p.add_argument("--vcpus", type=int, default=None)
+    chg_p.add_argument("--ram-gb", dest="ram_gb", type=int, default=None)
 
     restart_p = subparsers.add_parser(
         "restart",
@@ -739,6 +755,8 @@ async def _dispatch_async(
                 cast(str | None, args.duration),
                 cast(VmImage, args.image),
                 cast(str | None, args.name),
+                vcpus=cast(int | None, args.vcpus),
+                ram_gb=cast(int | None, args.ram_gb),
                 registry=container.registry,
                 hypervisor=container.hypervisor,
                 smb=container.smb,
@@ -777,6 +795,8 @@ async def _dispatch_async(
                 cast(str, args.vm),
                 cast(str | None, args.duration),
                 cast(str | None, args.flavor),
+                vcpus=cast(int | None, args.vcpus),
+                ram_gb=cast(int | None, args.ram_gb),
                 registry=container.registry,
                 hypervisor=container.hypervisor,
                 smb=container.smb,
@@ -788,6 +808,27 @@ async def _dispatch_async(
             )
         return start_res, _format_discord_message(
             render_start_vm_reply(start_res, env_tag=cfg.env_tag)
+        )
+
+    if cmd == "change":
+        async with container.mutation_lock:
+            chg_res = await change_vm(
+                actor,
+                cast(str, args.vm),
+                flavor_name=cast(str | None, args.flavor),
+                vcpus=cast(int | None, args.vcpus),
+                ram_gb=cast(int | None, args.ram_gb),
+                registry=container.registry,
+                hypervisor=container.hypervisor,
+                smb=container.smb,
+                tailscale=container.tailscale,
+                metrics=container.metrics,
+                notifier=container.notifier,
+                clock=container.clock,
+                config=cfg,
+            )
+        return chg_res, _format_discord_message(
+            render_change_vm_reply(chg_res, env_tag=cfg.env_tag)
         )
 
     if cmd == "restart":

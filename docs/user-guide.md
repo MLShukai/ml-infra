@@ -86,12 +86,14 @@ ______________________________________________________________________
 /request flavor:4060-1 duration:1d image:default
 ```
 
-| 引数       | 必須 | 内容                                                                                                                             |
-| ---------- | ---- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `flavor`   | 必須 | 確保する GPU 枠（例: `4060-1`, `5070ti-1`, `4090-1`, `4090-2`, `radeon-set`。各枠の合計 VRAM 量は `#status` / `/status` で確認） |
-| `duration` | 任意 | 利用期限（`m` / `h` / `d` / `w` 指定。現在の最小・既定・最大期間は **`/status config`** で確認）                                 |
-| `image`    | 任意 | `default`（*省略時*：CLI・Docker・`uv`）／ `desktop`（GUI・RDP・Sunshine）                                                       |
-| `name`     | 任意 | 任意の識別名（*省略時は `alice-1` のような自動連番*）                                                                            |
+| 引数       | 必須 | 内容                                                                                                                                         |
+| ---------- | ---- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `flavor`   | 必須 | 確保する枠（例: `4060-1`, `5070ti-1`, `3070-8`、GPU なしの `cpu-4` / `cpu-8` / `cpu-16`。各枠の合計 VRAM 量は `#status` / `/status` で確認） |
+| `duration` | 任意 | 利用期限（`m` / `h` / `d` / `w` 指定。現在の最小・既定・最大期間は **`/status config`** で確認）                                             |
+| `image`    | 任意 | `default`（*省略時*：CLI・Docker・`uv`）／ `desktop`（GUI・RDP・Sunshine。*GPU なし Flavor は `default` のみ*）                              |
+| `name`     | 任意 | 任意の識別名（*省略時は `alice-1` のような自動連番*）                                                                                        |
+| `vcpus`    | 任意 | カスタム vCPU 数（*省略時は Flavor 既定値。ノード上限および `/status config` の上限範囲内*）                                                 |
+| `ram_gb`   | 任意 | カスタムメモリ容量 GB（*省略時は Flavor 既定値。ノード上限および `/status config` の上限範囲内*）                                            |
 
 > *空きがあれば数十秒で起動し **固定 IP（`192.168.201.x`〜`203.x`）** が返ります。満杯時は **先着順（FIFO）** の予約（`create_queued`）となり、起動時に DM が届きます（1 人あたりの同時保有上限や利用期間などの現在設定は **`/status config`** または `#status` の **［現在の設定］** ボタンで確認できます）。*
 
@@ -169,7 +171,9 @@ stateDiagram-v2
 - **環境を残して GPU だけ返す（`/shutdown`）**:
   `/shutdown vm:alice-1` — ディスクと固定 IP を保ったまま停止します（期限切れ時も自動停止／1 時間前に DM 予告）。*`start_queued` 中に実行すると起動予約を取り消します。VM 内の `sudo poweroff` も 1 分以内に検知して解放されます。*
 - **続きから再開する（`/start`）**:
-  `/start vm:alice-1 duration:2d` — 停止中の VM を同じ固定 IP・ディスクで再開します（*マルチ GPU 機は `flavor:4090-4` のように枚数変更可。満杯時は起動予約*）。
+  `/start vm:alice-1 duration:2d` — 停止中の VM を同じ固定 IP・ディスクで再開します（*同一ノード内で `flavor:3070-4` / `flavor:cpu-8` や `vcpus` / `ram_gb` の変更可。満杯時は起動予約*）。
+- **Flavor や CPU / メモリ割り当てを変更する（`/change`）**:
+  `/change vm:alice-1 vcpus:16 ram_gb:26` や `/change vm:alice-1 flavor:cpu-8` — 停止中・予約中・稼働中いずれの VM でも割り当てを変更できます（*稼働中は固定 IP・期限を維持したまま再起動して反映し、余剰を解放すれば他ユーザーの予約も即時起動します。`flavor` のみ指定するとその Flavor の既定値にリセットされます*）。
 - **GPU と期限を保ったまま再起動する（`/restart`）**:
   `/restart vm:alice-1` — 稼働中の VM を Proxmox 側からクリーンに再起動します（*予約待ちに GPU 枠を奪われず、期限も維持されます。SSH 不能時やホスト側 VM 設定の反映にも利用できます*）。
 - **期限を延ばす（`/extend`）**:
@@ -343,17 +347,18 @@ ______________________________________________________________________
 
 ### コマンド早見表
 
-| コマンド                                          | 説明                                                               |
-| ------------------------------------------------- | ------------------------------------------------------------------ |
-| `/register`                                       | 初回登録・Tailscale メールアドレス変更                             |
-| `/status [mine \| config \| users \| <ノード名>]` | 全体・自分の VM と容量・現在設定・全ユーザー(*管理者*)・ノード詳細 |
-| `/request <flavor> [duration] [image] [name]`     | GPU VM の作成・起動（満杯時は予約）                                |
-| `/shutdown <vm>`                                  | VM 停止・GPU 解放（起動予約中なら予約取消）                        |
-| `/start <vm> [duration] [flavor]`                 | 停止中 VM の再開（満杯時は起動予約）                               |
-| `/restart <vm>`                                   | 稼働中 VM を GPU・期限を保持したまま Proxmox 側から再起動          |
-| `/extend <vm> <duration>`                         | 稼働中 VM の利用期限を延長                                         |
-| `/clone <source_vm> [new_name]`                   | 停止中 VM の `/` を複製して新 VM を作成                            |
-| `/rename <vm> <new_name>`                         | 自分の VM の名称を変更（固定 IP 不変）                             |
-| `/destroy <vm>`                                   | VM とローカルディスクを完全破棄（確認ボタンあり）                  |
-| `/desktop <vm>`                                   | `desktop` VM のパスワード再発行                                    |
-| `/key list` / `/key add` / `/key remove`          | SSH 公開鍵の一覧表示・追加・削除                                   |
+| コマンド                                                       | 説明                                                                                  |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `/register`                                                    | 初回登録・Tailscale メールアドレス変更                                                |
+| `/status [mine \| config \| users \| <ノード名>]`              | 全体・自分の VM と容量・現在設定・全ユーザー(*管理者*)・ノード詳細                    |
+| `/request <flavor> [duration] [image] [name] [vcpus] [ram_gb]` | VM の作成・起動（`cpu-*` で GPU なし可、`vcpus`/`ram_gb` でカスタム可、満杯時は予約） |
+| `/shutdown <vm>`                                               | VM 停止・GPU 解放（起動予約中なら予約取消）                                           |
+| `/start <vm> [duration] [flavor] [vcpus] [ram_gb]`             | 停止中 VM の再開（同一ノード内で Flavor・vCPU/RAM 変更可、満杯時は起動予約）          |
+| `/change <vm> [flavor] [vcpus] [ram_gb]`                       | VM の Flavor や vCPU / メモリ割り当てを変更（稼働中は期限維持で再起動反映）           |
+| `/restart <vm>`                                                | 稼働中 VM を GPU・期限を保持したまま Proxmox 側から再起動                             |
+| `/extend <vm> <duration>`                                      | 稼働中 VM の利用期限を延長                                                            |
+| `/clone <source_vm> [new_name]`                                | 停止中 VM の `/` を複製して新 VM を作成                                               |
+| `/rename <vm> <new_name>`                                      | 自分の VM の名称を変更（固定 IP 不変）                                                |
+| `/destroy <vm>`                                                | VM とローカルディスクを完全破棄（確認ボタンあり）                                     |
+| `/desktop <vm>`                                                | `desktop` VM のパスワード再発行                                                       |
+| `/key list` / `/key add` / `/key remove`                       | SSH 公開鍵の一覧表示・追加・削除                                                      |

@@ -73,6 +73,7 @@ _UNIT_SECONDS: dict[str, int] = {
 type ConfigValueKind = Literal[
     "duration",
     "positive_int",
+    "non_negative_int",
     "duration_or_zero",
     "grace_duration",
 ]
@@ -112,6 +113,18 @@ CONFIG_SPECS: dict[str, ConfigKeySpec] = {
         default_value="5",
         allowed_scopes=frozenset({"global"}),
         value_kind="positive_int",
+    ),
+    "vm.max_vcpus": ConfigKeySpec(
+        key="vm.max_vcpus",
+        default_value="0",
+        allowed_scopes=frozenset({"global", "flavor", "node"}),
+        value_kind="non_negative_int",
+    ),
+    "vm.max_ram_gb": ConfigKeySpec(
+        key="vm.max_ram_gb",
+        default_value="0",
+        allowed_scopes=frozenset({"global", "flavor", "node"}),
+        value_kind="non_negative_int",
     ),
     "notify.expiring_before": ConfigKeySpec(
         key="notify.expiring_before",
@@ -384,6 +397,12 @@ def validate_config_value(key: str, raw_value: str) -> str:
     if spec.value_kind == "grace_duration":
         parse_duration(cleaned, allow_seconds=True, allow_zero=False)
         return cleaned.lower()
+    if spec.value_kind == "non_negative_int":
+        if not cleaned.isdigit():
+            raise ValidationError(
+                f"'{key}' は 0 以上の整数を指定してください（0 = ノード上限）"
+            )
+        return str(int(cleaned))
     if not cleaned.isdigit() or int(cleaned) < 1:
         raise ValidationError(f"'{key}' は 1 以上の整数を指定してください")
     return str(int(cleaned))

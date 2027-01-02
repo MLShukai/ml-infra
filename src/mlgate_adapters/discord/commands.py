@@ -26,6 +26,7 @@ from mlgate_core.errors import (
 )
 from mlgate_core.render import (
     render_add_keys_reply,
+    render_change_vm_reply,
     render_clone_vm_reply,
     render_config_list_reply,
     render_config_reset_reply,
@@ -66,6 +67,7 @@ from mlgate_core.usecases.nodes import (
 from mlgate_core.usecases.status import get_status_detail, get_status_list
 from mlgate_core.usecases.users import delete_user, restore_user
 from mlgate_core.usecases.vms import (
+    change_vm,
     clone_vm,
     desktop_control,
     destroy_vm,
@@ -152,15 +154,18 @@ def _flavor_choices(
     current: str,
     *,
     node_name: str | None = None,
+    require_gpu: bool = False,
 ) -> list[app_commands.Choice[str]]:
     machines_cfg = get_machines_config(runtime.registry)
     node = runtime.registry.get_node(node_name) if node_name else None
     values: list[str] = []
     for fname in sorted(machines_cfg.flavors):
+        fdef = machines_cfg.flavors[fname]
+        if require_gpu and not fdef.gpus:
+            continue
         if node is not None:
             if node.allow_flavors and fname not in node.allow_flavors:
                 continue
-            fdef = machines_cfg.flavors[fname]
             if not node_can_ever_host_flavor(
                 node,
                 fdef,
@@ -169,6 +174,24 @@ def _flavor_choices(
                 continue
         values.append(fname)
     return _match_choices(values, current)
+
+
+def _flavor_choices_for_vm_namespace(
+    runtime: RuntimeContainer,
+    interaction: discord.Interaction,
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    raw_vm = getattr(interaction.namespace, "vm", None)
+    node_name: str | None = None
+    require_gpu = False
+    if isinstance(raw_vm, str) and raw_vm.strip():
+        vm_rec = runtime.registry.get_vm_by_name(raw_vm.strip())
+        if vm_rec is not None:
+            node_name = vm_rec.node
+            require_gpu = vm_rec.image == "desktop"
+    return _flavor_choices(
+        runtime, current, node_name=node_name, require_gpu=require_gpu
+    )
 
 
 def _vm_choices(
@@ -365,13 +388,16 @@ def register_commands(
     # ------------------------------------------------------------------
 
     @tree.command(
-        name="request", description="新しい GPU VM を作成・起動（または予約）します"
+        name="request",
+        description="新しい GPU / CPU-only VM を作成・起動（または予約）します",
     )
     @app_commands.describe(
-        flavor="使用する GPU Flavor 名",
+        flavor="使用する Flavor 名（CPU のみの場合は cpu-4 / cpu-8 等）",
         duration="利用期限（例: 12h, 2d, 1w。省略時は既定値）",
-        image="VM イメージ種別（default / desktop）",
+        image="VM イメージ種別（default / desktop。GPU なしは default のみ）",
         name="任意の VM 識別名（省略時は連番）",
+        vcpus="カスタム vCPU 数（省略時は Flavor 既定値）",
+        ram_gb="カスタムメモリ容量 GB（省略時は Flavor 既定値）",
     )
     async def cmd_request(
         interaction: discord.Interaction,
@@ -379,6 +405,8 @@ def register_commands(
         duration: str | None = None,
         image: Literal["default", "desktop"] = "default",
         name: str | None = None,
+        vcpus: app_commands.Range[int, 1, 512] | None = None,
+        ram_gb: app_commands.Range[int, 1, 4096] | None = None,
     ) -> None:
         actor = actor_from_interaction(interaction, runtime.settings)
 
@@ -389,6 +417,8 @@ def register_commands(
                 duration,
                 image,
                 name,
+                vcpus=vcpus,
+                ram_gb=ram_gb,
                 registry=runtime.registry,
                 hypervisor=runtime.hypervisor,
                 smb=runtime.smb,
@@ -466,12 +496,16 @@ def register_commands(
         vm="起動する VM 名",
         duration="利用期限（例: 12h, 2d。省略時は前回値）",
         flavor="変更する Flavor（同一ノードで許可・収容可能な場合のみ）",
+        vcpus="カスタム vCPU 数（省略時は前回値、flavor 指定時は Flavor 既定値）",
+        ram_gb="カスタムメモリ容量 GB（省略時は前回値、flavor 指定時は Flavor 既定値）",
     )
     async def cmd_start(
         interaction: discord.Interaction,
         vm: str,
         duration: str | None = None,
         flavor: str | None = None,
+        vcpus: app_commands.Range[int, 1, 512] | None = None,
+        ram_gb: app_commands.Range[int, 1, 4096] | None = None,
     ) -> None:
         actor = actor_from_interaction(interaction, runtime.settings)
 
@@ -481,6 +515,8 @@ def register_commands(
                 vm,
                 duration,
                 flavor,
+                vcpus=vcpus,
+                ram_gb=ram_gb,
                 registry=runtime.registry,
                 hypervisor=runtime.hypervisor,
                 smb=runtime.smb,
@@ -506,13 +542,69 @@ def register_commands(
     async def ac_start_flavor(
         interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        raw_vm = getattr(interaction.namespace, "vm", None)
-        node_name: str | None = None
-        if isinstance(raw_vm, str) and raw_vm.strip():
-            vm_rec = runtime.registry.get_vm_by_name(raw_vm.strip())
-            if vm_rec is not None:
-                node_name = vm_rec.node
-        return _flavor_choices(runtime, current, node_name=node_name)
+        return _flavor_choices_for_vm_namespace(runtime, interaction, current)
+
+    # ------------------------------------------------------------------
+    # /change
+    # ------------------------------------------------------------------
+
+    @tree.command(
+        name="change",
+        description="VM の Flavor や vCPU / メモリ割り当てを変更します（稼働中は再起動して反映）",
+    )
+    @app_commands.describe(
+        vm="割り当てを変更する VM 名",
+        flavor="新しい Flavor 名（省略時は現在の Flavor を維持）",
+        vcpus="カスタム vCPU 数（flavor 指定で省略すると既定値にリセット）",
+        ram_gb="カスタムメモリ容量 GB（flavor 指定で省略すると既定値にリセット）",
+    )
+    async def cmd_change(
+        interaction: discord.Interaction,
+        vm: str,
+        flavor: str | None = None,
+        vcpus: app_commands.Range[int, 1, 512] | None = None,
+        ram_gb: app_commands.Range[int, 1, 4096] | None = None,
+    ) -> None:
+        actor = actor_from_interaction(interaction, runtime.settings)
+
+        async def _action() -> DiscordMessage:
+            res = await change_vm(
+                actor,
+                vm,
+                flavor_name=flavor,
+                vcpus=vcpus,
+                ram_gb=ram_gb,
+                registry=runtime.registry,
+                hypervisor=runtime.hypervisor,
+                smb=runtime.smb,
+                tailscale=runtime.tailscale,
+                metrics=runtime.metrics,
+                notifier=runtime.notifier,
+                clock=runtime.clock,
+                config=runtime.core_config,
+            )
+            return render_change_vm_reply(res, env_tag=runtime.settings.env_tag)
+
+        await _run_ephemeral(
+            interaction, runtime, _action, command="/change", locked=True
+        )
+
+    @cmd_change.autocomplete("vm")
+    async def ac_change_vm(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return _vm_choices(
+            runtime,
+            interaction,
+            current,
+            states=frozenset({"create_queued", "running", "stopped", "start_queued"}),
+        )
+
+    @cmd_change.autocomplete("flavor")
+    async def ac_change_flavor(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return _flavor_choices_for_vm_namespace(runtime, interaction, current)
 
     # ------------------------------------------------------------------
     # /restart

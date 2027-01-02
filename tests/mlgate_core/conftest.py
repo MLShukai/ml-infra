@@ -114,6 +114,8 @@ class FakeHypervisor:
                     "name": name,
                     "template_vmid": template_vmid,
                     "flavor": flavor.name,
+                    "vcpus": flavor.vcpus,
+                    "ram_gb": flavor.ram_gb,
                     "image": image,
                     "ip_cidr": ip_cidr,
                     "gateway": gateway,
@@ -154,6 +156,8 @@ class FakeHypervisor:
                 {
                     "vmid": vmid,
                     "flavor": flavor.name,
+                    "vcpus": flavor.vcpus,
+                    "ram_gb": flavor.ram_gb,
                     "assigned_gpus": [g.gpu_id for g in assigned_gpus],
                     "assigned_pci": [g.pci_address for g in assigned_gpus],
                     "firewall_rules_count": (

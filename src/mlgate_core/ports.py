@@ -175,6 +175,8 @@ class Registry(Protocol):
         expires_at: datetime | None,
         created_at: datetime,
         needs_identity_regen: bool = False,
+        vcpus: int | None = None,
+        ram_gb: int | None = None,
     ) -> Vm: ...
 
     def update_vm(
@@ -194,6 +196,8 @@ class Registry(Protocol):
         expiring_notified: bool | UnsetType = UNSET,
         destroyed_at: datetime | None | UnsetType = UNSET,
         needs_identity_regen: bool | UnsetType = UNSET,
+        vcpus: int | None | UnsetType = UNSET,
+        ram_gb: int | None | UnsetType = UNSET,
     ) -> Vm: ...
 
     def delete_vm_record(self, vm_id: int) -> None: ...

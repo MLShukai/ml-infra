@@ -316,6 +316,8 @@ class Vm:
     created_at: datetime
     destroyed_at: datetime | None = None
     needs_identity_regen: bool = False
+    vcpus: int | None = None
+    ram_gb: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -723,6 +725,22 @@ class RestartVmResult:
     """Outcome of ``restart_vm``."""
 
     vm: Vm
+    desktop_credentials: DesktopCredentials | None = None
+    dm_blocked: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeVmResult:
+    """Outcome of ``change_vm``."""
+
+    vm: Vm
+    old_flavor: str
+    old_vcpus: int | None
+    old_ram_gb: int | None
+    effective_vcpus: int
+    effective_ram_gb: int
+    restarted: bool = False
+    dispatched: tuple[Vm, ...] = ()
     desktop_credentials: DesktopCredentials | None = None
     dm_blocked: bool = False
 

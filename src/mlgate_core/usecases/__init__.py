@@ -39,6 +39,7 @@ from mlgate_core.usecases.users import (
     restore_user,
 )
 from mlgate_core.usecases.vms import (
+    change_vm,
     clone_vm,
     desktop_control,
     destroy_vm,
@@ -53,6 +54,7 @@ from mlgate_core.usecases.vms import (
 
 __all__ = [
     "add_keys",
+    "change_vm",
     "classify_node_visual_status",
     "clone_vm",
     "collect_admin_ssh_public_keys",

@@ -46,9 +46,11 @@ from mlgate_core.scheduler import (
     LAST_1H_RUN_AT_KEY,
     build_vm_firewall_rules,
     compute_blocked_gpu_pairs,
+    is_node_blocked_for_flavor,
     is_template_rebuild_due,
     parse_iso_utc,
     plan_vm_passthrough_gpus,
+    vm_effective_flavor,
 )
 from mlgate_core.types import (
     BackupResult,
@@ -188,7 +190,7 @@ async def _auto_restart_vm_after_node_reboot(
 ) -> bool:
     """Restart a VM that was ``running`` before a physical node reboot."""
     assert vm.vmid is not None
-    flavor = machines_cfg.flavors.get(vm.flavor)
+    flavor = vm_effective_flavor(vm, machines_cfg.flavors)
     if flavor is None:
         await _emit_auto_restart_failure(
             node=node,
@@ -604,6 +606,7 @@ async def run_1m_tasks(
         running_vms,
         machines_cfg.flavors,
         host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        settings=settings,
     )
 
     # 1. Expiring DMs
@@ -619,11 +622,11 @@ async def run_1m_tasks(
         owner = registry.get_user_by_id(vm.user_id)
         if owner is None or owner.deleted:
             continue
-        flavor = machines_cfg.flavors.get(vm.flavor)
+        flavor = vm_effective_flavor(vm, machines_cfg.flavors)
         has_queue = (
             flavor is not None
             and vm.node is not None
-            and any((vm.node, gt) in blocked for gt in flavor.gpus)
+            and is_node_blocked_for_flavor(vm.node, flavor, blocked)
         )
         await send_background_dm(
             notifier,
@@ -836,7 +839,7 @@ async def run_1m_tasks(
                     node=node.name,
                 )
             elif status == "running":
-                flavor = machines_cfg.flavors.get(vm.flavor)
+                flavor = vm_effective_flavor(vm, machines_cfg.flavors)
                 if flavor is None:
                     continue
                 gpu_limits = resolve_gpu_power_limits(

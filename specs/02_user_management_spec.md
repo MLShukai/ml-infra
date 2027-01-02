@@ -9,7 +9,7 @@
 
 - **目的**: 社内メンバーと外部研究者（3〜4 人規模）が、Discord から必要な GPU リソース枠（Flavor）を選んで自分専用の VM を確保し、完全な `sudo` 権限のもとで自由に実験・保存（`shutdown`）・複製（`clone`）・破棄（`destroy`）できるようにする
 - **範囲**: 利用者登録、SSH 公開鍵の管理、オンデマンド VM の作成・起動・停止・期限延長・複製・破棄、空き枠がないときの予約キュー、Tailscale ACL によるアクセス制御、ホーム直下への 3 階層ストレージ（`~/fast`・`~/hdd`）および Samba ゲートウェイ経由の共有データセット（`~/datasets`）・個人フォルダ（`~/nas`）のマウント、通知、利用者削除と復元、設定値管理、`ml-gate` のバックアップ
-- **範囲外**: GPU なし（CPU のみ）の VM 貸し出し、物理ノードをまたぐ VM の移動（マイグレーション）、バッチジョブスケジューラ
+- **範囲外**: 物理ノードをまたぐ VM の移動（マイグレーション）、バッチジョブスケジューラ
 
 ## 2. 用語
 
@@ -50,7 +50,7 @@
 
 | ロール | できること |
 |---|---|
-| `ml-user` | `/register` `/key` `/request` `/shutdown`（自分の VM）`/start` `/extend` `/clone` `/rename`（自分の VM）`/destroy`（自分の VM）`/desktop`（自分の VM）`/status` |
+| `ml-user` | `/register` `/key` `/request` `/shutdown`（自分の VM）`/start` `/change`（自分の VM）`/restart`（自分の VM）`/extend` `/clone` `/rename`（自分の VM）`/destroy`（自分の VM）`/desktop`（自分の VM）`/status` |
 | `ml-admin` | 上記すべて。加えて `/delete` `/restore` `/config` `/maintenance` `/reboot`、他人の VM の `/shutdown`・`/restart`・`/destroy` |
 | ロールなし | Bot のコマンドを一切使えない。レジストリに登録が残っていれば管理者が `/delete` の対象にできる |
 
@@ -119,7 +119,10 @@ CREATE TABLE vms (
   expires_at            TEXT,
   expiring_notified     INTEGER NOT NULL DEFAULT 0,
   created_at            TEXT NOT NULL,
-  destroyed_at          TEXT
+  destroyed_at          TEXT,
+  needs_identity_regen  INTEGER NOT NULL DEFAULT 0,
+  vcpus                 INTEGER,            -- カスタム vCPU 上書き（NULL なら Flavor 既定値）
+  ram_gb                INTEGER             -- カスタム RAM (GB) 上書き（NULL なら Flavor 既定値）
 );
 CREATE UNIQUE INDEX vms_live_name      ON vms(name)       WHERE state != 'destroyed';
 CREATE UNIQUE INDEX vms_live_ip        ON vms(ip)         WHERE state != 'destroyed';
@@ -177,13 +180,14 @@ CREATE TABLE events (
 - 公開鍵の追加・削除（最後の 1 本は削除不可）・一覧表示を行う
 - 変更時は、その利用者の `running` 中の全 VM に QEMU Guest Agent 経由で `~/.ssh/authorized_keys` を即時反映し、`stopped` 中の VM は Cloud-Init 設定を更新する
 
-### `/request <flavor> [duration] [image] [name]`
+### `/request <flavor> [duration] [image] [name] [vcpus] [ram_gb]`
 
 - **引数**:
-  - `flavor`: `machines.yaml` に定義された Flavor 名（例: `4060-1`, `4060-2`, `radeon-set`, `5070ti-1`, `4090-2`）
+  - `flavor`: `machines.yaml` に定義された Flavor 名（例: `4060-1`, `4060-2`, `radeon-set`, `5070ti-1`, `3070-8`, CPU のみの `cpu-4` / `cpu-8` / `cpu-16`）
   - `duration`: `^\d+[mhdw]$`（大文字小文字不区別）。省略時は `request.default_duration`（既定 `1d`、範囲 `1h`〜`14d`）
-  - `image`: `default`（既定）| `desktop`（内容は `03_vm_templates.md`）
+  - `image`: `default`（既定）| `desktop`（内容は `03_vm_templates.md`。GPU なしの CPU-only Flavor は `default` のみ）
   - `name`: 任意の識別名（省略時は `<username>-<連番>`）
+  - `vcpus` / `ram_gb`: 任意のカスタム vCPU 数・RAM 容量（GB）。物理ノード上限および `/config` の `vm.max_vcpus` / `vm.max_ram_gb` の範囲内で Flavor 既定値を上書きできる（省略時は Flavor 既定値）
 - **上限チェック**: 未破棄 VM 数が `vm.max_per_user`（既定 5 台）に達している場合はエラーを返す
 - **動作**:
   1. 固定 IP プール（`192.168.201.1`〜`203.254`）から未使用の IP を 1 つ確保する
@@ -205,11 +209,20 @@ CREATE TABLE events (
   4. 解放されたリソースで予約キューの引き当て処理を走らせる
 - `start_queued` の VM に実行した場合は起動予約のみ取り消して `stopped` に戻す
 
-### `/start <vm> [duration] [flavor]`
+### `/start <vm> [duration] [flavor] [vcpus] [ram_gb]`
 
 - `stopped` 状態の自分の VM を再び起動する
-  - `flavor` を指定する場合は、その VM が置かれている物理ノードで許可されており（`allow_flavors`）、かつそのノードの搭載 GPU で賄える Flavor に変更して起動できる（例: `pve-4090-a` 上で `4090-1` ⇄ `4090-4` を切り替える）。**変更されるのは計算リソース（GPU 枚数・vCPU・RAM）と `vms.flavor` のみとし、作成済みのシステムディスク容量（`scsi0`）は縮小・変更しない**
-- その物理ノードに要求分の空きがあれば Proxmox Firewall を最新の同一利用者ピア構成へ更新してから GPU をアタッチして起動し、Tailscale ACL 開放および同一利用者の既存 `running` VM の Firewall 同期を行う。空きがなければ `start_queued` に入って順番を待つ
+  - `flavor` を指定する場合は、その VM が置かれている物理ノードで許可されており（`allow_flavors`）、かつそのノードの搭載リソースで賄える Flavor（CPU-only Flavor を含む）に変更して起動できる（例: `pve-3070` 上で `3070-8` ⇄ `3070-4` ⇄ `cpu-8` を切り替える）。`vcpus` / `ram_gb` も任意でカスタマイズできる（`flavor` を指定して `vcpus` / `ram_gb` を省略すると新 Flavor の既定値へリセット、`flavor` を省略すると前回値をベースに指定項目のみ更新）。**変更されるのは計算リソース（GPU 枚数・vCPU・RAM）と `vms.flavor` / `vcpus` / `ram_gb` のみとし、作成済みのシステムディスク容量（`scsi0`）は縮小・変更しない**
+- その物理ノードに要求分の空きがあれば Proxmox Firewall を最新の同一利用者ピア構成へ更新してから GPU（必要な場合）をアタッチして起動し、Tailscale ACL 開放および同一利用者の既存 `running` VM の Firewall 同期を行う。空きがなければ `start_queued` に入って順番を待つ
+
+### `/change <vm> [flavor] [vcpus] [ram_gb]`
+
+- 未破棄（`stopped`・`running`・`create_queued`・`start_queued`）の自分の VM の Flavor やカスタム `vcpus` / `ram_gb` を変更する（CLI は `mlgatectl change <vm> [--flavor FLAVOR] [--vcpus N] [--ram-gb N]`）
+- 少なくとも 1 項目以上の指定が必要（現在と同一内容への変更、および `desktop` VM の GPU なし Flavor 変更は拒否）。`flavor` 指定時に `vcpus` / `ram_gb` を省略すると新 Flavor の既定値にリセットされる
+- **状態別の挙動**:
+  - `stopped`: 同一ノードの許可・ハードウェア上限・`/config` 上限を検証したうえでレジストリを更新し、次回 `/start` 時に反映する
+  - `create_queued` / `start_queued`: 上限・収容可否を検証してレジストリを更新し、空き枠で起動可能になった場合は即座に予約引き当てを実行する
+  - `running`: 停止前にノード稼働状態・上限・空きリソース・予約競合（リソース増加時のみ）を検証し、空き不足や競合があれば稼働中 VM を止めずに拒否する。検証通過時は固定 IP と利用期限（`expires_at`）を保持したまま Proxmox 側でコールド再起動して反映し、余剰リソースが解放された場合は即座に予約キューを引き当てる（再起動失敗時は `stopped` へロールバックして Tailscale ACL・監視ターゲット・同一利用者の Firewall を同期する）
 
 ### `/restart <vm>`
 
@@ -254,11 +267,11 @@ CREATE TABLE events (
 
 ## 7. スケジューリングと期限切れ
 
-- **Best-Fit ノード選択**: 条件を満たす複数ノード（`state = 'active'` かつ `maintenance = 0`、ホスト OS 用予約 RAM 4 GB を除いた空きあり）がある場合、要求 GPU 種の残り空き枚数が最も少ないノードから優先配置し、大枠用の空きを温存する
+- **Best-Fit ノード選択**: 条件を満たす複数ノード（`state = 'active'` かつ `maintenance = 0`、ホスト OS 用予約 RAM 4 GB と `/config` の `vm.max_vcpus` / `vm.max_ram_gb` を満たす空きあり）がある場合、要求 GPU 種の残り空き枚数 → ノード全体の残り空き GPU 枚数 → 残り空き vCPU → 残り空き RAM が最も少ないノードから優先配置する（これにより GPU なし VM はすでに GPU が使われていて CPU・RAM だけ余っているノードを優先し、空き GPU ノードを温存する）
 - **予約キューの引き当て（飢餓防止付き厳密 FIFO）**:
   - `create_queued`（ノード未確定）と `start_queued`（ノード固定）を `queued_at` 昇順の単一リストで走査する
-  - 先頭から順に起動可能な空きノードがあれば引き当て、起動できない予約に出会った場合は **その予約の候補ノード（`start_queued` は当該ノード、`create_queued` は収容可能な全稼働ノード）における要求 `gpu_type` を予約ブロック中としてマーク** し、後続の小枠リクエストが大型枠を追い越して飢餓状態にしないようにする（ブロック対象外の別ノード・別 GPU 種のリクエストは独立して起動する）
-  - `/extend` の競合判定も同じ基準を用い、自分の VM が稼働しているノードの GPU 種を予約ブロックしている待機リクエストが 1 件でもあれば延長を拒否する
+  - 先頭から順に起動可能な空きノードがあれば引き当て、起動できない予約に出会った場合は **その予約の候補ノード（`start_queued` は当該ノード、`create_queued` は収容可能かつノード上限を満たす全稼働ノード）における要求 `gpu_type`（GPU なし予約、または空き GPU はあるが CPU/RAM 不足で待機中の予約の場合はノードの計算リソース `*`）を予約ブロック中としてマーク** し、後続の小型リクエストが大型枠を追い越して飢餓状態にしないようにする（ブロック対象外の別ノード・別 GPU 種のリクエストは独立して起動する）
+  - `/extend` の競合判定も同じ基準を用い、自分の VM が稼働しているノードの GPU 種または計算リソースを予約ブロックしている待機リクエストが 1 件でもあれば延長を拒否する
 - **1 分ごとの定期処理**:
   1. 期限 `notify.expiring_before`（既定 `1h`）前の DM 通知
   2. 期限（`expires_at`）到来時の **自動 `shutdown`** と予約引き当て（ノード電源断中に期限切れとなった VM も再起動せず停止・解放する）
@@ -289,7 +302,7 @@ CREATE TABLE events (
 
 ## 10. 設定値（`/config`）とバックアップ方針
 
-- 設定キー: `request.default_duration`（`1d`）、`request.min_duration`（`1h`）、`request.max_duration`（`14d`）、`vm.max_per_user`（`5`）、`notify.expiring_before`（`1h`）、`shutdown.timeout`（`120s`）、`delete.grace_days`（`30`）、`keys.max_per_user`（`10`）
+- 設定キー: `request.default_duration`（`1d`）、`request.min_duration`（`1h`）、`request.max_duration`（`14d`）、`vm.max_per_user`（`5`）、`vm.max_vcpus`（`0` = ノード上限、`global|flavor|node`）、`vm.max_ram_gb`（`0` = ノード上限、`global|flavor|node`）、`notify.expiring_before`（`1h`）、`shutdown.timeout`（`120s`）、`delete.grace_days`（`30`）、`keys.max_per_user`（`10`）、`templates.rebuild_interval`（`7d`）
 - **バックアップの 3 区分**:
   1. **`ml-gate` 本体（Raspberry Pi）**: `registry.db`（SQLite `.backup`）と `/etc/ml-gate/`（設定・API トークン・SSH 鍵・`ml-smb` ユーザー台帳）を **restic** で 1 時間ごとに **① UGREEN NAS** と **② 別拠点マシン（Tailscale SFTP）** の 2 か所へ暗号化保存する
   2. **`~/nas` と `~/datasets`（UGREEN NAS 実データ）**: UGREEN NAS 側の **Btrfs 日次自動スナップショット** で誤削除に備え、再取得困難な個人領域（`users/`＝`~/nas`）は `datasets/` とディレクトリを分けて外部退避対象にしやすくする

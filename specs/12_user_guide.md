@@ -15,7 +15,7 @@ ______________________________________________________________________
 
 ### 2. VM を作って使う
 
-- **`#status`**（または **`/status`** / **`/status mine`** / **`/status config`**）で空き状況や現在の設定（VM 上限・利用期間等）を確認し、**`/request flavor:4060-1 duration:1d`** で作成します（*`image:desktop` で GUI・RDP・Sunshine 対応*）。
+- **`#status`**（または **`/status`** / **`/status mine`** / **`/status config`**）で空き状況や現在の設定（VM 上限・利用期間・リソース上限等）を確認し、**`/request flavor:4060-1 duration:1d`** で作成します（*`cpu-4` / `cpu-8` / `cpu-16` で GPU なし VM も作成可、`vcpus` / `ram_gb` で制限内のカスタム指定可、`image:desktop` で GUI・RDP・Sunshine 対応*）。
 - 数十秒で **固定 IP（`192.168.201.x`〜`203.x`）** と `ssh` コマンドが届きます（*満杯時は先着予約になり、起動時に DM 通知*）。
 - VM 内は自由な Linux 環境です（**`sudo`**・**`apt`**・**Docker**・**`sudo reboot`** 可）。
 > ⚠️ *電源保護のため GPU 電力制限（Power Limit）は変更しないでください（変更時は自動リセット＋警告通知）。*
@@ -23,7 +23,8 @@ ______________________________________________________________________
 ### 3. 使い終わったら（保存・再開・複製・破棄）
 
 - **`/shutdown <VM名>`** — 環境と固定 IP を残して GPU だけ返却（*期限切れ時も自動実行*）
-- **`/start <VM名> [duration] [flavor]`** — 停止中 VM を再開（*マルチ GPU 機は `flavor:4090-4` 等で枚数変更可*）
+- **`/start <VM名> [duration] [flavor] [vcpus] [ram_gb]`** — 停止中 VM を再開（*同一ノード内で Flavor・vCPU/RAM 変更可*）
+- **`/change <VM名> [flavor] [vcpus] [ram_gb]`** — VM の Flavor や vCPU / メモリ割り当てを変更（*稼働中は期限を維持して再起動反映、停止中・予約中も変更可*）
 - **`/restart <VM名>`** — 稼働中 VM を GPU・期限を保持したまま Proxmox 側から再起動（*設定反映・ハング復旧に利用*）
 - **`/extend <VM名> <duration>`** — 予約競合がなければ期限延長
 - **`/clone <元VM> [新VM]`** — 停止中 VM の `/` を丸ごと複製して新実験を開始

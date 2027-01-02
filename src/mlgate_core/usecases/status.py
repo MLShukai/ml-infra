@@ -20,10 +20,16 @@ from mlgate_core.ports import (
 from mlgate_core.render import (
     STATUS_PAGE_SIZE,
     USERS_PAGE_SIZE,
+    format_vm_flavor_spec,
     render_readme_pages,
     render_status_board_page,
 )
-from mlgate_core.scheduler import compute_blocked_gpu_pairs, select_best_fit_node
+from mlgate_core.scheduler import (
+    compute_blocked_gpu_pairs,
+    node_within_resource_limits,
+    select_best_fit_node,
+    vm_effective_flavor,
+)
 from mlgate_core.types import (
     Actor,
     ButtonSpec,
@@ -134,26 +140,40 @@ def _build_queue_and_available(
     queue_entries: list[QueueSummaryEntry] = []
     for qvm in queued_vms:
         flavor = machines_cfg.flavors.get(qvm.flavor)
-        gpu_label = (
-            "+".join(sorted(flavor.gpus.keys())) if flavor is not None else qvm.flavor
-        )
+        if flavor is None:
+            gpu_label = qvm.flavor
+        elif not flavor.gpus:
+            gpu_label = "CPU"
+        else:
+            gpu_label = "+".join(sorted(flavor.gpus.keys()))
         uname = users_by_id.get(qvm.user_id, str(qvm.user_id))
         queue_entries.append(
-            QueueSummaryEntry(gpu_label=gpu_label, username=uname, flavor=qvm.flavor)
+            QueueSummaryEntry(
+                gpu_label=gpu_label,
+                username=uname,
+                flavor=format_vm_flavor_spec(qvm.flavor, qvm.vcpus, qvm.ram_gb),
+            )
         )
 
+    settings = registry.list_settings()
     blocked = compute_blocked_gpu_pairs(
         queued_vms,
         nodes,
         running_vms,
         machines_cfg.flavors,
         host_reserved_ram_gb=host_reserved_ram_gb,
+        settings=settings,
     )
     available_flavors: list[str] = []
     for fname, flavor in machines_cfg.flavors.items():
+        eligible_nodes = [
+            n
+            for n in nodes
+            if node_within_resource_limits(settings, node=n.name, flavor=flavor)
+        ]
         if (
             select_best_fit_node(
-                nodes,
+                eligible_nodes,
                 flavor,
                 running_vms,
                 machines_cfg.flavors,
@@ -175,10 +195,17 @@ def _resolve_set_flavor_gpus(
     node: Node,
     flavors: Mapping[str, FlavorDef] | None,
 ) -> dict[str, int] | None:
-    if not flavors or len(node.allow_flavors) != 1:
+    if not flavors or not node.allow_flavors:
         return None
-    flavor = flavors.get(node.allow_flavors[0])
-    if flavor is None or sum(flavor.gpus.values()) <= 1:
+    gpu_flavors = [
+        flavors[fname]
+        for fname in node.allow_flavors
+        if fname in flavors and sum(flavors[fname].gpus.values()) > 0
+    ]
+    if len(gpu_flavors) != 1:
+        return None
+    flavor = gpu_flavors[0]
+    if sum(flavor.gpus.values()) <= 1:
         return None
     if any(need <= 0 for need in flavor.gpus.values()):
         return None
@@ -693,7 +720,7 @@ async def get_status_detail(
     used_vcpus = 0
     used_ram_gb = 0
     for v in running:
-        fl = machines_cfg.flavors.get(v.flavor)
+        fl = vm_effective_flavor(v, machines_cfg.flavors)
         if fl is not None:
             used_vcpus += fl.vcpus
             used_ram_gb += fl.ram_gb

@@ -327,6 +327,8 @@ def _row_to_vm(row: sqlite3.Row) -> Vm:
         created_at=_row_dt(row, "created_at"),
         destroyed_at=_row_opt_dt(row, "destroyed_at"),
         needs_identity_regen=_row_bool(row, "needs_identity_regen"),
+        vcpus=_row_opt_int(row, "vcpus"),
+        ram_gb=_row_opt_int(row, "ram_gb"),
     )
 
 
@@ -990,6 +992,8 @@ class SqliteRegistry:
         expires_at: datetime | None,
         created_at: datetime,
         needs_identity_regen: bool = False,
+        vcpus: int | None = None,
+        ram_gb: int | None = None,
     ) -> Vm:
         gpus_json = (
             json.dumps(list(assigned_gpus), ensure_ascii=False)
@@ -1004,8 +1008,8 @@ class SqliteRegistry:
                         name, user_id, node, vmid, ip, flavor, image, state,
                         assigned_gpus, requested_duration_s, queued_at, started_at,
                         expires_at, expiring_notified, created_at, destroyed_at,
-                        needs_identity_regen
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?)
+                        needs_identity_regen, vcpus, ram_gb
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?)
                     """,
                     (
                         name,
@@ -1023,6 +1027,8 @@ class SqliteRegistry:
                         _encode_dt(expires_at) if expires_at is not None else None,
                         _encode_dt(created_at),
                         1 if needs_identity_regen else 0,
+                        vcpus,
+                        ram_gb,
                     ),
                 )
                 vm_id = cur.lastrowid
@@ -1048,6 +1054,8 @@ class SqliteRegistry:
         expiring_notified: bool | UnsetType = UNSET,
         destroyed_at: datetime | None | UnsetType = UNSET,
         needs_identity_regen: bool | UnsetType = UNSET,
+        vcpus: int | None | UnsetType = UNSET,
+        ram_gb: int | None | UnsetType = UNSET,
     ) -> Vm:
         with self._lock:
             with self._write_tx():
@@ -1102,6 +1110,10 @@ class SqliteRegistry:
                     if isinstance(needs_identity_regen, UnsetType)
                     else needs_identity_regen
                 )
+                new_vcpus = existing.vcpus if isinstance(vcpus, UnsetType) else vcpus
+                new_ram_gb = (
+                    existing.ram_gb if isinstance(ram_gb, UnsetType) else ram_gb
+                )
 
                 self._conn.execute(
                     """
@@ -1109,7 +1121,7 @@ class SqliteRegistry:
                     SET name = ?, node = ?, vmid = ?, flavor = ?, state = ?, assigned_gpus = ?,
                         requested_duration_s = ?, queued_at = ?, started_at = ?,
                         expires_at = ?, expiring_notified = ?, destroyed_at = ?,
-                        needs_identity_regen = ?
+                        needs_identity_regen = ?, vcpus = ?, ram_gb = ?
                     WHERE id = ?
                     """,
                     (
@@ -1136,6 +1148,8 @@ class SqliteRegistry:
                         if new_destroyed_at is not None
                         else None,
                         1 if new_regen else 0,
+                        new_vcpus,
+                        new_ram_gb,
                         vm_id,
                     ),
                 )
