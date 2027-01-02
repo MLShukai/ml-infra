@@ -396,8 +396,8 @@ def register_commands(
         duration="利用期限（例: 12h, 2d, 1w。省略時は既定値）",
         image="VM イメージ種別（default / desktop。GPU なしは default のみ）",
         name="任意の VM 識別名（省略時は連番）",
-        vcpus="カスタム vCPU 数（省略時は Flavor 既定値）",
-        ram_gb="カスタムメモリ容量 GB（省略時は Flavor 既定値）",
+        vcpus="カスタム vCPU 数（省略時は既定値。上限は /status・/status config で確認）",
+        ram_gb="カスタムメモリ容量 GB（省略時は既定値。上限は /status・/status config で確認）",
     )
     async def cmd_request(
         interaction: discord.Interaction,
@@ -496,8 +496,8 @@ def register_commands(
         vm="起動する VM 名",
         duration="利用期限（例: 12h, 2d。省略時は前回値）",
         flavor="変更する Flavor（同一ノードで許可・収容可能な場合のみ）",
-        vcpus="カスタム vCPU 数（省略時は前回値、flavor 指定時は Flavor 既定値）",
-        ram_gb="カスタムメモリ容量 GB（省略時は前回値、flavor 指定時は Flavor 既定値）",
+        vcpus="カスタム vCPU 数（省略時は前回値。上限は /status <node>・/status config で確認）",
+        ram_gb="カスタムメモリ容量 GB（省略時は前回値。上限は /status <node>・/status config で確認）",
     )
     async def cmd_start(
         interaction: discord.Interaction,
@@ -555,8 +555,8 @@ def register_commands(
     @app_commands.describe(
         vm="割り当てを変更する VM 名",
         flavor="新しい Flavor 名（省略時は現在の Flavor を維持）",
-        vcpus="カスタム vCPU 数（flavor 指定で省略すると既定値にリセット）",
-        ram_gb="カスタムメモリ容量 GB（flavor 指定で省略すると既定値にリセット）",
+        vcpus="カスタム vCPU 数（flavor 指定で省略時は既定へ。上限は /status・/status config で確認）",
+        ram_gb="カスタムメモリ容量 GB（flavor 指定で省略時は既定へ。上限は /status・/status config で確認）",
     )
     async def cmd_change(
         interaction: discord.Interaction,

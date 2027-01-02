@@ -319,7 +319,13 @@ def _format_node_status_line(entry: NodeStatusEntry, now: datetime) -> str:
     if entry.queued_start_count > 0:
         detail += f"・起動待ち {entry.queued_start_count}"
 
-    return f"{icon} **{entry.node.name}** {bracket}  {detail}"
+    compute_part = (
+        f"  空き {entry.free_vcpus}/{entry.max_vcpus}c・"
+        f"{entry.free_ram_gb}/{entry.max_ram_gb}GB"
+        if entry.max_vcpus > 0 or entry.max_ram_gb > 0
+        else ""
+    )
+    return f"{icon} **{entry.node.name}** {bracket}{compute_part}  {detail}"
 
 
 def _format_desktop_creds_block(
@@ -483,6 +489,29 @@ def render_status_list(
             lines.append("**個別上書き（Flavor / ノード）**")
             for ov in result.config_overrides:
                 lines.append(f"- `{ov.scope}` / `{ov.key}` = `{ov.value}`")
+        if result.flavor_limits:
+            lines.append("")
+            lines.append("**Flavor ごとのカスタム割当上限（既定 / 1VM 最大）**")
+            current_len = sum(len(ln) + 1 for ln in lines)
+            for fl in result.flavor_limits:
+                vram_part = (
+                    f" (VRAM {fl.vram_gb}GB)"
+                    if fl.vram_gb is not None and fl.vram_gb > 0
+                    else ""
+                )
+                if fl.max_vcpus is not None and fl.max_ram_gb is not None:
+                    max_part = f" → 最大 `{fl.max_vcpus}c / {fl.max_ram_gb}GB`"
+                else:
+                    max_part = ""
+                fl_line = (
+                    f"- `{fl.name}`{vram_part}: "
+                    f"既定 `{fl.default_vcpus}c / {fl.default_ram_gb}GB`{max_part}"
+                )
+                if current_len + len(fl_line) + 1 > _EMBED_DESC_SOFT_LIMIT:
+                    lines.append("…（表示上限に達したため一部省略）")
+                    break
+                lines.append(fl_line)
+                current_len += len(fl_line) + 1
         body = "\n".join(lines) if lines else "表示できる設定はありません。"
         embed = EmbedSpec(
             title="現在のクラスタ設定",
@@ -834,13 +863,22 @@ def render_status_detail(
             )
         fields.append(EmbedFieldSpec(name="GPU 割り当て", value="\n".join(gpu_lines)))
 
+    if result.max_vcpus > 0 or result.max_ram_gb > 0:
+        compute_value = (
+            f"vCPU: {result.used_vcpus} / {result.total_vcpus}"
+            f"（空き {result.free_vcpus}・1VM上限 {result.max_vcpus}）\n"
+            f"RAM: {result.used_ram_gb} / {result.total_ram_gb} GB"
+            f"（空き {result.free_ram_gb} GB・1VM上限 {result.max_ram_gb} GB）"
+        )
+    else:
+        compute_value = (
+            f"vCPU: {result.used_vcpus} / {result.total_vcpus}\n"
+            f"RAM: {result.used_ram_gb} / {result.total_ram_gb} GB"
+        )
     fields.append(
         EmbedFieldSpec(
             name="計算リソース予約状況",
-            value=(
-                f"vCPU: {result.used_vcpus} / {result.total_vcpus}\n"
-                f"RAM: {result.used_ram_gb} / {result.total_ram_gb} GB"
-            ),
+            value=compute_value,
             inline=True,
         )
     )

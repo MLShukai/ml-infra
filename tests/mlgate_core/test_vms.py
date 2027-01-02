@@ -4467,3 +4467,152 @@ class TestCpuOnlyCustomResourcesAndChangeVm:
         assert shut.dispatched == ()
         still_q = registry.get_vm_by_name("alice-queued-big")
         assert still_q is not None and still_q.state == "create_queued"
+
+    async def test_custom_resource_limit_errors_include_allocatable_maximum_and_free(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        key_inspector: FakeKeyInspector,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        _seed_custom_cluster(registry)
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        bob = await _register_user(
+            "d-bob",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # /request exceeding hardware ceiling tells user the max allocatable vCPU & RAM
+        with pytest.raises(StateError) as exc_req:
+            await request_vm(
+                alice,
+                "3070-8",
+                vcpus=128,
+                ram_gb=128,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "最大 64 vCPU / 60 GB RAM" in str(exc_req.value)
+
+        # Launch two VMs on pve-3070 so Alice hits node-bound errors on /change & /start
+        r_alice = await request_vm(
+            alice,
+            "3070-8",
+            name="train",
+            vcpus=16,
+            ram_gb=26,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        await request_vm(
+            bob,
+            "cpu-8",
+            name="prep",
+            vcpus=8,
+            ram_gb=16,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        # Running /change exceeding node hardware ceiling shows node max
+        with pytest.raises(ValidationError) as exc_ch_hw:
+            await change_vm(
+                alice,
+                r_alice.vm.name,
+                vcpus=80,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "最大 64 vCPU / 60 GB RAM" in str(exc_ch_hw.value)
+
+        # Running /change exceeding currently free compute (Bob holds 8c/16GB -> 56c/44GB left) shows current free
+        with pytest.raises(ConflictError) as exc_ch_free:
+            await change_vm(
+                alice,
+                r_alice.vm.name,
+                vcpus=60,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "56 vCPU / 44 GB RAM" in str(exc_ch_free.value)
+
+        # Stopped /start exceeding node hardware ceiling shows node max
+        await shutdown_vm(
+            alice,
+            r_alice.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        with pytest.raises(ValidationError) as exc_start_hw:
+            await start_vm(
+                alice,
+                r_alice.vm.name,
+                ram_gb=64,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "最大 64 vCPU / 60 GB RAM" in str(exc_start_hw.value)

@@ -26,6 +26,9 @@ from mlgate_core.render import (
 )
 from mlgate_core.scheduler import (
     compute_blocked_gpu_pairs,
+    flavor_max_allocatable_resources,
+    node_allocatable_limits,
+    node_free_allocatable_resources,
     node_within_resource_limits,
     select_best_fit_node,
     vm_effective_flavor,
@@ -36,6 +39,7 @@ from mlgate_core.types import (
     ClusterMetricsSnapshot,
     CoreConfig,
     DiscordMessage,
+    FlavorResourceLimit,
     Node,
     NodeHostMetrics,
     NodeStatusEntry,
@@ -45,6 +49,7 @@ from mlgate_core.types import (
     QueueSummaryEntry,
     ReadmeSyncResult,
     ResolvedSetting,
+    SettingRecord,
     StatusBoardSyncResult,
     StatusDetailResult,
     StatusListResult,
@@ -219,8 +224,12 @@ def _build_node_entries(
     vm_metrics: Mapping[str, VmMetrics],
     users_by_id: Mapping[int, str],
     flavors: Mapping[str, FlavorDef] | None = None,
+    *,
+    settings: Sequence[SettingRecord] = (),
+    host_reserved_ram_gb: int = 4,
 ) -> list[NodeStatusEntry]:
     entries: list[NodeStatusEntry] = []
+    flavor_map = flavors or {}
     for node in nodes:
         node_vms = [v for v in all_live_vms if v.node == node.name]
         running = [v for v in node_vms if v.state == "running"]
@@ -229,6 +238,16 @@ def _build_node_entries(
         totals, free = _node_gpu_totals_and_free(node, running)
         metrics = node_metrics.get(node.name)
         visual = classify_node_visual_status(node, metrics, free, totals)
+        max_vcpus, max_ram_gb = node_allocatable_limits(
+            node, settings, host_reserved_ram_gb=host_reserved_ram_gb
+        )
+        free_vcpus, free_ram_gb = node_free_allocatable_resources(
+            node,
+            running,
+            flavor_map,
+            settings,
+            host_reserved_ram_gb=host_reserved_ram_gb,
+        )
         running_entries = tuple(
             VmStatusEntry(
                 vm=v,
@@ -248,6 +267,10 @@ def _build_node_entries(
                 free_gpus=free,
                 total_gpus=totals,
                 set_flavor_gpus=_resolve_set_flavor_gpus(node, flavors),
+                free_vcpus=free_vcpus,
+                max_vcpus=max_vcpus,
+                free_ram_gb=free_ram_gb,
+                max_ram_gb=max_ram_gb,
             )
         )
     return entries
@@ -468,6 +491,26 @@ async def get_status_list(
                 key=lambda r: (r.scope, r.key),
             )
         )
+        machines_cfg = get_machines_config(registry)
+        all_nodes = registry.list_nodes()
+        flavor_limits: list[FlavorResourceLimit] = []
+        for fname, fdef in machines_cfg.flavors.items():
+            max_pair = flavor_max_allocatable_resources(
+                fdef,
+                all_nodes,
+                settings,
+                host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+            )
+            flavor_limits.append(
+                FlavorResourceLimit(
+                    name=fname,
+                    vram_gb=flavor_total_vram_gb(fdef, machines_cfg.gpu_types),
+                    default_vcpus=fdef.vcpus,
+                    default_ram_gb=fdef.ram_gb,
+                    max_vcpus=max_pair[0] if max_pair is not None else None,
+                    max_ram_gb=max_pair[1] if max_pair is not None else None,
+                )
+            )
         return StatusListResult(
             mode="config",
             entries=(),
@@ -476,6 +519,7 @@ async def get_status_list(
             vm_limit=vm_limit,
             config_items=tuple(config_items),
             config_overrides=config_overrides,
+            flavor_limits=tuple(flavor_limits),
         )
 
     nodes = sorted(
@@ -631,6 +675,7 @@ async def get_status_list(
     snapshot = await metrics.query_cluster_metrics(nodes, running_vms)
     users_by_id = {u.id: u.username for u in registry.list_users(include_deleted=True)}
     machines_cfg = get_machines_config(registry)
+    settings = registry.list_settings()
     entries = _build_node_entries(
         nodes,
         all_live_vms,
@@ -638,6 +683,8 @@ async def get_status_list(
         snapshot.vms,
         users_by_id,
         machines_cfg.flavors,
+        settings=settings,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
     )
     queue_items, available_flavors, available_flavor_vram_gb = (
         _build_queue_and_available(
@@ -727,6 +774,17 @@ async def get_status_detail(
 
     total_vcpus = node.inventory.cpu_cores if node.inventory else 0
     total_ram_gb = node.inventory.ram_gb if node.inventory else 0
+    settings = registry.list_settings()
+    max_vcpus, max_ram_gb = node_allocatable_limits(
+        node, settings, host_reserved_ram_gb=cfg.host_reserved_ram_gb
+    )
+    free_vcpus, free_ram_gb = node_free_allocatable_resources(
+        node,
+        running,
+        machines_cfg.flavors,
+        settings,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+    )
 
     return StatusDetailResult(
         node=node,
@@ -743,6 +801,10 @@ async def get_status_detail(
         total_ram_gb=total_ram_gb,
         collected_at=snapshot.collected_at,
         allow_flavor_vram_gb=_build_flavor_vram_map(node.allow_flavors, machines_cfg),
+        free_vcpus=free_vcpus,
+        max_vcpus=max_vcpus,
+        free_ram_gb=free_ram_gb,
+        max_ram_gb=max_ram_gb,
     )
 
 
@@ -768,6 +830,7 @@ async def sync_status_board(
 
     users_by_id = {u.id: u.username for u in registry.list_users(include_deleted=True)}
     machines_cfg = get_machines_config(registry)
+    settings = registry.list_settings()
     entries = _build_node_entries(
         nodes,
         all_live_vms,
@@ -775,6 +838,8 @@ async def sync_status_board(
         snapshot.vms,
         users_by_id,
         machines_cfg.flavors,
+        settings=settings,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
     )
     queue_items, available_flavors, available_flavor_vram_gb = (
         _build_queue_and_available(
