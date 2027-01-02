@@ -4616,3 +4616,484 @@ class TestCpuOnlyCustomResourcesAndChangeVm:
                 config=core_config,
             )
         assert "最大 64 vCPU / 60 GB RAM" in str(exc_start_hw.value)
+
+
+class TestRequestTargetNode:
+    async def test_request_vm_with_node_pins_immediate_placement_and_node_queue(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        key_inspector: FakeKeyInspector,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        cfg = parse_machines_data(
+            {
+                "gpu_types": {
+                    "rtx-4060": {"vendor": "nvidia", "vram_gb": 8},
+                    "rtx-5070ti": {"vendor": "nvidia", "vram_gb": 16},
+                },
+                "flavors": {
+                    "4060-1": {
+                        "gpus": {"rtx-4060": 1},
+                        "vcpus": 8,
+                        "ram_gb": 16,
+                        "disk_gb": 100,
+                    },
+                    "5070ti-1": {
+                        "gpus": {"rtx-5070ti": 1},
+                        "vcpus": 8,
+                        "ram_gb": 16,
+                        "disk_gb": 100,
+                    },
+                    "cpu-8": {
+                        "gpus": {},
+                        "vcpus": 8,
+                        "ram_gb": 16,
+                        "disk_gb": 100,
+                    },
+                },
+                "nodes": {
+                    "pve-a": {
+                        "ip": "192.168.250.21",
+                        "mac": "aa:bb:cc:dd:ee:01",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx-4060": 1},
+                    },
+                    "pve-b": {
+                        "ip": "192.168.250.22",
+                        "mac": "aa:bb:cc:dd:ee:02",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx-4060": 1},
+                    },
+                    "pve-c": {
+                        "ip": "192.168.250.23",
+                        "mac": "aa:bb:cc:dd:ee:03",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx-5070ti": 1},
+                        "allow_flavors": ["5070ti-1"],
+                    },
+                },
+            }
+        )
+        seed_machines_config(registry, cfg)
+        # pve-a has fewer resources (Best-Fit would pick pve-a by default); pve-b has more
+        registry.upsert_node(
+            make_node(
+                "pve-a",
+                ip="192.168.250.21",
+                gpus={"rtx-4060": 1},
+                cpu_cores=8,
+                ram_gb=20,
+            )
+        )
+        registry.upsert_node(
+            make_node(
+                "pve-b",
+                ip="192.168.250.22",
+                gpus={"rtx-4060": 1},
+                cpu_cores=16,
+                ram_gb=36,
+            )
+        )
+        registry.upsert_node(
+            make_node(
+                "pve-c",
+                ip="192.168.250.23",
+                gpus={"rtx-5070ti": 1},
+                cpu_cores=16,
+                ram_gb=36,
+                allow_flavors=("5070ti-1",),
+            )
+        )
+        alice = await _register_user(
+            "101",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        bob = await _register_user(
+            "102",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # Explicitly target pve-b for a CPU-only VM even though Best-Fit prefers pve-a
+        r1 = await request_vm(
+            alice,
+            "cpu-8",
+            name="onb",
+            node_name="pve-b",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r1.status == "running"
+        assert r1.vm.node == "pve-b"
+        assert r1.vm.requested_node == "pve-b"
+
+        # Fill pve-a completely with a GPU VM
+        r_fill = await request_vm(
+            alice,
+            "4060-1",
+            name="filla",
+            node_name="pve-a",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_fill.status == "running"
+        assert r_fill.vm.node == "pve-a"
+
+        # Bob requests 4060-1 pinned to pve-a -> queues specifically for pve-a even though pve-b is free
+        r_q = await request_vm(
+            bob,
+            "4060-1",
+            name="waita",
+            node_name="pve-a",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_q.status == "create_queued"
+        assert r_q.vm.node is None
+        assert r_q.vm.requested_node == "pve-a"
+
+        # /change on pinned create_queued validates against pve-a limits (16 vCPU > pve-a's 8)
+        with pytest.raises(StateError) as exc_chg:
+            await change_vm(
+                bob,
+                r_q.vm.name,
+                vcpus=16,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "pve-a" in str(exc_chg.value)
+
+        # Dispatch failure on pve-a preserves requested_node on rollback, then succeeds on retry
+        hypervisor.fail_methods.add(("create_vm", "pve-a"))
+        await shutdown_vm(
+            alice,
+            r_fill.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        rolled_back = registry.get_vm_by_name(r_q.vm.name)
+        assert rolled_back is not None
+        assert rolled_back.state == "create_queued"
+        assert rolled_back.node is None
+        assert rolled_back.requested_node == "pve-a"
+
+        hypervisor.fail_methods.discard(("create_vm", "pve-a"))
+        dispatched = await dispatch_queue(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert [v.name for v in dispatched] == [r_q.vm.name]
+        bob_vm = registry.get_vm_by_name(r_q.vm.name)
+        assert bob_vm is not None
+        assert bob_vm.state == "running"
+        assert bob_vm.node == "pve-a"
+        assert bob_vm.requested_node == "pve-a"
+
+        # Retiring a node cancels pinned create_queued VMs targeting that node and frees their IPs
+        from mlgate_core.usecases.nodes import retire_node
+
+        r_q2 = await request_vm(
+            bob,
+            "4060-1",
+            name="waita2",
+            node_name="pve-a",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_q2.status == "create_queued"
+        q2_ip = r_q2.vm.ip
+        assert q2_ip in registry.list_live_vm_ips()
+
+        await retire_node(
+            "pve-a",
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        cancelled_q2 = registry.get_vm_by_id(r_q2.vm.id)
+        assert cancelled_q2 is not None
+        assert cancelled_q2.state == "destroyed"
+        assert q2_ip not in registry.list_live_vm_ips()
+        assert any(
+            n.kind == "node_retiring_queue_cancelled"
+            and "pve-a" in n.message.content
+            and r_q2.vm.name in n.message.content
+            for n in notifier.sent
+        )
+        # Same owner also holds a running VM on pve-a and must still receive the data evacuation DM
+        assert any(
+            n.kind == "node_retiring" and "pve-a" in n.message.content
+            for n in notifier.sent
+        )
+
+    async def test_request_vm_with_node_validation_errors(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        key_inspector: FakeKeyInspector,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        cfg = parse_machines_data(
+            {
+                "gpu_types": {
+                    "rtx-4060": {"vendor": "nvidia", "vram_gb": 8},
+                    "rtx-5070ti": {"vendor": "nvidia", "vram_gb": 16},
+                },
+                "flavors": {
+                    "4060-1": {
+                        "gpus": {"rtx-4060": 1},
+                        "vcpus": 8,
+                        "ram_gb": 16,
+                        "disk_gb": 100,
+                    },
+                    "cpu-8": {
+                        "gpus": {},
+                        "vcpus": 8,
+                        "ram_gb": 16,
+                        "disk_gb": 100,
+                    },
+                },
+                "nodes": {
+                    "pve-a": {
+                        "ip": "192.168.250.21",
+                        "mac": "aa:bb:cc:dd:ee:01",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx-4060": 1},
+                    },
+                    "pve-maint": {
+                        "ip": "192.168.250.22",
+                        "mac": "aa:bb:cc:dd:ee:02",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx-4060": 1},
+                    },
+                    "pve-only": {
+                        "ip": "192.168.250.23",
+                        "mac": "aa:bb:cc:dd:ee:03",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx-5070ti": 1},
+                        "allow_flavors": ["4060-1"],
+                    },
+                },
+            }
+        )
+        seed_machines_config(registry, cfg)
+        registry.upsert_node(
+            make_node(
+                "pve-a",
+                ip="192.168.250.21",
+                gpus={"rtx-4060": 1},
+                cpu_cores=8,
+                ram_gb=20,
+            )
+        )
+        registry.upsert_node(
+            make_node(
+                "pve-maint", ip="192.168.250.22", gpus={"rtx-4060": 1}, maintenance=True
+            )
+        )
+        registry.upsert_node(
+            make_node(
+                "pve-only",
+                ip="192.168.250.23",
+                gpus={"rtx-5070ti": 1},
+                allow_flavors=("4060-1",),
+            )
+        )
+        registry.set_setting(
+            key="vm.max_vcpus",
+            scope="node:pve-a",
+            value="6",
+            updated_by=None,
+            updated_at=clock.now(),
+        )
+        alice = await _register_user(
+            "101",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # Unknown node
+        with pytest.raises(NotFoundError):
+            await request_vm(
+                alice,
+                "cpu-8",
+                node_name="no-such-node",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Maintenance node
+        with pytest.raises(StateError) as exc_maint:
+            await request_vm(
+                alice,
+                "cpu-8",
+                node_name="pve-maint",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "メンテナンス" in str(exc_maint.value)
+
+        # Incompatible flavor (allow_flavors / GPU mismatch)
+        with pytest.raises(StateError) as exc_incompat:
+            await request_vm(
+                alice,
+                "cpu-8",
+                node_name="pve-only",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "pve-only" in str(exc_incompat.value)
+
+        # Node-scoped vm.max_vcpus limit enforced for target node
+        with pytest.raises(ValidationError) as exc_cap:
+            await request_vm(
+                alice,
+                "cpu-8",
+                node_name="pve-a",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "上限" in str(exc_cap.value)
+
+        # Node-scoped duration bounds apply to explicit node requests
+        registry.set_setting(
+            key="request.max_duration",
+            scope="node:pve-a",
+            value="4h",
+            updated_by=None,
+            updated_at=clock.now(),
+        )
+        with pytest.raises(ValidationError) as exc_dur:
+            await request_vm(
+                alice,
+                "cpu-8",
+                duration="6h",
+                vcpus=4,
+                node_name="pve-a",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "利用期間" in str(exc_dur.value)
+
+        # Non-active node (retiring) rejected
+        registry.update_node_state("pve-a", "retiring")
+        with pytest.raises(StateError) as exc_state:
+            await request_vm(
+                alice,
+                "cpu-8",
+                vcpus=4,
+                node_name="pve-a",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "retiring" in str(exc_state.value)

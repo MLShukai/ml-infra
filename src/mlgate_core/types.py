@@ -183,6 +183,7 @@ class NodeInventory:
     pools: dict[str, dict[str, int]] = field(default_factory=dict[str, dict[str, int]])
     iommu_isolated: bool = True
     desktop_display_gpu: NodeGpuInfo | None = None
+    cpu_model: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Serialize inventory to JSON-compatible dict."""
@@ -195,6 +196,8 @@ class NodeInventory:
         }
         if self.desktop_display_gpu is not None:
             result["desktop_display_gpu"] = self.desktop_display_gpu.to_dict()
+        if self.cpu_model is not None:
+            result["cpu_model"] = self.cpu_model
         return result
 
     def to_json(self) -> str:
@@ -210,6 +213,7 @@ class NodeInventory:
         raw_pools = raw.get("pools", {})
         iommu_isolated = raw.get("iommu_isolated", True)
         raw_display = raw.get("desktop_display_gpu")
+        raw_cpu_model = raw.get("cpu_model")
         if (
             not isinstance(cpu_cores, int)
             or isinstance(cpu_cores, bool)
@@ -220,6 +224,12 @@ class NodeInventory:
             or not isinstance(iommu_isolated, bool)
         ):
             raise ValidationError("NodeInventory の JSON 形式が不正です")
+        cpu_model: str | None = None
+        if raw_cpu_model is not None:
+            if not isinstance(raw_cpu_model, str):
+                raise ValidationError("NodeInventory.cpu_model が不正です")
+            stripped_cpu = raw_cpu_model.strip()
+            cpu_model = stripped_cpu or None
 
         gpus: list[NodeGpuInfo] = []
         for item in cast(list[object], raw_gpus):
@@ -257,6 +267,7 @@ class NodeInventory:
             pools=pools,
             iommu_isolated=iommu_isolated,
             desktop_display_gpu=desktop_display_gpu,
+            cpu_model=cpu_model,
         )
 
     @classmethod
@@ -292,6 +303,7 @@ class Node:
     pci_devices: tuple[str, ...] = ()
     power_limit_watts: dict[str, int] = field(default_factory=dict[str, int])
     desktop_display_pci: str | None = None
+    cpu_label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +330,7 @@ class Vm:
     needs_identity_regen: bool = False
     vcpus: int | None = None
     ram_gb: int | None = None
+    requested_node: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

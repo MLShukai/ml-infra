@@ -24,7 +24,9 @@ from mlgate_core.errors import (
     StateError,
     ValidationError,
 )
+from mlgate_core.machines import resolve_effective_flavor
 from mlgate_core.render import (
+    format_node_display_label,
     render_add_keys_reply,
     render_change_vm_reply,
     render_clone_vm_reply,
@@ -50,8 +52,11 @@ from mlgate_core.render import (
     render_status_detail,
     render_status_list,
 )
-from mlgate_core.scheduler import node_can_ever_host_flavor
-from mlgate_core.types import DiscordMessage, VmState
+from mlgate_core.scheduler import (
+    node_can_ever_host_flavor,
+    node_within_resource_limits,
+)
+from mlgate_core.types import DiscordMessage, Node, VmState
 from mlgate_core.usecases._common import (
     get_machines_config,
     require_actor_user,
@@ -149,6 +154,37 @@ def _match_choices(
     return choices
 
 
+def _match_labeled_choices(
+    items: Sequence[tuple[str, str, str]], current: str
+) -> list[app_commands.Choice[str]]:
+    needle = current.strip().lower()
+    choices: list[app_commands.Choice[str]] = []
+    for label, value, search_text in items:
+        if needle and needle not in search_text.lower():
+            continue
+        choices.append(app_commands.Choice(name=label[:100], value=value[:100]))
+        if len(choices) >= _MAX_AUTOCOMPLETE:
+            break
+    return choices
+
+
+def _node_search_item(node: Node) -> tuple[str, str, str]:
+    label = format_node_display_label(node)
+    raw_cpu = node.inventory.cpu_model if node.inventory is not None else None
+    search_parts = [node.name, label]
+    if raw_cpu:
+        search_parts.append(raw_cpu)
+    return (label, node.name, " ".join(search_parts))
+
+
+def _node_choices(
+    nodes: Sequence[Node], current: str
+) -> list[app_commands.Choice[str]]:
+    ordered = sorted(nodes, key=lambda n: n.name)
+    items = [_node_search_item(n) for n in ordered]
+    return _match_labeled_choices(items, current)
+
+
 def _flavor_choices(
     runtime: RuntimeContainer,
     current: str,
@@ -187,7 +223,7 @@ def _flavor_choices_for_vm_namespace(
     if isinstance(raw_vm, str) and raw_vm.strip():
         vm_rec = runtime.registry.get_vm_by_name(raw_vm.strip())
         if vm_rec is not None:
-            node_name = vm_rec.node
+            node_name = vm_rec.node or vm_rec.requested_node
             require_gpu = vm_rec.image == "desktop"
     return _flavor_choices(
         runtime, current, node_name=node_name, require_gpu=require_gpu
@@ -398,6 +434,7 @@ def register_commands(
         name="任意の VM 識別名（省略時は連番）",
         vcpus="カスタム vCPU 数（省略時は既定値。上限は /status・/status config で確認）",
         ram_gb="カスタムメモリ容量 GB（省略時は既定値。上限は /status・/status config で確認）",
+        node="配置先ノードを指定（省略時は空きノードを自動選択）",
     )
     async def cmd_request(
         interaction: discord.Interaction,
@@ -407,6 +444,7 @@ def register_commands(
         name: str | None = None,
         vcpus: app_commands.Range[int, 1, 512] | None = None,
         ram_gb: app_commands.Range[int, 1, 4096] | None = None,
+        node: str | None = None,
     ) -> None:
         actor = actor_from_interaction(interaction, runtime.settings)
 
@@ -419,6 +457,7 @@ def register_commands(
                 name,
                 vcpus=vcpus,
                 ram_gb=ram_gb,
+                node_name=node,
                 registry=runtime.registry,
                 hypervisor=runtime.hypervisor,
                 smb=runtime.smb,
@@ -440,6 +479,54 @@ def register_commands(
     ) -> list[app_commands.Choice[str]]:
         _ = interaction
         return _flavor_choices(runtime, current)
+
+    @cmd_request.autocomplete("node")
+    async def ac_request_node(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        candidates = [
+            n
+            for n in runtime.registry.list_nodes(states=frozenset({"active"}))
+            if not n.maintenance
+        ]
+        raw_flavor = getattr(interaction.namespace, "flavor", None)
+        if isinstance(raw_flavor, str) and raw_flavor.strip():
+            machines_cfg = get_machines_config(runtime.registry)
+            base_flavor = machines_cfg.flavors.get(raw_flavor.strip())
+            if base_flavor is not None:
+                raw_vcpus = getattr(interaction.namespace, "vcpus", None)
+                raw_ram_gb = getattr(interaction.namespace, "ram_gb", None)
+                eff_vcpus = (
+                    raw_vcpus
+                    if isinstance(raw_vcpus, int)
+                    and not isinstance(raw_vcpus, bool)
+                    and raw_vcpus >= 1
+                    else None
+                )
+                eff_ram_gb = (
+                    raw_ram_gb
+                    if isinstance(raw_ram_gb, int)
+                    and not isinstance(raw_ram_gb, bool)
+                    and raw_ram_gb >= 1
+                    else None
+                )
+                eff_flavor = resolve_effective_flavor(
+                    base_flavor, vcpus=eff_vcpus, ram_gb=eff_ram_gb
+                )
+                settings = runtime.registry.list_settings()
+                candidates = [
+                    n
+                    for n in candidates
+                    if node_can_ever_host_flavor(
+                        n,
+                        eff_flavor,
+                        host_reserved_ram_gb=runtime.core_config.host_reserved_ram_gb,
+                    )
+                    and node_within_resource_limits(
+                        settings, node=n.name, flavor=eff_flavor
+                    )
+                ]
+        return _node_choices(candidates, current)
 
     # ------------------------------------------------------------------
     # /shutdown
@@ -838,10 +925,16 @@ def register_commands(
 
         confirm_id = f"confirm:destroy:{target_vm.name}"
         cancel_id = f"cancel:destroy:{target_vm.name}"
+        if target_vm.node:
+            node_text = target_vm.node
+        elif target_vm.requested_node:
+            node_text = f"{target_vm.requested_node} 指定（未配置）"
+        else:
+            node_text = "未配置"
         prompt_msg = render_confirm_prompt(
             title=f"VM `{target_vm.name}` を破棄しますか？",
             description=(
-                f"ノード: `{target_vm.node or '未配置'}` / IP: `{target_vm.ip}` / 状態: `{target_vm.state}`\n"
+                f"ノード: `{node_text}` / IP: `{target_vm.ip}` / 状態: `{target_vm.state}`\n"
                 "ローカルディスク（`/`・`~/fast`・`~/hdd`）はすべて完全に消去されます"
                 "（`~/nas` と `~/datasets` は残ります）。\n"
                 "60 秒以内に選択してください。"
@@ -980,16 +1073,18 @@ def register_commands(
         interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         actor = actor_from_interaction(interaction, runtime.settings)
-        values: list[str] = ["mine", "config"]
+        items: list[tuple[str, str, str]] = [
+            ("mine", "mine", "mine"),
+            ("config", "config", "config"),
+        ]
         if actor.has_admin_role:
-            values.append("users")
-        values.extend(
-            node.name
-            for node in runtime.registry.list_nodes(
-                states=frozenset({"active", "retiring"})
-            )
+            items.append(("users", "users", "users"))
+        nodes = sorted(
+            runtime.registry.list_nodes(states=frozenset({"active", "retiring"})),
+            key=lambda n: n.name,
         )
-        return _match_choices(values, current)
+        items.extend(_node_search_item(n) for n in nodes)
+        return _match_labeled_choices(items, current)
 
     # ------------------------------------------------------------------
     # /delete (Admin, 60s ConfirmView)
@@ -1178,8 +1273,8 @@ def register_commands(
         actor = actor_from_interaction(interaction, runtime.settings)
         if not actor.has_admin_role:
             return []
-        values = [n.name for n in runtime.registry.list_nodes() if n.state != "retired"]
-        return _match_choices(values, current)
+        nodes = [n for n in runtime.registry.list_nodes() if n.state != "retired"]
+        return _node_choices(nodes, current)
 
     # ------------------------------------------------------------------
     # /reboot (Admin, 60s ConfirmView)
@@ -1281,10 +1376,8 @@ def register_commands(
         actor = actor_from_interaction(interaction, runtime.settings)
         if not actor.has_admin_role:
             return []
-        values = [
-            n.name for n in runtime.registry.list_nodes(states=REBOOTABLE_NODE_STATES)
-        ]
-        return _match_choices(values, current)
+        nodes = runtime.registry.list_nodes(states=REBOOTABLE_NODE_STATES)
+        return _node_choices(nodes, current)
 
     # ------------------------------------------------------------------
     # /config list | set | reset (Admin)

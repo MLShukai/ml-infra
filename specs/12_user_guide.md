@@ -15,7 +15,7 @@ ______________________________________________________________________
 
 ### 2. VM を作って使う
 
-- **`#status`**（または **`/status`** / **`/status mine`** / **`/status config`**）で空き状況や現在の設定（VM 上限・利用期間・リソース上限等）を確認し、**`/request flavor:4060-1 duration:1d`** で作成します（*`cpu-4` / `cpu-8` / `cpu-16` で GPU なし VM も作成可、`vcpus` / `ram_gb` で制限内のカスタム指定可、`image:desktop` で GUI・RDP・Sunshine 対応*）。
+- **`#status`**（または **`/status`** / **`/status mine`** / **`/status config`**）で空き状況・搭載 CPU や現在の設定（VM 上限・利用期間・リソース上限等）を確認し、**`/request flavor:4060-1 duration:1d`** で作成します（*`cpu-4` / `cpu-8` / `cpu-16` で GPU なし VM も作成可、`vcpus` / `ram_gb` で制限内のカスタム指定可、`node` で配置先ノード指定可、`image:desktop` で GUI・RDP・Sunshine 対応*）。
 - 数十秒で **固定 IP（`192.168.201.x`〜`203.x`）** と `ssh` コマンドが届きます（*満杯時は先着予約になり、起動時に DM 通知*）。
 - VM 内は自由な Linux 環境です（**`sudo`**・**`apt`**・**Docker**・**`sudo reboot`** 可）。
 > ⚠️ *電源保護のため GPU 電力制限（Power Limit）は変更しないでください（変更時は自動リセット＋警告通知）。*

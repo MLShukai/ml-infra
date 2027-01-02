@@ -288,18 +288,76 @@ def _format_vm_disk_compact(disk: VmDiskUsage | None) -> str:
     return f"{_format_gb(disk.used_bytes)}{plus}/{alloc}"
 
 
+_CPU_TRADEMARK_RE = re.compile(r"\((?:R|TM|C)\)|[®™©]", re.IGNORECASE)
+_CPU_CLOCK_RE = re.compile(r"\s*@\s*\d+(?:\.\d+)?\s*[GM]Hz\b.*$", re.IGNORECASE)
+_CPU_WITH_IGPU_RE = re.compile(r"\s+(?:w/|with)\s+.+$", re.IGNORECASE)
+_CPU_CORE_SUFFIX_RE = re.compile(r"\b\d+-Core\s+Processor\b", re.IGNORECASE)
+_CPU_NOISE_WORDS_RE = re.compile(r"\b(?:Processor|APU|CPU)\b", re.IGNORECASE)
+_CPU_GEN_PREFIX_RE = re.compile(r"^\s*\d+[a-z]{2}\s+Gen\s+", re.IGNORECASE)
+_CPU_VENDOR_PREFIX_RE = re.compile(
+    r"^\s*(?:AMD|Intel)\s+(?=(?:Ryzen|EPYC|Threadripper|Athlon|Core|Xeon|Pentium|Celeron)\b)",
+    re.IGNORECASE,
+)
+
+
+def format_cpu_model_short(raw_model: str) -> str:
+    """Shorten a verbose ``/proc/cpuinfo`` model string for compact display."""
+    original = raw_model.strip()
+    if not original:
+        return ""
+    cleaned = _CPU_TRADEMARK_RE.sub("", original)
+    cleaned = _CPU_CLOCK_RE.sub("", cleaned)
+    cleaned = _CPU_WITH_IGPU_RE.sub("", cleaned)
+    cleaned = _CPU_CORE_SUFFIX_RE.sub("", cleaned)
+    cleaned = _CPU_NOISE_WORDS_RE.sub("", cleaned)
+    cleaned = _CPU_GEN_PREFIX_RE.sub("", cleaned)
+    cleaned = _CPU_VENDOR_PREFIX_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or original
+
+
+def resolve_node_cpu_label(node: Node) -> str | None:
+    """Resolve short CPU label for ``node`` (``cpu_label`` override > shortened ``cpu_model``)."""
+    if node.cpu_label is not None and node.cpu_label.strip():
+        return node.cpu_label.strip()
+    if node.inventory is not None and node.inventory.cpu_model:
+        short = format_cpu_model_short(node.inventory.cpu_model)
+        if short:
+            return short
+    return None
+
+
+def format_node_display_label(node: Node) -> str:
+    """Format ``node`` for UI labels/autocompletes (``<name> (<cpu_label>)`` when known)."""
+    cpu_label = resolve_node_cpu_label(node)
+    if cpu_label:
+        return f"{node.name} ({cpu_label})"
+    return node.name
+
+
+def _format_node_select_description(entry: NodeStatusEntry) -> str:
+    status_label = _VISUAL_STATUS_LABEL[entry.visual_status]
+    cpu_label = resolve_node_cpu_label(entry.node)
+    if cpu_label:
+        return f"{cpu_label}・{status_label}"[:100]
+    return status_label
+
+
 def _format_node_status_line(entry: NodeStatusEntry, now: datetime) -> str:
     icon = VISUAL_STATUS_ICON[entry.visual_status]
     bracket = _format_gpu_quota_bracket(entry)
     metrics = entry.metrics
+    cpu_label = resolve_node_cpu_label(entry.node)
 
     if entry.visual_status == "down":
         down_s = metrics.down_since_seconds if metrics is not None else None
-        return f"{icon} **{entry.node.name}** {bracket}  {_format_down_elapsed(down_s)}"
+        cpu_part = f"  {cpu_label}" if cpu_label else ""
+        return f"{icon} **{entry.node.name}** {bracket}{cpu_part}  {_format_down_elapsed(down_s)}"
 
     if entry.visual_status == "maintenance":
         detail = f"メンテ中（停止 {entry.stopped_count}）"
-        return f"{icon} **{entry.node.name}** {bracket}  {detail}"
+        cpu_part = f"  {cpu_label}" if cpu_label else ""
+        return f"{icon} **{entry.node.name}** {bracket}{cpu_part}  {detail}"
 
     if entry.running_vms:
         vm_parts: list[str] = []
@@ -319,12 +377,15 @@ def _format_node_status_line(entry: NodeStatusEntry, now: datetime) -> str:
     if entry.queued_start_count > 0:
         detail += f"・起動待ち {entry.queued_start_count}"
 
-    compute_part = (
-        f"  空き {entry.free_vcpus}/{entry.max_vcpus}c・"
-        f"{entry.free_ram_gb}/{entry.max_ram_gb}GB"
-        if entry.max_vcpus > 0 or entry.max_ram_gb > 0
-        else ""
-    )
+    compute_chunks: list[str] = []
+    if cpu_label:
+        compute_chunks.append(cpu_label)
+    if entry.max_vcpus > 0 or entry.max_ram_gb > 0:
+        compute_chunks.append(
+            f"空き {entry.free_vcpus}/{entry.max_vcpus}c・"
+            f"{entry.free_ram_gb}/{entry.max_ram_gb}GB"
+        )
+    compute_part = f"  {'・'.join(compute_chunks)}" if compute_chunks else ""
     return f"{icon} **{entry.node.name}** {bracket}{compute_part}  {detail}"
 
 
@@ -442,7 +503,7 @@ def render_status_board_page(
             SelectOptionSpec(
                 label=entry.node.name,
                 value=entry.node.name,
-                description=_VISUAL_STATUS_LABEL[entry.visual_status],
+                description=_format_node_select_description(entry),
             )
             for entry in entries[:25]
         )
@@ -560,9 +621,13 @@ def render_status_list(
                 )
             elif vm.state == "create_queued":
                 pos = item.queue_position or "?"
+                loc = (
+                    f"{vm.requested_node} 指定 / {_vm_flavor_label(vm)}"
+                    if vm.requested_node
+                    else _vm_flavor_label(vm)
+                )
                 lines.append(
-                    f"⏳ `{vm.name}` [create_queued] `{vm.ip}` ({_vm_flavor_label(vm)})  "
-                    f"予約 {pos}番目"
+                    f"⏳ `{vm.name}` [create_queued] `{vm.ip}` ({loc})  予約 {pos}番目"
                 )
             else:
                 pos = item.queue_position or "?"
@@ -701,7 +766,12 @@ def render_status_list(
                 for vm_item in summary.vms:
                     vm = vm_item.vm
                     fl_label = _vm_flavor_label(vm)
-                    loc = f"{vm.node} / {fl_label}" if vm.node else fl_label
+                    if vm.node:
+                        loc = f"{vm.node} / {fl_label}"
+                    elif vm.requested_node:
+                        loc = f"{vm.requested_node} 指定 / {fl_label}"
+                    else:
+                        loc = fl_label
                     disk_c = _format_vm_disk_compact(vm_item.disk)
                     disk_part = f" — {disk_c}" if disk_c else ""
                     vm_line = f"  • `{vm.name}` [{vm.state}] {loc}{disk_part}"
@@ -812,7 +882,7 @@ def render_status_list(
             SelectOptionSpec(
                 label=entry.node.name,
                 value=entry.node.name,
-                description=_VISUAL_STATUS_LABEL[entry.visual_status],
+                description=_format_node_select_description(entry),
             )
             for entry in result.entries[:25]
         )
@@ -928,10 +998,24 @@ def render_status_detail(
         if n.allow_flavors
         else "制限なし"
     )
+    cpu_raw = n.inventory.cpu_model if n.inventory is not None else None
+    cpu_override = n.cpu_label.strip() if n.cpu_label and n.cpu_label.strip() else None
+    if cpu_override and cpu_raw and cpu_override != cpu_raw:
+        cpu_detail_line = f"CPU: `{cpu_override}` (`{cpu_raw}`)\n"
+    elif cpu_raw:
+        cpu_detail_line = f"CPU: `{cpu_raw}`\n"
+    elif cpu_override:
+        cpu_detail_line = f"CPU: `{cpu_override}`\n"
+    else:
+        cpu_detail_line = ""
+
     fields.append(
         EmbedFieldSpec(
             name="ノード情報",
-            value=f"管理 IP: `{n.ip}`\n許可 Flavor: `{allow_str}`\n状態: `{n.state}`",
+            value=(
+                f"{cpu_detail_line}"
+                f"管理 IP: `{n.ip}`\n許可 Flavor: `{allow_str}`\n状態: `{n.state}`"
+            ),
         )
     )
 
@@ -1218,9 +1302,15 @@ def render_request_vm_reply(
         lines = [
             f"🟡 空き枠がないため予約キューに入りました（順番: {result.queue_position or 1}番目）。",
             f"- VM 名: `{vm.name}` / Flavor: `{fl_label}` (`{vm.image}`)",
-            f"- 確保済み固定 IP: `{vm.ip}`",
-            "空き次第自動で作成・起動し、DM でお知らせします。",
         ]
+        if vm.requested_node:
+            lines.append(f"- 指定ノード: `{vm.requested_node}`")
+        lines.extend(
+            [
+                f"- 確保済み固定 IP: `{vm.ip}`",
+                "空き次第自動で作成・起動し、DM でお知らせします。",
+            ]
+        )
 
     if result.desktop_error:
         lines.append(f"⚠️ デスクトップ準備エラー: {result.desktop_error}")
@@ -1571,6 +1661,18 @@ def render_retire_notice_dm(node_name: str, *, env_tag: str = "") -> DiscordMess
     return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
 
 
+def render_retire_queue_cancelled_dm(
+    node_name: str, vm_name: str, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render DM notifying a user that a node-pinned ``create_queued`` booking was cancelled."""
+    content = (
+        f"⚠️ 指定ノード `{node_name}` の取り外しに伴い、"
+        f"予約待ちの VM `{vm_name}` を取り消しました。"
+        "必要な場合は別のノードで再度 `/request` を実行してください。"
+    )
+    return _apply_env_tag(DiscordMessage(content=content, ephemeral=False), env_tag)
+
+
 def render_dm_blocked_fallback(discord_id: str, *, env_tag: str = "") -> DiscordMessage:
     """Render ``#general`` fallback reminder without any IP, password, or secrets."""
     content = (
@@ -1603,7 +1705,11 @@ def render_activity_vm_queued(
     vm: Vm, username: str, flavor: str, position: int, *, env_tag: str = ""
 ) -> DiscordMessage:
     """Render ``#activity`` message for queued VM booking."""
-    target = f"`{vm.node}`" if vm.node else "クラスタ"
+    target = (
+        f"`{vm.node}`"
+        if vm.node
+        else (f"`{vm.requested_node}`" if vm.requested_node else "クラスタ")
+    )
     content = (
         f"🟡 {target}: @{username} が `{vm.name}` (`{flavor}`) を予約しました"
         f"（順番: {position}番目）"
@@ -1646,7 +1752,12 @@ def render_activity_vm_changed(
     env_tag: str = "",
 ) -> DiscordMessage:
     """Render ``#activity`` message for VM resource / flavor change."""
-    target = f"`{vm.node}`" if vm.node else "予約"
+    if vm.node:
+        target = f"`{vm.node}`"
+    elif vm.requested_node:
+        target = f"予約 (`{vm.requested_node}`)"
+    else:
+        target = "予約"
     suffix = "（再起動して反映）" if restarted else ""
     content = (
         f"🔧 {target}: @{username} が `{vm.name}` の割り当てを変更しました: "

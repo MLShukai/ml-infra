@@ -1037,3 +1037,139 @@ class TestCpuOnlyAndCustomResourceScheduling:
             )
             is None
         )
+
+
+class TestRequestedNodeQueueScheduling:
+    def test_create_queued_with_requested_node_pins_placement_and_blocks_only_target(
+        self, clock: FakeClock
+    ):
+        flavors = {
+            "4090-1": FlavorDef("4090-1", {"rtx-4090": 1}, 8, 32, 100),
+            "cpu-4": FlavorDef("cpu-4", {}, 4, 8, 100),
+        }
+        node_a = make_node("pve-a", gpus={"rtx-4090": 1}, cpu_cores=16, ram_gb=64)
+        node_b = make_node("pve-b", gpus={"rtx-4090": 1}, cpu_cores=16, ram_gb=64)
+
+        # node_a is busy (GPU + CPU used); node_b is completely free.
+        busy_a = _make_vm(
+            1,
+            "u1-run",
+            flavor="4090-1",
+            state="running",
+            clock=clock,
+            node="pve-a",
+            vmid=100,
+            assigned_gpus=("gpu-0",),
+        )
+        # Pinned create_queued VM targeting pve-a must NOT jump onto free pve-b
+        pinned_a = Vm(
+            id=2,
+            name="u2-pin",
+            user_id=2,
+            node=None,
+            vmid=None,
+            ip="192.168.249.2",
+            flavor="4090-1",
+            image="default",
+            state="create_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=clock.now(),
+            started_at=None,
+            expires_at=None,
+            expiring_notified=False,
+            created_at=clock.now(),
+            requested_node="pve-a",
+        )
+        # Unpinned create_queued VM behind pinned_a CAN still land on pve-b
+        unpinned_later = _make_vm(
+            3,
+            "u3-any",
+            flavor="4090-1",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=10,
+        )
+
+        actions = plan_queue_dispatch(
+            [pinned_a, unpinned_later],
+            [node_a, node_b],
+            [busy_a],
+            flavors,
+        )
+        assert [(a.vm.name, a.kind, a.node.name) for a in actions] == [
+            ("u3-any", "create", "pve-b")
+        ]
+
+        blocked = compute_blocked_gpu_pairs(
+            [pinned_a],
+            [node_a, node_b],
+            [busy_a],
+            flavors,
+        )
+        assert ("pve-a", "rtx-4090") in blocked
+        assert ("pve-b", "rtx-4090") not in blocked
+
+        # Once pve-a becomes free, pinned_a dispatches onto pve-a (even if pve-b is also free)
+        actions_free = plan_queue_dispatch(
+            [pinned_a],
+            [node_a, node_b],
+            [],
+            flavors,
+        )
+        assert [(a.vm.name, a.kind, a.node.name) for a in actions_free] == [
+            ("u2-pin", "create", "pve-a")
+        ]
+
+    def test_unhostable_pinned_create_queued_does_not_deadlock_target_node(
+        self, clock: FakeClock
+    ):
+        flavors = {
+            "4090-1": FlavorDef("4090-1", {"rtx-4090": 1}, 8, 32, 100),
+            "cpu-4": FlavorDef("cpu-4", {}, 4, 8, 100),
+        }
+        # pve-a later restricted allow_flavors to ["4090-1"], so pinned cpu-4 can never host there
+        node_a = make_node(
+            "pve-a",
+            gpus={"rtx-4090": 1},
+            cpu_cores=16,
+            ram_gb=64,
+            allow_flavors=("4090-1",),
+        )
+        unhostable_pin = Vm(
+            id=1,
+            name="u1-stale-pin",
+            user_id=1,
+            node=None,
+            vmid=None,
+            ip="192.168.249.1",
+            flavor="cpu-4",
+            image="default",
+            state="create_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=clock.now(),
+            started_at=None,
+            expires_at=None,
+            expiring_notified=False,
+            created_at=clock.now(),
+            requested_node="pve-a",
+        )
+        valid_later = _make_vm(
+            2,
+            "u2-valid",
+            flavor="4090-1",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=10,
+        )
+
+        blocked = compute_blocked_gpu_pairs([unhostable_pin], [node_a], [], flavors)
+        assert blocked == set()
+
+        actions = plan_queue_dispatch(
+            [unhostable_pin, valid_later], [node_a], [], flavors
+        )
+        assert [(a.vm.name, a.kind, a.node.name) for a in actions] == [
+            ("u2-valid", "create", "pve-a")
+        ]

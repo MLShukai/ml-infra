@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager, nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import cast
 
@@ -891,13 +892,38 @@ async def run_1m_tasks(
         )
     )
 
-    # 5. Per-node isolated storage collection
+    # 5. Per-node isolated storage collection (and one-shot cpu_model backfill)
     storage_metrics: list[NodeStorageMetric] = []
     for node in registry.list_nodes(states=frozenset({"active", "retiring"})):
         try:
             storage_metrics.extend(await hypervisor.get_node_storage(node))
         except Exception as exc:
             errors.append((node.name, str(exc)))
+            continue
+        if (
+            node.state == "active"
+            and node.inventory is not None
+            and not node.inventory.cpu_model
+        ):
+            try:
+                probed = await hypervisor.probe_node_inventory(
+                    node,
+                    pci_devices=node.pci_devices,
+                    desktop_display_pci=node.desktop_display_pci,
+                    gpu_types=machines_cfg.gpu_types,
+                )
+            except Exception as exc:
+                _LOGGER.debug(
+                    "Skipping cpu_model backfill for reachable node %s: %s",
+                    node.name,
+                    exc,
+                )
+            else:
+                if probed.cpu_model:
+                    registry.update_node_inventory(
+                        node.name,
+                        replace(node.inventory, cpu_model=probed.cpu_model),
+                    )
 
     storage_published = 0
     if storage_metrics:

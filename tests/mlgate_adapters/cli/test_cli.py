@@ -917,3 +917,48 @@ class TestCliMutationLock:
             assert chg_res["effective_ram_gb"] == 24
         finally:
             harness.runtime.close()
+
+
+class TestCliRequestTargetNode:
+    def test_cli_request_with_target_node(self, tmp_path: Path):
+        harness = _make_harness(tmp_path)
+        try:
+            code_reg, _, err_reg = _run_cli(
+                [
+                    "--as",
+                    "1001",
+                    "register",
+                    "--username",
+                    "alice",
+                    "--email",
+                    "alice@example.com",
+                    "--key",
+                    _KEY_1,
+                ],
+                harness,
+            )
+            assert code_reg == 0 and err_reg == ""
+
+            code_req, out_req, err_req = _run_cli(
+                [
+                    "--as",
+                    "1001",
+                    "--json",
+                    "request",
+                    "4090-1",
+                    "--name",
+                    "pinned",
+                    "--node",
+                    "gpu-01",
+                ],
+                harness,
+            )
+            assert code_req == 0 and err_req == ""
+            req_payload = cast(dict[str, object], json.loads(out_req))
+            vm_data = cast(
+                dict[str, object], cast(dict[str, object], req_payload["result"])["vm"]
+            )
+            assert vm_data["node"] == "gpu-01"
+            assert vm_data["requested_node"] == "gpu-01"
+        finally:
+            harness.runtime.close()

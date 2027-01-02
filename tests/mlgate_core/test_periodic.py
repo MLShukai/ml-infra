@@ -2529,3 +2529,97 @@ class TestPeriodicFirewallSync:
             {vm1.ip},
             {vm1.ip},
         )
+
+
+class TestPeriodicCpuModelBackfill:
+    async def test_1m_backfills_missing_cpu_model_once_and_isolates_probe_errors(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        from dataclasses import replace
+
+        seed_machines_config(registry, sample_machines_config())
+        n1 = make_node("gpu-01", ip="192.168.250.21", gpus={"rtx4090": 2})
+        n2 = make_node("gpu-02", ip="192.168.250.22", gpus={"rtx4090": 2})
+        assert n1.inventory is not None and n1.inventory.cpu_model is None
+        assert n2.inventory is not None and n2.inventory.cpu_model is None
+        registry.upsert_node(n1)
+        registry.upsert_node(n2)
+        hypervisor.probed_inventories["gpu-01"] = replace(
+            n1.inventory,
+            cpu_model="AMD Ryzen 9 7950X 16-Core Processor",
+        )
+        # gpu-02 probe fails, but must not abort storage collection or gpu-01 backfill
+        hypervisor.fail_methods.add(("probe_node_inventory", "gpu-02"))
+        hypervisor.node_storage["gpu-02"] = (
+            NodeStorageMetric(
+                node="gpu-02",
+                pool="local-zfs",
+                used_bytes=10 * (1024**3),
+                total_bytes=100 * (1024**3),
+            ),
+        )
+
+        res1 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res1.errors == ()
+        assert metrics.published_storage
+        assert any(s.node == "gpu-02" for s in metrics.published_storage[-1])
+        refreshed1 = registry.get_node("gpu-01")
+        assert refreshed1 is not None and refreshed1.inventory is not None
+        assert refreshed1.inventory.cpu_model == "AMD Ryzen 9 7950X 16-Core Processor"
+        refreshed2 = registry.get_node("gpu-02")
+        assert refreshed2 is not None and refreshed2.inventory is not None
+        assert refreshed2.inventory.cpu_model is None
+
+        probe_calls_after_first = [
+            c for c in hypervisor.calls if c[0] == "probe_node_inventory"
+        ]
+        assert [c[1] for c in probe_calls_after_first] == ["gpu-01", "gpu-02"]
+
+        # Second tick: gpu-01 is NOT probed again; gpu-02 succeeds once failure clears
+        hypervisor.fail_methods.discard(("probe_node_inventory", "gpu-02"))
+        hypervisor.probed_inventories["gpu-02"] = replace(
+            n2.inventory,
+            cpu_model="Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz",
+        )
+        res2 = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res2.errors == ()
+        probe_calls_after_second = [
+            c for c in hypervisor.calls if c[0] == "probe_node_inventory"
+        ]
+        assert [c[1] for c in probe_calls_after_second] == [
+            "gpu-01",
+            "gpu-02",
+            "gpu-02",
+        ]
+        refreshed2_after = registry.get_node("gpu-02")
+        assert refreshed2_after is not None and refreshed2_after.inventory is not None
+        assert (
+            refreshed2_after.inventory.cpu_model
+            == "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz"
+        )
