@@ -46,3 +46,13 @@ groups:
           severity: critical
         annotations:
           summary: "ml-gate backup ({{ $labels.target }}) is older than 2 hours"
+
+      - alert: MlGateStorageHigh
+        expr: >
+          (1 - (node_filesystem_avail_bytes{job="ml-gate",mountpoint="/"}
+          / node_filesystem_size_bytes{job="ml-gate",mountpoint="/"})) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ml-gate root filesystem usage exceeds 85%"

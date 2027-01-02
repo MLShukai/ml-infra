@@ -227,3 +227,50 @@ class TestInstallScript:
         )
         assert am_def.returncode == 0
         assert am_def.stdout.strip() == 'ARGS="--cluster.listen-address="'
+
+    def test_render_prometheus_default_sets_retention_size_and_optional_path(
+        self, tmp_path: Path
+    ):
+        # Default (no PROMETHEUS_TSDB_PATH): uses Prometheus default path with 2d & 1GB retention
+        res_default = _run_install(
+            ["render", "prometheus-default"], env=_base_env(tmp_path)
+        )
+        assert res_default.returncode == 0
+        assert (
+            res_default.stdout.strip()
+            == 'ARGS="--storage.tsdb.retention.time=2d --storage.tsdb.retention.size=1GB --web.enable-lifecycle"'
+        )
+
+        # Env file values are loaded when caller variables are unset
+        etc_dir = tmp_path / "etc" / "ml-gate"
+        etc_dir.mkdir(parents=True, exist_ok=True)
+        (etc_dir / "env").write_text(
+            "PROMETHEUS_TSDB_PATH=/mnt/ssd/prometheus\n"
+            "PROMETHEUS_TSDB_RETENTION_SIZE=2GB\n",
+            encoding="utf-8",
+        )
+        res_from_env_file = _run_install(
+            ["render", "prometheus-default"], env=_base_env(tmp_path)
+        )
+        assert res_from_env_file.returncode == 0
+        assert (
+            res_from_env_file.stdout.strip()
+            == 'ARGS="--storage.tsdb.path=/mnt/ssd/prometheus --storage.tsdb.retention.time=2d --storage.tsdb.retention.size=2GB --web.enable-lifecycle"'
+        )
+
+        # Explicit caller environment variables override /etc/ml-gate/env (including empty path)
+        res_override = _run_install(
+            ["render", "prometheus-default"],
+            env=_base_env(
+                tmp_path,
+                extra={
+                    "PROMETHEUS_TSDB_PATH": "",
+                    "PROMETHEUS_TSDB_RETENTION_SIZE": "512MB",
+                },
+            ),
+        )
+        assert res_override.returncode == 0
+        assert (
+            res_override.stdout.strip()
+            == 'ARGS="--storage.tsdb.retention.time=2d --storage.tsdb.retention.size=512MB --web.enable-lifecycle"'
+        )

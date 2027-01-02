@@ -88,6 +88,12 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Prevented Prometheus TSDB from exhausting shared `/run` tmpfs and added `ml-gate` root filesystem alerting (`install.sh`, `alerts/mlgate.rules.yml`, `docs/operator-setup.md`, `specs/04_status_spec.md`)**:
+
+  - Added `render prometheus-default` to `install.sh` and included `--storage.tsdb.retention.size=1GB` (configurable via `PROMETHEUS_TSDB_RETENTION_SIZE`) alongside `--storage.tsdb.retention.time=2d` in `/etc/default/prometheus`.
+  - Emitted a warning in `install.sh monitoring` when `PROMETHEUS_TSDB_PATH` points under `/run/` (shared 20%-RAM tmpfs with `systemd`/`journald`, where TSDB compaction `preallocate` can exhaust `/run` and halt both Prometheus WAL commits and `journald`), and updated `docs/operator-setup.md` and `specs/04_status_spec.md` to default to `/var/lib/prometheus/metrics2` on USB SSD.
+  - Added the `MlGateStorageHigh` alert rule in `alerts/mlgate.rules.yml` to warn when `ml-gate`'s `/` filesystem usage exceeds 85% for 5 minutes.
+
 - **Preserved VM SSH host keys across reboots and Proxmox cloud-init `instance-id` changes (`provision/node_onboard/scripts.py`, `provision/node_onboard/mlgate-guest-init.sh`, `e2e/provision-cluster.sh`, `specs/03_vm_templates.md`, `docs/user-guide.md`)**:
 
   - Added `ssh_deletekeys: false` to template `/etc/cloud/cloud.cfg.d/99-mlgate-cloud.cfg` (`render_cloud_init_disable_default_user` and E2E template builds) so `cloud-init`'s `cc_ssh` module generates unique host keys on first boot (since templates strip `/etc/ssh/ssh_host_*`) without deleting and regenerating them whenever Proxmox recomputes the NoCloud `instance-id` (such as after `/rename`, stopped-VM `/key add|remove`, or cloud-init drive regeneration).
