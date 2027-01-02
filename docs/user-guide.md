@@ -334,6 +334,8 @@ ______________________________________________________________________
   - **`/status mine`** で対象 VM が `running` か確認してください（`stopped` なら `/start` で再開）。
 - **`Permission denied (publickey)` が出る**
   - **`/key list`** で公開鍵の登録を確認し、なければ **`/key add`** で追加してください（`ssh -i ~/.ssh/id_ed25519 ...` で鍵明示も有効）。
+- **`WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!` が出る**
+  - `/destroy` 後に別の新しい VM へ同じ固定 IP が再割り当てされた場合（または `/clone` 後の初回起動など）は新しい SSH ホスト鍵になるため、手元 PC で `ssh-keygen -R <固定IP>` を実行してから再接続してください（同一 VM の再起動ではホスト鍵が維持されます）。
 - **DM が届かない**
   - サーバー設定の **ダイレクトメッセージ** を ON にし、現在状態は **`/status mine`**、`desktop` パスワードは **`/desktop <VM名>`** で確認できます。
 - **`/extend` が拒否される**

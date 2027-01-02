@@ -204,6 +204,7 @@ cat > "${STAGE}/99-mlgate-cloud.cfg" <<'EOF'
 # Managed by ml-gate: cloud-init uses ciuser from Proxmox API instead
 users: []
 disable_root: true
+ssh_deletekeys: false
 EOF
 
 cat > "${STAGE}/02proxy" <<'EOF'
