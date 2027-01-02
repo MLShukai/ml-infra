@@ -277,6 +277,15 @@ class Hypervisor(Protocol):
         vmid: int,
         flavor: FlavorDef,
         assigned_gpus: Sequence[NodeGpuInfo],
+        firewall_rules: Sequence[dict[str, object]] | None = None,
+    ) -> None: ...
+
+    async def sync_firewall_rules(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        firewall_rules: Sequence[dict[str, object]],
     ) -> None: ...
 
     async def shutdown_vm(

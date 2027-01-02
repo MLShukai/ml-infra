@@ -2393,6 +2393,80 @@ class TestExecutableGuestScripts:
             != ""
         )
 
+    def test_guest_init_ensure_preserve_ssh_hostkeys_is_idempotent(
+        self, tmp_path: Path
+    ):
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+
+        guest_content = load_guest_init_script()
+        fn_start = guest_content.index("ensure_preserve_ssh_hostkeys() {")
+        fn_end = guest_content.index("\n}\n", fn_start) + len("\n}\n")
+        preserve_fn = guest_content[fn_start:fn_end]
+
+        cloud_cfg_dir = tmp_path / "cloud.cfg.d"
+        cloud_cfg_dir.mkdir()
+        target_cfg = cloud_cfg_dir / "99-mlgate-ssh-hostkeys.cfg"
+
+        runner = tmp_path / "run_preserve_hostkeys.sh"
+        runner.write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\n"
+            'export MLGATE_CLOUD_CFG_DIR="$1"\n'
+            f"{preserve_fn}"
+            "ensure_preserve_ssh_hostkeys\n",
+            encoding="utf-8",
+        )
+
+        # 1. Fresh cloud.cfg.d receives 99-mlgate-ssh-hostkeys.cfg (mode 0644)
+        p1 = subprocess.run(
+            [bash_bin, str(runner), str(cloud_cfg_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p1.returncode == 0, p1.stderr
+        assert target_cfg.is_file()
+        assert (target_cfg.stat().st_mode & 0o777) == 0o644
+        assert list(cloud_cfg_dir.glob(".99-mlgate-ssh-hostkeys.*")) == []
+        cfg_text = target_cfg.read_text(encoding="utf-8")
+        assert cfg_text.startswith("#cloud-config\n")
+        assert "ssh_deletekeys: false\n" in cfg_text
+        inode_after_first = target_cfg.stat().st_ino
+
+        # 2. Re-run with matching content and permissions skips rewrite (same inode)
+        p2 = subprocess.run(
+            [bash_bin, str(runner), str(cloud_cfg_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p2.returncode == 0, p2.stderr
+        assert target_cfg.stat().st_ino == inode_after_first
+
+        # 3. Drifted content or mode is repaired atomically
+        target_cfg.write_text("#cloud-config\nssh_deletekeys: true\n", encoding="utf-8")
+        target_cfg.chmod(0o600)
+        p3 = subprocess.run(
+            [bash_bin, str(runner), str(cloud_cfg_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p3.returncode == 0, p3.stderr
+        assert (target_cfg.stat().st_mode & 0o777) == 0o644
+        assert "ssh_deletekeys: false\n" in target_cfg.read_text(encoding="utf-8")
+
+        # 4. Missing cloud.cfg.d directory is a safe no-op
+        missing_dir = tmp_path / "nonexistent-cloud-cfg-d"
+        p4 = subprocess.run(
+            [bash_bin, str(runner), str(missing_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p4.returncode == 0, p4.stderr
+        assert not missing_dir.exists()
+
     def test_gpu_power_limit_apply_skips_already_matching_gpus(self, tmp_path: Path):
         bash_bin = shutil.which("bash")
         python3_bin = shutil.which("python3")
@@ -2581,6 +2655,7 @@ class TestExecutableGuestScripts:
         cloud_cfg = render_cloud_init_disable_default_user()
         assert "NoCloud" in cloud_cfg
         assert "ConfigDrive" in cloud_cfg
+        assert "ssh_deletekeys: false" in cloud_cfg
 
         grub_cfg = render_guest_grub_boot_cfg()
         assert "GRUB_TIMEOUT=0" in grub_cfg

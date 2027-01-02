@@ -252,6 +252,56 @@ def _match_gpu_type(
     return next(iter(expected_gpus))
 
 
+def _normalize_firewall_rule(rule: Mapping[str, object]) -> tuple[str, ...]:
+    """Normalize a Proxmox VM firewall rule mapping for idempotent comparison."""
+
+    def _str_field(key: str, *, lower: bool = False, upper: bool = False) -> str:
+        raw = rule.get(key)
+        if raw is None:
+            return ""
+        text = str(raw).strip()
+        if lower:
+            return text.lower()
+        if upper:
+            return text.upper()
+        return text
+
+    raw_enable = rule.get("enable")
+    if isinstance(raw_enable, bool):
+        enable_str = "1" if raw_enable else "0"
+    elif isinstance(raw_enable, int):
+        enable_str = "1" if raw_enable != 0 else "0"
+    elif isinstance(raw_enable, str) and raw_enable.strip():
+        enable_str = "1" if raw_enable.strip() != "0" else "0"
+    else:
+        enable_str = "0"
+
+    return (
+        _str_field("type", lower=True),
+        _str_field("action", upper=True),
+        _str_field("source"),
+        _str_field("dest"),
+        _str_field("proto", lower=True),
+        _str_field("dport"),
+        _str_field("sport"),
+        enable_str,
+        _str_field("comment"),
+    )
+
+
+def _firewall_rules_match(
+    existing_rules: Sequence[Mapping[str, object]],
+    desired_rules: Sequence[Mapping[str, object]],
+) -> bool:
+    """Return True if ``existing_rules`` already match ``desired_rules`` in order."""
+    if len(existing_rules) != len(desired_rules):
+        return False
+    return all(
+        _normalize_firewall_rule(ext) == _normalize_firewall_rule(want)
+        for ext, want in zip(existing_rules, desired_rules, strict=True)
+    )
+
+
 class HttpxProxmoxHypervisor:
     """``Hypervisor`` adapter backed by Proxmox VE REST API v2 via ``httpx``."""
 
@@ -598,28 +648,25 @@ class HttpxProxmoxHypervisor:
         vmid: int,
         firewall_rules: Sequence[dict[str, object]],
     ) -> None:
-        existing_rules = await self._request_data(
+        existing_raw = await self._request_data(
             client,
             "GET",
             f"/nodes/{node_name}/qemu/{vmid}/firewall/rules",
         )
-        if isinstance(existing_rules, list):
-            positions: list[int] = []
-            for idx, entry in enumerate(cast(list[object], existing_rules)):
+        existing_entries: list[tuple[int, Mapping[str, object]]] = []
+        if isinstance(existing_raw, list):
+            for idx, entry in enumerate(cast(list[object], existing_raw)):
                 if isinstance(entry, Mapping):
-                    raw_pos = cast(Mapping[str, object], entry).get("pos")
+                    mapping_entry = cast(Mapping[str, object], entry)
+                    raw_pos = mapping_entry.get("pos")
                     pos = (
                         raw_pos
                         if isinstance(raw_pos, int) and not isinstance(raw_pos, bool)
                         else idx
                     )
-                    positions.append(pos)
-            for pos in sorted(positions, reverse=True):
-                await self._request_data(
-                    client,
-                    "DELETE",
-                    f"/nodes/{node_name}/qemu/{vmid}/firewall/rules/{pos}",
-                )
+                    existing_entries.append((pos, mapping_entry))
+        existing_entries.sort(key=lambda pair: pair[0])
+        existing_sorted = [entry for _, entry in existing_entries]
 
         await self._request_data(
             client,
@@ -627,8 +674,12 @@ class HttpxProxmoxHypervisor:
             f"/nodes/{node_name}/qemu/{vmid}/firewall/options",
             json_body={"enable": 1},
         )
-        # Proxmox VE `POST .../firewall/rules` inserts at `pos` and shifts existing
-        # rules down; insert in reverse at `pos=0` to preserve exact rule evaluation order.
+        if _firewall_rules_match(existing_sorted, firewall_rules):
+            return
+
+        # Insert new rules at pos=0 BEFORE deleting stale tail rules so a live VM
+        # never experiences a fail-open window (the new rules include the subnet
+        # DROP rules ahead of the pushed-down legacy rules).
         for rule in reversed(firewall_rules):
             rule_payload = dict(rule)
             rule_payload["pos"] = 0
@@ -638,6 +689,26 @@ class HttpxProxmoxHypervisor:
                 f"/nodes/{node_name}/qemu/{vmid}/firewall/rules",
                 json_body=rule_payload,
             )
+
+        new_count = len(firewall_rules)
+        old_count = len(existing_sorted)
+        for pos in range(new_count + old_count - 1, new_count - 1, -1):
+            await self._request_data(
+                client,
+                "DELETE",
+                f"/nodes/{node_name}/qemu/{vmid}/firewall/rules/{pos}",
+            )
+
+    async def sync_firewall_rules(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        firewall_rules: Sequence[dict[str, object]],
+    ) -> None:
+        """Idempotently replace Proxmox VM firewall rules without a fail-open gap."""
+        async with self._open_client(node) as client:
+            await self._apply_firewall(client, node.name, vmid, firewall_rules)
 
     def _build_extra_pool_disks(
         self, extra_pools: Mapping[ExtraPoolName, ExtraPoolDef]
@@ -880,8 +951,9 @@ class HttpxProxmoxHypervisor:
         vmid: int,
         flavor: FlavorDef,
         assigned_gpus: Sequence[NodeGpuInfo],
+        firewall_rules: Sequence[dict[str, object]] | None = None,
     ) -> None:
-        """Update compute/GPU config on a stopped VM, start it, and poll QGA."""
+        """Update compute/GPU config (and optional firewall) on a stopped VM, start it, and poll QGA."""
         async with self._open_client(node) as client:
             if (
                 await self._get_vm_status_with_client(client, node.name, vmid)
@@ -923,6 +995,9 @@ class HttpxProxmoxHypervisor:
                 assigned_gpus,
                 used_pci_cache=used_pci_cache,
             )
+
+            if firewall_rules is not None:
+                await self._apply_firewall(client, node.name, vmid, firewall_rules)
 
             start_res = await self._request_data(
                 client,

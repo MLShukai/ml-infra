@@ -195,15 +195,15 @@ CREATE TABLE events (
   3. **空きノードがある場合（自動承認・即時起動）**:
      - ノードを確定し、対応テンプレートから `local-zfs` 上にシステムディスク（`/`）を Linked Clone する
      - そのノードに `extra_pools.fast` や `extra_pools.hdd` が定義されていれば、指定クォータの Thin 仮想ディスク（`scsi1`、`scsi2`）を自動作成してアタッチする
-     - Cloud-Init（ユーザー、SSH 鍵、固定 IP `/22`、ホーム直下の `~/fast`・`~/hdd`・`~/nas`・`~/datasets` マウント）と Proxmox Firewall を設定し、空き GPU（`hostpci`）をアタッチして起動する
-     - Tailscale ACL を更新して `ts_email → <ip>:*` を開放し、接続情報を返す（`desktop` の場合は初回パスワードも DM で送る）
+     - Cloud-Init（ユーザー、SSH 鍵、固定 IP `/22`、ホーム直下の `~/fast`・`~/hdd`・`~/nas`・`~/datasets` マウント）と Proxmox Firewall（同一利用者の他 `running` VM との双方向許可を含む）を設定し、空き GPU（`hostpci`）をアタッチして起動する
+     - Tailscale ACL を更新して `ts_email → <ip>:*` を開放し、同一利用者の既存 `running` VM の Proxmox Firewall にも新 VM の固定 IP を同期した上で接続情報を返す（`desktop` の場合は初回パスワードも DM で送る）
   4. **空きノードがない場合（予約キュー）**:
      - `state = 'create_queued'` として登録し、待ち順番と固定 IP を返信する。枠が空き次第、自動作成・起動して DM で通知する
 
 ### `/shutdown <vm>`
 
 - `running` 中の自分の VM をシャットダウンし、GPU を解放して `stopped` にする（管理者は他人の VM も可）
-  1. Tailscale ACL からその VM の IP を外す
+  1. Tailscale ACL からその VM の IP を外し、同一利用者の残存 `running` VM の Proxmox Firewall からもその IP を除去する
   2. Proxmox API で ACPI シャットダウンを送り、完了を待つ（`shutdown.timeout` 既定 120 秒超過時は強制 stop）
   3. VM 設定から PCIe GPU（`hostpci`）をすべて取り外し、`state = 'stopped'` に更新する（システムディスク・`~/fast`・`~/hdd`・固定 IP はそのまま温存される）
   4. 解放されたリソースで予約キューの引き当て処理を走らせる
@@ -213,7 +213,7 @@ CREATE TABLE events (
 
 - `stopped` 状態の自分の VM を再び起動する
   - `flavor` を指定する場合は、その VM が置かれている物理ノードで許可されており（`allow_flavors`）、かつそのノードの搭載リソースで賄える Flavor（CPU-only Flavor を含む）に変更して起動できる（例: `pve-3070` 上で `3070-8` ⇄ `3070-4` ⇄ `cpu-8` を切り替える）。`vcpus` / `ram_gb` も任意でカスタマイズできる（`flavor` を指定して `vcpus` / `ram_gb` を省略すると新 Flavor の既定値へリセット、`flavor` を省略すると前回値をベースに指定項目のみ更新）。**変更されるのは計算リソース（GPU 枚数・vCPU・RAM）と `vms.flavor` / `vcpus` / `ram_gb` のみとし、作成済みのシステムディスク容量（`scsi0`）は縮小・変更しない**
-- その物理ノードに要求分の空きがあれば GPU（必要な場合）をアタッチして起動・ACL 開放し、空きがなければ `start_queued` に入って順番を待つ
+- その物理ノードに要求分の空きがあれば Proxmox Firewall を最新の同一利用者ピア構成へ更新してから GPU（必要な場合）をアタッチして起動し、Tailscale ACL 開放および同一利用者の既存 `running` VM の Firewall 同期を行う。空きがなければ `start_queued` に入って順番を待つ
 
 ### `/change <vm> [flavor] [vcpus] [ram_gb]`
 
@@ -222,7 +222,7 @@ CREATE TABLE events (
 - **状態別の挙動**:
   - `stopped`: 同一ノードの許可・ハードウェア上限・`/config` 上限を検証したうえでレジストリを更新し、次回 `/start` 時に反映する
   - `create_queued` / `start_queued`: 上限・収容可否を検証してレジストリを更新し、空き枠で起動可能になった場合は即座に予約引き当てを実行する
-  - `running`: 停止前にノード稼働状態・上限・空きリソース・予約競合（リソース増加時のみ）を検証し、空き不足や競合があれば稼働中 VM を止めずに拒否する。検証通過時は固定 IP と利用期限（`expires_at`）を保持したまま Proxmox 側でコールド再起動して反映し、余剰リソースが解放された場合は即座に予約キューを引き当てる（再起動失敗時は `stopped` へロールバック）
+  - `running`: 停止前にノード稼働状態・上限・空きリソース・予約競合（リソース増加時のみ）を検証し、空き不足や競合があれば稼働中 VM を止めずに拒否する。検証通過時は固定 IP と利用期限（`expires_at`）を保持したまま Proxmox 側でコールド再起動して反映し、余剰リソースが解放された場合は即座に予約キューを引き当てる（再起動失敗時は `stopped` へロールバックして Tailscale ACL・監視ターゲット・同一利用者の Firewall を同期する）
 
 ### `/restart <vm>`
 

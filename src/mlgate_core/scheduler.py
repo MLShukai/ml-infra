@@ -2,7 +2,7 @@
 
 import ipaddress
 from collections import Counter
-from collections.abc import Mapping, Sequence, Set as AbstractSet
+from collections.abc import Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
@@ -647,9 +647,37 @@ def is_template_rebuild_due(
     return (now_utc - last_built).total_seconds() >= interval_s
 
 
-def build_vm_firewall_rules(core_config: CoreConfig) -> list[dict[str, object]]:
-    """Build Proxmox host-side VM firewall rules isolating lateral & corp traffic."""
-    return [
+def normalize_peer_ips(
+    peer_ips: Iterable[str],
+    *,
+    self_ip: str | None = None,
+) -> tuple[str, ...]:
+    """Deduplicate, strip, exclude ``self_ip``, and deterministically sort peer IPs."""
+    excluded = self_ip.strip() if self_ip is not None else ""
+    unique: set[str] = set()
+    for raw in peer_ips:
+        cleaned = raw.strip()
+        if cleaned and cleaned != excluded:
+            unique.add(cleaned)
+
+    def _sort_key(ip: str) -> tuple[int, int, str]:
+        try:
+            return (0, int(ipaddress.IPv4Address(ip)), ip)
+        except ValueError:
+            return (1, 0, ip)
+
+    return tuple(sorted(unique, key=_sort_key))
+
+
+def build_vm_firewall_rules(
+    core_config: CoreConfig,
+    *,
+    peer_ips: Iterable[str] = (),
+    self_ip: str | None = None,
+) -> list[dict[str, object]]:
+    """Build Proxmox host-side VM firewall rules allowing same-user peers only."""
+    peers = normalize_peer_ips(peer_ips, self_ip=self_ip)
+    rules: list[dict[str, object]] = [
         {
             "type": "out",
             "action": "ACCEPT",
@@ -666,46 +694,75 @@ def build_vm_firewall_rules(core_config: CoreConfig) -> list[dict[str, object]]:
             "enable": 1,
             "comment": "Allow ml-smb SMB",
         },
-        {
-            "type": "out",
-            "action": "DROP",
-            "dest": core_config.vm_subnet_cidr,
-            "enable": 1,
-            "comment": "Block ML cluster subnet lateral access",
-        },
-        {
-            "type": "out",
-            "action": "DROP",
-            "dest": core_config.corp_subnet_cidr,
-            "enable": 1,
-            "comment": "Block corporate subnet",
-        },
-        {
-            "type": "in",
-            "action": "ACCEPT",
-            "source": core_config.ml_gate_ip,
-            "enable": 1,
-            "comment": "Allow ml-gate Subnet Router and Prometheus",
-        },
-        {
-            "type": "in",
-            "action": "ACCEPT",
-            "source": "100.64.0.0/10",
-            "enable": 1,
-            "comment": "Allow Tailscale CGNAT",
-        },
-        {
-            "type": "in",
-            "action": "DROP",
-            "source": core_config.vm_subnet_cidr,
-            "enable": 1,
-            "comment": "Block inbound from ML subnet",
-        },
-        {
-            "type": "in",
-            "action": "DROP",
-            "source": core_config.corp_subnet_cidr,
-            "enable": 1,
-            "comment": "Block inbound from corporate subnet",
-        },
     ]
+    for peer_ip in peers:
+        rules.append(
+            {
+                "type": "out",
+                "action": "ACCEPT",
+                "dest": peer_ip,
+                "enable": 1,
+                "comment": "Allow same-user VM peer",
+            }
+        )
+    rules.extend(
+        [
+            {
+                "type": "out",
+                "action": "DROP",
+                "dest": core_config.vm_subnet_cidr,
+                "enable": 1,
+                "comment": "Block ML cluster subnet lateral access",
+            },
+            {
+                "type": "out",
+                "action": "DROP",
+                "dest": core_config.corp_subnet_cidr,
+                "enable": 1,
+                "comment": "Block corporate subnet",
+            },
+            {
+                "type": "in",
+                "action": "ACCEPT",
+                "source": core_config.ml_gate_ip,
+                "enable": 1,
+                "comment": "Allow ml-gate Subnet Router and Prometheus",
+            },
+            {
+                "type": "in",
+                "action": "ACCEPT",
+                "source": "100.64.0.0/10",
+                "enable": 1,
+                "comment": "Allow Tailscale CGNAT",
+            },
+        ]
+    )
+    for peer_ip in peers:
+        rules.append(
+            {
+                "type": "in",
+                "action": "ACCEPT",
+                "source": peer_ip,
+                "enable": 1,
+                "comment": "Allow same-user VM peer",
+            }
+        )
+    rules.extend(
+        [
+            {
+                "type": "in",
+                "action": "DROP",
+                "source": core_config.vm_subnet_cidr,
+                "enable": 1,
+                "comment": "Block inbound from ML subnet",
+            },
+            {
+                "type": "in",
+                "action": "DROP",
+                "source": core_config.corp_subnet_cidr,
+                "enable": 1,
+                "comment": "Block inbound from corporate subnet",
+            },
+        ]
+    )
+    return rules

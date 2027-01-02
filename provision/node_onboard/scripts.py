@@ -134,6 +134,8 @@ def render_cloud_init_disable_default_user() -> str:
         "# Managed by ml-gate: cloud-init uses ciuser from Proxmox API instead\n"
         "users: []\n"
         "disable_root: true\n"
+        "# Preserve existing SSH host keys when Proxmox regenerates cloud-init instance-id\n"
+        "ssh_deletekeys: false\n"
         "# Restrict datasources to Proxmox CD-ROM drives so boot never probes cloud metadata URLs\n"
         "datasource_list: [ NoCloud, ConfigDrive, None ]\n"
         "apt_preserve_sources_list: true\n"

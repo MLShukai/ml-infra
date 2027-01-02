@@ -2959,9 +2959,15 @@ class TestRestartVm:
         # Simulate start_vm booting the VM on Proxmox and then timing out on QGA ping
         orig_start_vm = hypervisor.start_vm
 
-        async def _boot_then_qga_timeout(node, *, vmid, flavor, assigned_gpus):
+        async def _boot_then_qga_timeout(
+            node, *, vmid, flavor, assigned_gpus, firewall_rules=None
+        ):
             await orig_start_vm(
-                node, vmid=vmid, flavor=flavor, assigned_gpus=assigned_gpus
+                node,
+                vmid=vmid,
+                flavor=flavor,
+                assigned_gpus=assigned_gpus,
+                firewall_rules=firewall_rules,
             )
             raise RuntimeError(
                 f"QEMU Guest Agent ping timed out for VM {vmid} on {node.name}"
@@ -3231,6 +3237,440 @@ class TestVmProvisioningConcurrency:
             for c in hypervisor.calls
         )
 
+
+def _allowed_peer_ips(
+    rules: list[dict[str, object]],
+) -> tuple[set[str], set[str]]:
+    """Extract same-user peer IPs allowed in OUT and IN firewall rules."""
+    out_peers = {
+        str(r["dest"])
+        for r in rules
+        if r.get("type") == "out"
+        and r.get("action") == "ACCEPT"
+        and r.get("comment") == "Allow same-user VM peer"
+    }
+    in_peers = {
+        str(r["source"])
+        for r in rules
+        if r.get("type") == "in"
+        and r.get("action") == "ACCEPT"
+        and r.get("comment") == "Allow same-user VM peer"
+    }
+    return out_peers, in_peers
+
+
+class TestSameUserVmFirewallSync:
+    async def test_request_shutdown_start_destroy_sync_same_user_peers_and_isolate_other_users(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        registry.upsert_node(make_node("gpu-02", gpus={"rtx4090": 2}))
+
+        alice = await _register_user(
+            "6101",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        bob = await _register_user(
+            "6102",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # 1. Alice's first VM has no peers
+        a1 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="a1",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        assert a1.node is not None and a1.vmid is not None
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a1.node, a1.vmid)]) == (
+            set(),
+            set(),
+        )
+
+        # 2. Bob's VM must remain isolated from Alice's VM
+        b1 = (
+            await request_vm(
+                bob,
+                "4090-1",
+                name="b1",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        assert b1.node is not None and b1.vmid is not None
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(b1.node, b1.vmid)]) == (
+            set(),
+            set(),
+        )
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a1.node, a1.vmid)]) == (
+            set(),
+            set(),
+        )
+
+        # 3. Alice's second VM (on another node) mutually allows a1 <-> a2, still excluding b1
+        a2 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="a2",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        assert a2.node is not None and a2.vmid is not None
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a1.node, a1.vmid)]) == (
+            {a2.ip},
+            {a2.ip},
+        )
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a2.node, a2.vmid)]) == (
+            {a1.ip},
+            {a1.ip},
+        )
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(b1.node, b1.vmid)]) == (
+            set(),
+            set(),
+        )
+
+        # 4. Shutting down a2 removes a2.ip from a1's firewall
+        await shutdown_vm(
+            alice,
+            a2.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a1.node, a1.vmid)]) == (
+            set(),
+            set(),
+        )
+
+        # 5. Starting a2 again restores mutual peer rules (and refreshes a2 before boot)
+        await start_vm(
+            alice,
+            a2.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a1.node, a1.vmid)]) == (
+            {a2.ip},
+            {a2.ip},
+        )
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a2.node, a2.vmid)]) == (
+            {a1.ip},
+            {a1.ip},
+        )
+
+        # 6. Destroying running a1 removes a1.ip from a2's firewall
+        await destroy_vm(
+            alice,
+            a1.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a2.node, a2.vmid)]) == (
+            set(),
+            set(),
+        )
+
+    async def test_failed_start_does_not_mutate_existing_peer_firewall_and_failed_restart_removes_peer(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+
+        alice = await _register_user(
+            "6103",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        a1 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="a1",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        a2 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="a2",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        assert a1.node is not None and a1.vmid is not None
+        assert a2.node is not None and a2.vmid is not None
+
+        # Failed restart of a2 rolls back a2 to stopped and removes a2.ip from a1
+        hypervisor.fail_vmids.add(("start_vm", a2.node, a2.vmid))
+        with pytest.raises(RuntimeError, match="Simulated start_vm failure"):
+            await restart_vm(
+                alice,
+                a2.name,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a1.node, a1.vmid)]) == (
+            set(),
+            set(),
+        )
+
+        # Failed start of stopped a2 must leave a1's peer set unchanged (empty)
+        with pytest.raises(RuntimeError, match="Simulated start_vm failure"):
+            await start_vm(
+                alice,
+                a2.name,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a1.node, a1.vmid)]) == (
+            set(),
+            set(),
+        )
+
+    async def test_dispatch_queue_syncs_multiple_same_user_vms_and_isolates_peer_sync_failure(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+
+        alice = await _register_user(
+            "6104",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # a1 running on gpu-01; a2 & a3 queued
+        a1 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="a1",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        a2_req = await request_vm(
+            alice,
+            "4090-1",
+            name="a2",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        a3_req = await request_vm(
+            alice,
+            "4090-1",
+            name="a3",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert a2_req.status == "create_queued"
+        assert a3_req.status == "create_queued"
+
+        # Add a 2-GPU node so both a2 and a3 dispatch in the same batch
+        registry.upsert_node(make_node("gpu-02", gpus={"rtx4090": 2}))
+        dispatched = await dispatch_queue(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert len(dispatched) == 2
+        a2, a3 = dispatched
+        assert a1.node is not None and a1.vmid is not None
+        assert a2.node is not None and a2.vmid is not None
+        assert a3.node is not None and a3.vmid is not None
+
+        # All three VMs must mutually allow the other two
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a1.node, a1.vmid)]) == (
+            {a2.ip, a3.ip},
+            {a2.ip, a3.ip},
+        )
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a2.node, a2.vmid)]) == (
+            {a1.ip, a3.ip},
+            {a1.ip, a3.ip},
+        )
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a3.node, a3.vmid)]) == (
+            {a1.ip, a2.ip},
+            {a1.ip, a2.ip},
+        )
+
+        # Peer sync failure on gpu-01 must NOT roll back a new VM creation on gpu-03
+        registry.upsert_node(make_node("gpu-03", gpus={"rtx4090": 1}))
+        hypervisor.fail_methods.add(("sync_firewall_rules", "gpu-01"))
+        a4 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="a4",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        assert a4.state == "running"
+        assert a4.node is not None and a4.vmid is not None
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a4.node, a4.vmid)]) == (
+            {a1.ip, a2.ip, a3.ip},
+            {a1.ip, a2.ip, a3.ip},
+        )
+        # Healthy node gpu-02 still received a4's IP even though gpu-01 failed
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a2.node, a2.vmid)]) == (
+            {a1.ip, a3.ip, a4.ip},
+            {a1.ip, a3.ip, a4.ip},
+        )
+        # gpu-01 still has stale rules (will be healed by periodic 1m task)
+        assert _allowed_peer_ips(hypervisor.vm_firewalls[(a1.node, a1.vmid)]) == (
+            {a2.ip, a3.ip},
+            {a2.ip, a3.ip},
+        )
 
 def _seed_custom_cluster(registry: Registry) -> None:
     cfg = parse_machines_data(

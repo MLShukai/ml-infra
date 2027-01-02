@@ -78,6 +78,7 @@ class FakeHypervisor:
         self.vm_disks: dict[tuple[str, int], VmDiskUsage] = {}
         self.probed_inventories: dict[str, NodeInventory] = {}
         self.power_limit_results: dict[tuple[str, int], GpuPowerLimitCheckResult] = {}
+        self.vm_firewalls: dict[tuple[str, int], list[dict[str, object]]] = {}
         self.fail_methods: set[tuple[str, str]] = set()
         self.fail_vmids: set[tuple[str, str, int]] = set()
 
@@ -136,6 +137,7 @@ class FakeHypervisor:
             "ssh_keys": list(ssh_keys),
             "gpus": [g.gpu_id for g in assigned_gpus],
         }
+        self.vm_firewalls[(node.name, vmid)] = [dict(r) for r in firewall_rules]
         self.vm_statuses[(node.name, vmid)] = "running"
 
     async def start_vm(
@@ -145,6 +147,7 @@ class FakeHypervisor:
         vmid: int,
         flavor: FlavorDef,
         assigned_gpus: Sequence[NodeGpuInfo],
+        firewall_rules: Sequence[dict[str, object]] | None = None,
     ) -> None:
         self.calls.append(
             (
@@ -157,6 +160,9 @@ class FakeHypervisor:
                     "ram_gb": flavor.ram_gb,
                     "assigned_gpus": [g.gpu_id for g in assigned_gpus],
                     "assigned_pci": [g.pci_address for g in assigned_gpus],
+                    "firewall_rules_count": (
+                        len(firewall_rules) if firewall_rules is not None else None
+                    ),
                 },
             )
         )
@@ -164,7 +170,29 @@ class FakeHypervisor:
         entry = self.vms.setdefault((node.name, vmid), {})
         entry["flavor"] = flavor.name
         entry["gpus"] = [g.gpu_id for g in assigned_gpus]
+        if firewall_rules is not None:
+            self.vm_firewalls[(node.name, vmid)] = [dict(r) for r in firewall_rules]
         self.vm_statuses[(node.name, vmid)] = "running"
+
+    async def sync_firewall_rules(
+        self,
+        node: Node,
+        *,
+        vmid: int,
+        firewall_rules: Sequence[dict[str, object]],
+    ) -> None:
+        self.calls.append(
+            (
+                "sync_firewall_rules",
+                node.name,
+                {
+                    "vmid": vmid,
+                    "firewall_rules_count": len(firewall_rules),
+                },
+            )
+        )
+        self._maybe_fail("sync_firewall_rules", node.name, vmid)
+        self.vm_firewalls[(node.name, vmid)] = [dict(r) for r in firewall_rules]
 
     async def shutdown_vm(
         self,
@@ -221,12 +249,14 @@ class FakeHypervisor:
             "gpus": [],
             "cloned_from": source_vmid,
         }
+        self.vm_firewalls[(node.name, new_vmid)] = [dict(r) for r in firewall_rules]
         self.vm_statuses[(node.name, new_vmid)] = "stopped"
 
     async def destroy_vm(self, node: Node, *, vmid: int) -> None:
         self.calls.append(("destroy_vm", node.name, {"vmid": vmid}))
         self._maybe_fail("destroy_vm", node.name, vmid)
         self.vms.pop((node.name, vmid), None)
+        self.vm_firewalls.pop((node.name, vmid), None)
         self.vm_statuses.pop((node.name, vmid), None)
 
     async def rename_vm(self, node: Node, *, vmid: int, new_name: str) -> None:

@@ -438,11 +438,16 @@ class _LockCheckingHypervisor(FakeHypervisor):
         vmid: int,
         flavor: FlavorDef,
         assigned_gpus: Sequence[NodeGpuInfo],
+        firewall_rules: Sequence[dict[str, object]] | None = None,
     ) -> None:
         if self.lock_ref is not None:
             self.lock_states.append(self.lock_ref.locked())
         await super().start_vm(
-            node, vmid=vmid, flavor=flavor, assigned_gpus=assigned_gpus
+            node,
+            vmid=vmid,
+            flavor=flavor,
+            assigned_gpus=assigned_gpus,
+            firewall_rules=firewall_rules,
         )
 
 

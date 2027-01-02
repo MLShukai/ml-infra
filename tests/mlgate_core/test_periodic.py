@@ -7,6 +7,7 @@ from typing import override
 from mlgate_core.machines import parse_machines_data
 from mlgate_core.ports import Registry
 from mlgate_core.types import (
+    Actor,
     AlertRuleFile,
     BackupResult,
     CoreConfig,
@@ -24,11 +25,14 @@ from mlgate_core.usecases.periodic import (
     run_5m_tasks,
     run_template_rebuild_tasks,
 )
+from mlgate_core.usecases.users import register
+from mlgate_core.usecases.vms import request_vm
 from tests.mlgate_core.conftest import (
     FakeBackupRunner,
     FakeClock,
     FakeGitSource,
     FakeHypervisor,
+    FakeKeyInspector,
     FakeMetricsClient,
     FakeNodeProvisioner,
     FakeNotifier,
@@ -2087,3 +2091,282 @@ class TestPeriodic5mAnd1hTasks:
         )
         assert [r.node.name for r in res_skip.rebuilt] == ["amd-set", "gpu-02"]
         assert res_skip.failed == ()
+
+
+def _periodic_peer_ips(
+    rules: list[dict[str, object]],
+) -> tuple[set[str], set[str]]:
+    out_peers = {
+        str(r["dest"])
+        for r in rules
+        if r.get("type") == "out"
+        and r.get("action") == "ACCEPT"
+        and r.get("comment") == "Allow same-user VM peer"
+    }
+    in_peers = {
+        str(r["source"])
+        for r in rules
+        if r.get("type") == "in"
+        and r.get("action") == "ACCEPT"
+        and r.get("comment") == "Allow same-user VM peer"
+    }
+    return out_peers, in_peers
+
+
+class TestPeriodicFirewallSync:
+    async def test_1m_heals_preexisting_or_failed_peer_firewalls_and_syncs_expiry_and_poweroff(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 2}))
+        registry.upsert_node(make_node("gpu-02", gpus={"rtx4090": 2}))
+
+        alice = Actor(
+            discord_id="7101",
+            username="alice",
+            has_user_role=True,
+            has_admin_role=False,
+        )
+        await register(
+            alice,
+            "alice",
+            "ssh-ed25519 AAAAC3NzaaliceKey alice@pc",
+            "alice@example.invalid",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        alice_user = registry.get_user_by_discord_id("7101")
+        assert alice_user is not None
+
+        # Simulate two pre-existing running VMs from before upgrade (no bot_state recorded)
+        now = clock.now()
+        vm1 = registry.create_vm(
+            name="alice-1",
+            user_id=alice_user.id,
+            node="gpu-01",
+            vmid=101,
+            ip="192.168.249.11",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now,
+            expires_at=now + timedelta(hours=2),
+            created_at=now,
+        )
+        vm2 = registry.create_vm(
+            name="alice-2",
+            user_id=alice_user.id,
+            node="gpu-02",
+            vmid=102,
+            ip="192.168.249.12",
+            flavor="4090-1",
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now,
+            expires_at=now + timedelta(minutes=30),
+            created_at=now,
+        )
+        hypervisor.vm_statuses[("gpu-01", 101)] = "running"
+        hypervisor.vm_statuses[("gpu-02", 102)] = "running"
+
+        # 1st periodic run heals both pre-existing VMs to mutually allow each other
+        await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert _periodic_peer_ips(hypervisor.vm_firewalls[("gpu-01", 101)]) == (
+            {vm2.ip},
+            {vm2.ip},
+        )
+        assert _periodic_peer_ips(hypervisor.vm_firewalls[("gpu-02", 102)]) == (
+            {vm1.ip},
+            {vm1.ip},
+        )
+
+        # 2nd periodic run is a no-op (no redundant sync_firewall_rules calls)
+        hypervisor.calls.clear()
+        await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert not any(c[0] == "sync_firewall_rules" for c in hypervisor.calls)
+
+        # When vm2 expires and auto-shuts down, vm1's firewall drops vm2.ip
+        clock.advance(timedelta(minutes=31))
+        res_exp = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_exp.expired_shutdown == 1
+        assert _periodic_peer_ips(hypervisor.vm_firewalls[("gpu-01", 101)]) == (
+            set(),
+            set(),
+        )
+
+        # Add vm3 via request_vm, then simulate guest poweroff on vm3
+        vm3 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="a3",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        assert vm3.node is not None and vm3.vmid is not None
+        assert _periodic_peer_ips(hypervisor.vm_firewalls[("gpu-01", 101)]) == (
+            {vm3.ip},
+            {vm3.ip},
+        )
+        hypervisor.vm_statuses[(vm3.node, vm3.vmid)] = "stopped"
+        hypervisor.node_uptimes[vm3.node] = 86400
+
+        res_po = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res_po.poweroff_synced == 1
+        assert _periodic_peer_ips(hypervisor.vm_firewalls[("gpu-01", 101)]) == (
+            set(),
+            set(),
+        )
+
+    async def test_1m_node_reboot_auto_restart_reapplies_same_user_peer_firewall(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        seed_machines_config(registry)
+        registry.upsert_node(make_node("gpu-01", gpus={"rtx4090": 1}))
+        registry.upsert_node(make_node("gpu-02", gpus={"rtx4090": 1}))
+
+        alice = Actor(
+            discord_id="7102",
+            username="alice",
+            has_user_role=True,
+            has_admin_role=False,
+        )
+        await register(
+            alice,
+            "alice",
+            "ssh-ed25519 AAAAC3NzaaliceKey alice@pc",
+            "alice@example.invalid",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        vm1 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="a1",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        vm2 = (
+            await request_vm(
+                alice,
+                "4090-1",
+                name="a2",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        ).vm
+        assert vm1.node is not None and vm1.vmid is not None
+        assert vm2.node is not None and vm2.vmid is not None
+
+        # Simulate node reboot for vm2's node; wipe vm2's fake firewall to prove start_vm reapplies it
+        clock.advance(timedelta(minutes=5))
+        hypervisor.vm_statuses[(vm2.node, vm2.vmid)] = "stopped"
+        hypervisor.vm_firewalls[(vm2.node, vm2.vmid)] = []
+        hypervisor.node_uptimes[vm2.node] = 30
+
+        res = await run_1m_tasks(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert res.node_reboot_restarted == 1
+        assert _periodic_peer_ips(hypervisor.vm_firewalls[(vm2.node, vm2.vmid)]) == (
+            {vm1.ip},
+            {vm1.ip},
+        )

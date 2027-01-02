@@ -460,6 +460,7 @@ class TestTemplateAndFirewallHelpers:
 
     def test_build_vm_firewall_rules(self, core_config: CoreConfig):
         rules = build_vm_firewall_rules(core_config)
+        assert len(rules) == 8
         assert any(
             r["type"] == "out"
             and r["action"] == "ACCEPT"
@@ -479,6 +480,75 @@ class TestTemplateAndFirewallHelpers:
             and r["dest"] == core_config.corp_subnet_cidr
             for r in rules
         )
+
+    def test_build_vm_firewall_rules_allows_same_user_peers_before_subnet_drop(
+        self, core_config: CoreConfig
+    ):
+        rules = build_vm_firewall_rules(
+            core_config,
+            peer_ips=[
+                "192.168.249.10",
+                "192.168.249.2",
+                "192.168.249.10",
+                "192.168.249.5",
+                " ",
+            ],
+            self_ip="192.168.249.5",
+        )
+
+        # Deduplicated, self-excluded, IPv4-sorted peer order
+        out_peer_indices = [
+            (i, r["dest"])
+            for i, r in enumerate(rules)
+            if r["type"] == "out"
+            and r["action"] == "ACCEPT"
+            and r.get("dest") in {"192.168.249.2", "192.168.249.10"}
+        ]
+        in_peer_indices = [
+            (i, r["source"])
+            for i, r in enumerate(rules)
+            if r["type"] == "in"
+            and r["action"] == "ACCEPT"
+            and r.get("source") in {"192.168.249.2", "192.168.249.10"}
+        ]
+        assert [ip for _, ip in out_peer_indices] == [
+            "192.168.249.2",
+            "192.168.249.10",
+        ]
+        assert [ip for _, ip in in_peer_indices] == [
+            "192.168.249.2",
+            "192.168.249.10",
+        ]
+
+        # Self IP must never appear as a peer rule
+        assert not any(
+            r.get("dest") == "192.168.249.5" or r.get("source") == "192.168.249.5"
+            for r in rules
+        )
+
+        # Peer ACCEPT rules must come BEFORE subnet DROP rules (both OUT and IN)
+        out_drop_idx = next(
+            i
+            for i, r in enumerate(rules)
+            if r["type"] == "out"
+            and r["action"] == "DROP"
+            and r["dest"] == core_config.vm_subnet_cidr
+        )
+        in_drop_idx = next(
+            i
+            for i, r in enumerate(rules)
+            if r["type"] == "in"
+            and r["action"] == "DROP"
+            and r["source"] == core_config.vm_subnet_cidr
+        )
+        assert all(i < out_drop_idx for i, _ in out_peer_indices)
+        assert all(i < in_drop_idx for i, _ in in_peer_indices)
+
+        # Peer rules allow all protocols/ports (no proto/dport restriction)
+        for i, _ in out_peer_indices + in_peer_indices:
+            assert "proto" not in rules[i]
+            assert "dport" not in rules[i]
+            assert rules[i]["enable"] == 1
 
 
 class TestDesktopDisplayGpuPlanAndExclusion:
