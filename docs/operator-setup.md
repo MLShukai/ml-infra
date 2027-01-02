@@ -99,12 +99,13 @@ ______________________________________________________________________
 
 4. **監視スタック構成（`just gate-monitoring`）**
 
-   Raspberry Pi が microSD 起動の場合は寿命保護のため `PROMETHEUS_TSDB_PATH` に USB SSD または `tmpfs`（保持 2 日）を指定します。
+   Prometheus の既定 TSDB 保存先は `/var/lib/prometheus/metrics2`（保持 `2d`・容量上限 `1GB`、`PROMETHEUS_TSDB_RETENTION_SIZE` で変更可）です。USB SSD 起動の Raspberry Pi を含め通常はそのまま実行します。
 
    ```bash
-   PROMETHEUS_TSDB_PATH=/run/prometheus-tsdb just gate-monitoring
+   just gate-monitoring
    ```
 
+   > *microSD 起動で書き込み寿命を避けたい場合は、外付け USB SSD 等の専用マウントを `PROMETHEUS_TSDB_PATH` に指定してください。`/run`（RAM の 20% で systemd/`journald` と共有される `tmpfs`）への直接配置は、TSDB compaction の領域事前確保で枯渇し Prometheus と `journald` が停止する恐れがあるため非推奨です。*
    > *`DISCORD_ALERT_WEBHOOK_URL` が空の間も Alertmanager は no-op レシーバ構成で起動するため、Discord 設定前に監視を立ち上げられます。*
 
 5. **健全性の一括確認（`just gate-check`）**
@@ -266,13 +267,13 @@ ______________________________________________________________________
 <details>
 <summary>specs/ 設計方針に対する既定値一覧（クリックして展開）</summary>
 
-| 項目                            | 採用した既定値                                                                         | 参照                                                           |
-| ------------------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| Proxmox ノード構成              | 単体 Proxmox VE 独立ノード群（Corosync なし）                                          | `specs/01_resources.md` §1, `specs/08_core_tools.md`           |
-| ゲスト VM ベース OS             | Debian 13 (Trixie) Generic Cloud Image（`default`/`desktop`）                          | `specs/03_vm_templates.md` §1–2                                |
-| `expiring` DM 通知              | 有効、`notify.expiring_before = "1h"`（*DM 不可時は `#general` に秘密情報なしで通知*） | `specs/02_user_management_spec.md`, `specs/05_discord_spec.md` |
-| Prometheus TSDB（Raspberry Pi） | `PROMETHEUS_TSDB_PATH` に USB SSD または `tmpfs`、保持 `2d`                            | `specs/04_status_spec.md` §3.1, `install.sh`                   |
-| `ml-gate` 起動方式              | `/etc/systemd/system/ml-gate.service`（`just gate-enable`）                            | `mlgate_adapters.daemon:main`                                  |
-| ベースイメージ定期リビルド      | 有効（`prod.toml`）、週 1 回（`7d`）、JST 04:00 台（UTC 19 時）                        | `specs/03_vm_templates.md` §5, `config/prod.toml`              |
+| 項目                            | 採用した既定値                                                                                                                       | 参照                                                           |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
+| Proxmox ノード構成              | 単体 Proxmox VE 独立ノード群（Corosync なし）                                                                                        | `specs/01_resources.md` §1, `specs/08_core_tools.md`           |
+| ゲスト VM ベース OS             | Debian 13 (Trixie) Generic Cloud Image（`default`/`desktop`）                                                                        | `specs/03_vm_templates.md` §1–2                                |
+| `expiring` DM 通知              | 有効、`notify.expiring_before = "1h"`（*DM 不可時は `#general` に秘密情報なしで通知*）                                               | `specs/02_user_management_spec.md`, `specs/05_discord_spec.md` |
+| Prometheus TSDB（Raspberry Pi） | 既定 `/var/lib/prometheus/metrics2`（USB SSD 推奨、microSD 時のみ `PROMETHEUS_TSDB_PATH` で外付け領域を指定）、保持 `2d`・上限 `1GB` | `specs/04_status_spec.md` §3.1, `install.sh`                   |
+| `ml-gate` 起動方式              | `/etc/systemd/system/ml-gate.service`（`just gate-enable`）                                                                          | `mlgate_adapters.daemon:main`                                  |
+| ベースイメージ定期リビルド      | 有効（`prod.toml`）、週 1 回（`7d`）、JST 04:00 台（UTC 19 時）                                                                      | `specs/03_vm_templates.md` §5, `config/prod.toml`              |
 
 </details>

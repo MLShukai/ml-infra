@@ -37,7 +37,7 @@ Proxmox 物理ノード (.200.20〜)               ml-gate (.200.2)
 
 - 各 Proxmox ノードには標準の `prometheus-node-exporter` のみを入れ、ホストの死活（`up{job="pve_node"}`）と CPU・メモリ負荷を収集する（`file_sd_configs` に `maintenance="true|false"` ラベルを付与し、節電・保守のために `/maintenance <node> on` で電源を落としたノードでは `NodeDown` アラートを抑止する）
 - 3 階層ストレージプール（`local-zfs`・`fast`・`hdd`）の容量使用率は、Proxmox ホスト側に独自スクリプトを置かず、`ml-gate` が 1 分ごとの定期処理で Proxmox API（`/nodes/{node}/storage`）から取得して `mlgate_node_storage_used_bytes` / `_total_bytes` として公開する
-- Raspberry Pi（`ml-gate`）が microSD 起動の場合は書き込み寿命を守るため、Prometheus の TSDB 保存先は USB SSD または `tmpfs`（保持 2 日）とする
+- Prometheus の TSDB は保持期間 `2d`・容量上限 `1GB`（`--storage.tsdb.retention.time=2d --storage.tsdb.retention.size=1GB`）とし、USB SSD 起動の Raspberry Pi（`ml-gate`）では既定の `/var/lib/prometheus/metrics2` を使う。microSD 起動で書き込み寿命を守る場合は外付け USB SSD 等の専用領域を `PROMETHEUS_TSDB_PATH` に指定し、systemd / `journald` と共有される小容量 `tmpfs`（`/run`）への直接配置は避ける
 
 ### 3.2 ゲスト VM 側（`default` / `desktop` テンプレート内）
 
@@ -117,3 +117,4 @@ Bot は **レジストリ（`nodes`・`vms` テーブルの割り当て・予約
 | `GpuTemperatureHigh` | 稼働中 VM から報告される `mlgate_gpu_temperature_celsius` が高い | 85°C |
 | `GpuPowerLimitExceeded` | 稼働中 VM の適用上限または実消費電力が設定された目標上限（`mlgate_gpu_power_limit_target_watts`）を超過 | 3 分 |
 | `BackupStale` | `ml-gate` の restic バックアップ最終成功時刻が古い | 2 時間 |
+| `MlGateStorageHigh` | `ml-gate` ホスト自身の `/` ファイルシステム使用率が高い | 85% |

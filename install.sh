@@ -67,7 +67,7 @@ Stages (omitting <stage> runs 'bootstrap'):
   services                    Enable and start ml-gate.service (requires DISCORD_TOKEN)
   discord [dev|prod|status]   Show or hot-switch active Discord profile (dev <-> prod)
   render <target>             Print rendered config to stdout without modifying system
-                              Targets: env | discord-env | unit | prometheus | prometheus-dropin | alertmanager | alertmanager-default
+                              Targets: env | discord-env | unit | prometheus | prometheus-default | prometheus-dropin | alertmanager | alertmanager-default
 EOF
 }
 
@@ -500,6 +500,39 @@ _prometheus_runtime_dir_rel() {
     printf '%s\n' "${rel}"
 }
 
+render_prometheus_default() {
+    local tsdb_set="${PROMETHEUS_TSDB_PATH+set}"
+    local tsdb_val="${PROMETHEUS_TSDB_PATH:-}"
+    local size_set="${PROMETHEUS_TSDB_RETENTION_SIZE+set}"
+    local size_val="${PROMETHEUS_TSDB_RETENTION_SIZE:-}"
+
+    if [[ -z "${tsdb_set}" || -z "${size_set}" ]]; then
+        local env_file="${MLGATE_ETC_DIR}/env"
+        local env_content=""
+        if [[ -r "${env_file}" ]] || { [[ -e "${env_file}" || ( -n "${SUDO}" && "${EUID}" -ne 0 ) ]]; }; then
+            if ! env_content="$(read_env_priv 2>/dev/null)"; then
+                env_content=""
+            fi
+        fi
+        if [[ -n "${env_content}" ]]; then
+            load_env_from_content "${env_content}"
+        fi
+        if [[ -n "${tsdb_set}" ]]; then
+            PROMETHEUS_TSDB_PATH="${tsdb_val}"
+        fi
+        if [[ -n "${size_set}" ]]; then
+            PROMETHEUS_TSDB_RETENTION_SIZE="${size_val}"
+        fi
+    fi
+
+    local retention_size="${PROMETHEUS_TSDB_RETENTION_SIZE:-1GB}"
+    local prom_args="--storage.tsdb.retention.time=2d --storage.tsdb.retention.size=${retention_size} --web.enable-lifecycle"
+    if [[ -n "${PROMETHEUS_TSDB_PATH:-}" ]]; then
+        prom_args="--storage.tsdb.path=${PROMETHEUS_TSDB_PATH} ${prom_args}"
+    fi
+    printf 'ARGS="%s"\n' "${prom_args}"
+}
+
 render_prometheus_dropin() {
     local tsdb_set="${PROMETHEUS_TSDB_PATH+set}"
     local tsdb_val="${PROMETHEUS_TSDB_PATH:-}"
@@ -550,11 +583,12 @@ stage_render() {
         discord-env) render_discord_env ;;
         unit) render_unit ;;
         prometheus) render_prometheus ;;
+        prometheus-default) render_prometheus_default ;;
         prometheus-dropin) render_prometheus_dropin ;;
         alertmanager) render_alertmanager ;;
         alertmanager-default) render_alertmanager_default ;;
         *)
-            die "Unknown render target '${target}'. Expected: env | discord-env | unit | prometheus | prometheus-dropin | alertmanager | alertmanager-default"
+            die "Unknown render target '${target}'. Expected: env | discord-env | unit | prometheus | prometheus-default | prometheus-dropin | alertmanager | alertmanager-default"
             ;;
     esac
 }
@@ -1044,9 +1078,14 @@ stage_monitoring() {
     require_non_root
     local caller_tsdb_set="${PROMETHEUS_TSDB_PATH+set}"
     local caller_tsdb="${PROMETHEUS_TSDB_PATH:-}"
+    local caller_size_set="${PROMETHEUS_TSDB_RETENTION_SIZE+set}"
+    local caller_size="${PROMETHEUS_TSDB_RETENTION_SIZE:-}"
     load_env_file || true
     if [[ -n "${caller_tsdb_set}" ]]; then
         PROMETHEUS_TSDB_PATH="${caller_tsdb}"
+    fi
+    if [[ -n "${caller_size_set}" ]]; then
+        PROMETHEUS_TSDB_RETENTION_SIZE="${caller_size}"
     fi
 
     run_priv install -d -m 0755 \
@@ -1069,15 +1108,18 @@ stage_monitoring() {
 
     write_file_priv "${PROMETHEUS_ETC_DIR}/prometheus.yml" "0644" "$(render_prometheus)"$'\n' "root:root"
 
-    local prom_args="--storage.tsdb.retention.time=2d --web.enable-lifecycle"
     if [[ -n "${PROMETHEUS_TSDB_PATH:-}" ]]; then
+        if [[ "${PROMETHEUS_TSDB_PATH}" == /run/* ]]; then
+            warn "PROMETHEUS_TSDB_PATH=${PROMETHEUS_TSDB_PATH} resides on shared /run tmpfs (20% of RAM, shared with systemd/journald); TSDB compaction preallocate can exhaust /run and halt both Prometheus and journald. Prefer the default path on USB SSD or a dedicated mount."
+        fi
         run_priv install -d -m 0755 "${PROMETHEUS_TSDB_PATH}"
         if id prometheus >/dev/null 2>&1 && can_set_owner; then
             run_priv chown prometheus:prometheus "${PROMETHEUS_TSDB_PATH}"
         fi
-        prom_args="--storage.tsdb.path=${PROMETHEUS_TSDB_PATH} ${prom_args}"
     fi
-    write_file_priv "${DEFAULT_ETC_DIR}/prometheus" "0644" "ARGS=\"${prom_args}\""$'\n' "root:root"
+    local prom_default_content=""
+    prom_default_content="$(PROMETHEUS_TSDB_PATH="${PROMETHEUS_TSDB_PATH:-}" PROMETHEUS_TSDB_RETENTION_SIZE="${PROMETHEUS_TSDB_RETENTION_SIZE:-}" render_prometheus_default)"
+    write_file_priv "${DEFAULT_ETC_DIR}/prometheus" "0644" "${prom_default_content}"$'\n' "root:root"
 
     local prom_dropin_path="${SYSTEMD_UNIT_DIR}/prometheus.service.d/ml-gate.conf"
     local prom_dropin_content=""
