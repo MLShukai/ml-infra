@@ -45,7 +45,7 @@ nodes:
         kind: lvmthin
         vm_quota_gb: 8500
     gpus: { rtx-4060: 2 }
-    allow_flavors: [4060-2]
+    allow_flavors: [4060-2, cpu-4, cpu-8, cpu-16]
     desktop_display_pci: "0000:05:00.0" # PCIe x4 slot card used for desktop display (0000:01:00.0 is primary)
   # Example node entries (uncomment and fill real MAC / disk IDs when onboarding):
   # pve-4060-a:

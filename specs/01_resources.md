@@ -117,7 +117,7 @@ nodes:
     extra_pools:
       fast: { device: "/dev/disk/by-id/nvme-2tb-...", kind: zfs,     vm_quota_gb: 500 }
       hdd:  { device: "/dev/disk/by-id/ata-10tb-...", kind: lvmthin, vm_quota_gb: 2000 }
-    allow_flavors: [4060-2]                          # 切り分けず 2 枚セット枠のみ許可
+    allow_flavors: [4060-2, cpu-4, cpu-8, cpu-16]    # GPU は 2 枚セット枠のみ許可（CPU-only 相乗り可）
     gpus: { rtx-4060: 2 }
     desktop_display_pci: "0000:05:00.0"              # PCIe x4 側を desktop 表示用に固定（x8 側を cuda:0 に維持）
 
