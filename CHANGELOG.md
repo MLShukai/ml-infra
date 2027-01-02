@@ -86,6 +86,11 @@ All notable changes to `ml-infra` are documented in this file. The format is bas
 
 ### Fixed
 
+- **Preserved VM SSH host keys across reboots and Proxmox cloud-init `instance-id` changes (`provision/node_onboard/scripts.py`, `provision/node_onboard/mlgate-guest-init.sh`, `e2e/provision-cluster.sh`, `specs/03_vm_templates.md`, `docs/user-guide.md`)**:
+
+  - Added `ssh_deletekeys: false` to template `/etc/cloud/cloud.cfg.d/99-mlgate-cloud.cfg` (`render_cloud_init_disable_default_user` and E2E template builds) so `cloud-init`'s `cc_ssh` module generates unique host keys on first boot (since templates strip `/etc/ssh/ssh_host_*`) without deleting and regenerating them whenever Proxmox recomputes the NoCloud `instance-id` (such as after `/rename`, stopped-VM `/key add|remove`, or cloud-init drive regeneration).
+  - Added idempotent `ensure_preserve_ssh_hostkeys` in `mlgate-guest-init.sh` to atomically install `/etc/cloud/cloud.cfg.d/99-mlgate-ssh-hostkeys.cfg` (`ssh_deletekeys: false`, mode `0644`) on existing VMs during `/start`, `/restart`, and post-reboot recovery, while keeping explicit `/clone` first-start host key regeneration (`REGENERATE_IDENTITY=1`) intact.
+
 - **Prevented split-brain and `VM already running` deadlocks after QGA ping timeouts during VM start/restart (`src/mlgate_core/usecases/vms.py`, `src/mlgate_core/usecases/periodic.py`, `src/mlgate_adapters/proxmox/client.py`)**:
 
   - Triggered rollback `hypervisor.shutdown_vm` whenever `hypervisor.start_vm` fails mid-flight (such as a QEMU Guest Agent ping timeout after `POST .../status/start` already booted the VM) across `restart_vm`, `start_vm`, `dispatch_queue`, and post-node-reboot auto-restart, preventing VMs from staying running with GPUs attached on Proxmox while recorded as `stopped` in SQLite.

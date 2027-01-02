@@ -1,6 +1,6 @@
 # ゲスト VM テンプレート 仕様書（v2.2 叩き台）
 
-最終更新: 2026-12-30
+最終更新: 2027-01-02
 関連: `01_resources.md`（GPU 種別・3 階層ストレージ）／ `02_user_management_spec.md`（`/request`、`/clone`、ホーム直下マウント）／ `10_machine_onboarding.md`（ノード受け入れ）／ `11_remote_desktop.md`（`desktop` イメージ）
 
 ---
@@ -27,7 +27,7 @@
 ### 3.1 共通基盤（全テンプレート）
 
 - Debian 13（Trixie、x86_64）、CPU タイプ `host`（ホスト物理 CPU 命令セットのパススルー：SSE4.2 / AVX2 等を有効化）、マシンタイプ `q35`、ファームウェア `OVMF`（UEFI）、VirtIO SCSI + `discard=on`（TRIM 有効）
-- `cloud-init`（`datasource_list: [ NoCloud, ConfigDrive, None ]` に限定し不要なクラウドメタデータ探索を省略）、GRUB 待機 0 秒（`GRUB_TIMEOUT=0`）、`qemu-guest-agent`、`openssh-server`（パスワード SSH ログイン無効・公開鍵認証のみ）
+- `cloud-init`（`datasource_list: [ NoCloud, ConfigDrive, None ]` に限定し不要なクラウドメタデータ探索を省略、`ssh_deletekeys: false` により同一 VM の再起動や Proxmox Cloud-Init `instance-id` 変化時に SSH ホスト鍵を保持）、GRUB 待機 0 秒（`GRUB_TIMEOUT=0`）、`qemu-guest-agent`、`openssh-server`（パスワード SSH ログイン無効・公開鍵認証のみ）
 - ビルド効率化: `virt-customize --smp`（ホスト CPU 数に応じて最大 4 vCPU）と `default` 作業イメージからの `desktop` 差分ビルドを行い、外部リポジトリの `apt-get update` を統合する
 
 ### 3.2 `default` に入れる最小限のもの
@@ -58,7 +58,7 @@
      - **`~/hdd`**: `extra_pools.hdd` 由来の追加ディスク（`scsi2`）があれば、未フォーマット時のみ `mkfs.ext4` し、`/home/<username>/hdd` にマウントして所有者を `<uid>:<uid>` にする
      - **`~/nas`・`~/datasets`**: `/root/.nas-credentials`（`0600`）を書き込み、`//192.168.200.3/nas` と `//192.168.200.3/datasets` を `uid=<uid>,gid=<uid>,_netdev,nofail,x-systemd.automount` 付きで `/home/<username>/nas`・`/home/<username>/datasets` にマウントする
    - **ホーム簡易ガイド（`~/README.txt`）の自動配置**: 各マウント処理の完了後、実マウント状態（`~/fast`・`~/hdd`・`~/nas`・`~/datasets` の利用可否）、イメージ種別（`default` / `desktop`）、GPU 電力制限の適用有無を反映したプレーンテキストのクイックガイドを `/home/<username>/README.txt`（`0644`、所有者 `<uid>:<uid>`）に原子的に書き出す（`cat ~/README.txt` で参照可能）
-   - **識別子の固有化（`/clone` 後の初回 `/start` 時）**: `/etc/machine-id` と SSH ホスト鍵を再生成して `sshd` を再読み込みする
+   - **SSH ホスト鍵の維持と識別子の固有化**: `/etc/cloud/cloud.cfg.d/99-mlgate-ssh-hostkeys.cfg`（`ssh_deletekeys: false`）を冪等に配置し、旧テンプレート由来の既存 VM を含め同一 VM の再起動で SSH ホスト鍵が再生成されないようにする。`/clone` 後の初回 `/start` 時のみ明示的に `/etc/machine-id` と SSH ホスト鍵を再生成して `sshd` を再読み込みする
 
 ## 5. 定期リビルドとパッケージ・セキュリティパッチの最新化
 
