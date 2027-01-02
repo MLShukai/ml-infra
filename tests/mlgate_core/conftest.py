@@ -433,6 +433,7 @@ class FakeHypervisor:
         gpu_types: Mapping[str, GpuTypeDef] | None = None,
     ) -> NodeInventory:
         _ = (pci_devices, desktop_display_pci, gpu_types)
+        self.calls.append(("probe_node_inventory", node.name, {}))
         self._maybe_fail("probe_node_inventory", node.name)
         if node.name in self.probed_inventories:
             return self.probed_inventories[node.name]

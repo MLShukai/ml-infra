@@ -95,11 +95,11 @@ def _sample_node(
 
 
 class TestSqliteSchemaAndPragmas:
-    def test_file_db_sets_wal_fk_busy_timeout_and_v2_schema(self, tmp_path: Path):
+    def test_file_db_sets_wal_fk_busy_timeout_and_v3_schema(self, tmp_path: Path):
         db_path = tmp_path / "nested" / "registry.db"
         reg = SqliteRegistry(db_path)
         try:
-            assert reg.schema_version() == SCHEMA_VERSION == 2
+            assert reg.schema_version() == SCHEMA_VERSION == 3
             assert reg.run_migrations() == SCHEMA_VERSION
         finally:
             reg.close()
@@ -979,12 +979,13 @@ class TestSqliteV2CustomResourcesMigration:
 
         reg = SqliteRegistry(db_path)
         try:
-            assert reg.schema_version() == 2
-            assert reg.run_migrations() == 2
+            assert reg.schema_version() == 3
+            assert reg.run_migrations() == 3
 
             legacy = reg.get_vm_by_name("alice-legacy")
             assert legacy is not None
             assert legacy.vcpus is None and legacy.ram_gb is None
+            assert legacy.requested_node is None
 
             created = reg.create_vm(
                 name="alice-custom",
@@ -1003,13 +1004,165 @@ class TestSqliteV2CustomResourcesMigration:
                 started_at=_dt(),
                 expires_at=_dt(13),
                 created_at=_dt(),
+                requested_node="pve-a",
             )
             assert created.vcpus == 16 and created.ram_gb == 26
+            assert created.requested_node == "pve-a"
 
-            updated = reg.update_vm(created.id, vcpus=8, ram_gb=None)
+            updated = reg.update_vm(
+                created.id, vcpus=8, ram_gb=None, requested_node=None
+            )
             assert updated.vcpus == 8 and updated.ram_gb is None
+            assert updated.requested_node is None
 
             kept = reg.update_vm(created.id, state="stopped")
             assert kept.vcpus == 8 and kept.ram_gb is None
+            assert kept.requested_node is None
+
+            # Node cpu_label & inventory.cpu_model persistence
+            node_with_cpu = Node(
+                name="pve-cpu",
+                ip="192.168.250.30",
+                mac="aa:bb:cc:dd:ee:30",
+                state="active",
+                install_locked=True,
+                maintenance=False,
+                onboard_step="done",
+                inventory=NodeInventory(
+                    cpu_cores=16,
+                    ram_gb=64,
+                    gpus=(),
+                    cpu_model="AMD Ryzen 7 8700G w/ Radeon 780M Graphics",
+                ),
+                templates_rev="rev1",
+                install_disk="/dev/nvme0n1",
+                gpus={"rtx-5070ti": 1},
+                cpu_label="Ryzen 8700G",
+            )
+            reg.upsert_node(node_with_cpu)
+            loaded_node = reg.get_node("pve-cpu")
+            assert loaded_node is not None
+            assert loaded_node.cpu_label == "Ryzen 8700G"
+            assert loaded_node.inventory is not None
+            assert (
+                loaded_node.inventory.cpu_model
+                == "AMD Ryzen 7 8700G w/ Radeon 780M Graphics"
+            )
+        finally:
+            reg.close()
+
+    def test_v2_to_v3_migration_adds_requested_node_only(self, tmp_path: Path):
+        db_path = tmp_path / "v2.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE users (
+                    id INTEGER PRIMARY KEY,
+                    discord_id TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    uid INTEGER NOT NULL UNIQUE,
+                    ts_email TEXT NOT NULL,
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    delete_at TEXT,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    deleted_at TEXT
+                );
+                CREATE TABLE ssh_keys (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id),
+                    key TEXT NOT NULL,
+                    comment TEXT,
+                    fingerprint TEXT NOT NULL,
+                    added_at TEXT NOT NULL,
+                    UNIQUE (user_id, fingerprint)
+                );
+                CREATE TABLE nodes (
+                    name TEXT PRIMARY KEY,
+                    ip TEXT NOT NULL,
+                    mac TEXT,
+                    state TEXT NOT NULL,
+                    install_locked INTEGER NOT NULL DEFAULT 0,
+                    maintenance INTEGER NOT NULL DEFAULT 0,
+                    onboard_step TEXT,
+                    inventory TEXT,
+                    templates_rev TEXT,
+                    spec_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE vms (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    user_id INTEGER NOT NULL REFERENCES users(id),
+                    node TEXT,
+                    vmid INTEGER,
+                    ip TEXT NOT NULL,
+                    flavor TEXT NOT NULL,
+                    image TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    assigned_gpus TEXT,
+                    requested_duration_s INTEGER NOT NULL,
+                    queued_at TEXT,
+                    started_at TEXT,
+                    expires_at TEXT,
+                    expiring_notified INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    destroyed_at TEXT,
+                    needs_identity_regen INTEGER NOT NULL DEFAULT 0,
+                    vcpus INTEGER,
+                    ram_gb INTEGER
+                );
+                CREATE TABLE settings (
+                    key TEXT NOT NULL,
+                    scope TEXT NOT NULL DEFAULT '*',
+                    value TEXT NOT NULL,
+                    updated_by INTEGER REFERENCES users(id),
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (key, scope)
+                );
+                CREATE TABLE events (
+                    id INTEGER PRIMARY KEY,
+                    at TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    user_id INTEGER,
+                    vm_id INTEGER,
+                    node TEXT,
+                    payload TEXT
+                );
+                CREATE TABLE status_messages (
+                    channel_id TEXT NOT NULL,
+                    page_index INTEGER NOT NULL,
+                    message_id TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (channel_id, page_index)
+                );
+                CREATE TABLE bot_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                INSERT INTO users (id, discord_id, username, uid, ts_email, created_at)
+                    VALUES (1, 'd-alice', 'alice', 20000, 'alice@example.com', '2026-12-16T12:00:00+00:00');
+                INSERT INTO vms (
+                    id, name, user_id, node, vmid, ip, flavor, image, state,
+                    assigned_gpus, requested_duration_s, created_at, vcpus, ram_gb
+                ) VALUES (
+                    1, 'alice-v2', 1, 'pve-a', 100, '192.168.249.1', '4090-1',
+                    'default', 'stopped', NULL, 3600, '2026-12-16T12:00:00+00:00', 8, 32
+                );
+                PRAGMA user_version = 2;
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        reg = SqliteRegistry(db_path)
+        try:
+            assert reg.schema_version() == 3
+            v2_vm = reg.get_vm_by_name("alice-v2")
+            assert v2_vm is not None
+            assert v2_vm.vcpus == 8 and v2_vm.ram_gb == 32
+            assert v2_vm.requested_node is None
         finally:
             reg.close()

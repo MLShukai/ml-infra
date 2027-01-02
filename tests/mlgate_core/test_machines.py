@@ -380,3 +380,53 @@ class TestMachinesParser:
 
         vcpu_only = resolve_effective_flavor(base, vcpus=10)
         assert vcpu_only.vcpus == 10 and vcpu_only.ram_gb == base.ram_gb
+
+    def test_node_cpu_label_and_inventory_cpu_model_roundtrip(self):
+        from mlgate_core.types import NodeInventory
+
+        raw = _valid_raw_machines()
+        raw["nodes"]["gpu-01"]["cpu_label"] = "Ryzen 9 7950X"
+        cfg = parse_machines_data(raw)
+        assert cfg.nodes["gpu-01"].cpu_label == "Ryzen 9 7950X"
+        assert MachinesConfig.from_json(cfg.to_json()) == cfg
+
+        # Blank cpu_label rejected
+        bad_blank = copy.deepcopy(raw)
+        bad_blank["nodes"]["gpu-01"]["cpu_label"] = "   "
+        with pytest.raises(ValidationError) as exc_blank:
+            parse_machines_data(bad_blank)
+        assert "cpu_label" in str(exc_blank.value)
+
+        # Overly long cpu_label rejected
+        bad_long = copy.deepcopy(raw)
+        bad_long["nodes"]["gpu-01"]["cpu_label"] = "x" * 65
+        with pytest.raises(ValidationError) as exc_long:
+            parse_machines_data(bad_long)
+        assert "cpu_label" in str(exc_long.value)
+
+        # Multiline cpu_label rejected
+        bad_newline = copy.deepcopy(raw)
+        bad_newline["nodes"]["gpu-01"]["cpu_label"] = "Ryzen\n9"
+        with pytest.raises(ValidationError) as exc_nl:
+            parse_machines_data(bad_newline)
+        assert "cpu_label" in str(exc_nl.value)
+
+        # NodeInventory cpu_model JSON roundtrip and validation
+        inv = NodeInventory(
+            cpu_cores=32,
+            ram_gb=128,
+            gpus=(),
+            cpu_model="AMD Ryzen 9 7950X 16-Core Processor",
+        )
+        reloaded_inv = NodeInventory.from_json(inv.to_json())
+        assert reloaded_inv.cpu_model == "AMD Ryzen 9 7950X 16-Core Processor"
+
+        inv_without_cpu = NodeInventory.from_dict(
+            {"cpu_cores": 16, "ram_gb": 64, "gpus": []}
+        )
+        assert inv_without_cpu.cpu_model is None
+
+        with pytest.raises(ValidationError):
+            NodeInventory.from_dict(
+                {"cpu_cores": 16, "ram_gb": 64, "gpus": [], "cpu_model": 123}
+            )

@@ -121,6 +121,7 @@ class NodeDef:
     pci_devices: tuple[str, ...] = ()
     power_limit_watts: dict[str, int] = field(default_factory=dict[str, int])
     desktop_display_pci: str | None = None
+    cpu_label: str | None = None
     retire: bool = False
 
 
@@ -258,6 +259,7 @@ class MachinesConfig:
                         if n.desktop_display_pci is not None
                         else {}
                     ),
+                    **({"cpu_label": n.cpu_label} if n.cpu_label is not None else {}),
                     "retire": n.retire,
                 }
                 for name, n in self.nodes.items()
@@ -554,6 +556,18 @@ def parse_machines_data(raw: Mapping[str, object]) -> MachinesConfig:
                 raw_display_pci, field_name=f"nodes.{name}.desktop_display_pci"
             )
 
+        cpu_label: str | None = None
+        if "cpu_label" in spec and spec["cpu_label"] is not None:
+            cpu_label = _require_str(spec["cpu_label"], f"nodes.{name}.cpu_label")
+            if "\n" in cpu_label or "\r" in cpu_label:
+                raise ValidationError(
+                    f"nodes.{name}.cpu_label に改行文字は使用できません"
+                )
+            if len(cpu_label) > 64:
+                raise ValidationError(
+                    f"nodes.{name}.cpu_label は 64 文字以内である必要があります"
+                )
+
         retire = False
         if "retire" in spec and spec["retire"] is not None:
             retire = _require_bool(spec["retire"], f"nodes.{name}.retire")
@@ -569,6 +583,7 @@ def parse_machines_data(raw: Mapping[str, object]) -> MachinesConfig:
             pci_devices=tuple(pci_devices_list),
             power_limit_watts=power_limit_watts_map,
             desktop_display_pci=desktop_display_pci,
+            cpu_label=cpu_label,
             retire=retire,
         )
 

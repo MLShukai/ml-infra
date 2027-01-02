@@ -2146,3 +2146,268 @@ class TestDiscordNodeReboot:
         finally:
             await bot.close()
             runtime.close()
+
+
+class TestDiscordTargetNodeAndCpuAutocomplete:
+    async def test_discord_request_node_option_and_cpu_labeled_node_autocompletes(self):
+        from dataclasses import replace
+
+        from mlgate_core.machines import parse_machines_data
+
+        runtime, _clock, _notifier = _make_runtime()
+        cfg = parse_machines_data(
+            {
+                "gpu_types": {
+                    "rtx-4060": {"vendor": "nvidia", "vram_gb": 8},
+                    "rtx-5070ti": {"vendor": "nvidia", "vram_gb": 16},
+                },
+                "flavors": {
+                    "4060-1": {
+                        "gpus": {"rtx-4060": 1},
+                        "vcpus": 8,
+                        "ram_gb": 16,
+                        "disk_gb": 100,
+                    },
+                    "5070ti-1": {
+                        "gpus": {"rtx-5070ti": 1},
+                        "vcpus": 8,
+                        "ram_gb": 16,
+                        "disk_gb": 100,
+                    },
+                    "cpu-4": {
+                        "gpus": {},
+                        "vcpus": 4,
+                        "ram_gb": 8,
+                        "disk_gb": 100,
+                    },
+                },
+                "nodes": {
+                    "pve-4060-a": {
+                        "ip": "192.168.250.21",
+                        "mac": "aa:bb:cc:dd:ee:01",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx-4060": 1},
+                    },
+                    "pve-5070ti": {
+                        "ip": "192.168.250.22",
+                        "mac": "aa:bb:cc:dd:ee:02",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx-5070ti": 1},
+                    },
+                    "pve-maint": {
+                        "ip": "192.168.250.23",
+                        "mac": "aa:bb:cc:dd:ee:03",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx-4060": 1},
+                    },
+                },
+            }
+        )
+        seed_machines_config(runtime.registry, cfg)
+        runtime.registry.update_node_state("gpu-01", "retired")
+        n4060 = make_node(
+            "pve-4060-a",
+            ip="192.168.250.21",
+            gpus={"rtx-4060": 1},
+            cpu_cores=8,
+            ram_gb=20,
+        )
+        n5070 = make_node(
+            "pve-5070ti",
+            ip="192.168.250.22",
+            gpus={"rtx-5070ti": 1},
+            cpu_cores=16,
+            ram_gb=48,
+        )
+        nmaint = make_node(
+            "pve-maint",
+            ip="192.168.250.23",
+            gpus={"rtx-4060": 1},
+            cpu_cores=16,
+            ram_gb=48,
+            maintenance=True,
+        )
+        assert n4060.inventory is not None and n5070.inventory is not None
+        runtime.registry.upsert_node(
+            replace(
+                n4060,
+                inventory=replace(
+                    n4060.inventory,
+                    cpu_model="Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz",
+                ),
+            )
+        )
+        runtime.registry.upsert_node(
+            replace(
+                n5070,
+                inventory=replace(
+                    n5070.inventory,
+                    cpu_model="AMD Ryzen 7 8700G w/ Radeon 780M Graphics",
+                ),
+            )
+        )
+        runtime.registry.upsert_node(nmaint)
+        runtime.registry.set_setting(
+            key="vm.max_vcpus",
+            scope="node:pve-4060-a",
+            value="6",
+            updated_by=None,
+            updated_at=runtime.clock.now(),
+        )
+        alice_user = runtime.registry.create_user(
+            discord_id="11",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=runtime.clock.now(),
+        )
+        alice = _member(11, "alice", user_role=True, admin_role=False)
+        admin = _member(12, "admin", user_role=True, admin_role=True)
+
+        bot = MlgateDiscordBot(runtime)
+        try:
+            req_cmd = cast(Any, bot.tree.get_command("request"))
+            node_ac = req_cmd._params["node"].autocomplete
+            assert node_ac is not None
+
+            # CPU-only flavor lists active non-maintenance nodes with CPU display labels and node-name values
+            all_choices = await node_ac(
+                _as_interaction(
+                    _FakeInteraction(alice, namespace=SimpleNamespace(flavor="cpu-4"))
+                ),
+                "",
+            )
+            assert [(c.name, c.value) for c in all_choices] == [
+                ("pve-4060-a (Xeon E5-2680 v4)", "pve-4060-a"),
+                ("pve-5070ti (Ryzen 7 8700G)", "pve-5070ti"),
+            ]
+
+            # Searching by shortened label OR raw cpu_model vendor keyword ("intel"/"amd") filters choices
+            cpu_filtered = await node_ac(
+                _as_interaction(
+                    _FakeInteraction(alice, namespace=SimpleNamespace(flavor="cpu-4"))
+                ),
+                "ryzen",
+            )
+            assert [(c.name, c.value) for c in cpu_filtered] == [
+                ("pve-5070ti (Ryzen 7 8700G)", "pve-5070ti")
+            ]
+            vendor_filtered = await node_ac(
+                _as_interaction(
+                    _FakeInteraction(alice, namespace=SimpleNamespace(flavor="cpu-4"))
+                ),
+                "intel",
+            )
+            assert [(c.name, c.value) for c in vendor_filtered] == [
+                ("pve-4060-a (Xeon E5-2680 v4)", "pve-4060-a")
+            ]
+
+            # Custom vcpus/ram_gb and node-scoped vm.max_vcpus filter out nodes that cannot fit
+            cap_filtered = await node_ac(
+                _as_interaction(
+                    _FakeInteraction(
+                        alice,
+                        namespace=SimpleNamespace(flavor="cpu-4", vcpus=8, ram_gb=8),
+                    )
+                ),
+                "",
+            )
+            assert [(c.name, c.value) for c in cap_filtered] == [
+                ("pve-5070ti (Ryzen 7 8700G)", "pve-5070ti")
+            ]
+
+            # Selected flavor restricts candidate nodes to compatible hosts
+            gpu_filtered = await node_ac(
+                _as_interaction(
+                    _FakeInteraction(
+                        alice, namespace=SimpleNamespace(flavor="5070ti-1")
+                    )
+                ),
+                "",
+            )
+            assert [(c.name, c.value) for c in gpu_filtered] == [
+                ("pve-5070ti (Ryzen 7 8700G)", "pve-5070ti")
+            ]
+
+            # /status target & /maintenance node & /reboot node show CPU labels while keeping node name as value
+            status_ac = (
+                cast(Any, bot.tree.get_command("status"))._params["target"].autocomplete
+            )
+            status_choices = await status_ac(
+                _as_interaction(_FakeInteraction(alice)), ""
+            )
+            assert ("pve-5070ti (Ryzen 7 8700G)", "pve-5070ti") in [
+                (c.name, c.value) for c in status_choices
+            ]
+
+            maint_ac = (
+                cast(Any, bot.tree.get_command("maintenance"))
+                ._params["node"]
+                .autocomplete
+            )
+            maint_choices = await maint_ac(
+                _as_interaction(_FakeInteraction(admin)), "xeon"
+            )
+            assert [(c.name, c.value) for c in maint_choices] == [
+                ("pve-4060-a (Xeon E5-2680 v4)", "pve-4060-a")
+            ]
+
+            reboot_ac = (
+                cast(Any, bot.tree.get_command("reboot"))._params["node"].autocomplete
+            )
+            reboot_choices = await reboot_ac(
+                _as_interaction(_FakeInteraction(admin)), "8700g"
+            )
+            assert [(c.name, c.value) for c in reboot_choices] == [
+                ("pve-5070ti (Ryzen 7 8700G)", "pve-5070ti")
+            ]
+
+            # /change flavor autocomplete respects requested_node on create_queued VMs
+            runtime.registry.create_vm(
+                name="alice-qpin",
+                user_id=alice_user.id,
+                node=None,
+                vmid=None,
+                ip="192.168.249.40",
+                flavor="cpu-4",
+                image="default",
+                state="create_queued",
+                assigned_gpus=None,
+                requested_duration_s=3600,
+                queued_at=runtime.clock.now(),
+                started_at=None,
+                expires_at=None,
+                created_at=runtime.clock.now(),
+                requested_node="pve-5070ti",
+            )
+            change_cmd = cast(Any, bot.tree.get_command("change"))
+            chg_fl_ac = change_cmd._params["flavor"].autocomplete
+            chg_fl_choices = await chg_fl_ac(
+                _as_interaction(
+                    _FakeInteraction(alice, namespace=SimpleNamespace(vm="alice-qpin"))
+                ),
+                "",
+            )
+            assert [c.value for c in chg_fl_choices] == ["5070ti-1", "cpu-4"]
+
+            # Execute /request with explicit node pins VM onto pve-5070ti (instead of Best-Fit pve-4060-a)
+            ix_req = _FakeInteraction(alice)
+            await req_cmd.callback(
+                _as_interaction(ix_req),
+                "cpu-4",
+                None,
+                "default",
+                "pin",
+                None,
+                None,
+                "pve-5070ti",
+            )
+            assert "pve-5070ti" in _payload_text(ix_req.last_payload())
+            created = runtime.registry.get_vm_by_name("alice-pin")
+            assert created is not None
+            assert created.node == "pve-5070ti"
+            assert created.requested_node == "pve-5070ti"
+        finally:
+            await bot.close()
+            runtime.close()

@@ -53,4 +53,15 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
         except Exception:
             conn.rollback()
             raise
+    if current < 3:
+        conn.execute("BEGIN")
+        try:
+            vm_cols = _table_columns(conn, "vms")
+            if "requested_node" not in vm_cols:
+                conn.execute("ALTER TABLE vms ADD COLUMN requested_node TEXT")
+            conn.execute("PRAGMA user_version = 3")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
     return get_user_version(conn)

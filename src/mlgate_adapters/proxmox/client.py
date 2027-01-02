@@ -1662,10 +1662,15 @@ class HttpxProxmoxHypervisor:
         cpuinfo = status_map.get("cpuinfo")
         meminfo = status_map.get("memory")
         cpu_cores = 0
+        cpu_model: str | None = None
         if isinstance(cpuinfo, Mapping):
-            raw_cpus = cast(Mapping[str, object], cpuinfo).get("cpus")
+            cpuinfo_map = cast(Mapping[str, object], cpuinfo)
+            raw_cpus = cpuinfo_map.get("cpus")
             if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool):
                 cpu_cores = raw_cpus
+            raw_model = cpuinfo_map.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                cpu_model = raw_model.strip()
         ram_gb = 0
         if isinstance(meminfo, Mapping):
             raw_total = cast(Mapping[str, object], meminfo).get("total")
@@ -1859,4 +1864,5 @@ class HttpxProxmoxHypervisor:
             gpus=tuple(gpus),
             iommu_isolated=iommu_isolated,
             desktop_display_gpu=desktop_display_gpu,
+            cpu_model=cpu_model,
         )

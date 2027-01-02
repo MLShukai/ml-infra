@@ -8,6 +8,8 @@ import pytest
 from mlgate_core.render import (
     README_MAX_MESSAGE_LEN,
     VISUAL_STATUS_ICON,
+    format_cpu_model_short,
+    format_node_display_label,
     render_activity_maintenance,
     render_activity_node_published,
     render_activity_node_reboot,
@@ -54,6 +56,7 @@ from mlgate_core.render import (
     render_tailscale_invite_pending_alert,
     render_template_rebuild_result,
     render_user_command_error_alert,
+    resolve_node_cpu_label,
 )
 from mlgate_core.types import (
     BuiltTemplateInfo,
@@ -1330,3 +1333,164 @@ class TestCustomResourcesAndChangeRender:
         desc = mine_msg.embeds[0].description or ""
         assert "cpu-8 (12c/16GB)" in desc
         assert "CPUのみ" in desc
+
+
+class TestCpuLabelAndRequestedNodeRender:
+    @pytest.mark.parametrize(
+        ("raw_model", "expected"),
+        [
+            ("AMD Ryzen 7 8700G w/ Radeon 780M Graphics", "Ryzen 7 8700G"),
+            ("AMD Ryzen 9 7950X 16-Core Processor", "Ryzen 9 7950X"),
+            ("AMD EPYC 7763 64-Core Processor", "EPYC 7763"),
+            ("Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz", "Xeon E5-2680 v4"),
+            ("13th Gen Intel(R) Core(TM) i9-13900K", "Core i9-13900K"),
+            ("Intel(R) Core(TM) Ultra 9 285K", "Core Ultra 9 285K"),
+            ("Custom ARM Neoverse N2", "Custom ARM Neoverse N2"),
+        ],
+    )
+    def test_format_cpu_model_short(self, raw_model: str, expected: str):
+        assert format_cpu_model_short(raw_model) == expected
+
+    def test_resolve_cpu_label_precedence_and_status_render(self, clock: FakeClock):
+        from dataclasses import replace
+
+        from mlgate_core.types import (
+            NodeHostMetrics,
+            NodeStatusEntry,
+            RequestVmResult,
+            SelectMenuSpec,
+            StatusDetailResult,
+            User,
+        )
+        from tests.mlgate_core.conftest import make_node
+
+        now = clock.now()
+        base = make_node("pve-5070ti", gpus={"rtx-5070ti": 1}, cpu_cores=16, ram_gb=48)
+        assert base.inventory is not None
+        auto_node = replace(
+            base,
+            inventory=replace(
+                base.inventory,
+                cpu_model="AMD Ryzen 7 8700G w/ Radeon 780M Graphics",
+            ),
+        )
+        assert resolve_node_cpu_label(auto_node) == "Ryzen 7 8700G"
+        assert format_node_display_label(auto_node) == "pve-5070ti (Ryzen 7 8700G)"
+
+        override_node = replace(auto_node, cpu_label="8700G-custom")
+        assert resolve_node_cpu_label(override_node) == "8700G-custom"
+        assert format_node_display_label(override_node) == "pve-5070ti (8700G-custom)"
+
+        no_cpu_node = make_node("pve-plain", gpus={"rtx-4060": 1})
+        assert resolve_node_cpu_label(no_cpu_node) is None
+        assert format_node_display_label(no_cpu_node) == "pve-plain"
+
+        entry = NodeStatusEntry(
+            node=auto_node,
+            metrics=NodeHostMetrics(
+                node="pve-5070ti",
+                up=True,
+                down_since_seconds=None,
+                load1=0.5,
+                cpu_cores=16,
+                mem_used_bytes=8 * (1024**3),
+                mem_total_bytes=48 * (1024**3),
+            ),
+            visual_status="free",
+            running_vms=(),
+            stopped_count=0,
+            queued_start_count=0,
+            free_gpus={"rtx-5070ti": 1},
+            total_gpus={"rtx-5070ti": 1},
+            free_vcpus=16,
+            max_vcpus=16,
+            free_ram_gb=44,
+            max_ram_gb=44,
+        )
+        board = render_status_board_page([entry], now)
+        assert "Ryzen 7 8700G" in (board.embeds[0].description or "")
+        select_comp = board.components[1].components[0]
+        assert isinstance(select_comp, SelectMenuSpec)
+        assert "Ryzen 7 8700G" in (select_comp.options[0].description or "")
+
+        detail = render_status_detail(
+            StatusDetailResult(
+                node=auto_node,
+                metrics=entry.metrics,
+                visual_status="free",
+                running_vms=(),
+                stopped_vms=(),
+                start_queued_vms=(),
+                free_gpus={"rtx-5070ti": 1},
+                total_gpus={"rtx-5070ti": 1},
+                used_vcpus=0,
+                total_vcpus=16,
+                used_ram_gb=0,
+                total_ram_gb=48,
+                collected_at=now,
+                free_vcpus=16,
+                max_vcpus=16,
+                free_ram_gb=44,
+                max_ram_gb=44,
+            )
+        )
+        detail_text = "\n".join(f.value for f in detail.embeds[0].fields)
+        assert "AMD Ryzen 7 8700G w/ Radeon 780M Graphics" in detail_text
+
+        # Requested node in create_queued reply, activity, and /status mine
+        user = User(
+            id=1,
+            discord_id="1001",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now,
+        )
+        queued_vm = Vm(
+            id=5,
+            name="alice-cpu",
+            user_id=1,
+            node=None,
+            vmid=None,
+            ip="192.168.249.55",
+            flavor="cpu-8",
+            image="default",
+            state="create_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=now,
+            started_at=None,
+            expires_at=None,
+            expiring_notified=False,
+            created_at=now,
+            requested_node="pve-5070ti",
+        )
+        req_msg = render_request_vm_reply(
+            RequestVmResult(
+                vm=queued_vm,
+                user=user,
+                status="create_queued",
+                queue_position=1,
+            )
+        )
+        assert "pve-5070ti" in req_msg.content
+
+        act_msg = render_activity_vm_queued(queued_vm, "alice", "cpu-8", 1)
+        assert "pve-5070ti" in act_msg.content
+
+        mine_msg = render_status_list(
+            StatusListResult(
+                mode="mine",
+                entries=(),
+                collected_at=now,
+                tailnet="test.example.ts.net",
+                my_vms=(
+                    VmStatusEntry(
+                        vm=queued_vm, owner_username="alice", queue_position=1
+                    ),
+                ),
+                vm_limit=5,
+            )
+        )
+        assert "pve-5070ti" in (mine_msg.embeds[0].description or "")

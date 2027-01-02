@@ -177,6 +177,7 @@ class Registry(Protocol):
         needs_identity_regen: bool = False,
         vcpus: int | None = None,
         ram_gb: int | None = None,
+        requested_node: str | None = None,
     ) -> Vm: ...
 
     def update_vm(
@@ -198,6 +199,7 @@ class Registry(Protocol):
         needs_identity_regen: bool | UnsetType = UNSET,
         vcpus: int | None | UnsetType = UNSET,
         ram_gb: int | None | UnsetType = UNSET,
+        requested_node: str | None | UnsetType = UNSET,
     ) -> Vm: ...
 
     def delete_vm_record(self, vm_id: int) -> None: ...

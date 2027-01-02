@@ -122,7 +122,8 @@ CREATE TABLE vms (
   destroyed_at          TEXT,
   needs_identity_regen  INTEGER NOT NULL DEFAULT 0,
   vcpus                 INTEGER,            -- カスタム vCPU 上書き（NULL なら Flavor 既定値）
-  ram_gb                INTEGER             -- カスタム RAM (GB) 上書き（NULL なら Flavor 既定値）
+  ram_gb                INTEGER,            -- カスタム RAM (GB) 上書き（NULL なら Flavor 既定値）
+  requested_node        TEXT                -- /request の node 指定（NULL なら自動選択）
 );
 CREATE UNIQUE INDEX vms_live_name      ON vms(name)       WHERE state != 'destroyed';
 CREATE UNIQUE INDEX vms_live_ip        ON vms(ip)         WHERE state != 'destroyed';
@@ -180,7 +181,7 @@ CREATE TABLE events (
 - 公開鍵の追加・削除（最後の 1 本は削除不可）・一覧表示を行う
 - 変更時は、その利用者の `running` 中の全 VM に QEMU Guest Agent 経由で `~/.ssh/authorized_keys` を即時反映し、`stopped` 中の VM は Cloud-Init 設定を更新する
 
-### `/request <flavor> [duration] [image] [name] [vcpus] [ram_gb]`
+### `/request <flavor> [duration] [image] [name] [vcpus] [ram_gb] [node]`
 
 - **引数**:
   - `flavor`: `machines.yaml` に定義された Flavor 名（例: `4060-1`, `4060-2`, `radeon-set`, `5070ti-1`, `3070-8`, CPU のみの `cpu-4` / `cpu-8` / `cpu-16`）
@@ -188,10 +189,11 @@ CREATE TABLE events (
   - `image`: `default`（既定）| `desktop`（内容は `03_vm_templates.md`。GPU なしの CPU-only Flavor は `default` のみ）
   - `name`: 任意の識別名（省略時は `<username>-<連番>`）
   - `vcpus` / `ram_gb`: 任意のカスタム vCPU 数・RAM 容量（GB）。物理ノード上限および `/config` の `vm.max_vcpus` / `vm.max_ram_gb` の範囲内で Flavor 既定値を上書きできる（省略時は Flavor 既定値）
+  - `node`: 任意の配置先ノード名（省略時は Best-Fit で空きノードを自動選択）。指定時は対象ノードの稼働状態（`active`・非メンテナンス）・収容可否（`allow_flavors`・GPU・物理 CPU/RAM）・`node:<name>` スコープ設定を検証し、空きがなければそのノード限定の予約キュー（`create_queued`、`requested_node` 固定）へ入れる
 - **上限チェック**: 未破棄 VM 数が `vm.max_per_user`（既定 5 台）に達している場合はエラーを返す
 - **動作**:
   1. 固定 IP プール（`192.168.201.1`〜`203.254`）から未使用の IP を 1 つ確保する
-  2. 指定された `flavor` を許可（`allow_flavors` 未設定または一致）し、必要な空き GPU・vCPU・RAM を持つ稼働可能ノードを探す（§7.1）
+  2. 指定された `flavor` を許可（`allow_flavors` 未設定または一致）し、必要な空き GPU・vCPU・RAM を持つ稼働可能ノードを探す（`node` 指定時は当該ノードのみを候補とする、§7）
   3. **空きノードがある場合（自動承認・即時起動）**:
      - ノードを確定し、対応テンプレートから `local-zfs` 上にシステムディスク（`/`）を Linked Clone する
      - そのノードに `extra_pools.fast` や `extra_pools.hdd` が定義されていれば、指定クォータの Thin 仮想ディスク（`scsi1`、`scsi2`）を自動作成してアタッチする
@@ -221,7 +223,7 @@ CREATE TABLE events (
 - 少なくとも 1 項目以上の指定が必要（現在と同一内容への変更、および `desktop` VM の GPU なし Flavor 変更は拒否）。`flavor` 指定時に `vcpus` / `ram_gb` を省略すると新 Flavor の既定値にリセットされる
 - **状態別の挙動**:
   - `stopped`: 同一ノードの許可・ハードウェア上限・`/config` 上限を検証したうえでレジストリを更新し、次回 `/start` 時に反映する
-  - `create_queued` / `start_queued`: 上限・収容可否を検証してレジストリを更新し、空き枠で起動可能になった場合は即座に予約引き当てを実行する
+  - `create_queued` / `start_queued`: 上限・収容可否を検証してレジストリを更新し（`requested_node` 指定のある `create_queued` は指定ノードの上限・収容可否で検証）、空き枠で起動可能になった場合は即座に予約引き当てを実行する
   - `running`: 停止前にノード稼働状態・上限・空きリソース・予約競合（リソース増加時のみ）を検証し、空き不足や競合があれば稼働中 VM を止めずに拒否する。検証通過時は固定 IP と利用期限（`expires_at`）を保持したまま Proxmox 側でコールド再起動して反映し、余剰リソースが解放された場合は即座に予約キューを引き当てる（再起動失敗時は `stopped` へロールバックして Tailscale ACL・監視ターゲット・同一利用者の Firewall を同期する）
 
 ### `/restart <vm>`
@@ -269,8 +271,8 @@ CREATE TABLE events (
 
 - **Best-Fit ノード選択**: 条件を満たす複数ノード（`state = 'active'` かつ `maintenance = 0`、ホスト OS 用予約 RAM 4 GB と `/config` の `vm.max_vcpus` / `vm.max_ram_gb` を満たす空きあり）がある場合、要求 GPU 種の残り空き枚数 → ノード全体の残り空き GPU 枚数 → 残り空き vCPU → 残り空き RAM が最も少ないノードから優先配置する（これにより GPU なし VM はすでに GPU が使われていて CPU・RAM だけ余っているノードを優先し、空き GPU ノードを温存する）
 - **予約キューの引き当て（飢餓防止付き厳密 FIFO）**:
-  - `create_queued`（ノード未確定）と `start_queued`（ノード固定）を `queued_at` 昇順の単一リストで走査する
-  - 先頭から順に起動可能な空きノードがあれば引き当て、起動できない予約に出会った場合は **その予約の候補ノード（`start_queued` は当該ノード、`create_queued` は収容可能かつノード上限を満たす全稼働ノード）における要求 `gpu_type`（GPU なし予約、または空き GPU はあるが CPU/RAM 不足で待機中の予約の場合はノードの計算リソース `*`）を予約ブロック中としてマーク** し、後続の小型リクエストが大型枠を追い越して飢餓状態にしないようにする（ブロック対象外の別ノード・別 GPU 種のリクエストは独立して起動する）
+  - `create_queued`（ノード未確定、または `requested_node` 指定で特定ノード限定）と `start_queued`（ノード固定）を `queued_at` 昇順の単一リストで走査する
+  - 先頭から順に起動可能な空きノードがあれば引き当て、起動できない予約に出会った場合は **その予約の候補ノード（`start_queued` は当該ノード、`requested_node` 付き `create_queued` は指定ノードが収容可能な場合のみ当該ノード、無指定 `create_queued` は収容可能かつノード上限を満たす全稼働ノード）における要求 `gpu_type`（GPU なし予約、または空き GPU はあるが CPU/RAM 不足で待機中の予約の場合はノードの計算リソース `*`）を予約ブロック中としてマーク** し、後続の小型リクエストが大型枠を追い越して飢餓状態にしないようにする（ブロック対象外の別ノード・別 GPU 種のリクエストは独立して起動する。ノード取り外し `retire_node` 時はそのノードを `requested_node` とする `create_queued` 予約を自動取消して IP を解放し、所有者へ DM 通知する）
   - `/extend` の競合判定も同じ基準を用い、自分の VM が稼働しているノードの GPU 種または計算リソースを予約ブロックしている待機リクエストが 1 件でもあれば延長を拒否する
 - **1 分ごとの定期処理**:
   1. 期限 `notify.expiring_before`（既定 `1h`）前の DM 通知

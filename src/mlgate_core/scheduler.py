@@ -520,14 +520,32 @@ def _evaluate_queue(
             else:
                 _mark_node_blocked(blocked, node, flavor, virtual_running, flavors)
         else:
-            candidates = [
-                n
-                for n in nodes
-                if node_can_ever_host_flavor(
-                    n, flavor, host_reserved_ram_gb=host_reserved_ram_gb
+            if vm.requested_node is not None:
+                pinned_node = nodes_by_name.get(vm.requested_node)
+                if pinned_node is None:
+                    continue
+                if not node_within_resource_limits(
+                    settings, node=pinned_node.name, flavor=flavor
+                ):
+                    continue
+                candidates = (
+                    [pinned_node]
+                    if node_can_ever_host_flavor(
+                        pinned_node, flavor, host_reserved_ram_gb=host_reserved_ram_gb
+                    )
+                    else []
                 )
-                and node_within_resource_limits(settings, node=n.name, flavor=flavor)
-            ]
+            else:
+                candidates = [
+                    n
+                    for n in nodes
+                    if node_can_ever_host_flavor(
+                        n, flavor, host_reserved_ram_gb=host_reserved_ram_gb
+                    )
+                    and node_within_resource_limits(
+                        settings, node=n.name, flavor=flavor
+                    )
+                ]
             best = select_best_fit_node(
                 candidates,
                 flavor,

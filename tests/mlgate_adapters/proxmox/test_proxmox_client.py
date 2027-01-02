@@ -1696,7 +1696,10 @@ class TestHttpxProxmoxHypervisor:
                     200,
                     json={
                         "data": {
-                            "cpuinfo": {"cpus": 32},
+                            "cpuinfo": {
+                                "cpus": 32,
+                                "model": "AMD Ryzen 9 7950X 16-Core Processor",
+                            },
                             "memory": {"total": 128 * (1024**3)},
                         }
                     },
@@ -1712,6 +1715,7 @@ class TestHttpxProxmoxHypervisor:
         )
         inv = await hv.probe_node_inventory(_sample_node(), pci_devices=pci_devices)
         assert inv.cpu_cores == 32
+        assert inv.cpu_model == "AMD Ryzen 9 7950X 16-Core Processor"
         assert inv.ram_gb == 128
         assert tuple(g.pci_address for g in inv.gpus) == expected_ids
         assert all(g.gpu_type == "rtx-4090" for g in inv.gpus)

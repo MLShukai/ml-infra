@@ -146,6 +146,7 @@ def _encode_node_spec(node: Node) -> str:
         "pci_devices": list(node.pci_devices),
         "power_limit_watts": dict(node.power_limit_watts),
         "desktop_display_pci": node.desktop_display_pci,
+        "cpu_label": node.cpu_label,
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
@@ -159,6 +160,7 @@ def _decode_node_spec(
     tuple[str, ...],
     tuple[str, ...],
     dict[str, int],
+    str | None,
     str | None,
 ]:
     loaded = cast(object, json.loads(raw_json or "{}"))
@@ -238,6 +240,11 @@ def _decode_node_spec(
         raise TypeError("Expected str | None for nodes.spec_json.desktop_display_pci")
     desktop_display_pci = raw_display_pci
 
+    raw_cpu_label = spec.get("cpu_label")
+    if raw_cpu_label is not None and not isinstance(raw_cpu_label, str):
+        raise TypeError("Expected str | None for nodes.spec_json.cpu_label")
+    cpu_label = raw_cpu_label
+
     return (
         install_disk,
         gpus,
@@ -246,6 +253,7 @@ def _decode_node_spec(
         pci_devices,
         power_limit_watts,
         desktop_display_pci,
+        cpu_label,
     )
 
 
@@ -286,6 +294,7 @@ def _row_to_node(row: sqlite3.Row) -> Node:
         pci_devices,
         power_limit_watts,
         desktop_display_pci,
+        cpu_label,
     ) = _decode_node_spec(_row_str(row, "spec_json"))
     return Node(
         name=_row_str(row, "name"),
@@ -304,6 +313,7 @@ def _row_to_node(row: sqlite3.Row) -> Node:
         pci_devices=pci_devices,
         power_limit_watts=power_limit_watts,
         desktop_display_pci=desktop_display_pci,
+        cpu_label=cpu_label,
     )
 
 
@@ -329,6 +339,7 @@ def _row_to_vm(row: sqlite3.Row) -> Vm:
         needs_identity_regen=_row_bool(row, "needs_identity_regen"),
         vcpus=_row_opt_int(row, "vcpus"),
         ram_gb=_row_opt_int(row, "ram_gb"),
+        requested_node=_row_opt_str(row, "requested_node"),
     )
 
 
@@ -994,6 +1005,7 @@ class SqliteRegistry:
         needs_identity_regen: bool = False,
         vcpus: int | None = None,
         ram_gb: int | None = None,
+        requested_node: str | None = None,
     ) -> Vm:
         gpus_json = (
             json.dumps(list(assigned_gpus), ensure_ascii=False)
@@ -1008,8 +1020,8 @@ class SqliteRegistry:
                         name, user_id, node, vmid, ip, flavor, image, state,
                         assigned_gpus, requested_duration_s, queued_at, started_at,
                         expires_at, expiring_notified, created_at, destroyed_at,
-                        needs_identity_regen, vcpus, ram_gb
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?)
+                        needs_identity_regen, vcpus, ram_gb, requested_node
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?)
                     """,
                     (
                         name,
@@ -1029,6 +1041,7 @@ class SqliteRegistry:
                         1 if needs_identity_regen else 0,
                         vcpus,
                         ram_gb,
+                        requested_node,
                     ),
                 )
                 vm_id = cur.lastrowid
@@ -1056,6 +1069,7 @@ class SqliteRegistry:
         needs_identity_regen: bool | UnsetType = UNSET,
         vcpus: int | None | UnsetType = UNSET,
         ram_gb: int | None | UnsetType = UNSET,
+        requested_node: str | None | UnsetType = UNSET,
     ) -> Vm:
         with self._lock:
             with self._write_tx():
@@ -1114,6 +1128,11 @@ class SqliteRegistry:
                 new_ram_gb = (
                     existing.ram_gb if isinstance(ram_gb, UnsetType) else ram_gb
                 )
+                new_requested_node = (
+                    existing.requested_node
+                    if isinstance(requested_node, UnsetType)
+                    else requested_node
+                )
 
                 self._conn.execute(
                     """
@@ -1121,7 +1140,7 @@ class SqliteRegistry:
                     SET name = ?, node = ?, vmid = ?, flavor = ?, state = ?, assigned_gpus = ?,
                         requested_duration_s = ?, queued_at = ?, started_at = ?,
                         expires_at = ?, expiring_notified = ?, destroyed_at = ?,
-                        needs_identity_regen = ?, vcpus = ?, ram_gb = ?
+                        needs_identity_regen = ?, vcpus = ?, ram_gb = ?, requested_node = ?
                     WHERE id = ?
                     """,
                     (
@@ -1150,6 +1169,7 @@ class SqliteRegistry:
                         1 if new_regen else 0,
                         new_vcpus,
                         new_ram_gb,
+                        new_requested_node,
                         vm_id,
                     ),
                 )

@@ -382,6 +382,7 @@ def _build_parser() -> argparse.ArgumentParser:
     req_p.add_argument("--name", default=None)
     req_p.add_argument("--vcpus", type=int, default=None)
     req_p.add_argument("--ram-gb", dest="ram_gb", type=int, default=None)
+    req_p.add_argument("--node", default=None)
 
     shut_p = subparsers.add_parser("shutdown", parents=[gp], help="Stop a running VM.")
     shut_p.add_argument("vm")
@@ -757,6 +758,7 @@ async def _dispatch_async(
                 cast(str | None, args.name),
                 vcpus=cast(int | None, args.vcpus),
                 ram_gb=cast(int | None, args.ram_gb),
+                node_name=cast(str | None, args.node),
                 registry=container.registry,
                 hypervisor=container.hypervisor,
                 smb=container.smb,

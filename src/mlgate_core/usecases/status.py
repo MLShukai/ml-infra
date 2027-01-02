@@ -152,11 +152,14 @@ def _build_queue_and_available(
         else:
             gpu_label = "+".join(sorted(flavor.gpus.keys()))
         uname = users_by_id.get(qvm.user_id, str(qvm.user_id))
+        fl_spec = format_vm_flavor_spec(qvm.flavor, qvm.vcpus, qvm.ram_gb)
+        pinned = qvm.node or qvm.requested_node
+        queue_flavor = f"{fl_spec} [{pinned}]" if pinned else fl_spec
         queue_entries.append(
             QueueSummaryEntry(
                 gpu_label=gpu_label,
                 username=uname,
-                flavor=format_vm_flavor_spec(qvm.flavor, qvm.vcpus, qvm.ram_gb),
+                flavor=queue_flavor,
             )
         )
 

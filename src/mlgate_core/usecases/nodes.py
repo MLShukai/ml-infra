@@ -26,6 +26,7 @@ from mlgate_core.render import (
     render_onboard_result,
     render_retire_completed,
     render_retire_notice_dm,
+    render_retire_queue_cancelled_dm,
     render_template_rebuild_result,
 )
 from mlgate_core.types import (
@@ -68,6 +69,7 @@ def _node_spec_changed(existing: Node, spec: NodeDef) -> bool:
         or existing.pci_devices != spec.pci_devices
         or existing.power_limit_watts != spec.power_limit_watts
         or existing.desktop_display_pci != spec.desktop_display_pci
+        or existing.cpu_label != spec.cpu_label
     )
 
 
@@ -103,6 +105,42 @@ async def retire_node(
         if vm.state == "start_queued":
             registry.update_vm(vm.id, state="stopped", queued_at=None)
 
+    pinned_queued_vms = [
+        vm
+        for vm in registry.list_vms(states=frozenset({"create_queued"}))
+        if vm.requested_node == node.name
+    ]
+    notified_users: list[str] = []
+    notified_uids: set[int] = set()
+    for qvm in pinned_queued_vms:
+        registry.update_vm(
+            qvm.id,
+            state="destroyed",
+            queued_at=None,
+            destroyed_at=now,
+        )
+        registry.record_event(
+            at=now,
+            kind="vm_queue_cancelled_node_retiring",
+            user_id=qvm.user_id,
+            vm_id=qvm.id,
+            node=node.name,
+            payload={"flavor": qvm.flavor, "ip": qvm.ip},
+        )
+        owner = registry.get_user_by_id(qvm.user_id)
+        if owner is not None and not owner.deleted:
+            await send_background_dm(
+                notifier,
+                owner,
+                "node_retiring_queue_cancelled",
+                render_retire_queue_cancelled_dm(
+                    node.name, qvm.name, env_tag=cfg.env_tag
+                ),
+            )
+            if owner.id not in notified_uids:
+                notified_uids.add(owner.id)
+                notified_users.append(owner.username)
+
     remaining = registry.list_vms(node=node.name)
     if not remaining:
         node = registry.update_node_state(node.name, "retired")
@@ -124,14 +162,14 @@ async def retire_node(
             completed=True,
             waiting_for_destroy=False,
             remaining_vms=0,
+            notified_users=tuple(notified_users),
         )
 
-    notified_users: list[str] = []
-    seen_uids: set[int] = set()
+    retire_notice_uids: set[int] = set()
     for vm in remaining:
-        if vm.user_id in seen_uids:
+        if vm.user_id in retire_notice_uids:
             continue
-        seen_uids.add(vm.user_id)
+        retire_notice_uids.add(vm.user_id)
         owner = registry.get_user_by_id(vm.user_id)
         if owner is not None and not owner.deleted:
             await send_background_dm(
@@ -140,7 +178,9 @@ async def retire_node(
                 "node_retiring",
                 render_retire_notice_dm(node.name, env_tag=cfg.env_tag),
             )
-            notified_users.append(owner.username)
+            if owner.id not in notified_uids:
+                notified_uids.add(owner.id)
+                notified_users.append(owner.username)
 
     return RetireNodeResult(
         node=node,
@@ -194,6 +234,7 @@ async def sync_machines_from_yaml(
                     pci_devices=spec.pci_devices,
                     power_limit_watts=dict(spec.power_limit_watts),
                     desktop_display_pci=spec.desktop_display_pci,
+                    cpu_label=spec.cpu_label,
                 )
             )
             added.append(name)
@@ -230,6 +271,7 @@ async def sync_machines_from_yaml(
                     pci_devices=spec.pci_devices,
                     power_limit_watts=dict(spec.power_limit_watts),
                     desktop_display_pci=spec.desktop_display_pci,
+                    cpu_label=spec.cpu_label,
                 )
             )
             updated.append(name)
@@ -542,6 +584,7 @@ def _node_def_for_node(node: Node, machines_cfg: MachinesConfig) -> NodeDef:
         pci_devices=node.pci_devices,
         power_limit_watts=dict(node.power_limit_watts),
         desktop_display_pci=node.desktop_display_pci,
+        cpu_label=node.cpu_label,
     )
 
 

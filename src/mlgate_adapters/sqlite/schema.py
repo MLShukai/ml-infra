@@ -1,6 +1,6 @@
 """Versioned SQLite DDL schema for the ``ml-gate`` control-plane registry."""
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 DDL_V1: tuple[str, ...] = (
     """
@@ -75,7 +75,8 @@ DDL_V1: tuple[str, ...] = (
         destroyed_at TEXT,
         needs_identity_regen INTEGER NOT NULL DEFAULT 0,
         vcpus INTEGER,
-        ram_gb INTEGER
+        ram_gb INTEGER,
+        requested_node TEXT
     )
     """,
     """

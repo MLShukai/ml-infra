@@ -297,6 +297,33 @@ def _select_gpu_slice_preserving_existing(
     return tuple(selected)
 
 
+def _validate_pinned_node_supports_flavor(
+    node: Node,
+    flavor: FlavorDef,
+    fl_label: str,
+    settings: list[SettingRecord],
+    *,
+    host_reserved_ram_gb: int,
+) -> None:
+    if node.allow_flavors and flavor.name not in node.allow_flavors:
+        raise StateError(
+            f"ノード '{node.name}' では Flavor '{flavor.name}' は許可されていません"
+        )
+    if not _node_supports_flavor_in_principle(
+        node, flavor, host_reserved_ram_gb=host_reserved_ram_gb
+    ):
+        mv, mr = node_allocatable_limits(
+            node,
+            settings,
+            flavor=flavor.name,
+            host_reserved_ram_gb=host_reserved_ram_gb,
+        )
+        hint = _format_allocatable_limit_hint(mv, mr, label=f"{node.name} 上限")
+        raise StateError(
+            f"ノード '{node.name}' は Flavor '{fl_label}' を収容できません{hint}"
+        )
+
+
 def _node_supports_flavor_in_principle(
     node: Node, flavor: FlavorDef, *, host_reserved_ram_gb: int
 ) -> bool:
@@ -621,6 +648,7 @@ async def request_vm(
     *,
     vcpus: int | None = None,
     ram_gb: int | None = None,
+    node_name: str | None = None,
     registry: Registry,
     hypervisor: Hypervisor,
     smb: SmbGateway,
@@ -652,11 +680,44 @@ async def request_vm(
         raise ValidationError(f"不明な Flavor です: '{flavor_name}'")
     flavor = resolve_effective_flavor(base_flavor, vcpus=vcpus, ram_gb=ram_gb)
     _validate_image_for_flavor(image, flavor)
+    fl_label = format_vm_flavor_spec(flavor.name, vcpus, ram_gb)
+
+    cleaned_node = node_name.strip() if node_name is not None else ""
+    target_node: Node | None = None
+    if cleaned_node:
+        target_node = registry.get_node(cleaned_node)
+        if target_node is None:
+            raise NotFoundError(f"ノード '{cleaned_node}' が見つかりません")
+        if target_node.state != "active":
+            raise StateError(
+                f"ノード '{target_node.name}' は現在利用できません（状態: {target_node.state}）"
+            )
+        if target_node.maintenance:
+            raise StateError(
+                f"ノード '{target_node.name}' はメンテナンス中のため指定できません"
+            )
 
     settings = registry.list_settings()
-    _validate_resource_limits(settings, node=None, flavor=flavor)
+    _validate_resource_limits(
+        settings,
+        node=target_node.name if target_node is not None else None,
+        flavor=flavor,
+    )
 
-    default_s, min_s, max_s = _resolve_duration_bounds(registry, flavor=flavor.name)
+    if target_node is not None:
+        _validate_pinned_node_supports_flavor(
+            target_node,
+            flavor,
+            fl_label,
+            settings,
+            host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        )
+
+    default_s, min_s, max_s = _resolve_duration_bounds(
+        registry,
+        node=target_node.name if target_node is not None else None,
+        flavor=flavor.name,
+    )
     if duration is None or not duration.strip():
         duration_s = default_s
     else:
@@ -687,11 +748,14 @@ async def request_vm(
     )
 
     active_nodes = registry.list_nodes(states=frozenset({"active"}))
-    eligible_active_nodes = [
-        n
-        for n in active_nodes
-        if node_within_resource_limits(settings, node=n.name, flavor=flavor)
-    ]
+    if target_node is not None:
+        eligible_active_nodes = [target_node]
+    else:
+        eligible_active_nodes = [
+            n
+            for n in active_nodes
+            if node_within_resource_limits(settings, node=n.name, flavor=flavor)
+        ]
     running_vms = [v for v in all_live_vms if v.state == "running"]
     queued_vms = [
         v for v in all_live_vms if v.state in {"create_queued", "start_queued"}
@@ -714,7 +778,7 @@ async def request_vm(
         image=image,
     )
     now = clock.now()
-    fl_label = format_vm_flavor_spec(flavor.name, vcpus, ram_gb)
+    requested_node_name = target_node.name if target_node is not None else None
 
     if best is not None:
         node, assigned_gpus = best
@@ -751,6 +815,7 @@ async def request_vm(
             needs_identity_regen=False,
             vcpus=vcpus,
             ram_gb=ram_gb,
+            requested_node=requested_node_name,
         )
 
         desktop_creds: DesktopCredentials | None = None
@@ -873,28 +938,29 @@ async def request_vm(
             is_first_request=is_first_request,
         )
 
-    all_nodes = registry.list_nodes()
-    if not any(
-        _node_supports_flavor_in_principle(
-            n, flavor, host_reserved_ram_gb=cfg.host_reserved_ram_gb
-        )
-        and node_within_resource_limits(settings, node=n.name, flavor=flavor)
-        for n in all_nodes
-    ):
-        limits = flavor_max_allocatable_resources(
-            flavor,
-            all_nodes,
-            settings,
-            host_reserved_ram_gb=cfg.host_reserved_ram_gb,
-        )
-        hint = _format_allocatable_limit_hint(
-            limits[0] if limits else None,
-            limits[1] if limits else None,
-            label="割当可能上限",
-        )
-        raise StateError(
-            f"Flavor '{fl_label}' を収容できる利用可能ノードが存在しません{hint}"
-        )
+    if target_node is None:
+        all_nodes = registry.list_nodes()
+        if not any(
+            _node_supports_flavor_in_principle(
+                n, flavor, host_reserved_ram_gb=cfg.host_reserved_ram_gb
+            )
+            and node_within_resource_limits(settings, node=n.name, flavor=flavor)
+            for n in all_nodes
+        ):
+            limits = flavor_max_allocatable_resources(
+                flavor,
+                all_nodes,
+                settings,
+                host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+            )
+            hint = _format_allocatable_limit_hint(
+                limits[0] if limits else None,
+                limits[1] if limits else None,
+                label="割当可能上限",
+            )
+            raise StateError(
+                f"Flavor '{fl_label}' を収容できる利用可能ノードが存在しません{hint}"
+            )
 
     queued_vm = registry.create_vm(
         name=vm_name,
@@ -914,6 +980,7 @@ async def request_vm(
         needs_identity_regen=False,
         vcpus=vcpus,
         ram_gb=ram_gb,
+        requested_node=requested_node_name,
     )
     pos = _queue_position(registry, queued_vm.id)
 
@@ -942,12 +1009,18 @@ async def request_vm(
         kind="vm_create_queued",
         user_id=user.id,
         vm_id=queued_vm.id,
+        node=requested_node_name,
         payload={
             "flavor": flavor.name,
             "vcpus": flavor.vcpus,
             "ram_gb": flavor.ram_gb,
             "ip": queued_vm.ip,
             "position": pos,
+            **(
+                {"requested_node": requested_node_name}
+                if requested_node_name is not None
+                else {}
+            ),
         },
     )
     return RequestVmResult(
@@ -1698,29 +1771,48 @@ async def change_vm(
     now = clock.now()
 
     if vm.state == "create_queued":
-        _validate_resource_limits(settings, node=None, flavor=target_flavor)
-        all_nodes = registry.list_nodes()
-        if not any(
-            _node_supports_flavor_in_principle(
-                n, target_flavor, host_reserved_ram_gb=cfg.host_reserved_ram_gb
+        if vm.requested_node is not None:
+            pinned_node = registry.get_node(vm.requested_node)
+            if pinned_node is None or pinned_node.state != "active":
+                raise StateError(
+                    f"指定ノード '{vm.requested_node}' は現在利用できません"
+                )
+            _validate_resource_limits(
+                settings, node=pinned_node.name, flavor=target_flavor
             )
-            and node_within_resource_limits(settings, node=n.name, flavor=target_flavor)
-            for n in all_nodes
-        ):
-            limits = flavor_max_allocatable_resources(
+            _validate_pinned_node_supports_flavor(
+                pinned_node,
                 target_flavor,
-                all_nodes,
+                new_spec,
                 settings,
                 host_reserved_ram_gb=cfg.host_reserved_ram_gb,
             )
-            hint = _format_allocatable_limit_hint(
-                limits[0] if limits else None,
-                limits[1] if limits else None,
-                label="割当可能上限",
-            )
-            raise StateError(
-                f"Flavor '{new_spec}' を収容できる利用可能ノードが存在しません{hint}"
-            )
+        else:
+            _validate_resource_limits(settings, node=None, flavor=target_flavor)
+            all_nodes = registry.list_nodes()
+            if not any(
+                _node_supports_flavor_in_principle(
+                    n, target_flavor, host_reserved_ram_gb=cfg.host_reserved_ram_gb
+                )
+                and node_within_resource_limits(
+                    settings, node=n.name, flavor=target_flavor
+                )
+                for n in all_nodes
+            ):
+                limits = flavor_max_allocatable_resources(
+                    target_flavor,
+                    all_nodes,
+                    settings,
+                    host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+                )
+                hint = _format_allocatable_limit_hint(
+                    limits[0] if limits else None,
+                    limits[1] if limits else None,
+                    label="割当可能上限",
+                )
+                raise StateError(
+                    f"Flavor '{new_spec}' を収容できる利用可能ノードが存在しません{hint}"
+                )
         updated = registry.update_vm(
             vm.id,
             flavor=target_flavor.name,
@@ -1732,6 +1824,7 @@ async def change_vm(
             kind="vm_changed",
             user_id=user.id,
             vm_id=updated.id,
+            node=updated.requested_node,
             payload={
                 "old_flavor": old_flavor_name,
                 "new_flavor": target_flavor.name,
