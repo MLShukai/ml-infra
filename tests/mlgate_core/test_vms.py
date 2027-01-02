@@ -3672,6 +3672,7 @@ class TestSameUserVmFirewallSync:
             {a2.ip, a3.ip},
         )
 
+
 def _seed_custom_cluster(registry: Registry) -> None:
     cfg = parse_machines_data(
         {
