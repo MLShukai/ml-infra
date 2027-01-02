@@ -1858,6 +1858,165 @@ class TestPeriodic5mAnd1hTasks:
         )
         assert [n for n in notifier.sent if n.kind == "self_updated"] == []
 
+    async def test_5m_self_updates_on_schema_parse_error_when_ci_passed(
+        self,
+        registry: Registry,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        self_updater: FakeSelfUpdater,
+        core_config: CoreConfig,
+    ):
+        # Tick 1: new schema commit fails old parser while CI is still pending -> notify once, do not self-update, do not poison last_failed_commit
+        git_src = FakeGitSource(
+            GitSyncState(
+                commit_sha="sha-schema-v2",
+                machines_config=None,
+                alerts=(),
+                machines_yaml_hash="",
+                alerts_hash="",
+                ci_passed=False,
+                error="flavors.cpu-4.gpus は 1 つ以上の GPU を指定する必要があります",
+            )
+        )
+        r_pending = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            self_updater=self_updater,
+            config=core_config,
+        )
+        assert r_pending.git_synced is False
+        assert r_pending.error is not None
+        assert r_pending.self_update is None
+        assert self_updater.calls == []
+        assert sum(1 for n in notifier.sent if n.kind == "git_sync_failed") == 2
+        assert registry.get_bot_state("last_failed_commit") is None
+
+        # Tick 2: CI passes on the same commit -> self_updater runs to upgrade to new parser without re-sending git_sync_failed
+        notifier.sent.clear()
+        git_src.state = GitSyncState(
+            commit_sha="sha-schema-v2",
+            machines_config=None,
+            alerts=(),
+            machines_yaml_hash="",
+            alerts_hash="",
+            ci_passed=True,
+            error="flavors.cpu-4.gpus は 1 つ以上の GPU を指定する必要があります",
+        )
+        r_updated = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            self_updater=self_updater,
+            config=core_config,
+        )
+        assert r_updated.git_synced is False
+        assert r_updated.error is None
+        assert (
+            r_updated.self_update is not None and r_updated.self_update.updated is True
+        )
+        assert [sha for sha, _ in self_updater.calls] == ["sha-schema-v2"]
+        assert [n for n in notifier.sent if n.kind == "git_sync_failed"] == []
+        assert any(n.kind == "self_updated" for n in notifier.sent)
+
+    async def test_5m_notifies_git_sync_failed_when_error_self_update_skipped_rolled_back_or_no_sha(
+        self,
+        registry: Registry,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        self_updater: FakeSelfUpdater,
+        core_config: CoreConfig,
+    ):
+        # Empty commit_sha (e.g. git fetch/pull failed) must never invoke self_updater even if ci_passed=True
+        git_src = FakeGitSource(
+            GitSyncState(
+                commit_sha="",
+                machines_config=None,
+                alerts=(),
+                machines_yaml_hash="",
+                alerts_hash="",
+                ci_passed=True,
+                error="git fetch failed: network unreachable",
+            )
+        )
+        r_fetch_err = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            self_updater=self_updater,
+            config=core_config,
+        )
+        assert r_fetch_err.error == "git fetch failed: network unreachable"
+        assert r_fetch_err.self_update is None
+        assert self_updater.calls == []
+        assert sum(1 for n in notifier.sent if n.kind == "git_sync_failed") == 2
+
+        # When self_updater skips (e.g. disabled or already on this commit), git_sync_failed is still reported
+        notifier.sent.clear()
+        self_updater.next_result = UpdateResult(
+            updated=False, skipped=True, new_sha="sha-skip"
+        )
+        git_src.state = GitSyncState(
+            commit_sha="sha-skip",
+            machines_config=None,
+            alerts=(),
+            machines_yaml_hash="",
+            alerts_hash="",
+            ci_passed=True,
+            error="invalid machines.yaml",
+        )
+        r_skip = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            self_updater=self_updater,
+            config=core_config,
+        )
+        assert r_skip.error == "invalid machines.yaml"
+        assert r_skip.self_update is not None and r_skip.self_update.skipped is True
+        assert sum(1 for n in notifier.sent if n.kind == "git_sync_failed") == 2
+
+        # When self_updater rolls back, both self_update_failed and git_sync_failed are reported
+        notifier.sent.clear()
+        self_updater.next_result = UpdateResult(
+            updated=False,
+            rolled_back=True,
+            new_sha="sha-rb-err",
+            error="smoke check failed",
+        )
+        git_src.state = GitSyncState(
+            commit_sha="sha-rb-err",
+            machines_config=None,
+            alerts=(),
+            machines_yaml_hash="",
+            alerts_hash="",
+            ci_passed=True,
+            error="invalid machines.yaml",
+        )
+        r_rb = await run_5m_tasks(
+            git_source=git_src,
+            registry=registry,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            self_updater=self_updater,
+            config=core_config,
+        )
+        assert r_rb.error == "invalid machines.yaml"
+        assert r_rb.self_update is not None and r_rb.self_update.rolled_back is True
+        assert sum(1 for n in notifier.sent if n.kind == "self_update_failed") == 2
+        assert sum(1 for n in notifier.sent if n.kind == "git_sync_failed") == 2
+
     async def test_1h_due_deletions_retire_reconcile_and_backup_alert(
         self,
         registry: Registry,

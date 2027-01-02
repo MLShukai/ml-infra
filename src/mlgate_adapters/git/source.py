@@ -243,12 +243,17 @@ class LocalGitSource:
             readme_markdown, readme_hash = _load_optional_readme(guide_path)
         except (ValidationError, yaml.YAMLError, OSError) as exc:
             commit_sha = self._resolve_commit_sha(("", ""))
+            commit_subject = self._resolve_commit_subject()
+            ci_passed = self._check_github_ci(commit_sha)
             return GitSyncState(
                 commit_sha=commit_sha,
                 machines_config=None,
                 alerts=(),
                 machines_yaml_hash="",
                 alerts_hash="",
+                branch=self._branch,
+                commit_subject=commit_subject,
+                ci_passed=ci_passed,
                 error=str(exc),
             )
 

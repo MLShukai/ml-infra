@@ -41,7 +41,7 @@ MACHINES_CONFIG_STATE_KEY = "machines_config_json"
 LAST_GIT_SHA_KEY = "last_git_sha"
 LAST_UPDATED_COMMIT_KEY = "last_updated_commit"
 LAST_ALERTS_HASH_KEY = "last_alerts_hash"
-LAST_FAILED_COMMIT_KEY = "last_failed_commit"
+LAST_GIT_SYNC_FAILED_COMMIT_KEY = "last_git_sync_failed_commit"
 
 
 def sync_actor_admin_flag(

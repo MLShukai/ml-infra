@@ -12,7 +12,9 @@ from mlgate_adapters.git.backup import CommandOutput
 from mlgate_adapters.git.source import read_local_readme
 from mlgate_adapters.notify import MemoryNotifier
 from mlgate_adapters.sqlite.registry import SqliteRegistry
-from mlgate_core.types import Node
+from mlgate_core.types import GitSyncState, Node
+from mlgate_core.usecases import run_5m_tasks
+from tests.mlgate_core.conftest import FakeClock, FakeGitSource, FakeMetricsClient
 
 _VALID_MACHINES_YAML = """
 gpu_types:
@@ -183,6 +185,50 @@ class TestLocalGitSource:
         pull_err = src_pull_fail.fetch_and_check()
         assert pull_err.error is not None
         assert "git fetch failed" in pull_err.error
+
+    @pytest.mark.parametrize(
+        ("conclusion", "expected_ci"),
+        [("success", True), ("failure", False)],
+    )
+    def test_populates_ci_status_and_commit_metadata_on_machines_yaml_validation_error(
+        self, tmp_path: Path, conclusion: str, expected_ci: bool
+    ):
+        repo = tmp_path / "repo"
+        (repo / ".git").mkdir(parents=True)
+        (repo / "machines.yaml").write_text("nodes:\n  bad: {}\n", encoding="utf-8")
+
+        sha = "fedcba0987654321fedcba0987654321fedcba09"
+        cmd = _FakeCmdRunner(head_sha=sha)
+        http_client = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={
+                        "check_runs": [
+                            {"status": "completed", "conclusion": conclusion}
+                        ]
+                    },
+                )
+            )
+        )
+        try:
+            src = LocalGitSource(
+                repo,
+                pull=False,
+                github_repo="MLShukai/ml-infra",
+                cmd_runner=cmd,  # type: ignore[arg-type]
+                http_client=http_client,
+            )
+            state = src.fetch_and_check()
+        finally:
+            http_client.close()
+
+        assert state.error is not None
+        assert state.machines_config is None
+        assert state.commit_sha == sha
+        assert state.branch == "main"
+        assert state.commit_subject == "feat(core): test commit"
+        assert state.ci_passed is expected_ci
 
     def test_read_local_readme_resolves_relative_and_absolute_without_cwd_fallback(
         self, tmp_path: Path
@@ -450,3 +496,78 @@ class TestGitSelfUpdater:
         }
         assert all("ml-gate" in n.message.content for n in notifier.sent)
         assert all("ml-gates" not in n.message.content for n in notifier.sent)
+
+    async def test_5m_git_sync_error_while_ci_pending_does_not_block_git_self_updater_after_ci_passes(
+        self, tmp_path: Path
+    ):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        reg = SqliteRegistry(tmp_path / "registry.db")
+        notifier = MemoryNotifier()
+        cmd = _FakeCmdRunner(head_sha="oldsha000000")
+        updater = GitSelfUpdater(
+            repo_dir=repo,
+            registry=reg,
+            snapshot_dir=tmp_path / "snapshots",
+            notifier=notifier,
+            enabled=True,
+            restart_service=True,
+            cmd_runner=cmd,  # type: ignore[arg-type]
+        )
+        # Simulate LocalGitSource having pulled the new commit whose schema fails the old parser
+        cmd.head_sha = "newsha777777"
+        git_src = FakeGitSource(
+            GitSyncState(
+                commit_sha="newsha777777",
+                machines_config=None,
+                alerts=(),
+                machines_yaml_hash="",
+                alerts_hash="",
+                ci_passed=False,
+                error="flavors.cpu-4.gpus は 1 つ以上の GPU を指定する必要があります",
+            )
+        )
+        clock = FakeClock()
+        metrics = FakeMetricsClient(clock)
+
+        try:
+            r1 = await run_5m_tasks(
+                git_source=git_src,
+                registry=reg,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                self_updater=updater,
+            )
+            assert r1.error is not None
+            assert r1.self_update is None
+            assert reg.get_bot_state("last_failed_commit") is None
+
+            # Once CI passes on the same commit, GitSelfUpdater must not skip it
+            sent_before = len(notifier.sent)
+            git_src.state = GitSyncState(
+                commit_sha="newsha777777",
+                machines_config=None,
+                alerts=(),
+                machines_yaml_hash="",
+                alerts_hash="",
+                ci_passed=True,
+                error="flavors.cpu-4.gpus は 1 つ以上の GPU を指定する必要があります",
+            )
+            r2 = await run_5m_tasks(
+                git_source=git_src,
+                registry=reg,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                self_updater=updater,
+            )
+            assert r2.error is None
+            assert r2.self_update is not None and r2.self_update.updated is True
+            assert r2.self_update.old_sha == "oldsha000000"
+            assert r2.self_update.new_sha == "newsha777777"
+            assert reg.get_bot_state("last_updated_commit") == "newsha777777"
+            new_notifications = notifier.sent[sent_before:]
+            assert [n.kind for n in new_notifications] == ["self_updated"]
+        finally:
+            reg.close()
