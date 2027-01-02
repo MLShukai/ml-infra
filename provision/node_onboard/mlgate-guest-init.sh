@@ -207,7 +207,33 @@ if [[ "${#MISSING_GROUPS[@]}" -gt 0 ]]; then
     IFS="$OLD_IFS"
 fi
 
-# 4. Regenerate machine-id and SSH host keys after /clone -> first /start
+# 4. Preserve SSH host keys across Proxmox cloud-init instance-id changes,
+#    and regenerate machine-id / SSH host keys only after /clone -> first /start
+ensure_preserve_ssh_hostkeys() {
+    local cloud_cfg_dir="${MLGATE_CLOUD_CFG_DIR:-/etc/cloud/cloud.cfg.d}"
+    if [[ ! -d "$cloud_cfg_dir" ]]; then
+        return 0
+    fi
+    local target_cfg="${cloud_cfg_dir}/99-mlgate-ssh-hostkeys.cfg"
+    local desired_cfg
+    desired_cfg="$(printf '%s\n' \
+        '#cloud-config' \
+        '# Managed by ml-gate: preserve SSH host keys across Proxmox cloud-init instance-id changes' \
+        'ssh_deletekeys: false')"
+    if [[ -f "$target_cfg" ]] \
+        && [[ "$(cat "$target_cfg" 2>/dev/null || true)" == "$desired_cfg" ]] \
+        && [[ "$(stat -c '%a' "$target_cfg" 2>/dev/null || true)" == "644" ]]; then
+        return 0
+    fi
+    local tmp_cfg
+    tmp_cfg="$(mktemp "${cloud_cfg_dir}/.99-mlgate-ssh-hostkeys.XXXXXX")"
+    printf '%s\n' "$desired_cfg" > "$tmp_cfg"
+    chmod 0644 "$tmp_cfg"
+    mv -f "$tmp_cfg" "$target_cfg"
+}
+
+ensure_preserve_ssh_hostkeys
+
 if [[ "$REGENERATE_IDENTITY" == "1" ]]; then
     rm -f /etc/machine-id /var/lib/dbus/machine-id
     systemd-machine-id-setup
