@@ -99,7 +99,7 @@ class TestSqliteSchemaAndPragmas:
         db_path = tmp_path / "nested" / "registry.db"
         reg = SqliteRegistry(db_path)
         try:
-            assert reg.schema_version() == SCHEMA_VERSION == 1
+            assert reg.schema_version() == SCHEMA_VERSION == 2
             assert reg.run_migrations() == SCHEMA_VERSION
         finally:
             reg.close()
@@ -868,3 +868,148 @@ class TestSqliteConcurrency:
 
         assert results.count("ok") == 1
         assert results.count("locked") == 5
+
+
+class TestSqliteV2CustomResourcesMigration:
+    def test_v1_database_migrates_to_v2_idempotently_and_persists_vcpus_ram_gb(
+        self, tmp_path: Path
+    ):
+        db_path = tmp_path / "legacy-v1.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE users (
+                    id INTEGER PRIMARY KEY,
+                    discord_id TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    uid INTEGER NOT NULL UNIQUE,
+                    ts_email TEXT NOT NULL,
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    delete_at TEXT,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    deleted_at TEXT
+                );
+                CREATE TABLE ssh_keys (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id),
+                    key TEXT NOT NULL,
+                    comment TEXT,
+                    fingerprint TEXT NOT NULL,
+                    added_at TEXT NOT NULL,
+                    UNIQUE (user_id, fingerprint)
+                );
+                CREATE TABLE nodes (
+                    name TEXT PRIMARY KEY,
+                    ip TEXT NOT NULL,
+                    mac TEXT,
+                    state TEXT NOT NULL,
+                    install_locked INTEGER NOT NULL DEFAULT 0,
+                    maintenance INTEGER NOT NULL DEFAULT 0,
+                    onboard_step TEXT,
+                    inventory TEXT,
+                    templates_rev TEXT,
+                    spec_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE vms (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    user_id INTEGER NOT NULL REFERENCES users(id),
+                    node TEXT,
+                    vmid INTEGER,
+                    ip TEXT NOT NULL,
+                    flavor TEXT NOT NULL,
+                    image TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    assigned_gpus TEXT,
+                    requested_duration_s INTEGER NOT NULL,
+                    queued_at TEXT,
+                    started_at TEXT,
+                    expires_at TEXT,
+                    expiring_notified INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    destroyed_at TEXT,
+                    needs_identity_regen INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE settings (
+                    key TEXT NOT NULL,
+                    scope TEXT NOT NULL DEFAULT '*',
+                    value TEXT NOT NULL,
+                    updated_by INTEGER REFERENCES users(id),
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (key, scope)
+                );
+                CREATE TABLE events (
+                    id INTEGER PRIMARY KEY,
+                    at TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    user_id INTEGER,
+                    vm_id INTEGER,
+                    node TEXT,
+                    payload TEXT
+                );
+                CREATE TABLE status_messages (
+                    channel_id TEXT NOT NULL,
+                    page_index INTEGER NOT NULL,
+                    message_id TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (channel_id, page_index)
+                );
+                CREATE TABLE bot_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                INSERT INTO users (id, discord_id, username, uid, ts_email, created_at)
+                    VALUES (1, 'd-alice', 'alice', 20000, 'alice@example.com', '2026-12-16T12:00:00+00:00');
+                INSERT INTO vms (
+                    id, name, user_id, node, vmid, ip, flavor, image, state,
+                    assigned_gpus, requested_duration_s, created_at
+                ) VALUES (
+                    1, 'alice-legacy', 1, 'pve-a', 100, '192.168.249.1', '4090-1',
+                    'default', 'stopped', NULL, 3600, '2026-12-16T12:00:00+00:00'
+                );
+                PRAGMA user_version = 1;
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        reg = SqliteRegistry(db_path)
+        try:
+            assert reg.schema_version() == 2
+            assert reg.run_migrations() == 2
+
+            legacy = reg.get_vm_by_name("alice-legacy")
+            assert legacy is not None
+            assert legacy.vcpus is None and legacy.ram_gb is None
+
+            created = reg.create_vm(
+                name="alice-custom",
+                user_id=1,
+                node="pve-a",
+                vmid=101,
+                ip="192.168.249.2",
+                flavor="3070-8",
+                vcpus=16,
+                ram_gb=26,
+                image="default",
+                state="running",
+                assigned_gpus=("gpu-0",),
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=_dt(),
+                expires_at=_dt(13),
+                created_at=_dt(),
+            )
+            assert created.vcpus == 16 and created.ram_gb == 26
+
+            updated = reg.update_vm(created.id, vcpus=8, ram_gb=None)
+            assert updated.vcpus == 8 and updated.ram_gb is None
+
+            kept = reg.update_vm(created.id, state="stopped")
+            assert kept.vcpus == 8 and kept.ram_gb is None
+        finally:
+            reg.close()

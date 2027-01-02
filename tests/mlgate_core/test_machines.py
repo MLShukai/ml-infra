@@ -14,6 +14,7 @@ from mlgate_core.machines import (
     normalize_mac,
     normalize_pci_address,
     parse_machines_data,
+    resolve_effective_flavor,
     resolve_gpu_power_limits,
 )
 from tests.mlgate_core.conftest import make_node
@@ -166,17 +167,12 @@ class TestMachinesParser:
             parse_machines_data(raw_dup_pools)
         assert "重複" in str(exc2.value)
 
-    def test_rejects_invalid_allow_flavors_empty_gpus_and_duplicates(self):
+    def test_rejects_invalid_allow_flavors_empty_node_gpus_and_duplicates(self):
         raw_af = copy.deepcopy(_valid_raw_machines())
         raw_af["nodes"]["amd-set"]["allow_flavors"] = ["nonexistent"]  # type: ignore[index]
         with pytest.raises(ValidationError) as exc_af:
             parse_machines_data(raw_af)
         assert "Flavor" in str(exc_af.value)
-
-        raw_empty_flavor_gpus = copy.deepcopy(_valid_raw_machines())
-        raw_empty_flavor_gpus["flavors"]["4090-1"]["gpus"] = {}  # type: ignore[index]
-        with pytest.raises(ValidationError):
-            parse_machines_data(raw_empty_flavor_gpus)
 
         raw_empty_node_gpus = copy.deepcopy(_valid_raw_machines())
         raw_empty_node_gpus["nodes"]["gpu-01"]["gpus"] = {}  # type: ignore[index]
@@ -347,3 +343,40 @@ class TestMachinesParser:
             disk_gb=50,
         )
         assert flavor_total_vram_gb(empty_flavor, cfg.gpu_types) is None
+
+    def test_cpu_only_flavor_parse_roundtrip_and_effective_flavor_override(self):
+        raw = copy.deepcopy(_valid_raw_machines())
+        raw["flavors"]["cpu-4"] = {
+            "gpus": {},
+            "vcpus": 4,
+            "ram_gb": 8,
+            "disk_gb": 120,
+        }
+        raw["flavors"]["cpu-omitted"] = {
+            "vcpus": 8,
+            "ram_gb": 16,
+            "disk_gb": 120,
+        }
+        cfg = parse_machines_data(raw)
+        assert cfg.flavors["cpu-4"].gpus == {}
+        assert cfg.flavors["cpu-omitted"].gpus == {}
+        assert flavor_total_vram_gb(cfg.flavors["cpu-4"], cfg.gpu_types) is None
+        node = make_node(
+            "gpu-01", gpus={"rtx4090": 2}, power_limit_watts={"rtx4090": 300}
+        )
+        assert resolve_gpu_power_limits(node, cfg.gpu_types, cfg.flavors["cpu-4"]) == {}
+
+        reloaded = MachinesConfig.from_json(cfg.to_json())
+        assert reloaded == cfg
+
+        base = cfg.flavors["4090-2"]
+        assert resolve_effective_flavor(base) == base
+        custom = resolve_effective_flavor(base, vcpus=12, ram_gb=24)
+        assert custom.name == "4090-2"
+        assert custom.gpus == {"rtx4090": 2}
+        assert custom.vcpus == 12
+        assert custom.ram_gb == 24
+        assert custom.disk_gb == base.disk_gb
+
+        vcpu_only = resolve_effective_flavor(base, vcpus=10)
+        assert vcpu_only.vcpus == 10 and vcpu_only.ram_gb == base.ram_gb

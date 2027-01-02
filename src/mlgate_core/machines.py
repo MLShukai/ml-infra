@@ -176,6 +176,26 @@ def resolve_gpu_power_limits(
     return limits
 
 
+def resolve_effective_flavor(
+    base: FlavorDef,
+    *,
+    vcpus: int | None = None,
+    ram_gb: int | None = None,
+) -> FlavorDef:
+    """Return ``base`` with optional custom ``vcpus`` / ``ram_gb`` overrides applied."""
+    eff_vcpus = base.vcpus if vcpus is None else vcpus
+    eff_ram_gb = base.ram_gb if ram_gb is None else ram_gb
+    if eff_vcpus == base.vcpus and eff_ram_gb == base.ram_gb:
+        return base
+    return FlavorDef(
+        name=base.name,
+        gpus=dict(base.gpus),
+        vcpus=eff_vcpus,
+        ram_gb=eff_ram_gb,
+        disk_gb=base.disk_gb,
+    )
+
+
 def flavor_total_vram_gb(
     flavor: FlavorDef,
     gpu_types: Mapping[str, GpuTypeDef],
@@ -296,9 +316,13 @@ def _parse_gpu_map(
     raw: object,
     gpu_types: Mapping[str, GpuTypeDef],
     context: str,
+    *,
+    allow_empty: bool = False,
 ) -> dict[str, int]:
+    if allow_empty and raw is None:
+        return {}
     mapping = _require_mapping(raw, context)
-    if not mapping:
+    if not mapping and not allow_empty:
         raise ValidationError(f"{context} は 1 つ以上の GPU を指定する必要があります")
     parsed: dict[str, int] = {}
     for raw_gt, raw_count in mapping.items():
@@ -360,7 +384,12 @@ def parse_machines_data(raw: Mapping[str, object]) -> MachinesConfig:
         if not _FLAVOR_NAME_RE.match(name):
             raise ValidationError(f"Flavor 名 '{name}' の形式が不正です")
         spec = _require_mapping(raw_spec, f"flavors.{name}")
-        gpus = _parse_gpu_map(spec.get("gpus"), gpu_types, f"flavors.{name}.gpus")
+        gpus = _parse_gpu_map(
+            spec.get("gpus"),
+            gpu_types,
+            f"flavors.{name}.gpus",
+            allow_empty=True,
+        )
         vcpus = _require_int(spec.get("vcpus"), f"flavors.{name}.vcpus", minimum=1)
         ram_gb = _require_int(spec.get("ram_gb"), f"flavors.{name}.ram_gb", minimum=1)
         disk_gb = _require_int(

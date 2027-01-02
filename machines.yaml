@@ -100,3 +100,6 @@ flavors:
   3070-2: { gpus: { rtx-3070: 2 }, vcpus: 16, ram_gb: 12, disk_gb: 120 }
   3070-4: { gpus: { rtx-3070: 4 }, vcpus: 32, ram_gb: 24, disk_gb: 120 }
   3070-8: { gpus: { rtx-3070: 8 }, vcpus: 60, ram_gb: 52, disk_gb: 120 }
+  cpu-4: { gpus: {}, vcpus: 4, ram_gb: 8, disk_gb: 120 }
+  cpu-8: { gpus: {}, vcpus: 8, ram_gb: 16, disk_gb: 120 }
+  cpu-16: { gpus: {}, vcpus: 16, ram_gb: 32, disk_gb: 120 }

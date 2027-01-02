@@ -2720,3 +2720,24 @@ class TestLvmThinLayout:
         with pytest.raises(StateError) as exc:
             compute_lvmthin_layout(vg_free_bytes)
         assert "too small" in str(exc.value)
+
+
+class TestValidateInventoryWithCpuOnlyFlavor:
+    def test_cpu_only_flavor_does_not_fail_shared_iommu_group_check(self):
+        flavors = {
+            **_flavors(),
+            "cpu-4": FlavorDef(name="cpu-4", gpus={}, vcpus=4, ram_gb=8, disk_gb=120),
+        }
+        node_def = _sample_node_def(
+            gpus={"rtx-4060": 2}, allow_flavors=("4060-2", "cpu-4")
+        )
+        inv = NodeInventory(
+            cpu_cores=32,
+            ram_gb=64,
+            gpus=(
+                NodeGpuInfo("gpu-0", "rtx-4060", "0000:01:00.0", 12, 8),
+                NodeGpuInfo("gpu-1", "rtx-4060", "0000:05:00.0", 12, 8),
+            ),
+            iommu_isolated=True,
+        )
+        validate_node_inventory(inv, node_def, flavors)

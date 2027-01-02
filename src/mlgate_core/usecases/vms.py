@@ -14,7 +14,11 @@ from mlgate_core.errors import (
     StateError,
     ValidationError,
 )
-from mlgate_core.machines import FlavorDef, resolve_gpu_power_limits
+from mlgate_core.machines import (
+    FlavorDef,
+    resolve_effective_flavor,
+    resolve_gpu_power_limits,
+)
 from mlgate_core.ports import (
     Clock,
     Hypervisor,
@@ -25,6 +29,8 @@ from mlgate_core.ports import (
     TailscaleClient,
 )
 from mlgate_core.render import (
+    format_vm_flavor_spec,
+    render_activity_vm_changed,
     render_activity_vm_destroyed,
     render_activity_vm_extended,
     render_activity_vm_queued,
@@ -40,19 +46,24 @@ from mlgate_core.render import (
     render_user_guide_dm,
 )
 from mlgate_core.scheduler import (
+    COMPUTE_RESOURCE_BLOCK_KEY,
     allocate_vm_ip,
     allocate_vmid,
     build_vm_firewall_rules,
     compute_blocked_gpu_pairs,
+    is_node_blocked_for_flavor,
     node_can_ever_host_flavor,
+    node_within_resource_limits,
     plan_queue_dispatch,
     plan_vm_passthrough_gpus,
     resolve_template_vmid,
     select_best_fit_node,
     select_gpu_slice,
+    vm_effective_flavor,
 )
 from mlgate_core.types import (
     Actor,
+    ChangeVmResult,
     CloneVmResult,
     CoreConfig,
     DesktopCredentials,
@@ -65,6 +76,7 @@ from mlgate_core.types import (
     RenameVmResult,
     RequestVmResult,
     RestartVmResult,
+    SettingRecord,
     ShutdownVmResult,
     StartVmResult,
     Vm,
@@ -139,6 +151,129 @@ def _resolve_duration_bounds(
     )
 
 
+def _validate_custom_resources(vcpus: int | None, ram_gb: int | None) -> None:
+    if vcpus is not None and (isinstance(vcpus, bool) or vcpus < 1):
+        raise ValidationError("vCPU 数は 1 以上の整数で指定してください")
+    if ram_gb is not None and (isinstance(ram_gb, bool) or ram_gb < 1):
+        raise ValidationError("メモリ容量（ram_gb）は 1 以上の整数で指定してください")
+
+
+def _validate_image_for_flavor(image: VmImage, flavor: FlavorDef) -> None:
+    if image == "desktop" and not flavor.gpus:
+        raise ValidationError(
+            "GPU を割り当てない VM では image='desktop' は利用できません（default を指定してください）"
+        )
+
+
+def _validate_resource_limits(
+    settings: list[SettingRecord],
+    *,
+    node: str | None,
+    flavor: FlavorDef,
+) -> None:
+    max_vcpus_raw, _ = resolve_setting(
+        "vm.max_vcpus", settings, node=node, flavor=flavor.name
+    )
+    max_ram_raw, _ = resolve_setting(
+        "vm.max_ram_gb", settings, node=node, flavor=flavor.name
+    )
+    max_vcpus, max_ram_gb = int(max_vcpus_raw), int(max_ram_raw)
+    if max_vcpus > 0 and flavor.vcpus > max_vcpus:
+        raise ValidationError(
+            f"vCPU 数（{flavor.vcpus}）が上限（{max_vcpus}）を超えています"
+        )
+    if max_ram_gb > 0 and flavor.ram_gb > max_ram_gb:
+        raise ValidationError(
+            f"メモリ容量（{flavor.ram_gb} GB）が上限（{max_ram_gb} GB）を超えています"
+        )
+
+
+def _resolve_target_allocation(
+    vm: Vm,
+    *,
+    flavor_name: str | None,
+    vcpus: int | None,
+    ram_gb: int | None,
+    flavors: dict[str, FlavorDef],
+) -> tuple[FlavorDef, int | None, int | None]:
+    """Resolve target ``(effective_flavor, stored_vcpus, stored_ram_gb)`` for ``/start`` & ``/change``."""
+    _validate_custom_resources(vcpus, ram_gb)
+    cleaned_flavor = flavor_name.strip() if flavor_name is not None else None
+    if cleaned_flavor is not None:
+        if not cleaned_flavor:
+            raise ValidationError("Flavor 名が空です")
+        target_name = cleaned_flavor
+        new_vcpus = vcpus
+        new_ram_gb = ram_gb
+    else:
+        target_name = vm.flavor
+        new_vcpus = vcpus if vcpus is not None else vm.vcpus
+        new_ram_gb = ram_gb if ram_gb is not None else vm.ram_gb
+
+    base_flavor = flavors.get(target_name)
+    if base_flavor is None:
+        raise ValidationError(f"不明な Flavor です: '{target_name}'")
+    eff_flavor = resolve_effective_flavor(
+        base_flavor, vcpus=new_vcpus, ram_gb=new_ram_gb
+    )
+    return eff_flavor, new_vcpus, new_ram_gb
+
+
+def _select_gpu_slice_preserving_existing(
+    node: Node,
+    vm: Vm,
+    target_flavor: FlavorDef,
+    other_running: list[Vm],
+    flavors: dict[str, FlavorDef],
+    *,
+    host_reserved_ram_gb: int,
+) -> tuple[NodeGpuInfo, ...] | None:
+    """Select GPU slice for an in-place change, keeping ``vm``'s current GPUs where possible."""
+    candidate = select_gpu_slice(
+        node,
+        target_flavor,
+        other_running,
+        flavors,
+        host_reserved_ram_gb=host_reserved_ram_gb,
+        image=vm.image,
+    )
+    if candidate is None:
+        return None
+    if not target_flavor.gpus or not vm.assigned_gpus or node.inventory is None:
+        return candidate
+
+    used_by_others: set[str] = set()
+    for other in other_running:
+        if other.state == "running" and other.node == node.name and other.assigned_gpus:
+            used_by_others.update(other.assigned_gpus)
+
+    existing_order = {gid: idx for idx, gid in enumerate(vm.assigned_gpus)}
+    selected: list[NodeGpuInfo] = []
+    chosen_ids: set[str] = set()
+    for gpu_type in sorted(target_flavor.gpus):
+        needed = target_flavor.gpus[gpu_type]
+        pool = [
+            g
+            for g in node.inventory.gpus
+            if g.gpu_type == gpu_type
+            and g.gpu_id not in used_by_others
+            and g.gpu_id not in chosen_ids
+        ]
+        pool.sort(
+            key=lambda g: (
+                0 if g.gpu_id in existing_order else 1,
+                existing_order.get(g.gpu_id, 0),
+                g.gpu_id,
+            )
+        )
+        if len(pool) < needed:
+            return None
+        chosen = pool[:needed]
+        selected.extend(chosen)
+        chosen_ids.update(g.gpu_id for g in chosen)
+    return tuple(selected)
+
+
 def _node_supports_flavor_in_principle(
     node: Node, flavor: FlavorDef, *, host_reserved_ram_gb: int
 ) -> bool:
@@ -188,12 +323,14 @@ async def dispatch_queue(
     running_vms = [v for v in all_vms if v.state == "running"]
     queued_vms = [v for v in all_vms if v.state in {"create_queued", "start_queued"}]
 
+    settings = registry.list_settings()
     actions = plan_queue_dispatch(
         queued_vms,
         nodes,
         running_vms,
         machines_cfg.flavors,
         host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        settings=settings,
     )
     if not actions:
         return []
@@ -208,7 +345,7 @@ async def dispatch_queue(
         if action.node.name in failed_nodes:
             continue
         vm = action.vm
-        flavor = machines_cfg.flavors.get(vm.flavor)
+        flavor = vm_effective_flavor(vm, machines_cfg.flavors)
         owner = registry.get_user_by_id(vm.user_id)
         if (
             flavor is None
@@ -229,6 +366,7 @@ async def dispatch_queue(
                 flavor,
                 machines_cfg.gpu_types,
                 active_vmids=load_node_template_vmids(registry, action.node.name),
+                node_gpus=action.node.gpus,
             )
             ssh_keys = [k.key for k in registry.list_ssh_keys(owner.id)]
             ip_cidr = f"{vm.ip}/{prefix_len}"
@@ -411,12 +549,15 @@ async def dispatch_queue(
                 env_tag=cfg.env_tag,
             ),
         )
+        fl_label = format_vm_flavor_spec(
+            updated_vm.flavor, updated_vm.vcpus, updated_vm.ram_gb
+        )
         await notifier.send(
             Notification(
                 destination="channel:activity",
                 kind="vm_started",
                 message=render_activity_vm_started(
-                    updated_vm, owner.username, updated_vm.flavor, env_tag=cfg.env_tag
+                    updated_vm, owner.username, fl_label, env_tag=cfg.env_tag
                 ),
             )
         )
@@ -437,6 +578,8 @@ async def request_vm(
     image: VmImage = "default",
     name: str | None = None,
     *,
+    vcpus: int | None = None,
+    ram_gb: int | None = None,
     registry: Registry,
     hypervisor: Hypervisor,
     smb: SmbGateway,
@@ -446,7 +589,7 @@ async def request_vm(
     clock: Clock,
     config: CoreConfig | None = None,
 ) -> RequestVmResult:
-    """Provision an on-demand GPU VM or enqueue a ``create_queued`` reservation."""
+    """Provision an on-demand GPU or CPU-only VM or enqueue ``create_queued``."""
     cfg = effective_config(config)
     user = await require_actor_user(
         actor,
@@ -460,10 +603,17 @@ async def request_vm(
     if image not in {"default", "desktop"}:
         raise ValidationError(f"イメージ '{image}' は無効です（default / desktop）")
 
+    _validate_custom_resources(vcpus, ram_gb)
+
     machines_cfg = get_machines_config(registry)
-    flavor = machines_cfg.flavors.get(flavor_name.strip())
-    if flavor is None:
+    base_flavor = machines_cfg.flavors.get(flavor_name.strip())
+    if base_flavor is None:
         raise ValidationError(f"不明な Flavor です: '{flavor_name}'")
+    flavor = resolve_effective_flavor(base_flavor, vcpus=vcpus, ram_gb=ram_gb)
+    _validate_image_for_flavor(image, flavor)
+
+    settings = registry.list_settings()
+    _validate_resource_limits(settings, node=None, flavor=flavor)
 
     default_s, min_s, max_s = _resolve_duration_bounds(registry, flavor=flavor.name)
     if duration is None or not duration.strip():
@@ -496,6 +646,11 @@ async def request_vm(
     )
 
     active_nodes = registry.list_nodes(states=frozenset({"active"}))
+    eligible_active_nodes = [
+        n
+        for n in active_nodes
+        if node_within_resource_limits(settings, node=n.name, flavor=flavor)
+    ]
     running_vms = [v for v in all_live_vms if v.state == "running"]
     queued_vms = [
         v for v in all_live_vms if v.state in {"create_queued", "start_queued"}
@@ -506,9 +661,10 @@ async def request_vm(
         running_vms,
         machines_cfg.flavors,
         host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        settings=settings,
     )
     best = select_best_fit_node(
-        active_nodes,
+        eligible_active_nodes,
         flavor,
         running_vms,
         machines_cfg.flavors,
@@ -517,6 +673,7 @@ async def request_vm(
         image=image,
     )
     now = clock.now()
+    fl_label = format_vm_flavor_spec(flavor.name, vcpus, ram_gb)
 
     if best is not None:
         node, assigned_gpus = best
@@ -527,6 +684,7 @@ async def request_vm(
             flavor,
             machines_cfg.gpu_types,
             active_vmids=load_node_template_vmids(registry, node.name),
+            node_gpus=node.gpus,
         )
         ssh_keys = [k.key for k in registry.list_ssh_keys(user.id)]
         firewall_rules = build_vm_firewall_rules(cfg)
@@ -549,6 +707,8 @@ async def request_vm(
             expires_at=expires_at,
             created_at=now,
             needs_identity_regen=False,
+            vcpus=vcpus,
+            ram_gb=ram_gb,
         )
 
         desktop_creds: DesktopCredentials | None = None
@@ -635,7 +795,7 @@ async def request_vm(
                 destination="channel:activity",
                 kind="vm_started",
                 message=render_activity_vm_started(
-                    vm, user.username, flavor.name, env_tag=cfg.env_tag
+                    vm, user.username, fl_label, env_tag=cfg.env_tag
                 ),
             )
         )
@@ -645,7 +805,13 @@ async def request_vm(
             user_id=user.id,
             vm_id=vm.id,
             node=node.name,
-            payload={"flavor": flavor.name, "image": image, "ip": vm.ip},
+            payload={
+                "flavor": flavor.name,
+                "vcpus": flavor.vcpus,
+                "ram_gb": flavor.ram_gb,
+                "image": image,
+                "ip": vm.ip,
+            },
         )
         return RequestVmResult(
             vm=vm,
@@ -662,10 +828,11 @@ async def request_vm(
         _node_supports_flavor_in_principle(
             n, flavor, host_reserved_ram_gb=cfg.host_reserved_ram_gb
         )
+        and node_within_resource_limits(settings, node=n.name, flavor=flavor)
         for n in all_nodes
     ):
         raise StateError(
-            f"Flavor '{flavor.name}' を収容できる利用可能ノードが存在しません"
+            f"Flavor '{fl_label}' を収容できる利用可能ノードが存在しません"
         )
 
     queued_vm = registry.create_vm(
@@ -684,6 +851,8 @@ async def request_vm(
         expires_at=None,
         created_at=now,
         needs_identity_regen=False,
+        vcpus=vcpus,
+        ram_gb=ram_gb,
     )
     pos = _queue_position(registry, queued_vm.id)
 
@@ -703,7 +872,7 @@ async def request_vm(
             destination="channel:activity",
             kind="vm_queued",
             message=render_activity_vm_queued(
-                queued_vm, user.username, flavor.name, pos, env_tag=cfg.env_tag
+                queued_vm, user.username, fl_label, pos, env_tag=cfg.env_tag
             ),
         )
     )
@@ -712,7 +881,13 @@ async def request_vm(
         kind="vm_create_queued",
         user_id=user.id,
         vm_id=queued_vm.id,
-        payload={"flavor": flavor.name, "ip": queued_vm.ip, "position": pos},
+        payload={
+            "flavor": flavor.name,
+            "vcpus": flavor.vcpus,
+            "ram_gb": flavor.ram_gb,
+            "ip": queued_vm.ip,
+            "position": pos,
+        },
     )
     return RequestVmResult(
         vm=queued_vm,
@@ -937,7 +1112,7 @@ async def restart_vm(
         raise StateError(f"VM '{vm.name}' の所有者が見つかりません")
 
     machines_cfg = get_machines_config(registry)
-    flavor = machines_cfg.flavors.get(vm.flavor)
+    flavor = vm_effective_flavor(vm, machines_cfg.flavors)
     if flavor is None:
         raise ValidationError(f"不明な Flavor です: '{vm.flavor}'")
 
@@ -1083,6 +1258,8 @@ async def start_vm(
     duration: str | None = None,
     flavor_name: str | None = None,
     *,
+    vcpus: int | None = None,
+    ram_gb: int | None = None,
     registry: Registry,
     hypervisor: Hypervisor,
     smb: SmbGateway,
@@ -1092,7 +1269,7 @@ async def start_vm(
     clock: Clock,
     config: CoreConfig | None = None,
 ) -> StartVmResult:
-    """Start a ``stopped`` VM (with optional in-node flavor change) or enqueue ``start_queued``."""
+    """Start a ``stopped`` VM (with optional in-node flavor/resource change) or enqueue ``start_queued``."""
     cfg = effective_config(config)
     user = await require_actor_user(
         actor,
@@ -1126,10 +1303,16 @@ async def start_vm(
         raise StateError(f"ノード '{node.name}' はメンテナンス中のため起動できません")
 
     machines_cfg = get_machines_config(registry)
-    target_flavor_name = flavor_name.strip() if flavor_name else vm.flavor
-    flavor = machines_cfg.flavors.get(target_flavor_name)
-    if flavor is None:
-        raise ValidationError(f"不明な Flavor です: '{target_flavor_name}'")
+    flavor, new_vcpus, new_ram_gb = _resolve_target_allocation(
+        vm,
+        flavor_name=flavor_name,
+        vcpus=vcpus,
+        ram_gb=ram_gb,
+        flavors=machines_cfg.flavors,
+    )
+    _validate_image_for_flavor(vm.image, flavor)
+    settings = registry.list_settings()
+    _validate_resource_limits(settings, node=node.name, flavor=flavor)
 
     if node.allow_flavors and flavor.name not in node.allow_flavors:
         raise ValidationError(
@@ -1142,7 +1325,9 @@ async def start_vm(
             f"ノード '{node.name}' のハードウェア構成では Flavor '{flavor.name}' を起動できません"
         )
 
-    flavor_changed = flavor.name != vm.flavor
+    flavor_changed = (
+        flavor.name != vm.flavor or new_vcpus != vm.vcpus or new_ram_gb != vm.ram_gb
+    )
 
     _, min_s, max_s = _resolve_duration_bounds(
         registry, node=node.name, flavor=flavor.name
@@ -1168,8 +1353,9 @@ async def start_vm(
         running_vms,
         machines_cfg.flavors,
         host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        settings=settings,
     )
-    is_blocked = any((node.name, gt) in blocked for gt in flavor.gpus)
+    is_blocked = is_node_blocked_for_flavor(node.name, flavor, blocked)
     gpu_slice = (
         None
         if is_blocked
@@ -1183,6 +1369,7 @@ async def start_vm(
         )
     )
     now = clock.now()
+    fl_label = format_vm_flavor_spec(flavor.name, new_vcpus, new_ram_gb)
 
     if gpu_slice is not None:
         pci_plan = plan_vm_passthrough_gpus(node, gpu_slice, vm.image)
@@ -1234,6 +1421,8 @@ async def start_vm(
                 expires_at=expires_at,
                 expiring_notified=False,
                 needs_identity_regen=False,
+                vcpus=new_vcpus,
+                ram_gb=new_ram_gb,
             )
         except Exception:
             if start_attempted:
@@ -1270,7 +1459,7 @@ async def start_vm(
                 destination="channel:activity",
                 kind="vm_started",
                 message=render_activity_vm_started(
-                    updated, user.username, flavor.name, env_tag=cfg.env_tag
+                    updated, user.username, fl_label, env_tag=cfg.env_tag
                 ),
             )
         )
@@ -1280,7 +1469,12 @@ async def start_vm(
             user_id=user.id,
             vm_id=updated.id,
             node=node.name,
-            payload={"flavor": flavor.name, "flavor_changed": flavor_changed},
+            payload={
+                "flavor": flavor.name,
+                "vcpus": flavor.vcpus,
+                "ram_gb": flavor.ram_gb,
+                "flavor_changed": flavor_changed,
+            },
         )
         return StartVmResult(
             vm=updated,
@@ -1296,6 +1490,8 @@ async def start_vm(
         state="start_queued",
         requested_duration_s=duration_s,
         queued_at=now,
+        vcpus=new_vcpus,
+        ram_gb=new_ram_gb,
     )
     pos = _queue_position(registry, queued.id)
     await notifier.send(
@@ -1303,7 +1499,7 @@ async def start_vm(
             destination="channel:activity",
             kind="vm_queued",
             message=render_activity_vm_queued(
-                queued, user.username, flavor.name, pos, env_tag=cfg.env_tag
+                queued, user.username, fl_label, pos, env_tag=cfg.env_tag
             ),
         )
     )
@@ -1313,13 +1509,421 @@ async def start_vm(
         user_id=user.id,
         vm_id=queued.id,
         node=node.name,
-        payload={"flavor": flavor.name, "position": pos},
+        payload={
+            "flavor": flavor.name,
+            "vcpus": flavor.vcpus,
+            "ram_gb": flavor.ram_gb,
+            "position": pos,
+        },
     )
     return StartVmResult(
         vm=queued,
         status="start_queued",
         queue_position=pos,
         flavor_changed=flavor_changed,
+    )
+
+
+async def change_vm(
+    actor: Actor,
+    vm_name: str,
+    *,
+    flavor_name: str | None = None,
+    vcpus: int | None = None,
+    ram_gb: int | None = None,
+    registry: Registry,
+    hypervisor: Hypervisor,
+    smb: SmbGateway,
+    tailscale: TailscaleClient,
+    metrics: MetricsClient,
+    notifier: Notifier,
+    clock: Clock,
+    config: CoreConfig | None = None,
+) -> ChangeVmResult:
+    """Change a VM's flavor and/or custom ``vcpus`` / ``ram_gb`` allocation."""
+    cfg = effective_config(config)
+    user = await require_actor_user(
+        actor,
+        registry,
+        tailscale=tailscale,
+        notifier=notifier,
+        command="/change",
+        config=cfg,
+    )
+
+    if flavor_name is None and vcpus is None and ram_gb is None:
+        raise ValidationError(
+            "変更する項目（flavor / vcpus / ram_gb）を 1 つ以上指定してください"
+        )
+
+    vm = registry.get_vm_by_name(vm_name.strip())
+    if vm is None or vm.state == "destroyed":
+        raise NotFoundError(f"VM '{vm_name}' が見つかりません")
+    if vm.user_id != user.id:
+        raise PermissionDeniedError("他の利用者の VM の割り当ては変更できません")
+
+    machines_cfg = get_machines_config(registry)
+    target_flavor, new_vcpus, new_ram_gb = _resolve_target_allocation(
+        vm,
+        flavor_name=flavor_name,
+        vcpus=vcpus,
+        ram_gb=ram_gb,
+        flavors=machines_cfg.flavors,
+    )
+    if (
+        target_flavor.name == vm.flavor
+        and new_vcpus == vm.vcpus
+        and new_ram_gb == vm.ram_gb
+    ):
+        raise ValidationError("変更内容が現在の割り当てと同じです")
+
+    _validate_image_for_flavor(vm.image, target_flavor)
+    settings = registry.list_settings()
+    old_flavor_name = vm.flavor
+    old_vcpus = vm.vcpus
+    old_ram_gb = vm.ram_gb
+    old_spec = format_vm_flavor_spec(old_flavor_name, old_vcpus, old_ram_gb)
+    new_spec = format_vm_flavor_spec(target_flavor.name, new_vcpus, new_ram_gb)
+    now = clock.now()
+
+    if vm.state == "create_queued":
+        _validate_resource_limits(settings, node=None, flavor=target_flavor)
+        all_nodes = registry.list_nodes()
+        if not any(
+            _node_supports_flavor_in_principle(
+                n, target_flavor, host_reserved_ram_gb=cfg.host_reserved_ram_gb
+            )
+            and node_within_resource_limits(settings, node=n.name, flavor=target_flavor)
+            for n in all_nodes
+        ):
+            raise StateError(
+                f"Flavor '{new_spec}' を収容できる利用可能ノードが存在しません"
+            )
+        updated = registry.update_vm(
+            vm.id,
+            flavor=target_flavor.name,
+            vcpus=new_vcpus,
+            ram_gb=new_ram_gb,
+        )
+        registry.record_event(
+            at=now,
+            kind="vm_changed",
+            user_id=user.id,
+            vm_id=updated.id,
+            payload={
+                "old_flavor": old_flavor_name,
+                "new_flavor": target_flavor.name,
+                "vcpus": target_flavor.vcpus,
+                "ram_gb": target_flavor.ram_gb,
+            },
+        )
+        await notifier.send(
+            Notification(
+                destination="channel:activity",
+                kind="vm_changed",
+                message=render_activity_vm_changed(
+                    updated,
+                    user.username,
+                    old_spec,
+                    new_spec,
+                    restarted=False,
+                    env_tag=cfg.env_tag,
+                ),
+            )
+        )
+        dispatched = await dispatch_queue(
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=cfg,
+        )
+        latest = registry.get_vm_by_id(updated.id) or updated
+        return ChangeVmResult(
+            vm=latest,
+            old_flavor=old_flavor_name,
+            old_vcpus=old_vcpus,
+            old_ram_gb=old_ram_gb,
+            effective_vcpus=target_flavor.vcpus,
+            effective_ram_gb=target_flavor.ram_gb,
+            restarted=False,
+            dispatched=tuple(dispatched),
+        )
+
+    if vm.node is None or vm.vmid is None:
+        raise StateError(f"VM '{vm.name}' の配置ノードが未設定です")
+    node = registry.get_node(vm.node)
+    if node is None:
+        raise StateError(f"ノード '{vm.node}' が見つかりません")
+    if node.allow_flavors and target_flavor.name not in node.allow_flavors:
+        raise ValidationError(
+            f"ノード '{node.name}' では Flavor '{target_flavor.name}' は許可されていません"
+        )
+    _validate_resource_limits(settings, node=node.name, flavor=target_flavor)
+    if not _node_supports_flavor_in_principle(
+        node, target_flavor, host_reserved_ram_gb=cfg.host_reserved_ram_gb
+    ):
+        raise ValidationError(
+            f"ノード '{node.name}' のハードウェア構成では '{new_spec}' を収容できません"
+        )
+
+    if vm.state in {"stopped", "start_queued"}:
+        updated = registry.update_vm(
+            vm.id,
+            flavor=target_flavor.name,
+            vcpus=new_vcpus,
+            ram_gb=new_ram_gb,
+        )
+        registry.record_event(
+            at=now,
+            kind="vm_changed",
+            user_id=user.id,
+            vm_id=updated.id,
+            node=node.name,
+            payload={
+                "old_flavor": old_flavor_name,
+                "new_flavor": target_flavor.name,
+                "vcpus": target_flavor.vcpus,
+                "ram_gb": target_flavor.ram_gb,
+            },
+        )
+        await notifier.send(
+            Notification(
+                destination="channel:activity",
+                kind="vm_changed",
+                message=render_activity_vm_changed(
+                    updated,
+                    user.username,
+                    old_spec,
+                    new_spec,
+                    restarted=False,
+                    env_tag=cfg.env_tag,
+                ),
+            )
+        )
+        dispatched: list[Vm] = []
+        if vm.state == "start_queued":
+            dispatched = await dispatch_queue(
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=cfg,
+            )
+        latest = registry.get_vm_by_id(updated.id) or updated
+        return ChangeVmResult(
+            vm=latest,
+            old_flavor=old_flavor_name,
+            old_vcpus=old_vcpus,
+            old_ram_gb=old_ram_gb,
+            effective_vcpus=target_flavor.vcpus,
+            effective_ram_gb=target_flavor.ram_gb,
+            restarted=False,
+            dispatched=tuple(dispatched),
+        )
+
+    # Running VM: validate node readiness, queue fairness, and fit BEFORE stopping
+    if node.state != "active":
+        raise StateError(
+            f"ノード '{node.name}' は現在利用できない状態です（state={node.state}）"
+        )
+    if node.maintenance:
+        raise StateError(
+            f"ノード '{node.name}' はメンテナンス中のため稼働中変更できません"
+        )
+
+    current_eff = vm_effective_flavor(vm, machines_cfg.flavors)
+    all_live_vms = registry.list_vms()
+    active_nodes = registry.list_nodes(states=frozenset({"active"}))
+    running_vms = [v for v in all_live_vms if v.state == "running"]
+    other_running = [v for v in running_vms if v.id != vm.id]
+    queued_vms = [
+        v for v in all_live_vms if v.state in {"create_queued", "start_queued"}
+    ]
+    blocked = compute_blocked_gpu_pairs(
+        queued_vms,
+        active_nodes,
+        running_vms,
+        machines_cfg.flavors,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        settings=settings,
+    )
+
+    increases_compute = current_eff is None or (
+        target_flavor.vcpus > current_eff.vcpus
+        or target_flavor.ram_gb > current_eff.ram_gb
+    )
+    if increases_compute and (node.name, COMPUTE_RESOURCE_BLOCK_KEY) in blocked:
+        raise ConflictError(
+            "競合する予約待ちがあるため、稼働中のまま CPU/メモリを増やせません"
+        )
+    for gt, need in target_flavor.gpus.items():
+        cur_need = current_eff.gpus.get(gt, 0) if current_eff is not None else 0
+        if need > cur_need and (
+            (node.name, gt) in blocked
+            or (node.name, COMPUTE_RESOURCE_BLOCK_KEY) in blocked
+        ):
+            raise ConflictError(
+                f"GPU '{gt}' に競合する予約待ちがあるため、稼働中のまま割り当てを増やせません"
+            )
+
+    new_gpu_slice = _select_gpu_slice_preserving_existing(
+        node,
+        vm,
+        target_flavor,
+        other_running,
+        machines_cfg.flavors,
+        host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+    )
+    if new_gpu_slice is None:
+        raise ConflictError(
+            f"ノード '{node.name}' に十分な空きリソースがないため、稼働中のまま変更できません。"
+            f"一度 `/shutdown {vm.name}` してから変更してください"
+        )
+
+    pci_plan = plan_vm_passthrough_gpus(node, new_gpu_slice, vm.image)
+    gpu_power_limits = resolve_gpu_power_limits(
+        node, machines_cfg.gpu_types, target_flavor
+    )
+    smb_secret = await ensure_smb_secret(smb, user)
+    timeout_s = resolve_shutdown_timeout_s(registry, node.name)
+
+    await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
+
+    desktop_creds: DesktopCredentials | None = None
+    try:
+        await hypervisor.start_vm(
+            node,
+            vmid=vm.vmid,
+            flavor=target_flavor,
+            assigned_gpus=pci_plan.gpus,
+        )
+        await hypervisor.configure_guest(
+            node,
+            vmid=vm.vmid,
+            username=user.username,
+            uid=user.uid,
+            image=vm.image,
+            smb_ip=cfg.smb_ip,
+            smb_secret=smb_secret,
+            regenerate_identity=False,
+            gpu_power_limits=gpu_power_limits or None,
+        )
+        if vm.image == "desktop":
+            desktop_creds = await hypervisor.setup_desktop(
+                node,
+                vmid=vm.vmid,
+                username=user.username,
+                display_gpu_index=pci_plan.display_gpu_index,
+                reset_password=False,
+            )
+
+        resolved_gpu_ids = tuple(g.gpu_id for g in new_gpu_slice)
+        updated = registry.update_vm(
+            vm.id,
+            flavor=target_flavor.name,
+            vcpus=new_vcpus,
+            ram_gb=new_ram_gb,
+            assigned_gpus=resolved_gpu_ids,
+        )
+    except Exception:
+        try:
+            await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
+        except Exception:
+            pass
+        registry.update_vm(
+            vm.id,
+            state="stopped",
+            assigned_gpus=None,
+            started_at=None,
+            expires_at=None,
+            expiring_notified=False,
+        )
+        clear_vm_power_limit_state(registry, vm.id)
+        clear_vm_auto_restart_state(registry, vm.id)
+        try:
+            await rebuild_tailscale_acl(registry, tailscale, cfg)
+        except Exception:
+            pass
+        try:
+            await sync_prometheus_targets(registry, metrics)
+        except Exception:
+            pass
+        raise
+
+    record_vm_power_limit_target(registry, updated.id, gpu_power_limits)
+    record_vm_auto_restart_at(registry, updated.id, now)
+    await sync_prometheus_targets(registry, metrics)
+
+    dm_blocked = False
+    if desktop_creds is not None and desktop_creds.password:
+        desk_ok = await send_interactive_dm(
+            notifier,
+            user,
+            "desktop_credentials",
+            render_desktop_credentials_dm(
+                updated.name, desktop_creds, env_tag=cfg.env_tag
+            ),
+        )
+        if not desk_ok:
+            dm_blocked = True
+
+    await notifier.send(
+        Notification(
+            destination="channel:activity",
+            kind="vm_changed",
+            message=render_activity_vm_changed(
+                updated,
+                user.username,
+                old_spec,
+                new_spec,
+                restarted=True,
+                env_tag=cfg.env_tag,
+            ),
+        )
+    )
+    registry.record_event(
+        at=now,
+        kind="vm_changed",
+        user_id=user.id,
+        vm_id=updated.id,
+        node=node.name,
+        payload={
+            "old_flavor": old_flavor_name,
+            "new_flavor": target_flavor.name,
+            "vcpus": target_flavor.vcpus,
+            "ram_gb": target_flavor.ram_gb,
+            "restarted": True,
+        },
+    )
+
+    dispatched = await dispatch_queue(
+        registry=registry,
+        hypervisor=hypervisor,
+        smb=smb,
+        tailscale=tailscale,
+        metrics=metrics,
+        notifier=notifier,
+        clock=clock,
+        config=cfg,
+    )
+    return ChangeVmResult(
+        vm=updated,
+        old_flavor=old_flavor_name,
+        old_vcpus=old_vcpus,
+        old_ram_gb=old_ram_gb,
+        effective_vcpus=target_flavor.vcpus,
+        effective_ram_gb=target_flavor.ram_gb,
+        restarted=True,
+        dispatched=tuple(dispatched),
+        desktop_credentials=desktop_creds,
+        dm_blocked=dm_blocked,
     )
 
 
@@ -1355,7 +1959,7 @@ async def extend_vm(
 
     extend_s = parse_duration(duration)
     machines_cfg = get_machines_config(registry)
-    flavor = machines_cfg.flavors.get(vm.flavor)
+    flavor = vm_effective_flavor(vm, machines_cfg.flavors)
 
     _, _, max_s = _resolve_duration_bounds(registry, node=vm.node, flavor=vm.flavor)
     now = clock.now()
@@ -1379,8 +1983,9 @@ async def extend_vm(
             running_vms,
             machines_cfg.flavors,
             host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+            settings=registry.list_settings(),
         )
-        if any((vm.node, gt) in blocked for gt in flavor.gpus):
+        if is_node_blocked_for_flavor(vm.node, flavor, blocked):
             raise ConflictError("競合する予約待ちがあるため延長できません")
 
     updated = registry.update_vm(
@@ -1504,6 +2109,8 @@ async def clone_vm(
             expires_at=None,
             created_at=now,
             needs_identity_regen=True,
+            vcpus=source.vcpus,
+            ram_gb=source.ram_gb,
         )
     except Exception:
         try:

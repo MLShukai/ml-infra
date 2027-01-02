@@ -2473,3 +2473,82 @@ class TestHttpxProxmoxHypervisor:
 
         await hv.aclose()
         assert close_count == 2
+
+    async def test_cpu_only_create_and_start_detaches_stale_hostpci(
+        self, tmp_path: Path
+    ):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if request.method == "GET" and path.endswith("/status/current"):
+                return httpx.Response(200, json={"data": {"status": "stopped"}})
+            if request.method == "GET" and path.endswith("/config"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "cores": 16,
+                            "memory": 32768,
+                            "hostpci0": "mapping=mlgate-gpu-0000-01-00-0,pcie=1",
+                            "hostpci1": "mapping=mlgate-gpu-0000-02-00-0,pcie=1",
+                        }
+                    },
+                )
+            if path.endswith("/agent/ping"):
+                return httpx.Response(200, json={"data": {}})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        node = _sample_node()
+        cpu_flavor = FlavorDef(name="cpu-8", gpus={}, vcpus=12, ram_gb=24, disk_gb=120)
+        try:
+            await hv.create_vm(
+                node,
+                vmid=201,
+                name="alice-cpu",
+                template_vmid=9001,
+                flavor=cpu_flavor,
+                image="default",
+                ip_cidr="192.168.249.20/22",
+                gateway="192.168.250.1",
+                username="alice",
+                ssh_keys=["ssh-ed25519 AAAAkey1"],
+                assigned_gpus=(),
+                extra_pools={},
+                firewall_rules=[],
+            )
+            create_cfg = next(
+                b
+                for m, p, b in calls
+                if m == "PUT" and p == "/nodes/pve-test-a/qemu/201/config"
+            )
+            assert create_cfg["cores"] == 12
+            assert create_cfg["memory"] == 24 * 1024
+            assert not any(k.startswith("hostpci") for k in create_cfg)
+            assert not any(p == "/cluster/mapping/pci" for _, p, _ in calls)
+
+            calls.clear()
+            await hv.start_vm(
+                node,
+                vmid=201,
+                flavor=cpu_flavor,
+                assigned_gpus=(),
+            )
+            start_cfg = next(
+                b
+                for m, p, b in calls
+                if m == "PUT" and p == "/nodes/pve-test-a/qemu/201/config"
+            )
+            assert start_cfg["cores"] == 12
+            assert start_cfg["memory"] == 24 * 1024
+            assert start_cfg["delete"] == "hostpci0,hostpci1"
+            assert not any(k.startswith("hostpci") for k in start_cfg)
+        finally:
+            await hv.aclose()

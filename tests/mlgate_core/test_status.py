@@ -809,3 +809,122 @@ class TestStatusUseCases:
         )
         assert admin_cfg.mode == "config"
         assert admin_cfg.vm_limit == 8
+
+    async def test_status_detail_and_cluster_reflect_custom_resources_and_cpu_only_queue(
+        self,
+        registry: Registry,
+        metrics: FakeMetricsClient,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        from mlgate_core.machines import parse_machines_data
+
+        cfg = parse_machines_data(
+            {
+                "gpu_types": {"rtx-3070": {"vendor": "nvidia", "vram_gb": 8}},
+                "flavors": {
+                    "3070-8": {
+                        "gpus": {"rtx-3070": 8},
+                        "vcpus": 60,
+                        "ram_gb": 52,
+                        "disk_gb": 120,
+                    },
+                    "cpu-8": {
+                        "gpus": {},
+                        "vcpus": 8,
+                        "ram_gb": 16,
+                        "disk_gb": 120,
+                    },
+                },
+                "nodes": {
+                    "pve-3070": {
+                        "ip": "192.168.250.31",
+                        "mac": "aa:bb:cc:dd:ee:31",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx-3070": 8},
+                    }
+                },
+            }
+        )
+        seed_machines_config(registry, cfg)
+        registry.upsert_node(
+            make_node(
+                "pve-3070",
+                ip="192.168.250.31",
+                gpus={"rtx-3070": 8},
+                cpu_cores=64,
+                ram_gb=64,
+            )
+        )
+        metrics.node_metrics["pve-3070"] = _node_metrics("pve-3070", up=True)
+        now = clock.now()
+        user_a = registry.create_user(
+            discord_id="d-alice",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=now,
+        )
+        registry.create_vm(
+            name="alice-train",
+            user_id=user_a.id,
+            node="pve-3070",
+            vmid=100,
+            ip="192.168.249.1",
+            flavor="3070-8",
+            vcpus=16,
+            ram_gb=26,
+            image="default",
+            state="running",
+            assigned_gpus=tuple(f"gpu-{i}" for i in range(8)),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now,
+            expires_at=now + timedelta(hours=2),
+            created_at=now,
+        )
+        registry.create_vm(
+            name="alice-qcpu",
+            user_id=user_a.id,
+            node=None,
+            vmid=None,
+            ip="192.168.249.2",
+            flavor="cpu-8",
+            vcpus=60,
+            ram_gb=20,
+            image="default",
+            state="create_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=now,
+            started_at=None,
+            expires_at=None,
+            created_at=now,
+        )
+
+        alice = Actor("d-alice", has_user_role=True, has_admin_role=False)
+        detail = await get_status_detail(
+            alice,
+            "pve-3070",
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            config=core_config,
+        )
+        assert detail.used_vcpus == 16
+        assert detail.used_ram_gb == 26
+        assert detail.total_vcpus == 64
+        assert detail.total_ram_gb == 64
+
+        cluster = await get_status_list(
+            alice,
+            "all",
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            config=core_config,
+        )
+        assert len(cluster.queue_items) == 1
+        assert cluster.queue_items[0].gpu_label == "CPU"
+        assert "60c/20GB" in cluster.queue_items[0].flavor

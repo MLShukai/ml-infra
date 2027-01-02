@@ -7,18 +7,21 @@ import pytest
 from mlgate_core.errors import StateError, ValidationError
 from mlgate_core.machines import FlavorDef, GpuTypeDef
 from mlgate_core.scheduler import (
+    COMPUTE_RESOURCE_BLOCK_KEY,
     VmPassthroughPlan,
     allocate_vm_ip,
     allocate_vmid,
     build_vm_firewall_rules,
     compute_blocked_gpu_pairs,
     compute_initial_tick_delay,
+    is_node_blocked_for_flavor,
     is_template_rebuild_due,
     plan_queue_dispatch,
     plan_vm_passthrough_gpus,
     resolve_template_vmid,
     select_best_fit_node,
     select_gpu_slice,
+    vm_effective_flavor,
 )
 from mlgate_core.types import CoreConfig, NodeGpuInfo, Vm, VmImage
 from tests.mlgate_core.conftest import FakeClock, make_node
@@ -655,4 +658,215 @@ class TestComputeInitialTickDelay:
                 min_delay_s=min_delay_s,
             )
             == expected_s
+        )
+
+
+class TestCpuOnlyAndCustomResourceScheduling:
+    def test_custom_vcpu_ram_leaves_surplus_for_cpu_only_best_fit_on_gpu_busy_node(
+        self, clock: FakeClock
+    ):
+        flavors = {
+            "3070-8": FlavorDef(
+                name="3070-8",
+                gpus={"rtx-3070": 8},
+                vcpus=60,
+                ram_gb=52,
+                disk_gb=120,
+            ),
+            "cpu-8": FlavorDef(
+                name="cpu-8",
+                gpus={},
+                vcpus=8,
+                ram_gb=16,
+                disk_gb=120,
+            ),
+        }
+        # pve-3070 has 64 cores / 64 GB RAM (60 GB usable) and 8x 3070 all allocated to
+        # a custom VM using only 16 vCPU and 26 GB RAM -> 48 vCPU / 34 GB RAM surplus.
+        n_busy_gpu = make_node(
+            "pve-3070", gpus={"rtx-3070": 8}, cpu_cores=64, ram_gb=64
+        )
+        # pve-idle has 1 free GPU and plenty of CPU/RAM -> should be preserved when
+        # placing CPU-only VMs.
+        n_idle_gpu = make_node(
+            "pve-4060-a", gpus={"rtx-4060": 1}, cpu_cores=32, ram_gb=64
+        )
+        now = clock.now()
+        running_custom = [
+            Vm(
+                id=1,
+                name="alice-train",
+                user_id=1,
+                node="pve-3070",
+                vmid=100,
+                ip="192.168.249.1",
+                flavor="3070-8",
+                image="default",
+                state="running",
+                assigned_gpus=tuple(f"gpu-{i}" for i in range(8)),
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=now,
+                expires_at=now + timedelta(hours=1),
+                expiring_notified=False,
+                created_at=now,
+                vcpus=16,
+                ram_gb=26,
+            )
+        ]
+
+        eff = vm_effective_flavor(running_custom[0], flavors)
+        assert eff is not None and eff.vcpus == 16 and eff.ram_gb == 26
+
+        # CPU-only VM prefers pve-3070 (0 free GPUs, surplus CPU/RAM) over pve-4060-a (1 free GPU)
+        chosen = select_best_fit_node(
+            [n_idle_gpu, n_busy_gpu],
+            flavors["cpu-8"],
+            running_custom,
+            flavors,
+        )
+        assert chosen is not None
+        assert chosen[0].name == "pve-3070"
+        assert chosen[1] == ()
+
+        # Requesting 49 vCPUs does not fit on pve-3070 (48 left) or pve-4060-a (32 total)
+        too_big = FlavorDef(name="cpu-8", gpus={}, vcpus=49, ram_gb=8, disk_gb=120)
+        assert (
+            select_best_fit_node(
+                [n_idle_gpu, n_busy_gpu], too_big, running_custom, flavors
+            )
+            is None
+        )
+
+    def test_cpu_only_and_compute_starved_queue_items_block_node_compute(
+        self, clock: FakeClock
+    ):
+        flavors = {
+            "4090-1": FlavorDef(
+                name="4090-1", gpus={"rtx4090": 1}, vcpus=16, ram_gb=32, disk_gb=100
+            ),
+            "cpu-4": FlavorDef(name="cpu-4", gpus={}, vcpus=4, ram_gb=8, disk_gb=100),
+        }
+        # Node has 2 GPUs, 24 vCPU, 68 GB RAM (64 usable)
+        node = make_node("gpu-01", gpus={"rtx4090": 2}, cpu_cores=24, ram_gb=68)
+        now = clock.now()
+        # Running CPU-only VM uses 16 vCPU, leaving 8 vCPU and 2 free GPUs
+        running = [
+            Vm(
+                id=1,
+                name="bob-prep",
+                user_id=2,
+                node="gpu-01",
+                vmid=100,
+                ip="192.168.249.1",
+                flavor="cpu-4",
+                image="default",
+                state="running",
+                assigned_gpus=(),
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=now,
+                expires_at=now + timedelta(hours=1),
+                expiring_notified=False,
+                created_at=now,
+                vcpus=16,
+                ram_gb=16,
+            )
+        ]
+        # q1 wants 4090-1 (needs 16 vCPU -> GPUs are free, but CPU is insufficient)
+        q1 = _make_vm(
+            2,
+            "q-gpu",
+            flavor="4090-1",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=1,
+        )
+        # q2 wants cpu-4 (needs 4 vCPU -> would fit if not blocked by q1!)
+        q2 = _make_vm(
+            3,
+            "q-cpu",
+            flavor="cpu-4",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=2,
+        )
+        blocked = compute_blocked_gpu_pairs([q1, q2], [node], running, flavors)
+        assert ("gpu-01", "rtx4090") in blocked
+        assert ("gpu-01", COMPUTE_RESOURCE_BLOCK_KEY) in blocked
+        assert is_node_blocked_for_flavor("gpu-01", flavors["cpu-4"], blocked)
+        assert plan_queue_dispatch([q1, q2], [node], running, flavors) == []
+
+        # Also: a queued large CPU-only VM blocks smaller CPU-only and GPU VMs on its candidates
+        q_big_cpu = Vm(
+            id=4,
+            name="q-big-cpu",
+            user_id=1,
+            node=None,
+            vmid=None,
+            ip="192.168.249.4",
+            flavor="cpu-4",
+            image="default",
+            state="create_queued",
+            assigned_gpus=None,
+            requested_duration_s=3600,
+            queued_at=now + timedelta(seconds=1),
+            started_at=None,
+            expires_at=None,
+            expiring_notified=False,
+            created_at=now,
+            vcpus=16,
+            ram_gb=16,
+        )
+        q_small_cpu = _make_vm(
+            5,
+            "q-small-cpu",
+            flavor="cpu-4",
+            state="create_queued",
+            clock=clock,
+            queued_offset_s=2,
+        )
+        blocked2 = compute_blocked_gpu_pairs(
+            [q_big_cpu, q_small_cpu], [node], running, flavors
+        )
+        assert ("gpu-01", COMPUTE_RESOURCE_BLOCK_KEY) in blocked2
+        assert (
+            plan_queue_dispatch([q_big_cpu, q_small_cpu], [node], running, flavors)
+            == []
+        )
+
+    def test_resolve_template_vmid_for_cpu_only_flavor_uses_node_vendor_or_active_vmids(
+        self, gpu_types: dict[str, GpuTypeDef]
+    ):
+        cpu_flavor = FlavorDef(name="cpu-4", gpus={}, vcpus=4, ram_gb=8, disk_gb=120)
+        assert (
+            resolve_template_vmid(
+                "default", cpu_flavor, gpu_types, node_gpus={"rtx4090": 2}
+            )
+            == 9001
+        )
+        assert (
+            resolve_template_vmid(
+                "default", cpu_flavor, gpu_types, node_gpus={"radeon-pro": 1}
+            )
+            == 9011
+        )
+        assert (
+            resolve_template_vmid(
+                "default",
+                cpu_flavor,
+                gpu_types,
+                node_gpus={"rtx4090": 2},
+                active_vmids={"default:nvidia": 9025},
+            )
+            == 9025
+        )
+        assert (
+            resolve_template_vmid(
+                "default",
+                cpu_flavor,
+                gpu_types,
+                active_vmids={"default:amd": 9031},
+            )
+            == 9031
         )

@@ -18,6 +18,7 @@ from mlgate_core.types import Actor, CoreConfig, NodeGpuInfo
 from mlgate_core.usecases.periodic import run_1m_tasks
 from mlgate_core.usecases.users import register
 from mlgate_core.usecases.vms import (
+    change_vm,
     clone_vm,
     desktop_control,
     destroy_vm,
@@ -3229,3 +3230,799 @@ class TestVmProvisioningConcurrency:
             c[0] == "destroy_vm" and c[2]["vmid"] != res.vm.vmid
             for c in hypervisor.calls
         )
+
+
+def _seed_custom_cluster(registry: Registry) -> None:
+    cfg = parse_machines_data(
+        {
+            "gpu_types": {
+                "rtx-3070": {"vendor": "nvidia", "vram_gb": 8},
+                "rtx-4060": {"vendor": "nvidia", "vram_gb": 8},
+            },
+            "flavors": {
+                "3070-2": {
+                    "gpus": {"rtx-3070": 2},
+                    "vcpus": 16,
+                    "ram_gb": 12,
+                    "disk_gb": 120,
+                },
+                "3070-4": {
+                    "gpus": {"rtx-3070": 4},
+                    "vcpus": 32,
+                    "ram_gb": 24,
+                    "disk_gb": 120,
+                },
+                "3070-8": {
+                    "gpus": {"rtx-3070": 8},
+                    "vcpus": 60,
+                    "ram_gb": 52,
+                    "disk_gb": 120,
+                },
+                "4060-2": {
+                    "gpus": {"rtx-4060": 2},
+                    "vcpus": 32,
+                    "ram_gb": 52,
+                    "disk_gb": 120,
+                },
+                "cpu-4": {
+                    "gpus": {},
+                    "vcpus": 4,
+                    "ram_gb": 8,
+                    "disk_gb": 120,
+                },
+                "cpu-8": {
+                    "gpus": {},
+                    "vcpus": 8,
+                    "ram_gb": 16,
+                    "disk_gb": 120,
+                },
+            },
+            "nodes": {
+                "pve-3070": {
+                    "ip": "192.168.250.31",
+                    "mac": "aa:bb:cc:dd:ee:31",
+                    "install_disk": "/dev/nvme0n1",
+                    "gpus": {"rtx-3070": 8},
+                },
+                "pve-4060-dual": {
+                    "ip": "192.168.250.32",
+                    "mac": "aa:bb:cc:dd:ee:32",
+                    "install_disk": "/dev/nvme0n1",
+                    "gpus": {"rtx-4060": 2},
+                    "allow_flavors": ["4060-2"],
+                },
+            },
+        }
+    )
+    seed_machines_config(registry, cfg)
+    registry.upsert_node(
+        make_node(
+            "pve-3070",
+            ip="192.168.250.31",
+            gpus={"rtx-3070": 8},
+            cpu_cores=64,
+            ram_gb=64,
+        )
+    )
+    registry.upsert_node(
+        make_node(
+            "pve-4060-dual",
+            ip="192.168.250.32",
+            gpus={"rtx-4060": 2},
+            cpu_cores=32,
+            ram_gb=64,
+            allow_flavors=("4060-2",),
+        )
+    )
+
+
+class TestCpuOnlyCustomResourcesAndChangeVm:
+    async def test_custom_gpu_vm_shares_surplus_cpu_ram_with_cpu_only_vm_and_enforces_limits(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        _seed_custom_cluster(registry)
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        bob = await _register_user(
+            "d-bob",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # Alice requests 8x 3070 with custom 16 vCPU and 26 GB RAM (half memory)
+        r_gpu = await request_vm(
+            alice,
+            "3070-8",
+            name="train",
+            vcpus=16,
+            ram_gb=26,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_gpu.status == "running"
+        assert r_gpu.vm.node == "pve-3070"
+        assert r_gpu.vm.vcpus == 16 and r_gpu.vm.ram_gb == 26
+        assert len(r_gpu.vm.assigned_gpus or ()) == 8
+        create_gpu = [c for c in hypervisor.calls if c[0] == "create_vm"][-1]
+        assert create_gpu[2]["vcpus"] == 16 and create_gpu[2]["ram_gb"] == 26
+
+        # Bob requests a GPU-less preprocessing VM using the surplus CPU/RAM on pve-3070
+        r_cpu = await request_vm(
+            bob,
+            "cpu-4",
+            name="prep",
+            vcpus=32,
+            ram_gb=24,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_cpu.status == "running"
+        assert r_cpu.vm.node == "pve-3070"
+        assert r_cpu.vm.assigned_gpus == ()
+        assert r_cpu.vm.vcpus == 32 and r_cpu.vm.ram_gb == 24
+        create_cpu = [c for c in hypervisor.calls if c[0] == "create_vm"][-1]
+        assert create_cpu[2]["assigned_gpus"] == []
+        assert create_cpu[2]["template_vmid"] == 9001
+        assert create_cpu[2]["vcpus"] == 32 and create_cpu[2]["ram_gb"] == 24
+
+        # CPU-only VM rejects image="desktop"
+        with pytest.raises(ValidationError) as exc_desk:
+            await request_vm(
+                bob,
+                "cpu-4",
+                image="desktop",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "desktop" in str(exc_desk.value)
+
+        # Invalid vcpus / ram_gb (< 1) rejected
+        with pytest.raises(ValidationError):
+            await request_vm(
+                bob,
+                "cpu-4",
+                vcpus=0,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        with pytest.raises(ValidationError):
+            await request_vm(
+                bob,
+                "cpu-4",
+                ram_gb=-4,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Scoped config limits (vm.max_vcpus / vm.max_ram_gb) block excess requests
+        registry.set_setting(
+            key="vm.max_vcpus",
+            scope="flavor:cpu-4",
+            value="16",
+            updated_by=None,
+            updated_at=clock.now(),
+        )
+        with pytest.raises(ValidationError) as exc_lim:
+            await request_vm(
+                bob,
+                "cpu-4",
+                vcpus=20,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert "上限" in str(exc_lim.value)
+
+        # Clone preserves custom vcpus/ram_gb on stopped VM
+        await shutdown_vm(
+            bob,
+            "bob-prep",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        cloned = await clone_vm(
+            bob,
+            "bob-prep",
+            "prep-copy",
+            registry=registry,
+            hypervisor=hypervisor,
+            clock=clock,
+            tailscale=tailscale,
+            notifier=notifier,
+            config=core_config,
+        )
+        assert cloned.cloned_vm.vcpus == 32 and cloned.cloned_vm.ram_gb == 24
+
+    async def test_start_vm_custom_vcpu_ram_and_flavor_reset_semantics(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        _seed_custom_cluster(registry)
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        req = await request_vm(
+            alice,
+            "3070-4",
+            name="exp",
+            vcpus=12,
+            ram_gb=20,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        await shutdown_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        # 1. Omitting flavor/vcpus/ram_gb keeps previous custom overrides
+        s1 = await start_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert s1.vm.vcpus == 12 and s1.vm.ram_gb == 20 and s1.flavor_changed is False
+
+        await shutdown_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        # 2. Specifying only vcpus updates vcpus while keeping flavor & ram_gb
+        s2 = await start_vm(
+            alice,
+            req.vm.name,
+            vcpus=8,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert s2.vm.flavor == "3070-4"
+        assert s2.vm.vcpus == 8 and s2.vm.ram_gb == 20
+        assert s2.flavor_changed is True
+
+        await shutdown_vm(
+            alice,
+            req.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+
+        # 3. Switching flavor to CPU-only without vcpus/ram_gb resets custom overrides to flavor defaults
+        s3 = await start_vm(
+            alice,
+            req.vm.name,
+            flavor_name="cpu-8",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert s3.vm.flavor == "cpu-8"
+        assert s3.vm.vcpus is None and s3.vm.ram_gb is None
+        assert s3.vm.assigned_gpus == ()
+        start_call = [c for c in hypervisor.calls if c[0] == "start_vm"][-1]
+        assert start_call[2]["vcpus"] == 8 and start_call[2]["ram_gb"] == 16
+        assert start_call[2]["assigned_gpus"] == []
+
+    async def test_change_vm_across_stopped_running_and_queued_states(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        _seed_custom_cluster(registry)
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        bob = await _register_user(
+            "d-bob",
+            "bob",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+
+        # Alice launches 3070-8 (default 60 vCPU / 52 GB -> uses almost full pve-3070)
+        r_alice = await request_vm(
+            alice,
+            "3070-8",
+            duration="4h",
+            name="train",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        orig_expires = r_alice.vm.expires_at
+        assert r_alice.status == "running"
+
+        # Bob requests cpu-8 (8 vCPU / 16 GB) -> queued because pve-3070 only has 4 vCPU / 8 GB left
+        r_bob = await request_vm(
+            bob,
+            "cpu-8",
+            name="prep",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_bob.status == "create_queued"
+
+        # Extend on Alice's VM is blocked because Bob's CPU-only queue waits on pve-3070 compute
+        with pytest.raises(ConflictError):
+            await extend_vm(
+                alice,
+                "alice-train",
+                "1h",
+                registry=registry,
+                notifier=notifier,
+                clock=clock,
+                tailscale=tailscale,
+                config=core_config,
+            )
+
+        # Alice uses /change while running to shrink vCPU/RAM -> cold-restarts in place,
+        # preserves GPUs & expires_at, AND immediately dispatches Bob's queued CPU-only VM!
+        ch_shrink = await change_vm(
+            alice,
+            "alice-train",
+            vcpus=16,
+            ram_gb=26,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert ch_shrink.restarted is True
+        assert ch_shrink.vm.state == "running"
+        assert ch_shrink.vm.vcpus == 16 and ch_shrink.vm.ram_gb == 26
+        assert ch_shrink.vm.expires_at == orig_expires
+        assert ch_shrink.vm.assigned_gpus == r_alice.vm.assigned_gpus
+        assert [v.name for v in ch_shrink.dispatched] == ["bob-prep"]
+        bob_after = registry.get_vm_by_name("bob-prep")
+        assert bob_after is not None and bob_after.state == "running"
+        assert bob_after.node == "pve-3070"
+
+        # Alice cannot change to 60 vCPU while Bob is consuming 8 vCPU (total 68 > 64)
+        # Running VM must remain untouched (no shutdown!)
+        calls_before = len(hypervisor.calls)
+        with pytest.raises(ConflictError):
+            await change_vm(
+                alice,
+                "alice-train",
+                flavor_name="3070-8",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        assert len(hypervisor.calls) == calls_before
+        assert registry.get_vm_by_name("alice-train").state == "running"  # type: ignore[union-attr]
+
+        # Alice shrinks flavor from 3070-8 to 3070-4 while running -> keeps 4 of existing GPUs
+        ch_flavor = await change_vm(
+            alice,
+            "alice-train",
+            flavor_name="3070-4",
+            vcpus=16,
+            ram_gb=20,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert ch_flavor.vm.flavor == "3070-4"
+        assert len(ch_flavor.vm.assigned_gpus or ()) == 4
+
+        # Stopped VM /change updates registry without touching hypervisor
+        await shutdown_vm(
+            alice,
+            "alice-train",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        calls_before_stopped = len(hypervisor.calls)
+        ch_stopped = await change_vm(
+            alice,
+            "alice-train",
+            flavor_name="cpu-4",
+            vcpus=12,
+            ram_gb=16,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert ch_stopped.restarted is False
+        assert ch_stopped.vm.state == "stopped"
+        assert ch_stopped.vm.flavor == "cpu-4"
+        assert ch_stopped.vm.vcpus == 12 and ch_stopped.vm.ram_gb == 16
+        assert len(hypervisor.calls) == calls_before_stopped
+
+        # Guards: no-op change, no arguments, other user's VM
+        with pytest.raises(ValidationError):
+            await change_vm(
+                alice,
+                "alice-train",
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        with pytest.raises(ValidationError):
+            await change_vm(
+                alice,
+                "alice-train",
+                vcpus=12,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        with pytest.raises(PermissionDeniedError):
+            await change_vm(
+                bob,
+                "alice-train",
+                vcpus=4,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+
+        # Queued VM /change shrinking requirements immediately dispatches when space fits
+        r_q = await request_vm(
+            bob,
+            "cpu-8",
+            name="bigq",
+            vcpus=60,
+            ram_gb=20,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_q.status == "create_queued"
+        ch_q = await change_vm(
+            bob,
+            "bob-bigq",
+            vcpus=8,
+            ram_gb=12,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert [v.name for v in ch_q.dispatched] == ["bob-bigq"]
+        assert ch_q.vm.state == "running"
+        assert ch_q.vm.vcpus == 8 and ch_q.vm.ram_gb == 12
+
+    async def test_change_vm_running_rollback_on_start_failure(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        _seed_custom_cluster(registry)
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        req = await request_vm(
+            alice,
+            "3070-4",
+            name="rb",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        hypervisor.fail_methods.add(("start_vm", "pve-3070"))
+        with pytest.raises(RuntimeError, match="start_vm"):
+            await change_vm(
+                alice,
+                req.vm.name,
+                vcpus=16,
+                registry=registry,
+                hypervisor=hypervisor,
+                smb=smb,
+                tailscale=tailscale,
+                metrics=metrics,
+                notifier=notifier,
+                clock=clock,
+                config=core_config,
+            )
+        after = registry.get_vm_by_name(req.vm.name)
+        assert after is not None
+        assert after.state == "stopped"
+        assert after.assigned_gpus is None
+
+    async def test_queue_dispatch_respects_node_scoped_vcpu_limit(
+        self,
+        registry: Registry,
+        hypervisor: FakeHypervisor,
+        key_inspector: FakeKeyInspector,
+        smb: FakeSmbGateway,
+        tailscale: FakeTailscaleClient,
+        metrics: FakeMetricsClient,
+        notifier: FakeNotifier,
+        clock: FakeClock,
+        core_config: CoreConfig,
+    ):
+        _seed_custom_cluster(registry)
+        alice = await _register_user(
+            "d-alice",
+            "alice",
+            registry=registry,
+            key_inspector=key_inspector,
+            smb=smb,
+            tailscale=tailscale,
+            notifier=notifier,
+            clock=clock,
+            core_config=core_config,
+        )
+        # Queue a 32-vCPU CPU-only VM by temporarily occupying pve-3070
+        r_hold = await request_vm(
+            alice,
+            "3070-8",
+            name="hold",
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        r_q = await request_vm(
+            alice,
+            "cpu-8",
+            name="queued-big",
+            vcpus=32,
+            ram_gb=16,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert r_q.status == "create_queued"
+
+        # Admin caps pve-3070 at 16 vCPUs before r_hold shuts down
+        registry.set_setting(
+            key="vm.max_vcpus",
+            scope="node:pve-3070",
+            value="16",
+            updated_by=None,
+            updated_at=clock.now(),
+        )
+        shut = await shutdown_vm(
+            alice,
+            r_hold.vm.name,
+            registry=registry,
+            hypervisor=hypervisor,
+            smb=smb,
+            tailscale=tailscale,
+            metrics=metrics,
+            notifier=notifier,
+            clock=clock,
+            config=core_config,
+        )
+        assert shut.dispatched == ()
+        still_q = registry.get_vm_by_name("alice-queued-big")
+        assert still_q is not None and still_q.state == "create_queued"

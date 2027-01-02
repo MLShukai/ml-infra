@@ -12,6 +12,7 @@ from mlgate_core.render import (
     render_activity_node_published,
     render_activity_node_reboot,
     render_activity_vm_auto_restarted,
+    render_activity_vm_changed,
     render_activity_vm_destroyed,
     render_activity_vm_expired,
     render_activity_vm_extended,
@@ -26,6 +27,7 @@ from mlgate_core.render import (
     render_admin_user_registered,
     render_admin_vm_auto_restart_failed,
     render_admin_vm_restarted_by_admin,
+    render_change_vm_reply,
     render_confirm_prompt,
     render_delete_user_reply,
     render_desktop_reply,
@@ -55,6 +57,7 @@ from mlgate_core.render import (
 )
 from mlgate_core.types import (
     BuiltTemplateInfo,
+    ChangeVmResult,
     DeleteUserResult,
     DesktopCredentials,
     DesktopInfoResult,
@@ -1170,3 +1173,92 @@ class TestNodeRebootRender:
             "pve-4060-dual", ("alice-1",), maintenance=True, env_tag="[test]"
         )
         assert "メンテナンス" in dm_mnt.content
+
+
+class TestCustomResourcesAndChangeRender:
+    def test_change_reply_activity_and_cpu_only_status_formatting(
+        self, clock: FakeClock
+    ):
+        now = clock.now()
+        vm_custom = Vm(
+            id=1,
+            name="alice-train",
+            user_id=1,
+            node="pve-3070",
+            vmid=100,
+            ip="192.168.249.10",
+            flavor="3070-8",
+            vcpus=16,
+            ram_gb=26,
+            image="default",
+            state="running",
+            assigned_gpus=("gpu-0",),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now,
+            expires_at=now + timedelta(hours=3),
+            expiring_notified=False,
+            created_at=now,
+        )
+        res_run = ChangeVmResult(
+            vm=vm_custom,
+            old_flavor="3070-8",
+            old_vcpus=None,
+            old_ram_gb=None,
+            effective_vcpus=16,
+            effective_ram_gb=26,
+            restarted=True,
+        )
+        reply = render_change_vm_reply(res_run, env_tag="[test]")
+        assert reply.ephemeral is True
+        assert "alice-train" in reply.content
+        assert "16c/26GB" in reply.content
+        assert "再起動" in reply.content
+        assert reply.content.endswith("[test]")
+
+        act = render_activity_vm_changed(
+            vm_custom,
+            "alice",
+            "3070-8",
+            "3070-8 (16c/26GB)",
+            restarted=True,
+            env_tag="[test]",
+        )
+        assert act.ephemeral is False
+        assert act.suppress_mentions is True
+        assert "@alice" in act.content
+        assert "3070-8 (16c/26GB)" in act.content
+
+        vm_cpu = Vm(
+            id=2,
+            name="bob-prep",
+            user_id=2,
+            node="pve-3070",
+            vmid=101,
+            ip="192.168.249.11",
+            flavor="cpu-8",
+            vcpus=12,
+            ram_gb=16,
+            image="default",
+            state="running",
+            assigned_gpus=(),
+            requested_duration_s=3600,
+            queued_at=None,
+            started_at=now,
+            expires_at=now + timedelta(hours=2),
+            expiring_notified=False,
+            created_at=now,
+        )
+        mine_msg = render_status_list(
+            StatusListResult(
+                mode="mine",
+                entries=(),
+                collected_at=now,
+                tailnet="test.example.ts.net",
+                my_vms=(VmStatusEntry(vm=vm_cpu, owner_username="bob"),),
+                vm_limit=5,
+            )
+        )
+        desc = mine_msg.embeds[0].description or ""
+        assert "cpu-8 (12c/16GB)" in desc
+        assert "CPUのみ" in desc

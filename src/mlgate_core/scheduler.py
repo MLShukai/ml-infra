@@ -8,12 +8,19 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from mlgate_core.errors import StateError, ValidationError
-from mlgate_core.machines import FlavorDef, GpuTypeDef, normalize_pci_address
-from mlgate_core.types import CoreConfig, Node, NodeGpuInfo, Vm, VmImage
+from mlgate_core.machines import (
+    FlavorDef,
+    GpuTypeDef,
+    normalize_pci_address,
+    resolve_effective_flavor,
+)
+from mlgate_core.types import CoreConfig, Node, NodeGpuInfo, SettingRecord, Vm, VmImage
+from mlgate_core.validation import resolve_setting
 
 _MIN_VMID = 100
 _MAX_VMID = 8999
 LAST_1H_RUN_AT_KEY = "last_1h_run_at"
+COMPUTE_RESOURCE_BLOCK_KEY = "*"
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +129,52 @@ def allocate_vmid(used_vmids: AbstractSet[int]) -> int:
     raise StateError("割り当て可能な VMID（100〜8999）が不足しています")
 
 
+def vm_effective_flavor(
+    vm: Vm,
+    flavors: Mapping[str, FlavorDef],
+) -> FlavorDef | None:
+    """Return ``vm``'s effective ``FlavorDef`` with custom ``vcpus`` / ``ram_gb`` applied."""
+    base = flavors.get(vm.flavor)
+    if base is None:
+        return None
+    return resolve_effective_flavor(base, vcpus=vm.vcpus, ram_gb=vm.ram_gb)
+
+
+def node_within_resource_limits(
+    settings: Sequence[SettingRecord],
+    *,
+    node: str | None,
+    flavor: FlavorDef,
+) -> bool:
+    """Return True if ``flavor`` fits within configured ``vm.max_vcpus`` / ``vm.max_ram_gb``."""
+    if not settings:
+        return True
+    max_vcpus_raw, _ = resolve_setting(
+        "vm.max_vcpus", settings, node=node, flavor=flavor.name
+    )
+    max_ram_raw, _ = resolve_setting(
+        "vm.max_ram_gb", settings, node=node, flavor=flavor.name
+    )
+    max_vcpus = int(max_vcpus_raw)
+    max_ram_gb = int(max_ram_raw)
+    if max_vcpus > 0 and flavor.vcpus > max_vcpus:
+        return False
+    if max_ram_gb > 0 and flavor.ram_gb > max_ram_gb:
+        return False
+    return True
+
+
+def is_node_blocked_for_flavor(
+    node_name: str,
+    flavor: FlavorDef,
+    blocked_pairs: AbstractSet[tuple[str, str]],
+) -> bool:
+    """Return True if ``node_name`` is queue-blocked for ``flavor``'s compute or GPUs."""
+    if (node_name, COMPUTE_RESOURCE_BLOCK_KEY) in blocked_pairs:
+        return True
+    return any((node_name, gt) in blocked_pairs for gt in flavor.gpus)
+
+
 def _used_node_resources(
     node_name: str,
     running_vms: Sequence[Vm],
@@ -133,13 +186,27 @@ def _used_node_resources(
     for vm in running_vms:
         if vm.state != "running" or vm.node != node_name:
             continue
-        flavor = flavors.get(vm.flavor)
+        flavor = vm_effective_flavor(vm, flavors)
         if flavor is not None:
             used_vcpus += flavor.vcpus
             used_ram_gb += flavor.ram_gb
         if vm.assigned_gpus:
             used_gpu_ids.update(vm.assigned_gpus)
     return used_vcpus, used_ram_gb, used_gpu_ids
+
+
+def _node_has_free_gpus(
+    node: Node,
+    flavor: FlavorDef,
+    running_vms: Sequence[Vm],
+    flavors: Mapping[str, FlavorDef],
+) -> bool:
+    inv = node.inventory
+    if inv is None:
+        return False
+    _, _, used_gpu_ids = _used_node_resources(node.name, running_vms, flavors)
+    free_counts = Counter(g.gpu_type for g in inv.gpus if g.gpu_id not in used_gpu_ids)
+    return all(free_counts.get(gt, 0) >= need for gt, need in flavor.gpus.items())
 
 
 def node_can_ever_host_flavor(
@@ -230,12 +297,12 @@ def select_best_fit_node(
     blocked_pairs: AbstractSet[tuple[str, str]] = frozenset(),
     image: VmImage = "default",
 ) -> tuple[Node, tuple[NodeGpuInfo, ...]] | None:
-    """Choose the Best-Fit active node with fewest remaining GPUs after placement."""
-    best_score: tuple[int, int, str] | None = None
+    """Choose the Best-Fit active node with fewest remaining GPUs and compute after placement."""
+    best_score: tuple[int, int, int, int, str] | None = None
     best_result: tuple[Node, tuple[NodeGpuInfo, ...]] | None = None
 
     for node in nodes:
-        if any((node.name, gt) in blocked_pairs for gt in flavor.gpus):
+        if is_node_blocked_for_flavor(node.name, flavor, blocked_pairs):
             continue
         gpu_slice = select_gpu_slice(
             node,
@@ -248,7 +315,9 @@ def select_best_fit_node(
         if gpu_slice is None or node.inventory is None:
             continue
 
-        _, _, used_gpu_ids = _used_node_resources(node.name, running_vms, flavors)
+        used_vcpus, used_ram_gb, used_gpu_ids = _used_node_resources(
+            node.name, running_vms, flavors
+        )
         chosen_ids = {g.gpu_id for g in gpu_slice}
         remaining = [
             g
@@ -256,12 +325,38 @@ def select_best_fit_node(
             if g.gpu_id not in used_gpu_ids and g.gpu_id not in chosen_ids
         ]
         remaining_requested = sum(1 for g in remaining if g.gpu_type in flavor.gpus)
-        score = (remaining_requested, len(remaining), node.name)
+        remaining_vcpus = node.inventory.cpu_cores - used_vcpus - flavor.vcpus
+        remaining_ram_gb = (
+            node.inventory.ram_gb - host_reserved_ram_gb - used_ram_gb - flavor.ram_gb
+        )
+        score = (
+            remaining_requested,
+            len(remaining),
+            remaining_vcpus,
+            remaining_ram_gb,
+            node.name,
+        )
         if best_score is None or score < best_score:
             best_score = score
             best_result = (node, gpu_slice)
 
     return best_result
+
+
+def _mark_node_blocked(
+    blocked: set[tuple[str, str]],
+    node: Node,
+    flavor: FlavorDef,
+    virtual_running: Sequence[Vm],
+    flavors: Mapping[str, FlavorDef],
+) -> None:
+    if not flavor.gpus:
+        blocked.add((node.name, COMPUTE_RESOURCE_BLOCK_KEY))
+        return
+    for gt in flavor.gpus:
+        blocked.add((node.name, gt))
+    if _node_has_free_gpus(node, flavor, virtual_running, flavors):
+        blocked.add((node.name, COMPUTE_RESOURCE_BLOCK_KEY))
 
 
 def _evaluate_queue(
@@ -271,6 +366,7 @@ def _evaluate_queue(
     flavors: Mapping[str, FlavorDef],
     *,
     host_reserved_ram_gb: int = 4,
+    settings: Sequence[SettingRecord] = (),
 ) -> tuple[list[QueueDispatchAction], set[tuple[str, str]]]:
     virtual_running: list[Vm] = [vm for vm in running_vms if vm.state == "running"]
     blocked: set[tuple[str, str]] = set()
@@ -283,7 +379,7 @@ def _evaluate_queue(
     )
 
     for vm in ordered_queue:
-        flavor = flavors.get(vm.flavor)
+        flavor = vm_effective_flavor(vm, flavors)
         if flavor is None:
             continue
 
@@ -292,11 +388,16 @@ def _evaluate_queue(
                 continue
             node = nodes_by_name.get(vm.node)
             if node is None:
-                for gt in flavor.gpus:
-                    blocked.add((vm.node, gt))
+                if not flavor.gpus:
+                    blocked.add((vm.node, COMPUTE_RESOURCE_BLOCK_KEY))
+                else:
+                    for gt in flavor.gpus:
+                        blocked.add((vm.node, gt))
+                continue
+            if not node_within_resource_limits(settings, node=node.name, flavor=flavor):
                 continue
 
-            is_blocked = any((node.name, gt) in blocked for gt in flavor.gpus)
+            is_blocked = is_node_blocked_for_flavor(node.name, flavor, blocked)
             gpu_slice = (
                 None
                 if is_blocked
@@ -327,8 +428,7 @@ def _evaluate_queue(
                     )
                 )
             else:
-                for gt in flavor.gpus:
-                    blocked.add((node.name, gt))
+                _mark_node_blocked(blocked, node, flavor, virtual_running, flavors)
         else:
             candidates = [
                 n
@@ -336,6 +436,7 @@ def _evaluate_queue(
                 if node_can_ever_host_flavor(
                     n, flavor, host_reserved_ram_gb=host_reserved_ram_gb
                 )
+                and node_within_resource_limits(settings, node=n.name, flavor=flavor)
             ]
             best = select_best_fit_node(
                 candidates,
@@ -366,8 +467,7 @@ def _evaluate_queue(
                 )
             else:
                 for cand in candidates:
-                    for gt in flavor.gpus:
-                        blocked.add((cand.name, gt))
+                    _mark_node_blocked(blocked, cand, flavor, virtual_running, flavors)
 
     return actions, blocked
 
@@ -379,6 +479,7 @@ def compute_blocked_gpu_pairs(
     flavors: Mapping[str, FlavorDef],
     *,
     host_reserved_ram_gb: int = 4,
+    settings: Sequence[SettingRecord] = (),
 ) -> set[tuple[str, str]]:
     """Return ``(node_name, gpu_type)`` pairs currently blocked by waiting queue items."""
     _, blocked = _evaluate_queue(
@@ -387,6 +488,7 @@ def compute_blocked_gpu_pairs(
         running_vms,
         flavors,
         host_reserved_ram_gb=host_reserved_ram_gb,
+        settings=settings,
     )
     return blocked
 
@@ -398,6 +500,7 @@ def plan_queue_dispatch(
     flavors: Mapping[str, FlavorDef],
     *,
     host_reserved_ram_gb: int = 4,
+    settings: Sequence[SettingRecord] = (),
 ) -> list[QueueDispatchAction]:
     """Plan strict FIFO queue dispatch actions with anti-starvation GPU blocking."""
     actions, _ = _evaluate_queue(
@@ -406,6 +509,7 @@ def plan_queue_dispatch(
         running_vms,
         flavors,
         host_reserved_ram_gb=host_reserved_ram_gb,
+        settings=settings,
     )
     return actions
 
@@ -421,8 +525,15 @@ def resolve_template_vmid(
     gpu_types: Mapping[str, GpuTypeDef],
     *,
     active_vmids: Mapping[str, int] | None = None,
+    node_gpus: Mapping[str, int] | None = None,
 ) -> int:
-    """Resolve active Proxmox template VMID for ``(image, flavor)``."""
+    """Resolve active Proxmox template VMID for ``(image, flavor)``.
+
+    For CPU-only flavors (``flavor.gpus == {}``), reuses the target node's
+    GPU-vendor template (or an active rotated template) so no separate CPU
+    template image is required and the VM can later switch to GPU flavors on
+    the same node seamlessly.
+    """
     vendors: set[str] = set()
     for gt in flavor.gpus:
         gdef = gpu_types.get(gt)
@@ -430,11 +541,35 @@ def resolve_template_vmid(
             raise ValidationError(f"未定義の GPU 種別 '{gt}' です")
         vendors.add(gdef.vendor)
 
-    if len(vendors) != 1:
+    if not vendors:
+        node_vendors: set[str] = set()
+        if node_gpus:
+            for gt, cnt in node_gpus.items():
+                if cnt <= 0:
+                    continue
+                gdef = gpu_types.get(gt)
+                if gdef is not None:
+                    node_vendors.add(gdef.vendor)
+        if "nvidia" in node_vendors:
+            vendor = "nvidia"
+        elif "amd" in node_vendors:
+            vendor = "amd"
+        elif active_vmids is not None:
+            if template_slot_key(image, "nvidia") in active_vmids:
+                vendor = "nvidia"
+            elif template_slot_key(image, "amd") in active_vmids:
+                vendor = "amd"
+            else:
+                vendor = "nvidia"
+        else:
+            vendor = "nvidia"
+    elif len(vendors) != 1:
         raise ValidationError(
             f"Flavor '{flavor.name}' に複数ベンダーの GPU が混在しています"
         )
-    vendor = next(iter(vendors))
+    else:
+        vendor = next(iter(vendors))
+
     if active_vmids is not None:
         override = active_vmids.get(template_slot_key(image, vendor))
         if override is not None:

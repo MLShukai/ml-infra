@@ -9,6 +9,7 @@ from mlgate_core.types import (
     AddKeysResult,
     BackupResult,
     ButtonSpec,
+    ChangeVmResult,
     CloneVmResult,
     ConfigListResult,
     ConfigResetResult,
@@ -90,6 +91,8 @@ _DM_BLOCKED_WARNING = (
 
 _CONFIG_KEY_LABELS: dict[str, tuple[str, str]] = {
     "vm.max_per_user": ("1人あたりの VM 上限", " 台"),
+    "vm.max_vcpus": ("1VMあたりの最大 vCPU（0=ノード上限）", " vCPU"),
+    "vm.max_ram_gb": ("1VMあたりの最大 RAM（0=ノード上限）", " GB"),
     "request.min_duration": ("最小利用期間", ""),
     "request.default_duration": ("既定の利用期間", ""),
     "request.max_duration": ("最大利用期間", ""),
@@ -213,7 +216,26 @@ def _format_gpu_quota_bracket(entry: NodeStatusEntry) -> str:
     return f"[{' + '.join(parts)}{set_note}]"
 
 
+def format_vm_flavor_spec(
+    flavor: str, vcpus: int | None = None, ram_gb: int | None = None
+) -> str:
+    """Format flavor name with optional custom ``vcpus`` / ``ram_gb`` suffix."""
+    if vcpus is None and ram_gb is None:
+        return flavor
+    if vcpus is not None and ram_gb is not None:
+        return f"{flavor} ({vcpus}c/{ram_gb}GB)"
+    if vcpus is not None:
+        return f"{flavor} ({vcpus}c)"
+    return f"{flavor} ({ram_gb}GB)"
+
+
+def _vm_flavor_label(vm: Vm) -> str:
+    return format_vm_flavor_spec(vm.flavor, vm.vcpus, vm.ram_gb)
+
+
 def _format_vm_gpu_short(entry: VmStatusEntry) -> str:
+    if entry.vm.state == "running" and entry.vm.assigned_gpus == ():
+        return "CPUのみ"
     metrics = entry.metrics
     if metrics is None or not metrics.gpus:
         return "—"
@@ -287,7 +309,9 @@ def _format_node_status_line(entry: NodeStatusEntry, now: datetime) -> str:
             )
             rem = _format_remaining(vm_entry.vm.expires_at, now)
             gpu_text = _format_vm_gpu_short(vm_entry)
-            vm_parts.append(f"{owner} ({vm_entry.vm.flavor} {rem} / {gpu_text})")
+            vm_parts.append(
+                f"{owner} ({_vm_flavor_label(vm_entry.vm)} {rem} / {gpu_text})"
+            )
         detail = ", ".join(vm_parts)
     else:
         detail = f"稼働 0・停止 {entry.stopped_count}"
@@ -497,24 +521,24 @@ def render_status_list(
                 rem = _format_remaining(vm.expires_at, result.collected_at)
                 gpu_text = _format_vm_gpu_short(item)
                 lines.append(
-                    f"▶️ `{vm.name}` [running] `{vm.ip}` ({vm.node} / {vm.flavor})  "
+                    f"▶️ `{vm.name}` [running] `{vm.ip}` ({vm.node} / {_vm_flavor_label(vm)})  "
                     f"{rem}  {gpu_text}{disk_suffix}"
                 )
             elif vm.state == "stopped":
                 lines.append(
-                    f"⏸️ `{vm.name}` [stopped] `{vm.ip}` ({vm.node} / {vm.flavor})  "
+                    f"⏸️ `{vm.name}` [stopped] `{vm.ip}` ({vm.node} / {_vm_flavor_label(vm)})  "
                     f"停止中（再開: `/start {vm.name}`）{disk_suffix}"
                 )
             elif vm.state == "create_queued":
                 pos = item.queue_position or "?"
                 lines.append(
-                    f"⏳ `{vm.name}` [create_queued] `{vm.ip}` ({vm.flavor})  "
+                    f"⏳ `{vm.name}` [create_queued] `{vm.ip}` ({_vm_flavor_label(vm)})  "
                     f"予約 {pos}番目"
                 )
             else:
                 pos = item.queue_position or "?"
                 lines.append(
-                    f"⏳ `{vm.name}` [start_queued] `{vm.ip}` ({vm.node} / {vm.flavor})  "
+                    f"⏳ `{vm.name}` [start_queued] `{vm.ip}` ({vm.node} / {_vm_flavor_label(vm)})  "
                     f"予約 {pos}番目{disk_suffix}"
                 )
         if lines:
@@ -647,7 +671,8 @@ def render_status_list(
 
                 for vm_item in summary.vms:
                     vm = vm_item.vm
-                    loc = f"{vm.node} / {vm.flavor}" if vm.node else vm.flavor
+                    fl_label = _vm_flavor_label(vm)
+                    loc = f"{vm.node} / {fl_label}" if vm.node else fl_label
                     disk_c = _format_vm_disk_compact(vm_item.disk)
                     disk_part = f" — {disk_c}" if disk_c else ""
                     vm_line = f"  • `{vm.name}` [{vm.state}] {loc}{disk_part}"
@@ -851,7 +876,7 @@ def render_status_detail(
     for vm_entry in result.running_vms:
         rem = _format_remaining(vm_entry.vm.expires_at, result.collected_at)
         vm_summary_lines.append(
-            f"- ▶️ `{vm_entry.vm.name}` (@{vm_entry.owner_username or '?'}, {vm_entry.vm.flavor}, {rem})"
+            f"- ▶️ `{vm_entry.vm.name}` (@{vm_entry.owner_username or '?'}, {_vm_flavor_label(vm_entry.vm)}, {rem})"
         )
     fields.append(
         EmbedFieldSpec(name="ノード上の VM", value="\n".join(vm_summary_lines))
@@ -1142,10 +1167,11 @@ def render_request_vm_reply(
 ) -> DiscordMessage:
     """Render ephemeral reply for ``/request``."""
     vm = result.vm
+    fl_label = _vm_flavor_label(vm)
     if result.status == "running":
         lines = [
             f"🟢 VM `{vm.name}` を起動しました。",
-            f"- ノード / Flavor: `{vm.node}` / `{vm.flavor}` (`{vm.image}`)",
+            f"- ノード / Flavor: `{vm.node}` / `{fl_label}` (`{vm.image}`)",
             f"- 固定 IP: `{vm.ip}`",
             f"- SSH 接続: `ssh {result.user.username}@{vm.ip}`",
             f"- 期限: {_format_dt(vm.expires_at)}",
@@ -1153,7 +1179,7 @@ def render_request_vm_reply(
     else:
         lines = [
             f"🟡 空き枠がないため予約キューに入りました（順番: {result.queue_position or 1}番目）。",
-            f"- VM 名: `{vm.name}` / Flavor: `{vm.flavor}` (`{vm.image}`)",
+            f"- VM 名: `{vm.name}` / Flavor: `{fl_label}` (`{vm.image}`)",
             f"- 確保済み固定 IP: `{vm.ip}`",
             "空き次第自動で作成・起動し、DM でお知らせします。",
         ]
@@ -1197,10 +1223,11 @@ def render_start_vm_reply(
 ) -> DiscordMessage:
     """Render ephemeral reply for ``/start``."""
     vm = result.vm
+    fl_label = _vm_flavor_label(vm)
     if result.status == "running":
         lines = [
             f"▶️ `{vm.name}` を起動しました。",
-            f"- ノード / Flavor: `{vm.node}` / `{vm.flavor}`",
+            f"- ノード / Flavor: `{vm.node}` / `{fl_label}`",
             f"- 固定 IP: `{vm.ip}`",
             f"- 期限: {_format_dt(vm.expires_at)}",
         ]
@@ -1211,7 +1238,7 @@ def render_start_vm_reply(
     else:
         lines = [
             f"🟡 ノード `{vm.node}` の空き枠待ちのため起動予約に入りました（順番: {result.queue_position or 1}番目）。",
-            f"- VM 名: `{vm.name}` / Flavor: `{vm.flavor}`",
+            f"- VM 名: `{vm.name}` / Flavor: `{fl_label}`",
             "枠が空き次第自動で起動し、DM でお知らせします。",
         ]
 
@@ -1248,7 +1275,7 @@ def render_restart_vm_reply(
     vm = result.vm
     lines = [
         f"🔄 `{vm.name}` を再起動しました。",
-        f"- ノード / Flavor: `{vm.node}` / `{vm.flavor}`",
+        f"- ノード / Flavor: `{vm.node}` / `{_vm_flavor_label(vm)}`",
         f"- 固定 IP: `{vm.ip}`",
         f"- 期限（維持）: {_format_dt(vm.expires_at)}",
     ]
@@ -1275,6 +1302,64 @@ def render_restart_vm_reply(
             "⚠️ 所有者へのデスクトップパスワード DM 送信に失敗しました。"
             f"所有者から `/desktop {vm.name}` を実行するよう案内してください。"
         )
+
+    return _apply_env_tag(
+        DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
+    )
+
+
+def render_change_vm_reply(
+    result: ChangeVmResult, *, env_tag: str = ""
+) -> DiscordMessage:
+    """Render ephemeral reply for ``/change``."""
+    vm = result.vm
+    old_label = format_vm_flavor_spec(
+        result.old_flavor, result.old_vcpus, result.old_ram_gb
+    )
+    new_label = _vm_flavor_label(vm)
+    if result.restarted:
+        lines = [
+            f"🔧 `{vm.name}` の割り当てを変更し、再起動して反映しました。",
+            f"- 変更: `{old_label}` → `{new_label}`（実効: {result.effective_vcpus} vCPU / {result.effective_ram_gb} GB RAM）",
+            f"- ノード / 固定 IP: `{vm.node}` / `{vm.ip}`",
+            f"- 期限（維持）: {_format_dt(vm.expires_at)}",
+        ]
+    elif vm.state == "running":
+        lines = [
+            f"🔧 `{vm.name}` の割り当てを変更し、空き枠で自動起動しました。",
+            f"- 変更: `{old_label}` → `{new_label}`（実効: {result.effective_vcpus} vCPU / {result.effective_ram_gb} GB RAM）",
+            f"- ノード / 固定 IP: `{vm.node}` / `{vm.ip}`",
+            f"- 期限: {_format_dt(vm.expires_at)}",
+        ]
+    elif vm.state == "stopped":
+        lines = [
+            f"🔧 停止中 VM `{vm.name}` の割り当てを変更しました。",
+            f"- 変更: `{old_label}` → `{new_label}`（実効: {result.effective_vcpus} vCPU / {result.effective_ram_gb} GB RAM）",
+            f"- 次回 `/start {vm.name}` 時に新しい割り当てで起動します。",
+        ]
+    else:
+        lines = [
+            f"🔧 予約中 VM `{vm.name}` の割り当てを変更しました（状態: `{vm.state}`）。",
+            f"- 変更: `{old_label}` → `{new_label}`（実効: {result.effective_vcpus} vCPU / {result.effective_ram_gb} GB RAM）",
+        ]
+
+    if result.desktop_credentials is not None:
+        if result.desktop_credentials.password:
+            if result.dm_blocked:
+                lines.append(
+                    "🖥️ リモートデスクトップ接続情報（DM 送信不可のためこちらに表示）:"
+                )
+                lines.append(
+                    _format_desktop_creds_block(
+                        result.desktop_credentials, vm_name=vm.name
+                    )
+                )
+                lines.append(_DM_BLOCKED_WARNING.strip())
+        elif result.restarted:
+            lines.append("🖥️ リモートデスクトップ接続情報:")
+            lines.append(
+                _format_desktop_creds_block(result.desktop_credentials, vm_name=vm.name)
+            )
 
     return _apply_env_tag(
         DiscordMessage(content="\n".join(lines), ephemeral=True), env_tag
@@ -1385,7 +1470,7 @@ def render_queued_started_dm(
     """Render DM sent when a queued VM starts automatically."""
     lines = [
         f"🟢 予約していた VM `{vm.name}` が起動しました！",
-        f"- ノード / Flavor: `{vm.node}` / `{vm.flavor}`",
+        f"- ノード / Flavor: `{vm.node}` / `{_vm_flavor_label(vm)}`",
         f"- 固定 IP: `{vm.ip}`",
         f"- SSH 接続: `ssh {username}@{vm.ip}`",
         f"- 期限: {_format_dt(vm.expires_at)}",
@@ -1513,6 +1598,28 @@ def render_activity_vm_restarted(
     )
 
 
+def render_activity_vm_changed(
+    vm: Vm,
+    username: str,
+    old_spec: str,
+    new_spec: str,
+    *,
+    restarted: bool,
+    env_tag: str = "",
+) -> DiscordMessage:
+    """Render ``#activity`` message for VM resource / flavor change."""
+    target = f"`{vm.node}`" if vm.node else "予約"
+    suffix = "（再起動して反映）" if restarted else ""
+    content = (
+        f"🔧 {target}: @{username} が `{vm.name}` の割り当てを変更しました: "
+        f"`{old_spec}` → `{new_spec}`{suffix}"
+    )
+    return _apply_env_tag(
+        DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),
+        env_tag,
+    )
+
+
 def render_activity_vm_extended(
     vm_name: str, username: str, expires_at: datetime, *, env_tag: str = ""
 ) -> DiscordMessage:
@@ -1563,7 +1670,7 @@ def render_activity_vm_auto_restarted(
     """Render ``#activity`` message for automatic VM restart after node reboot."""
     content = (
         f"🔄 `{vm.node or '-'}`: ノード再起動後に @{username} の "
-        f"`{vm.name}` (`{vm.flavor}`) を自動再起動しました"
+        f"`{vm.name}` (`{_vm_flavor_label(vm)}`) を自動再起動しました"
     )
     return _apply_env_tag(
         DiscordMessage(content=content, ephemeral=False, suppress_mentions=True),

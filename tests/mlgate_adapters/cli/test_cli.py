@@ -845,3 +845,70 @@ class TestCliMutationLock:
             assert res["vm_limit"] == 7
         finally:
             harness.runtime.close()
+
+    def test_cli_request_start_and_change_with_custom_vcpus_ram_gb(
+        self, tmp_path: Path
+    ):
+        harness = _make_harness(tmp_path)
+        try:
+            code_reg, _, err_reg = _run_cli(
+                [
+                    "--as",
+                    "1001",
+                    "register",
+                    "--username",
+                    "alice",
+                    "--email",
+                    "alice@example.com",
+                    "--key",
+                    _KEY_1,
+                ],
+                harness,
+            )
+            assert code_reg == 0 and err_reg == ""
+
+            code_req, out_req, err_req = _run_cli(
+                [
+                    "--as",
+                    "1001",
+                    "--json",
+                    "request",
+                    "4090-1",
+                    "--name",
+                    "custom1",
+                    "--vcpus",
+                    "4",
+                    "--ram-gb",
+                    "16",
+                ],
+                harness,
+            )
+            assert code_req == 0 and err_req == ""
+            req_payload = cast(dict[str, object], json.loads(out_req))
+            vm_data = cast(
+                dict[str, object], cast(dict[str, object], req_payload["result"])["vm"]
+            )
+            assert vm_data["vcpus"] == 4 and vm_data["ram_gb"] == 16
+
+            code_chg, out_chg, err_chg = _run_cli(
+                [
+                    "--as",
+                    "1001",
+                    "--json",
+                    "change",
+                    "alice-custom1",
+                    "--vcpus",
+                    "6",
+                    "--ram-gb",
+                    "24",
+                ],
+                harness,
+            )
+            assert code_chg == 0 and err_chg == ""
+            chg_payload = cast(dict[str, object], json.loads(out_chg))
+            chg_res = cast(dict[str, object], chg_payload["result"])
+            assert chg_res["restarted"] is True
+            assert chg_res["effective_vcpus"] == 6
+            assert chg_res["effective_ram_gb"] == 24
+        finally:
+            harness.runtime.close()

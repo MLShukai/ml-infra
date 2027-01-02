@@ -6,9 +6,9 @@
 
 - すべての GPU マシン（シングル GPU 機から 6〜8 枚積みのマルチ GPU 機まで）のホスト OS を **Proxmox VE** に統一する
 - **Proxmox 標準の Corosync クラスタは組まず、各物理マシンは独立した単体 Proxmox ノードとして運用し、`ml-gate` が各ノードの API を束ねる**（Quorum 割れの制約をなくし、使わないマルチ GPU 機の電源断や 1 台ずつの追加・保守を他ノードと完全に独立して行えるようにするため）
-- 利用者には物理マシンを直接貸し出すのではなく、リクエストされた枠（**Flavor**）に応じて **PCIe パススルー（VFIO）で GPU を割り当てた独立 VM** を切り出して貸し出す
+- 利用者には物理マシンを直接貸し出すのではなく、リクエストされた枠（**Flavor**）と任意のカスタム割り当て（`vcpus`・`ram_gb`）に応じて独立 VM を切り出して貸し出す（GPU 付き Flavor は **PCIe パススルー（VFIO）**、GPU なし Flavor は CPU・メモリのみを割り当て）
 - コンシューマ向けマザーボードの 2 枚刺し機（`4060 x2` 機、および `Radeon AI PRO R9700 + RX 9060 XT` 機）は切り分けず 2 枚セットの Flavor として丸ごと 1 つの VM に渡し、サーバー・ワークステーション級のマルチ GPU 機（`4090 x6`、`3070 x8` など）は枚数別の Flavor で切り分けて貸し出す
-- GPU なし（CPU のみ）の VM 貸し出しは現時点では対象外とする
+- GPU を一切使わない CPU・メモリのみの VM（`gpus: {}` の Flavor、`image: default` のみ）も、物理ノードの余剰 CPU・RAM を使って作成・運用できる
 
 ## 2. ネットワーク構成
 
@@ -80,7 +80,7 @@
 - `desktop_display_pci` は、`image: desktop` 時に画面出力・コンポジタ（GNOME Wayland / 仮想ディスプレイ）を担当させる PCI アドレスを宣言する任意項目である。指定先が計算用 `gpus` に含まれない補助 GPU（例: `pve-5070ti-a` の Ryzen 7 8700G iGPU）の場合は `image: default` では渡さず `image: desktop` 時のみ末尾の `hostpci` として追加パススルーする（同一ノードで補助 iGPU を使う `desktop` VM は同時 1 台まで）。指定先が計算用 `gpus` に含まれる場合（例: `pve-4060-dual` の PCIe x4 接続側 4060）は、常に高速な計算側（PCIe x8 側）が先頭（`cuda:0`）・ディスプレイ用側が末尾となる順序でパススルーし、`image: desktop` 時に末尾側をディスプレイ専用に固定する
 - 電源容量超過を抑えるため、GPU 電力制限（Power Limit）は基本未設定（制限なし）とし、電源容量が厳しい特別なマルチ GPU サーバー等でのみ `nodes.<node>.power_limit_watts`（必要に応じて `gpu_types.<type>.power_limit_watts`）を追記する（優先順位: ノード個別 > GPU 種別既定）
 - RTX 3000 系（Ampere）・RTX 4000 系（Ada Lovelace）の Tensor Core 速度制限解除（`Zagitta/gpu-unlock`）は `gpu_types.<type>.gpu_unlock: true` で宣言し、Proxmox VE ホストの受け入れ時に自動構成する（ゲスト VM テンプレートには組み込まない。RTX 5000 系および AMD は対象外）
-- Flavor の `gpus` も同様に `{ <gpu_type>: <枚数> }` のマップで表すことで、「同種 GPU N 枚（`4090-4` 等）」も「異種 GPU セット（`radeon-set` = R9700 + 9060XT）」も特別扱いなく同一構造で表現する
+- Flavor の `gpus` も同様に `{ <gpu_type>: <枚数> }` のマップで表すことで、「同種 GPU N 枚（`4090-4` 等）」「異種 GPU セット（`radeon-set` = R9700 + 9060XT）」「GPU なし CPU-only（`gpus: {}` の `cpu-4` 等）」を特別扱いなく同一構造で表現する
 
 ```yaml
 gpu_types:
@@ -146,4 +146,7 @@ flavors:
   3070-2:     { gpus: { rtx-3070: 2 },                       vcpus: 8,  ram_gb: 48,  disk_gb: 120 }
   3070-4:     { gpus: { rtx-3070: 4 },                       vcpus: 16, ram_gb: 96,  disk_gb: 180 }
   3070-8:     { gpus: { rtx-3070: 8 },                       vcpus: 32, ram_gb: 192, disk_gb: 300 }
+  cpu-4:      { gpus: {},                                    vcpus: 4,  ram_gb: 8,   disk_gb: 120 }
+  cpu-8:      { gpus: {},                                    vcpus: 8,  ram_gb: 16,  disk_gb: 120 }
+  cpu-16:     { gpus: {},                                    vcpus: 16, ram_gb: 32,  disk_gb: 120 }
 ```

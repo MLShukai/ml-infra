@@ -2052,3 +2052,97 @@ class TestDiscordNodeReboot:
         finally:
             await bot.close()
             runtime.close()
+
+    async def test_discord_request_start_and_change_custom_resources_and_autocomplete(
+        self,
+    ):
+        runtime, _clock, _notifier = _make_runtime()
+        hv = cast(FakeHypervisor, runtime.hypervisor)
+        from mlgate_core.machines import parse_machines_data
+
+        cfg = parse_machines_data(
+            {
+                "gpu_types": {"rtx4090": {"vendor": "nvidia", "vram_gb": 24}},
+                "flavors": {
+                    "4090-1": {
+                        "gpus": {"rtx4090": 1},
+                        "vcpus": 16,
+                        "ram_gb": 32,
+                        "disk_gb": 100,
+                    },
+                    "cpu-4": {
+                        "gpus": {},
+                        "vcpus": 4,
+                        "ram_gb": 8,
+                        "disk_gb": 100,
+                    },
+                },
+                "nodes": {
+                    "gpu-01": {
+                        "ip": "192.168.250.21",
+                        "mac": "aa:bb:cc:dd:ee:01",
+                        "install_disk": "/dev/nvme0n1",
+                        "gpus": {"rtx4090": 2},
+                    }
+                },
+            }
+        )
+        seed_machines_config(runtime.registry, cfg)
+        runtime.registry.upsert_node(
+            make_node("gpu-01", ip="192.168.250.21", gpus={"rtx4090": 2})
+        )
+        runtime.registry.create_user(
+            discord_id="11",
+            username="alice",
+            uid=20000,
+            ts_email="alice@example.com",
+            is_admin=False,
+            created_at=runtime.clock.now(),
+        )
+        alice = _member(11, "alice", user_role=True, admin_role=False)
+
+        bot = MlgateDiscordBot(runtime)
+        try:
+            req_cmd = cast(Any, bot.tree.get_command("request"))
+            change_cmd = cast(Any, bot.tree.get_command("change"))
+            assert req_cmd is not None and change_cmd is not None
+
+            ix_req = _FakeInteraction(alice)
+            await req_cmd.callback(
+                _as_interaction(ix_req),
+                "4090-1",
+                None,
+                "default",
+                "exp",
+                8,
+                16,
+            )
+            assert "alice-exp" in _payload_text(ix_req.last_payload())
+            assert "8c/16GB" in _payload_text(ix_req.last_payload())
+
+            # /change autocomplete returns Alice's live VM and compatible flavors
+            vm_ac = change_cmd._params["vm"].autocomplete
+            vm_choices = await vm_ac(_as_interaction(_FakeInteraction(alice)), "")
+            assert [c.value for c in vm_choices] == ["alice-exp"]
+
+            fl_ac = change_cmd._params["flavor"].autocomplete
+            fl_choices = await fl_ac(
+                _as_interaction(
+                    _FakeInteraction(alice, namespace=SimpleNamespace(vm="alice-exp"))
+                ),
+                "",
+            )
+            assert sorted(c.value for c in fl_choices) == ["4090-1", "cpu-4"]
+
+            # Execute /change to switch to CPU-only with custom vcpus/ram_gb
+            ix_chg = _FakeInteraction(alice)
+            await change_cmd.callback(
+                _as_interaction(ix_chg), "alice-exp", "cpu-4", 12, 20
+            )
+            assert "cpu-4 (12c/20GB)" in _payload_text(ix_chg.last_payload())
+            last_start = [c for c in hv.calls if c[0] == "start_vm"][-1]
+            assert last_start[2]["vcpus"] == 12 and last_start[2]["ram_gb"] == 20
+            assert last_start[2]["assigned_gpus"] == []
+        finally:
+            await bot.close()
+            runtime.close()
