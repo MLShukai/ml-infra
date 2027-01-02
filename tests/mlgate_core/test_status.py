@@ -916,6 +916,10 @@ class TestStatusUseCases:
         assert detail.used_ram_gb == 26
         assert detail.total_vcpus == 64
         assert detail.total_ram_gb == 64
+        assert detail.free_vcpus == 48
+        assert detail.max_vcpus == 64
+        assert detail.free_ram_gb == 34  # 64 - 4(host reserve) - 26
+        assert detail.max_ram_gb == 60  # 64 - 4(host reserve)
 
         cluster = await get_status_list(
             alice,
@@ -928,3 +932,36 @@ class TestStatusUseCases:
         assert len(cluster.queue_items) == 1
         assert cluster.queue_items[0].gpu_label == "CPU"
         assert "60c/20GB" in cluster.queue_items[0].flavor
+        assert len(cluster.entries) == 1
+        assert cluster.entries[0].free_vcpus == 48
+        assert cluster.entries[0].max_vcpus == 64
+        assert cluster.entries[0].free_ram_gb == 34
+        assert cluster.entries[0].max_ram_gb == 60
+
+        # /status config reports per-flavor default and max allocatable vCPU/RAM
+        registry.set_setting(
+            key="vm.max_vcpus",
+            scope="flavor:cpu-8",
+            value="32",
+            updated_by=None,
+            updated_at=now,
+        )
+        cfg_res = await get_status_list(
+            alice,
+            "config",
+            registry=registry,
+            metrics=metrics,
+            clock=clock,
+            config=core_config,
+        )
+        by_flavor = {fl.name: fl for fl in cfg_res.flavor_limits}
+        assert by_flavor["3070-8"].default_vcpus == 60
+        assert by_flavor["3070-8"].default_ram_gb == 52
+        assert by_flavor["3070-8"].max_vcpus == 64
+        assert by_flavor["3070-8"].max_ram_gb == 60
+        assert by_flavor["3070-8"].vram_gb == 64
+        assert by_flavor["cpu-8"].default_vcpus == 8
+        assert by_flavor["cpu-8"].default_ram_gb == 16
+        assert by_flavor["cpu-8"].max_vcpus == 32
+        assert by_flavor["cpu-8"].max_ram_gb == 60
+        assert by_flavor["cpu-8"].vram_gb is None

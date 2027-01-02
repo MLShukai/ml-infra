@@ -51,8 +51,11 @@ from mlgate_core.scheduler import (
     allocate_vmid,
     build_vm_firewall_rules,
     compute_blocked_gpu_pairs,
+    flavor_max_allocatable_resources,
     is_node_blocked_for_flavor,
+    node_allocatable_limits,
     node_can_ever_host_flavor,
+    node_free_allocatable_resources,
     node_within_resource_limits,
     plan_queue_dispatch,
     plan_vm_passthrough_gpus,
@@ -190,6 +193,22 @@ def _validate_resource_limits(
         raise ValidationError(
             f"メモリ容量（{flavor.ram_gb} GB）が上限（{max_ram_gb} GB）を超えています"
         )
+
+
+def _format_allocatable_limit_hint(
+    max_vcpus: int | None,
+    max_ram_gb: int | None,
+    *,
+    label: str,
+) -> str:
+    if (
+        max_vcpus is not None
+        and max_ram_gb is not None
+        and max_vcpus > 0
+        and max_ram_gb > 0
+    ):
+        return f"（{label}: 最大 {max_vcpus} vCPU / {max_ram_gb} GB RAM）"
+    return ""
 
 
 def _resolve_target_allocation(
@@ -862,8 +881,19 @@ async def request_vm(
         and node_within_resource_limits(settings, node=n.name, flavor=flavor)
         for n in all_nodes
     ):
+        limits = flavor_max_allocatable_resources(
+            flavor,
+            all_nodes,
+            settings,
+            host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        )
+        hint = _format_allocatable_limit_hint(
+            limits[0] if limits else None,
+            limits[1] if limits else None,
+            label="割当可能上限",
+        )
         raise StateError(
-            f"Flavor '{fl_label}' を収容できる利用可能ノードが存在しません"
+            f"Flavor '{fl_label}' を収容できる利用可能ノードが存在しません{hint}"
         )
 
     queued_vm = registry.create_vm(
@@ -1379,8 +1409,15 @@ async def start_vm(
     if not node_can_ever_host_flavor(
         node, flavor, host_reserved_ram_gb=cfg.host_reserved_ram_gb
     ):
+        mv, mr = node_allocatable_limits(
+            node,
+            settings,
+            flavor=flavor.name,
+            host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        )
+        hint = _format_allocatable_limit_hint(mv, mr, label="このノードの上限")
         raise ValidationError(
-            f"ノード '{node.name}' のハードウェア構成では Flavor '{flavor.name}' を起動できません"
+            f"ノード '{node.name}' のハードウェア構成では Flavor '{flavor.name}' を起動できません{hint}"
         )
 
     flavor_changed = (
@@ -1670,8 +1707,19 @@ async def change_vm(
             and node_within_resource_limits(settings, node=n.name, flavor=target_flavor)
             for n in all_nodes
         ):
+            limits = flavor_max_allocatable_resources(
+                target_flavor,
+                all_nodes,
+                settings,
+                host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+            )
+            hint = _format_allocatable_limit_hint(
+                limits[0] if limits else None,
+                limits[1] if limits else None,
+                label="割当可能上限",
+            )
             raise StateError(
-                f"Flavor '{new_spec}' を収容できる利用可能ノードが存在しません"
+                f"Flavor '{new_spec}' を収容できる利用可能ノードが存在しません{hint}"
             )
         updated = registry.update_vm(
             vm.id,
@@ -1740,8 +1788,15 @@ async def change_vm(
     if not _node_supports_flavor_in_principle(
         node, target_flavor, host_reserved_ram_gb=cfg.host_reserved_ram_gb
     ):
+        mv, mr = node_allocatable_limits(
+            node,
+            settings,
+            flavor=target_flavor.name,
+            host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        )
+        hint = _format_allocatable_limit_hint(mv, mr, label="このノードの上限")
         raise ValidationError(
-            f"ノード '{node.name}' のハードウェア構成では '{new_spec}' を収容できません"
+            f"ノード '{node.name}' のハードウェア構成では '{new_spec}' を収容できません{hint}"
         )
 
     if vm.state in {"stopped", "start_queued"}:
@@ -1856,8 +1911,21 @@ async def change_vm(
         host_reserved_ram_gb=cfg.host_reserved_ram_gb,
     )
     if new_gpu_slice is None:
+        fv, fr = node_free_allocatable_resources(
+            node,
+            other_running,
+            machines_cfg.flavors,
+            settings,
+            flavor=target_flavor.name,
+            host_reserved_ram_gb=cfg.host_reserved_ram_gb,
+        )
+        free_hint = (
+            f"（現在の割当可能空き: {fv} vCPU / {fr} GB RAM）"
+            if node.inventory is not None
+            else ""
+        )
         raise ConflictError(
-            f"ノード '{node.name}' に十分な空きリソースがないため、稼働中のまま変更できません。"
+            f"ノード '{node.name}' に十分な空きリソースがないため、稼働中のまま変更できません{free_hint}。"
             f"一度 `/shutdown {vm.name}` してから変更してください"
         )
 

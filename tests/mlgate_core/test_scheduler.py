@@ -14,8 +14,11 @@ from mlgate_core.scheduler import (
     build_vm_firewall_rules,
     compute_blocked_gpu_pairs,
     compute_initial_tick_delay,
+    flavor_max_allocatable_resources,
     is_node_blocked_for_flavor,
     is_template_rebuild_due,
+    node_allocatable_limits,
+    node_free_allocatable_resources,
     plan_queue_dispatch,
     plan_vm_passthrough_gpus,
     resolve_template_vmid,
@@ -23,7 +26,7 @@ from mlgate_core.scheduler import (
     select_gpu_slice,
     vm_effective_flavor,
 )
-from mlgate_core.types import CoreConfig, NodeGpuInfo, Vm, VmImage
+from mlgate_core.types import CoreConfig, NodeGpuInfo, SettingRecord, Vm, VmImage
 from tests.mlgate_core.conftest import FakeClock, make_node
 
 
@@ -939,4 +942,98 @@ class TestCpuOnlyAndCustomResourceScheduling:
                 active_vmids={"default:amd": 9031},
             )
             == 9031
+        )
+
+    def test_allocatable_limits_and_flavor_max_respect_host_reserve_and_scoped_settings(
+        self, clock: FakeClock
+    ):
+        now = clock.now()
+        n3070 = make_node("pve-3070", gpus={"rtx-3070": 8}, cpu_cores=64, ram_gb=64)
+        n4060 = make_node(
+            "pve-4060-dual",
+            gpus={"rtx-4060": 2},
+            cpu_cores=32,
+            ram_gb=64,
+            allow_flavors=("4060-2", "cpu-4"),
+        )
+        n_retiring = make_node(
+            "pve-old",
+            state="retiring",
+            gpus={"rtx-3070": 8},
+            cpu_cores=128,
+            ram_gb=256,
+        )
+        n_no_inv = make_node("pve-empty", gpus={"rtx-3070": 8}, with_inventory=False)
+
+        # Base hardware limits subtract host_reserved_ram_gb (4 GB)
+        assert node_allocatable_limits(n3070) == (64, 60)
+        assert node_allocatable_limits(n_no_inv) == (0, 0)
+
+        # Scoped settings clamp hardware limits per scope precedence
+        settings = [
+            SettingRecord("vm.max_vcpus", "*", "48", 1, now),
+            SettingRecord("vm.max_ram_gb", "node:pve-3070", "40", 1, now),
+            SettingRecord("vm.max_vcpus", "flavor:cpu-4", "16", 1, now),
+        ]
+        assert node_allocatable_limits(n3070, settings) == (48, 40)
+        assert node_allocatable_limits(n3070, settings, flavor="cpu-4") == (16, 40)
+        assert node_allocatable_limits(n4060, settings, flavor="4060-2") == (32, 60)
+
+        # Free allocatable accounts for running custom VM usage and clamps to 1-VM cap
+        flavors = {
+            "3070-8": FlavorDef("3070-8", {"rtx-3070": 8}, 60, 52, 120),
+            "4060-2": FlavorDef("4060-2", {"rtx-4060": 2}, 32, 52, 120),
+            "cpu-4": FlavorDef("cpu-4", {}, 4, 8, 120),
+        }
+        running = [
+            Vm(
+                id=1,
+                name="alice-1",
+                user_id=1,
+                node="pve-3070",
+                vmid=100,
+                ip="192.168.249.1",
+                flavor="3070-8",
+                image="default",
+                state="running",
+                assigned_gpus=tuple(f"gpu-{i}" for i in range(8)),
+                requested_duration_s=3600,
+                queued_at=None,
+                started_at=now,
+                expires_at=now + timedelta(hours=1),
+                expiring_notified=False,
+                created_at=now,
+                vcpus=16,
+                ram_gb=26,
+            )
+        ]
+        # Free on pve-3070: 64-16=48 vCPU (capped to 48), 60-26=34 GB (below 40 cap)
+        assert node_free_allocatable_resources(n3070, running, flavors, settings) == (
+            48,
+            34,
+        )
+        # For cpu-4, free vCPU is clamped by flavor cap 16
+        assert node_free_allocatable_resources(
+            n3070, running, flavors, settings, flavor="cpu-4"
+        ) == (16, 34)
+
+        # Flavor max across cluster excludes retiring/no-inventory nodes and respects allow_flavors + caps
+        all_nodes = [n3070, n4060, n_retiring, n_no_inv]
+        assert flavor_max_allocatable_resources(
+            flavors["3070-8"], all_nodes, settings
+        ) == (48, 40)
+        assert flavor_max_allocatable_resources(
+            flavors["4060-2"], all_nodes, settings
+        ) == (32, 60)
+        # cpu-4 can run on pve-3070 (16, 40) or pve-4060-dual (16, 60) -> max is (16, 60)
+        assert flavor_max_allocatable_resources(
+            flavors["cpu-4"], all_nodes, settings
+        ) == (16, 60)
+        assert (
+            flavor_max_allocatable_resources(
+                FlavorDef("4090-1", {"rtx-4090": 1}, 8, 32, 120),
+                all_nodes,
+                settings,
+            )
+            is None
         )

@@ -62,6 +62,7 @@ from mlgate_core.types import (
     DesktopCredentials,
     DesktopInfoResult,
     ExtendVmResult,
+    FlavorResourceLimit,
     GpuMetric,
     GpuPowerLimitCheckResult,
     GpuPowerLimitEntry,
@@ -508,6 +509,73 @@ class TestRenderStatusContracts:
             assert footer.endswith(env_tag)
         else:
             assert "[test]" not in footer
+
+    def test_status_board_detail_and_config_render_allocatable_vcpu_ram_limits(
+        self, clock: FakeClock
+    ):
+        now = clock.now()
+        entry = NodeStatusEntry(
+            node=make_node("pve-3070", gpus={"rtx-3070": 8}, cpu_cores=64, ram_gb=64),
+            metrics=NodeHostMetrics("pve-3070", True, None, 64, 0.4, 8, 64),
+            visual_status="partial",
+            free_gpus={"rtx-3070": 0},
+            total_gpus={"rtx-3070": 8},
+            free_vcpus=48,
+            max_vcpus=64,
+            free_ram_gb=34,
+            max_ram_gb=60,
+        )
+        board = render_status_board_page([entry], now)
+        board_desc = board.embeds[0].description or ""
+        assert "空き 48/64c・34/60GB" in board_desc
+
+        detail = render_status_detail(
+            StatusDetailResult(
+                node=entry.node,
+                metrics=entry.metrics,
+                visual_status="partial",
+                running_vms=(),
+                stopped_vms=(),
+                start_queued_vms=(),
+                free_gpus={"rtx-3070": 0},
+                total_gpus={"rtx-3070": 8},
+                used_vcpus=16,
+                total_vcpus=64,
+                used_ram_gb=26,
+                total_ram_gb=64,
+                free_vcpus=48,
+                max_vcpus=64,
+                free_ram_gb=34,
+                max_ram_gb=60,
+                collected_at=now,
+            )
+        )
+        compute_field = next(
+            f for f in detail.embeds[0].fields if f.name == "計算リソース予約状況"
+        )
+        assert "空き 48・1VM上限 64" in compute_field.value
+        assert "空き 34 GB・1VM上限 60 GB" in compute_field.value
+
+        cfg_msg = render_status_list(
+            StatusListResult(
+                mode="config",
+                entries=(),
+                collected_at=now,
+                tailnet="test.example.ts.net",
+                config_items=(
+                    ResolvedSetting("vm.max_vcpus", "0", "0", "default"),
+                    ResolvedSetting("vm.max_ram_gb", "0", "0", "default"),
+                ),
+                flavor_limits=(
+                    FlavorResourceLimit("3070-8", 64, 60, 52, 64, 60),
+                    FlavorResourceLimit("cpu-4", None, 4, 8, 32, 60),
+                ),
+            )
+        )
+        cfg_desc = cfg_msg.embeds[0].description or ""
+        assert "Flavor ごとのカスタム割当上限" in cfg_desc
+        assert "`3070-8` (VRAM 64GB): 既定 `60c / 52GB` → 最大 `64c / 60GB`" in cfg_desc
+        assert "`cpu-4`: 既定 `4c / 8GB` → 最大 `32c / 60GB`" in cfg_desc
 
 
 class TestRenderJstTimestamps:

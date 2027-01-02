@@ -164,6 +164,96 @@ def node_within_resource_limits(
     return True
 
 
+def node_allocatable_limits(
+    node: Node,
+    settings: Sequence[SettingRecord] = (),
+    *,
+    flavor: str | None = None,
+    host_reserved_ram_gb: int = 4,
+) -> tuple[int, int]:
+    """Return single-VM allocatable ``(max_vcpus, max_ram_gb)`` on ``node``.
+
+    Subtracts ``host_reserved_ram_gb`` from physical RAM and clamps against any
+    configured ``vm.max_vcpus`` / ``vm.max_ram_gb`` settings for ``(node, flavor)``.
+    Returns ``(0, 0)`` when ``node.inventory`` is not yet known.
+    """
+    inv = node.inventory
+    if inv is None:
+        return 0, 0
+    max_vcpus = max(0, inv.cpu_cores)
+    max_ram_gb = max(0, inv.ram_gb - host_reserved_ram_gb)
+    if settings:
+        cfg_vcpus = int(
+            resolve_setting("vm.max_vcpus", settings, node=node.name, flavor=flavor)[0]
+        )
+        cfg_ram_gb = int(
+            resolve_setting("vm.max_ram_gb", settings, node=node.name, flavor=flavor)[0]
+        )
+        if cfg_vcpus > 0:
+            max_vcpus = min(max_vcpus, cfg_vcpus)
+        if cfg_ram_gb > 0:
+            max_ram_gb = min(max_ram_gb, cfg_ram_gb)
+    return max_vcpus, max_ram_gb
+
+
+def node_free_allocatable_resources(
+    node: Node,
+    running_vms: Sequence[Vm],
+    flavors: Mapping[str, FlavorDef],
+    settings: Sequence[SettingRecord] = (),
+    *,
+    flavor: str | None = None,
+    host_reserved_ram_gb: int = 4,
+) -> tuple[int, int]:
+    """Return currently free single-VM allocatable ``(free_vcpus, free_ram_gb)`` on ``node``."""
+    inv = node.inventory
+    if inv is None:
+        return 0, 0
+    used_vcpus, used_ram_gb, _ = _used_node_resources(node.name, running_vms, flavors)
+    free_vcpus = max(0, inv.cpu_cores - used_vcpus)
+    free_ram_gb = max(0, inv.ram_gb - host_reserved_ram_gb - used_ram_gb)
+    max_vcpus, max_ram_gb = node_allocatable_limits(
+        node, settings, flavor=flavor, host_reserved_ram_gb=host_reserved_ram_gb
+    )
+    return min(free_vcpus, max_vcpus), min(free_ram_gb, max_ram_gb)
+
+
+def flavor_max_allocatable_resources(
+    flavor: FlavorDef,
+    nodes: Sequence[Node],
+    settings: Sequence[SettingRecord] = (),
+    *,
+    host_reserved_ram_gb: int = 4,
+) -> tuple[int, int] | None:
+    """Return cluster-wide maximum single-VM ``(max_vcpus, max_ram_gb)`` for ``flavor``."""
+    best_vcpus = 0
+    best_ram_gb = 0
+    matched = False
+    for node in nodes:
+        if node.state in {"retired", "retiring"}:
+            continue
+        if node.allow_flavors and flavor.name not in node.allow_flavors:
+            continue
+        inv = node.inventory
+        if inv is None or not inv.iommu_isolated:
+            continue
+        gpu_counts = Counter(g.gpu_type for g in inv.gpus)
+        if not all(gpu_counts.get(gt, 0) >= cnt for gt, cnt in flavor.gpus.items()):
+            continue
+        mv, mr = node_allocatable_limits(
+            node,
+            settings,
+            flavor=flavor.name,
+            host_reserved_ram_gb=host_reserved_ram_gb,
+        )
+        if mv <= 0 or mr <= 0:
+            continue
+        matched = True
+        best_vcpus = max(best_vcpus, mv)
+        best_ram_gb = max(best_ram_gb, mr)
+    return (best_vcpus, best_ram_gb) if matched else None
+
+
 def is_node_blocked_for_flavor(
     node_name: str,
     flavor: FlavorDef,

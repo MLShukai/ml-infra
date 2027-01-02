@@ -59,13 +59,13 @@ Bot は **レジストリ（`nodes`・`vms` テーブルの割り当て・予約
 
 ### 4.1 クラスタ一覧表示（`/status` および `#status` 常設メッセージ）
 
-物理ノードごとに「あといくつ GPU が空いているか」「誰の VM が何台動いているか」を 1 行〜数行で把握できるようにする。あわせて GPU 種別ごとの予約待ち件数を末尾に出す。
+物理ノードごとに「あといくつ GPU が空いているか」「空き／1VM 上限の vCPU・RAM がどれだけあるか」「誰の VM が何台動いているか」を 1 行〜数行で把握できるようにする。あわせて GPU 種別ごとの予約待ち件数を末尾に出す。
 
 ```
-🟢 pve-4060-a     [rtx-4060 空き 1/1]                       稼働 0・停止 1
-🔴 pve-4060-dual  [rtx-4060×2 空き 0/1 (セット枠)]          @alice (4060-2 残り18h / GPU 85%)
-🔴 pve-radeon-a   [r9700 + 9060xt 空き 0/1 (セット枠)]      @bob (radeon-set 残り2d / GPU 70%)
-⚫ pve-5070ti-a   [rtx-5070ti 空き 1/1]                     8分前から応答なし
+🟢 pve-4060-a     [rtx-4060 空き 1/1]                  空き 32/32c・60/60GB  稼働 0・停止 1
+🔴 pve-4060-dual  [rtx-4060×2 空き 0/1 (セット枠)]     空き 16/32c・36/60GB  @alice (4060-2 (16c/24GB) 残り18h / GPU 85%)
+🔴 pve-radeon-a   [r9700 + 9060xt 空き 0/1 (セット枠)] 空き 0/20c・0/96GB    @bob (radeon-set 残り2d / GPU 70%)
+⚫ pve-5070ti-a   [rtx-5070ti 空き 1/1]                                      8分前から応答なし
 
 予約待ち: rtx-4090 (1件: @dave 4090-4)
 利用可能な枠 (Flavor): 4060-1 (VRAM 8GB), 4060-2 (VRAM 16GB), radeon-set (VRAM 48GB), 5070ti-1 (VRAM 16GB) ...
@@ -96,7 +96,7 @@ Bot は **レジストリ（`nodes`・`vms` テーブルの割り当て・予約
 
 ### 4.3 現在のクラスタ設定表示（`/status config` または［現在の設定］ボタン）
 
-全利用者（`ml-user`・`ml-admin`）向けに、現在のクラスタ設定（1 人あたりの VM 上限 `vm.max_per_user`、最小・既定・最大利用期間、期限切れ前通知、SSH 鍵上限など）の全体実効値と、Flavor／ノード別の個別上書き設定を ephemeral で一覧表示する。Prometheus には依存せず、レジストリから直接読み取る。
+全利用者（`ml-user`・`ml-admin`）向けに、現在のクラスタ設定（1 人あたりの VM 上限 `vm.max_per_user`、カスタム上限 `vm.max_vcpus` / `vm.max_ram_gb`、最小・既定・最大利用期間、期限切れ前通知、SSH 鍵上限など）の全体実効値、Flavor／ノード別の個別上書き設定、および **各 Flavor の既定値と 1VM あたりの最大割当可能 vCPU・RAM**（物理ノード搭載量からホスト予約 RAM 4 GB を控除し、`allow_flavors`・GPU 構成・`vm.max_*` 設定を反映した上限）を ephemeral で一覧表示する。Prometheus には依存せず、レジストリから直接読み取る。
 
 ### 4.4 全ユーザー VM・ディスク使用状況一覧（`/status users`・管理者専用）
 
@@ -104,7 +104,7 @@ Bot は **レジストリ（`nodes`・`vms` テーブルの割り当て・予約
 
 ### 4.5 ノード詳細表示（`/status <node>`）
 
-- 搭載 GPU 一覧と割り当て先 VM、ホストの空き vCPU・RAM・ローカル ZFS 使用率、そのノード上に置かれている `running` / `stopped` / `start_queued` VM の件数と内訳を表示する
+- 搭載 GPU 一覧と割り当て先 VM、計算リソース予約状況（vCPU・RAM の予約量・空き量・1VM 上限）、ホストの実測負荷・ローカル ZFS 使用率、そのノード上に置かれている `running` / `stopped` / `start_queued` VM の件数と内訳を表示する
 
 ## 5. アラート（`#alerts`）
 

@@ -850,6 +850,22 @@ class NodeStatusEntry:
     free_gpus: dict[str, int] = field(default_factory=dict[str, int])
     total_gpus: dict[str, int] = field(default_factory=dict[str, int])
     set_flavor_gpus: dict[str, int] | None = None
+    free_vcpus: int = 0
+    max_vcpus: int = 0
+    free_ram_gb: int = 0
+    max_ram_gb: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class FlavorResourceLimit:
+    """Default and maximum allocatable vCPU/RAM summary for a flavor."""
+
+    name: str
+    vram_gb: int | None
+    default_vcpus: int
+    default_ram_gb: int
+    max_vcpus: int | None
+    max_ram_gb: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -886,6 +902,7 @@ class StatusListResult:
     total_queued_count: int = 0
     config_items: tuple["ResolvedSetting", ...] = ()
     config_overrides: tuple[SettingRecord, ...] = ()
+    flavor_limits: tuple[FlavorResourceLimit, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -906,6 +923,10 @@ class StatusDetailResult:
     total_ram_gb: int
     collected_at: datetime
     allow_flavor_vram_gb: dict[str, int] = field(default_factory=dict[str, int])
+    free_vcpus: int = 0
+    max_vcpus: int = 0
+    free_ram_gb: int = 0
+    max_ram_gb: int = 0
 
 
 @dataclass(frozen=True, slots=True)
