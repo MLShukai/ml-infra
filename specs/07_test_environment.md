@@ -33,7 +33,7 @@ Linux ホスト（x86-64、/dev/kvm、nested virtualization 有効）
 | # | シナリオ | 確かめること |
 |---|---|---|
 | 1 | `/register` → `/request` → SSH・UID・`sudo`・ホーム直下マウント | VM が起動し、固定 IP で SSH ログインでき、**ゲスト内と `t-smb` の UID/GID が一致し**、`sudo apt` や `--user` なしの Docker コンテナからも `~/fast`・`~/hdd`・`~/nas`・`~/datasets` に読み書きできる |
-| 2 | VM 間の横通信と管理網アクセス遮断 | `alice` の VM 内から `bob` の VM や Proxmox `:8006`・`t-gate`・NAS 本体へ通信できず（Proxmox Firewall で DROP）、ゲートウェイと `t-smb:445` には届く |
+| 2 | VM 間の横通信（同一ユーザー許可・他ユーザー遮断）と管理網アクセス遮断 | `alice` の VM 内から `bob` の VM や Proxmox `:8006`・`t-gate`・NAS 本体へ通信できず（Proxmox Firewall で DROP）、ゲートウェイ・`t-smb:445`・同一ユーザー（`alice`）の他の `running` VM には届く |
 | 3 | `~/datasets` の共有と他人の削除防止 | `alice` が `~/datasets/ds1` を作ると `bob` の VM から読めるが、`bob` が `sudo rm -rf ~/datasets/ds1` を実行しても `Permission denied` で消えず、`alice` 本人なら消せる |
 | 4 | `/shutdown` → `/start`（固定 IP と全ディスク維持） | `~`・`~/fast`・`~/hdd` にファイルを書いて `/shutdown` すると GPU 枠が空き、その後 `/start` すると**同じ固定 IP** で全ファイルがそのまま残っている |
 | 5 | 空き枠なし時の予約キューと期限切れ自動 `shutdown` | 満杯時に `/request` すると `create_queued` になり、先行 VM が期限切れになると自動で `stopped` になって予約 VM が起動する |

@@ -1047,10 +1047,10 @@ class TestHttpxProxmoxHypervisor:
         ]
         assert [(m, p) for m, p, _ in fw_ops_106] == [
             ("GET", "/nodes/pve-test-a/qemu/106/firewall/rules"),
-            ("DELETE", "/nodes/pve-test-a/qemu/106/firewall/rules/1"),
-            ("DELETE", "/nodes/pve-test-a/qemu/106/firewall/rules/0"),
             ("PUT", "/nodes/pve-test-a/qemu/106/firewall/options"),
             ("POST", "/nodes/pve-test-a/qemu/106/firewall/rules"),
+            ("DELETE", "/nodes/pve-test-a/qemu/106/firewall/rules/2"),
+            ("DELETE", "/nodes/pve-test-a/qemu/106/firewall/rules/1"),
         ]
 
     async def test_clone_vm_reattaches_source_disks_even_when_clone_fails(
@@ -2473,3 +2473,159 @@ class TestHttpxProxmoxHypervisor:
 
         await hv.aclose()
         assert close_count == 2
+
+    async def test_sync_firewall_rules_inserts_before_delete_and_skips_when_identical(
+        self, tmp_path: Path
+    ):
+        cfg = CoreConfig(
+            ml_gate_ip="192.168.250.2",
+            smb_ip="192.168.250.3",
+            gateway_ip="192.168.250.1",
+            vm_subnet_cidr="192.168.248.0/22",
+            corp_subnet_cidr="192.168.100.0/23",
+        )
+        initial_rules = build_vm_firewall_rules(cfg)
+        updated_rules = build_vm_firewall_rules(
+            cfg, peer_ips=["192.168.249.20"], self_ip="192.168.249.10"
+        )
+
+        # Simulate stateful Proxmox rule list to verify final rule order & no fail-open gap
+        proxmox_rules: list[dict[str, object]] = [
+            {**r, "pos": idx, "digest": "abc"} for idx, r in enumerate(initial_rules)
+        ]
+        calls: list[tuple[str, str, dict[str, object]]] = []
+        had_subnet_drop_at_every_step = True
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal had_subnet_drop_at_every_step
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if request.method == "GET" and path.endswith("/firewall/rules"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {**r, "pos": idx} for idx, r in enumerate(proxmox_rules)
+                        ]
+                    },
+                )
+            if request.method == "POST" and path.endswith("/firewall/rules"):
+                pos = int(cast(int, body.get("pos", 0)))
+                stored = {k: v for k, v in body.items() if k != "pos"}
+                proxmox_rules.insert(pos, stored)
+                if not any(
+                    r.get("type") == "out"
+                    and r.get("action") == "DROP"
+                    and r.get("dest") == cfg.vm_subnet_cidr
+                    for r in proxmox_rules
+                ):
+                    had_subnet_drop_at_every_step = False
+                return httpx.Response(200, json={"data": None})
+            if request.method == "DELETE" and "/firewall/rules/" in path:
+                pos = int(path.rsplit("/", 1)[1])
+                proxmox_rules.pop(pos)
+                if not any(
+                    r.get("type") == "out"
+                    and r.get("action") == "DROP"
+                    and r.get("dest") == cfg.vm_subnet_cidr
+                    for r in proxmox_rules
+                ):
+                    had_subnet_drop_at_every_step = False
+                return httpx.Response(200, json={"data": None})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        node = _sample_node()
+        try:
+            # 1. Updating to new peer rules inserts new rules first, then deletes old tail
+            await hv.sync_firewall_rules(node, vmid=105, firewall_rules=updated_rules)
+            assert had_subnet_drop_at_every_step is True
+            assert len(proxmox_rules) == len(updated_rules)
+            assert [
+                (r.get("type"), r.get("action"), r.get("dest"), r.get("source"))
+                for r in proxmox_rules
+            ] == [
+                (r.get("type"), r.get("action"), r.get("dest"), r.get("source"))
+                for r in updated_rules
+            ]
+            post_indices = [
+                i
+                for i, (m, p, _) in enumerate(calls)
+                if m == "POST" and p.endswith("/firewall/rules")
+            ]
+            delete_indices = [
+                i
+                for i, (m, p, _) in enumerate(calls)
+                if m == "DELETE" and "/firewall/rules/" in p
+            ]
+            assert post_indices and delete_indices
+            assert max(post_indices) < min(delete_indices)
+
+            # 2. Re-syncing identical rules must be a no-op (no POST or DELETE)
+            calls.clear()
+            await hv.sync_firewall_rules(node, vmid=105, firewall_rules=updated_rules)
+            assert not any(m in {"POST", "DELETE"} for m, _, _ in calls)
+        finally:
+            await hv.aclose()
+
+    async def test_start_vm_applies_firewall_rules_before_boot(self, tmp_path: Path):
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/api2/json")
+            body = _json_body(request)
+            calls.append((request.method, path, body))
+            if path.endswith("/status/current"):
+                return httpx.Response(200, json={"data": {"status": "stopped"}})
+            if path == "/nodes/pve-test-a/hardware/pci":
+                return httpx.Response(200, json={"data": _sample_pci_hardware()})
+            if request.method == "GET" and path == "/cluster/mapping/pci":
+                return httpx.Response(200, json={"data": []})
+            if request.method == "GET" and path.endswith("/105/config"):
+                return httpx.Response(200, json={"data": {}})
+            if request.method == "GET" and path.endswith("/105/firewall/rules"):
+                return httpx.Response(200, json={"data": []})
+            return httpx.Response(200, json={"data": None})
+
+        hv = HttpxProxmoxHypervisor(
+            _token_store(tmp_path),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=_instant_sleep,
+        )
+        cfg = CoreConfig(
+            ml_gate_ip="192.168.250.2",
+            smb_ip="192.168.250.3",
+            gateway_ip="192.168.250.1",
+            vm_subnet_cidr="192.168.248.0/22",
+            corp_subnet_cidr="192.168.100.0/23",
+        )
+        fw_rules = build_vm_firewall_rules(
+            cfg, peer_ips=["192.168.249.20"], self_ip="192.168.249.10"
+        )
+        try:
+            await hv.start_vm(
+                _sample_node(),
+                vmid=105,
+                flavor=_sample_flavor(),
+                assigned_gpus=[_sample_gpu(0)],
+                firewall_rules=fw_rules,
+            )
+        finally:
+            await hv.aclose()
+
+        idx_fw_post = max(
+            i
+            for i, (m, p, _) in enumerate(calls)
+            if m == "POST" and p.endswith("/105/firewall/rules")
+        )
+        idx_start = next(
+            i
+            for i, (m, p, _) in enumerate(calls)
+            if m == "POST" and p.endswith("/105/status/start")
+        )
+        assert idx_fw_post < idx_start

@@ -1,14 +1,16 @@
 """Shared internal helpers for ``mlgate_core.usecases``."""
 
+import asyncio
 import json
 import logging
-from collections.abc import Mapping, Set as AbstractSet
+from collections.abc import Iterable, Mapping, Set as AbstractSet
 from datetime import datetime
 from typing import cast
 
 from mlgate_core.errors import PermissionDeniedError, TailscaleInvitePendingError
 from mlgate_core.machines import FlavorDef, MachinesConfig
 from mlgate_core.ports import (
+    Hypervisor,
     MetricsClient,
     Notifier,
     Registry,
@@ -16,7 +18,11 @@ from mlgate_core.ports import (
     TailscaleClient,
 )
 from mlgate_core.render import render_tailscale_invite_pending_alert
-from mlgate_core.scheduler import select_gpu_slice
+from mlgate_core.scheduler import (
+    build_vm_firewall_rules,
+    normalize_peer_ips,
+    select_gpu_slice,
+)
 from mlgate_core.types import (
     Actor,
     CoreConfig,
@@ -343,6 +349,139 @@ def clear_vm_auto_restart_state(registry: Registry, vm_id: int) -> None:
     """Clear per-VM auto-restart tracking keys when a VM stops, restarts fresh, or is destroyed."""
     registry.set_bot_state(vm_auto_restart_at_state_key(vm_id), None)
     registry.set_bot_state(vm_auto_restart_fail_state_key(vm_id), None)
+
+
+def vm_firewall_peers_state_key(vm_id: int) -> str:
+    """Return ``bot_state`` key tracking applied same-user peer IPs for ``vm_id``."""
+    return f"vm_fw_peers:{vm_id}"
+
+
+def encode_firewall_peers(peer_ips: Iterable[str]) -> str:
+    """Canonical JSON array of normalized, sorted same-user peer IPs."""
+    return json.dumps(list(normalize_peer_ips(peer_ips)))
+
+
+def record_vm_firewall_peers(
+    registry: Registry, vm_id: int, peer_ips: Iterable[str]
+) -> None:
+    """Persist the latest applied same-user firewall peer list for ``vm_id``."""
+    registry.set_bot_state(
+        vm_firewall_peers_state_key(vm_id),
+        encode_firewall_peers(peer_ips),
+    )
+
+
+def clear_vm_firewall_state(registry: Registry, vm_id: int) -> None:
+    """Clear per-VM firewall peer tracking key when a VM stops or is destroyed."""
+    registry.set_bot_state(vm_firewall_peers_state_key(vm_id), None)
+
+
+def resolve_same_user_peer_ips(
+    registry: Registry,
+    user_id: int,
+    *,
+    exclude_vm_ids: AbstractSet[int] = frozenset(),
+    self_ip: str | None = None,
+) -> tuple[str, ...]:
+    """Return sorted IPs of other active ``running`` VMs owned by ``user_id``."""
+    user = registry.get_user_by_id(user_id)
+    if user is None or user.deleted or user.delete_at is not None:
+        return ()
+    peer_ips = [
+        vm.ip
+        for vm in registry.list_vms(user_id=user_id, states=frozenset({"running"}))
+        if vm.id not in exclude_vm_ids
+    ]
+    return normalize_peer_ips(peer_ips, self_ip=self_ip)
+
+
+async def sync_user_vm_firewalls(
+    registry: Registry,
+    hypervisor: Hypervisor,
+    config: CoreConfig,
+    *,
+    user_ids: AbstractSet[int] | None = None,
+    exclude_vm_ids: AbstractSet[int] = frozenset(),
+    skip_vm_ids: AbstractSet[int] = frozenset(),
+    only_if_drifted: bool = False,
+) -> list[tuple[str, str]]:
+    """Sync Proxmox VM firewalls for same-user ``running`` VMs, isolating node errors.
+
+    Returns a list of ``(node_name, error_message)`` for any VMs whose firewall
+    update failed so callers (such as periodic 1m reconciliation) can surface them
+    and retry automatically on the next cycle.
+    """
+    active_user_ids = {
+        u.id
+        for u in registry.list_users(include_deleted=False)
+        if not u.deleted and u.delete_at is None
+    }
+    target_user_ids = (
+        active_user_ids if user_ids is None else (active_user_ids & set(user_ids))
+    )
+    if not target_user_ids:
+        return []
+
+    running_by_user: dict[int, list[Vm]] = {}
+    for vm in registry.list_vms(states=frozenset({"running"})):
+        if vm.id in exclude_vm_ids or vm.user_id not in target_user_ids:
+            continue
+        running_by_user.setdefault(vm.user_id, []).append(vm)
+
+    if not running_by_user:
+        return []
+
+    nodes_by_name = {n.name: n for n in registry.list_nodes()}
+    pending: list[tuple[Node, Vm, tuple[str, ...]]] = []
+
+    for user_vms in running_by_user.values():
+        for vm in user_vms:
+            if vm.id in skip_vm_ids or vm.node is None or vm.vmid is None:
+                continue
+            node = nodes_by_name.get(vm.node)
+            if node is None:
+                continue
+            peers = normalize_peer_ips(
+                (other.ip for other in user_vms if other.id != vm.id),
+                self_ip=vm.ip,
+            )
+            if only_if_drifted:
+                saved = registry.get_bot_state(vm_firewall_peers_state_key(vm.id))
+                expected = encode_firewall_peers(peers)
+                if saved == expected or (saved is None and not peers):
+                    continue
+            pending.append((node, vm, peers))
+
+    if not pending:
+        return []
+
+    async def _sync_one(
+        node: Node, vm: Vm, peers: tuple[str, ...]
+    ) -> tuple[str, str] | None:
+        assert vm.vmid is not None
+        rules = build_vm_firewall_rules(config, peer_ips=peers, self_ip=vm.ip)
+        try:
+            await hypervisor.sync_firewall_rules(
+                node,
+                vmid=vm.vmid,
+                firewall_rules=rules,
+            )
+        except Exception as exc:
+            _LOGGER.warning(
+                "Failed to sync VM firewall for %s (vmid=%s) on %s: %s",
+                vm.name,
+                vm.vmid,
+                node.name,
+                exc,
+            )
+            return (node.name, f"firewall_sync:{vm.name}: {exc}")
+        record_vm_firewall_peers(registry, vm.id, peers)
+        return None
+
+    results = await asyncio.gather(
+        *(_sync_one(node, vm, peers) for node, vm, peers in pending)
+    )
+    return [err for err in results if err is not None]
 
 
 def resolve_shutdown_timeout_s(registry: Registry, node_name: str) -> int:
