@@ -73,6 +73,7 @@ from mlgate_core.types import (
 from mlgate_core.usecases._common import (
     actor_display_name,
     clear_vm_auto_restart_state,
+    clear_vm_firewall_state,
     clear_vm_power_limit_state,
     effective_config,
     ensure_smb_secret,
@@ -81,14 +82,17 @@ from mlgate_core.usecases._common import (
     max_vms_per_user,
     rebuild_tailscale_acl,
     record_vm_auto_restart_at,
+    record_vm_firewall_peers,
     record_vm_power_limit_target,
     require_actor_user,
     require_admin_actor,
+    resolve_same_user_peer_ips,
     resolve_shutdown_timeout_s,
     resolve_vm_gpu_slice,
     send_background_dm,
     send_interactive_dm,
     sync_prometheus_targets,
+    sync_user_vm_firewalls,
 )
 from mlgate_core.validation import (
     format_duration,
@@ -199,7 +203,6 @@ async def dispatch_queue(
         return []
 
     prefix_len = _ip_prefix_len(cfg.vm_subnet_cidr)
-    firewall_rules = build_vm_firewall_rules(cfg)
     dispatched: list[Vm] = []
     failed_nodes: set[str] = set()
     now = clock.now()
@@ -221,6 +224,13 @@ async def dispatch_queue(
         gpu_ids = tuple(g.gpu_id for g in action.assigned_gpus)
         pci_plan = plan_vm_passthrough_gpus(action.node, action.assigned_gpus, vm.image)
         desktop_creds: DesktopCredentials | None = None
+        peer_ips = resolve_same_user_peer_ips(
+            registry,
+            owner.id,
+            exclude_vm_ids=frozenset({vm.id}),
+            self_ip=vm.ip,
+        )
+        firewall_rules = build_vm_firewall_rules(cfg, peer_ips=peer_ips, self_ip=vm.ip)
 
         if action.kind == "create":
             vmid = allocate_vmid(registry.list_live_vmids(action.node.name))
@@ -311,6 +321,7 @@ async def dispatch_queue(
                 needs_identity_regen=False,
             )
             record_vm_power_limit_target(registry, updated_vm.id, gpu_power_limits)
+            record_vm_firewall_peers(registry, updated_vm.id, peer_ips)
         else:
             assert vm.vmid is not None
             start_attempted = False
@@ -326,6 +337,7 @@ async def dispatch_queue(
                         vmid=vm.vmid,
                         flavor=flavor,
                         assigned_gpus=pci_plan.gpus,
+                        firewall_rules=firewall_rules,
                     ),
                 )
                 await hypervisor.configure_guest(
@@ -365,6 +377,7 @@ async def dispatch_queue(
                     queued_at=None,
                 )
                 clear_vm_auto_restart_state(registry, vm.id)
+                clear_vm_firewall_state(registry, vm.id)
                 failed_nodes.add(action.node.name)
                 await notifier.send(
                     Notification(
@@ -389,6 +402,7 @@ async def dispatch_queue(
                 needs_identity_regen=False,
             )
             record_vm_power_limit_target(registry, updated_vm.id, gpu_power_limits)
+            record_vm_firewall_peers(registry, updated_vm.id, peer_ips)
             clear_vm_auto_restart_state(registry, updated_vm.id)
 
         dispatched.append(updated_vm)
@@ -422,9 +436,17 @@ async def dispatch_queue(
         )
 
     if dispatched:
+        dispatched_user_ids = frozenset(v.user_id for v in dispatched)
         await _gather_pair(
             rebuild_tailscale_acl(registry, tailscale, cfg),
             sync_prometheus_targets(registry, metrics),
+        )
+        await sync_user_vm_firewalls(
+            registry,
+            hypervisor,
+            cfg,
+            user_ids=dispatched_user_ids,
+            only_if_drifted=True,
         )
 
     return dispatched
@@ -529,7 +551,8 @@ async def request_vm(
             active_vmids=load_node_template_vmids(registry, node.name),
         )
         ssh_keys = [k.key for k in registry.list_ssh_keys(user.id)]
-        firewall_rules = build_vm_firewall_rules(cfg)
+        peer_ips = resolve_same_user_peer_ips(registry, user.id, self_ip=vm_ip)
+        firewall_rules = build_vm_firewall_rules(cfg, peer_ips=peer_ips, self_ip=vm_ip)
         ip_cidr = f"{vm_ip}/{_ip_prefix_len(cfg.vm_subnet_cidr)}"
         expires_at = now + timedelta(seconds=duration_s)
 
@@ -601,9 +624,17 @@ async def request_vm(
             registry.delete_vm_record(vm.id)
             raise
 
+        record_vm_firewall_peers(registry, vm.id, peer_ips)
         await _gather_pair(
             rebuild_tailscale_acl(registry, tailscale, cfg),
             sync_prometheus_targets(registry, metrics),
+        )
+        await sync_user_vm_firewalls(
+            registry,
+            hypervisor,
+            cfg,
+            user_ids=frozenset({user.id}),
+            skip_vm_ids=frozenset({vm.id}),
         )
         record_vm_power_limit_target(registry, vm.id, gpu_power_limits)
 
@@ -788,6 +819,13 @@ async def shutdown_vm(
         ),
         sync_prometheus_targets(registry, metrics, exclude_vm_ids=frozenset({vm.id})),
     )
+    await sync_user_vm_firewalls(
+        registry,
+        hypervisor,
+        cfg,
+        user_ids=frozenset({vm.user_id}),
+        exclude_vm_ids=frozenset({vm.id}),
+    )
 
     timeout_raw, _ = resolve_setting(
         "shutdown.timeout", registry.list_settings(), node=node.name
@@ -805,6 +843,7 @@ async def shutdown_vm(
     )
     clear_vm_power_limit_state(registry, updated.id)
     clear_vm_auto_restart_state(registry, updated.id)
+    clear_vm_firewall_state(registry, updated.id)
 
     await notifier.send(
         Notification(
@@ -957,6 +996,13 @@ async def restart_vm(
 
     await hypervisor.shutdown_vm(node, vmid=vm.vmid, timeout_s=timeout_s)
 
+    peer_ips = resolve_same_user_peer_ips(
+        registry,
+        owner.id,
+        exclude_vm_ids=frozenset({vm.id}),
+        self_ip=vm.ip,
+    )
+    firewall_rules = build_vm_firewall_rules(cfg, peer_ips=peer_ips, self_ip=vm.ip)
     desktop_creds: DesktopCredentials | None = None
     try:
         await hypervisor.start_vm(
@@ -964,6 +1010,7 @@ async def restart_vm(
             vmid=vm.vmid,
             flavor=flavor,
             assigned_gpus=pci_plan.gpus,
+            firewall_rules=firewall_rules,
         )
         await hypervisor.configure_guest(
             node,
@@ -1006,6 +1053,7 @@ async def restart_vm(
         )
         clear_vm_power_limit_state(registry, vm.id)
         clear_vm_auto_restart_state(registry, vm.id)
+        clear_vm_firewall_state(registry, vm.id)
         try:
             await rebuild_tailscale_acl(registry, tailscale, cfg)
         except Exception:
@@ -1014,10 +1062,20 @@ async def restart_vm(
             await sync_prometheus_targets(registry, metrics)
         except Exception:
             pass
+        try:
+            await sync_user_vm_firewalls(
+                registry,
+                hypervisor,
+                cfg,
+                user_ids=frozenset({vm.user_id}),
+            )
+        except Exception:
+            pass
         raise
 
     record_vm_power_limit_target(registry, updated.id, gpu_power_limits)
     record_vm_auto_restart_at(registry, updated.id, now)
+    record_vm_firewall_peers(registry, updated.id, peer_ips)
 
     is_admin_proxy = actor.has_admin_role and (
         actor_user is None or actor_user.id != owner.id
@@ -1186,6 +1244,13 @@ async def start_vm(
 
     if gpu_slice is not None:
         pci_plan = plan_vm_passthrough_gpus(node, gpu_slice, vm.image)
+        peer_ips = resolve_same_user_peer_ips(
+            registry,
+            user.id,
+            exclude_vm_ids=frozenset({vm.id}),
+            self_ip=vm.ip,
+        )
+        firewall_rules = build_vm_firewall_rules(cfg, peer_ips=peer_ips, self_ip=vm.ip)
         start_attempted = False
         desktop_creds: DesktopCredentials | None = None
         try:
@@ -1200,6 +1265,7 @@ async def start_vm(
                     vmid=vm.vmid,
                     flavor=flavor,
                     assigned_gpus=pci_plan.gpus,
+                    firewall_rules=firewall_rules,
                 ),
             )
             await hypervisor.configure_guest(
@@ -1245,9 +1311,17 @@ async def start_vm(
                 except Exception:
                     pass
             raise
+        record_vm_firewall_peers(registry, updated.id, peer_ips)
         await _gather_pair(
             rebuild_tailscale_acl(registry, tailscale, cfg),
             sync_prometheus_targets(registry, metrics),
+        )
+        await sync_user_vm_firewalls(
+            registry,
+            hypervisor,
+            cfg,
+            user_ids=frozenset({user.id}),
+            skip_vm_ids=frozenset({updated.id}),
         )
         record_vm_power_limit_target(registry, updated.id, gpu_power_limits)
         clear_vm_auto_restart_state(registry, updated.id)
@@ -1683,6 +1757,13 @@ async def destroy_vm(
         await sync_prometheus_targets(
             registry, metrics, exclude_vm_ids=frozenset({vm.id})
         )
+        await sync_user_vm_firewalls(
+            registry,
+            hypervisor,
+            cfg,
+            user_ids=frozenset({vm.user_id}),
+            exclude_vm_ids=frozenset({vm.id}),
+        )
 
     node = registry.get_node(vm.node) if vm.node else None
     if node is not None and vm.vmid is not None:
@@ -1699,6 +1780,7 @@ async def destroy_vm(
     )
     clear_vm_power_limit_state(registry, updated.id)
     clear_vm_auto_restart_state(registry, updated.id)
+    clear_vm_firewall_state(registry, updated.id)
 
     dispatched: list[Vm] = []
     if prev_state == "running":

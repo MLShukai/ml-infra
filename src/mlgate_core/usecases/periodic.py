@@ -44,6 +44,7 @@ from mlgate_core.render import (
 )
 from mlgate_core.scheduler import (
     LAST_1H_RUN_AT_KEY,
+    build_vm_firewall_rules,
     compute_blocked_gpu_pairs,
     is_template_rebuild_due,
     parse_iso_utc,
@@ -75,6 +76,7 @@ from mlgate_core.usecases._common import (
     LAST_GIT_SHA_KEY,
     LAST_UPDATED_COMMIT_KEY,
     clear_vm_auto_restart_state,
+    clear_vm_firewall_state,
     clear_vm_power_limit_state,
     effective_config,
     encode_power_limits,
@@ -85,11 +87,14 @@ from mlgate_core.usecases._common import (
     power_limit_target_state_key,
     rebuild_tailscale_acl,
     record_vm_auto_restart_at,
+    record_vm_firewall_peers,
     record_vm_power_limit_target,
+    resolve_same_user_peer_ips,
     resolve_shutdown_timeout_s,
     resolve_vm_gpu_slice,
     send_background_dm,
     sync_prometheus_targets,
+    sync_user_vm_firewalls,
     vm_auto_restart_at_state_key,
     vm_auto_restart_fail_state_key,
 )
@@ -224,6 +229,13 @@ async def _auto_restart_vm_after_node_reboot(
 
     pci_plan = plan_vm_passthrough_gpus(node, gpu_slice, vm.image)
     gpu_power_limits = resolve_gpu_power_limits(node, machines_cfg.gpu_types, flavor)
+    peer_ips = resolve_same_user_peer_ips(
+        registry,
+        owner.id,
+        exclude_vm_ids=frozenset({vm.id}),
+        self_ip=vm.ip,
+    )
+    firewall_rules = build_vm_firewall_rules(cfg, peer_ips=peer_ips, self_ip=vm.ip)
     start_attempted = False
     try:
         smb_secret = await ensure_smb_secret(smb, owner)
@@ -233,6 +245,7 @@ async def _auto_restart_vm_after_node_reboot(
             vmid=vm.vmid,
             flavor=flavor,
             assigned_gpus=pci_plan.gpus,
+            firewall_rules=firewall_rules,
         )
         await hypervisor.configure_guest(
             node,
@@ -284,6 +297,7 @@ async def _auto_restart_vm_after_node_reboot(
         )
     record_vm_power_limit_target(registry, updated.id, gpu_power_limits)
     record_vm_auto_restart_at(registry, updated.id, now)
+    record_vm_firewall_peers(registry, updated.id, peer_ips)
 
     await send_background_dm(
         notifier,
@@ -637,6 +651,15 @@ async def run_1m_tasks(
             await sync_prometheus_targets(
                 registry, metrics, exclude_vm_ids=frozenset({vm.id})
             )
+            errors.extend(
+                await sync_user_vm_firewalls(
+                    registry,
+                    hypervisor,
+                    cfg,
+                    user_ids=frozenset({vm.user_id}),
+                    exclude_vm_ids=frozenset({vm.id}),
+                )
+            )
             timeout_raw, _ = resolve_setting(
                 "shutdown.timeout", settings, node=node.name
             )
@@ -654,6 +677,7 @@ async def run_1m_tasks(
             expired_shutdown += 1
             clear_vm_power_limit_state(registry, vm.id)
             clear_vm_auto_restart_state(registry, vm.id)
+            clear_vm_firewall_state(registry, vm.id)
 
             owner = registry.get_user_by_id(vm.user_id)
             owner_name = owner.username if owner else str(vm.user_id)
@@ -747,6 +771,7 @@ async def run_1m_tasks(
 
                 clear_vm_power_limit_state(registry, vm.id)
                 clear_vm_auto_restart_state(registry, vm.id)
+                clear_vm_firewall_state(registry, vm.id)
                 updated = registry.update_vm(
                     vm.id,
                     state="stopped",
@@ -785,6 +810,7 @@ async def run_1m_tasks(
             elif status == "missing":
                 clear_vm_power_limit_state(registry, vm.id)
                 clear_vm_auto_restart_state(registry, vm.id)
+                clear_vm_firewall_state(registry, vm.id)
                 updated = registry.update_vm(
                     vm.id,
                     state="stopped",
@@ -850,6 +876,16 @@ async def run_1m_tasks(
         notifier=notifier,
         clock=clock,
         config=cfg,
+    )
+
+    # 4.5 Reconcile any drifted same-user VM firewalls (e.g. post-upgrade, poweroff, retry)
+    errors.extend(
+        await sync_user_vm_firewalls(
+            registry,
+            hypervisor,
+            cfg,
+            only_if_drifted=True,
+        )
     )
 
     # 5. Per-node isolated storage collection
